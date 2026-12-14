@@ -108,6 +108,14 @@ counts but no `family_digest` the same way. For older normalized model results
 that merged identifiers, normalize the original supplied rows again first.
 Equal p-values cannot identify a hypothesis.
 
+Supply sample counts as non-negative integers. Use `n` or its alias `n_rows`
+for the same count. Keep `n_used`, `n_total` and model observation, participant
+and cluster counts separate. Rows used cannot exceed total rows. Regenerate
+older corrections that predate these count checks. If the workflow declares
+any of a row’s covariates, declare the full list to preserve their order.
+If a variable conflicts with a method declaration, check the
+method and source definitions against the original analysis before rerunning.
+
 Pass the complete, unchanged `result_rows` for each displayed family as
 `multiplicity_rows` to `plan_tabular_association_publication_tables` or
 `build_tabular_association_publication_tables`. You can reorder either input

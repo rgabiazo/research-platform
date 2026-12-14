@@ -147,6 +147,15 @@ Normalization stores a declared custom raw p-value in `p_value` and retains
 its original field name. Multiplicity carries a supplied effect size for
 comparison without estimating one.
 
+Matching compares shared sample counts exactly. Only `n` and `n_rows`
+are aliases. Rows used, total rows, observations, participants and clusters
+can have different counts. When a supplied variable identifies a declared
+outcome, predictor or covariate, correction retains its source and column for
+later checks even without a method ID. Explicit method restrictions apply
+only when that method is identified. A model term such as an intercept does
+not require a predictor ID. Rows used cannot exceed total rows, including
+when the two counts come from different sides of a match.
+
 Multiplicity results carry original family counts and an order-independent
 SHA-256 `family_digest` over the correction rows, including identifiers,
 analysis metadata, p-values and q-values. Keep the full result for every

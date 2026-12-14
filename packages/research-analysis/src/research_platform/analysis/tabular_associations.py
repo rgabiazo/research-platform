@@ -17,6 +17,7 @@ import hashlib
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
+from decimal import Decimal, InvalidOperation
 import math
 from pathlib import Path
 from typing import Any, ClassVar
@@ -3710,6 +3711,9 @@ class _ModelResultRowBase(_TabularQcRowMixin):
     predictor_source_id: str | None = None
     covariate_source_ids: Sequence[str] | None = None
     p_value_field: str = "p_value"
+    n: int | None = None
+    n_used: int | None = None
+    n_total: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -3725,10 +3729,13 @@ class _ModelResultRowBase(_TabularQcRowMixin):
             value = getattr(self, field_name)
             if value is not None:
                 object.__setattr__(self, field_name, _model_result_numeric_value(value, field_name=field_name))
-        for field_name in _MODEL_RESULT_COUNT_FIELDS:
-            value = getattr(self, field_name)
+        for key in _SAMPLE_COUNTS:
+            value = getattr(self, key)
             if value is not None:
-                object.__setattr__(self, field_name, _model_result_count_value(value, field_name=field_name))
+                count = _sample_count(value)
+                if count is None:
+                    raise ValueError(f"{key} must be a finite non-negative integer.")
+                object.__setattr__(self, key, count)
         for field_name in ("p_value", "q_value"):
             value = getattr(self, field_name)
             if value is not None and (float(value) < 0.0 or float(value) > 1.0):
@@ -4045,6 +4052,12 @@ class AssociationMultiplicityFamilyPlanRow(_TabularQcRowMixin):
 @dataclass(frozen=True, kw_only=True)
 class _MultiplicitySourceFields(_TabularQcRowMixin):
     pair_id: str | None = None
+    n: int | None = None
+    n_used: int | None = None
+    n_total: int | None = None
+    observation_count: int | None = None
+    participant_count: int | None = None
+    cluster_count: int | None = None
     row_id: str | None = None
     association_id: str | None = None
     result_id: str | None = None
@@ -6405,7 +6418,7 @@ _MODEL_RESULT_NUMERIC_FIELDS = (
     "model_fit_metric_value",
 )
 
-_MODEL_RESULT_COUNT_FIELDS = ("observation_count", "participant_count", "cluster_count")
+_SAMPLE_COUNTS = ("n", "n_used", "n_total", "observation_count", "participant_count", "cluster_count")
 
 _MODEL_RESULT_TEXT_FIELDS = (
     "workflow_id",
@@ -6805,22 +6818,6 @@ def _normalize_model_result_row(
                 errors=(message,),
             )
 
-    count_values: dict[str, int | None] = {field_name: None for field_name in _MODEL_RESULT_COUNT_FIELDS}
-    for field_name in _MODEL_RESULT_COUNT_FIELDS:
-        if field_name not in row or _is_missing_value(row.get(field_name)):
-            continue
-        try:
-            count_values[field_name] = _model_result_count_value(row.get(field_name), field_name=field_name)
-        except ValueError:
-            message = f"malformed_supplied_numeric_field: {field_name} must be a finite non-negative integer."
-            add_qc(
-                status="error",
-                code="malformed_supplied_numeric_field",
-                message=message,
-                field_name=field_name,
-                errors=(message,),
-            )
-
     status_value, field_qc_rows = _model_result_status_value(row, workflow_id=row_workflow_id, input_row_index=input_row_index)
     qc_rows.extend(field_qc_rows)
     warning_values, warning_qc_rows = _model_result_messages_from_row(
@@ -6849,7 +6846,7 @@ def _normalize_model_result_row(
             dict(row, status=status_value), workflow_id, "model_result_rows", input_row_index
         )
     except _AssociationMismatch as exc:
-        add_qc(status="error", code=exc.code, message=str(exc), errors=(str(exc),))
+        add_qc(status="error", code=exc.code, message=str(exc), field_name=exc.field_name, errors=(str(exc),))
         return None, tuple(qc_rows)
 
     p_field = row.get("p_value_field", "p_value")
@@ -6877,7 +6874,7 @@ def _normalize_model_result_row(
         covariate_source_ids=identity.get("covariate_source_ids"),
         covariate_columns=identity.get("covariate_columns", ()),
         **numeric_values,
-        **count_values,
+        **{key: identity.get(key) for key in _SAMPLE_COUNTS},
         status=status_value,
         warnings=warning_values,
         errors=error_values,
@@ -6942,13 +6939,6 @@ def _model_result_numeric_value(value: Any, *, field_name: str) -> float | int:
     if status != "valid" or number is None:
         raise ValueError(f"{field_name} must be a finite numeric value.")
     return value if isinstance(value, int) else number
-
-
-def _model_result_count_value(value: Any, *, field_name: str) -> int:
-    status, number = _finite_float(value)
-    if status != "valid" or number is None or number < 0 or not float(number).is_integer():
-        raise ValueError(f"{field_name} must be a finite non-negative integer.")
-    return int(number)
 
 
 def _model_result_message_tuple(value: Any, *, field_name: str) -> tuple[str, ...]:
@@ -7458,27 +7448,30 @@ def _tabular_association_publication_payload(
         )
         multiplicity_source_rows = normalized_rowsets["multiplicity_rows"]
         matches = {}
-        if multiplicity_rows is not None:
-            try:
-                if errors:
-                    raise _AssociationMismatch("association_rows", 0, "conflicting_workflow", errors[0])
+        try:
+            if errors:
+                raise _AssociationMismatch("association_rows", 0, "conflicting_workflow", errors[0])
+            if multiplicity_rows is None:
+                for index, row in enumerate(association_source_rows):
+                    _sample_count_evidence(row, "association_rows", index)
+            else:
                 matches = _publication_multiplicity_matches(
                     association_source_rows, multiplicity_source_rows, resolved_workflow_id
                 )
-            except _AssociationMismatch as exc:
-                errors.append(str(exc))
-                multiplicity_source_rows = ()
-                qc_table_rows = (AssociationPublicationQcTableRow(
-                    workflow_id=resolved_workflow_id,
-                    rowset_name=exc.rowset,
-                    input_row_index=exc.index,
-                    status="error",
-                    code=exc.code,
-                    message=str(exc),
-                    errors=(str(exc),),
-                    executed=executed,
-                    plan_only=plan_only,
-                ),)
+        except _AssociationMismatch as exc:
+            errors.append(str(exc))
+            multiplicity_source_rows = ()
+            qc_table_rows = (AssociationPublicationQcTableRow(
+                workflow_id=resolved_workflow_id,
+                rowset_name=exc.rowset,
+                input_row_index=exc.index,
+                status="error",
+                code=exc.code,
+                message=str(exc),
+                errors=(str(exc),),
+                executed=executed,
+                plan_only=plan_only,
+            ),)
         association_table_rows = tuple(
             _association_publication_table_row(
                 workflow_id=resolved_workflow_id,
@@ -7741,13 +7734,18 @@ def _publication_association_source_rows(
 _ASSOCIATION_IDS = ("result_row_id", "pair_id", "row_id", "association_id", "result_id")
 _FAMILY_KEYS = ("family_id", "multiple_testing_family_id", "comparison_family_id")
 _METHOD_KEYS = ("method_name", "association_method", "method", "correlation_method")
-_SEQUENCE_KEYS = ("covariate_ids", "covariate_source_ids", "covariate_columns")
+_COVARIATE_FIELDS = (
+    ("covariate_ids", "covariate_id"),
+    ("covariate_source_ids", "covariate_source_id"),
+    ("covariate_columns", "covariate_column"),
+)
 _IDENTITY_KEYS = (*_MODEL_RESULT_TEXT_FIELDS, "result_kind")
 _ESTIMATE_KEYS = ("statistic_value", "coefficient", "model_fit_metric_value", "effect_size")
 
 
 class _AssociationMismatch(ValueError):
-    def __init__(self, rowset: str, index: int, code: str, message: str):
+    def __init__(self, rowset: str, index: int, code: str, message: str, *, field_name: str | None = None):
+        self.field_name = field_name
         self.rowset = rowset
         self.index = index
         self.code = code
@@ -7758,12 +7756,48 @@ def _association_identity(row: Mapping[str, Any]) -> dict[str, Any]:
     identity = {key: _optional_text(row.get(key)) for key in _IDENTITY_KEYS}
     identity["family_id"] = _association_row_optional_text(row, *_FAMILY_KEYS)
     identity["method_name"] = _association_row_optional_text(row, *_METHOD_KEYS)
-    for key in _SEQUENCE_KEYS:
-        if row.get(key) is not None:
-            identity[key] = _publication_text_tuple(row[key])
-    if row.get("covariate_id") is not None:
-        identity["covariate_ids"] = _publication_text_tuple(row["covariate_id"])
+    for key, alias in _COVARIATE_FIELDS:
+        value = row.get(key) if row.get(key) is not None else row.get(alias)
+        if value is not None:
+            identity[key] = _publication_text_tuple(value)
+    # Normalized model rows default an omitted list of column names to an empty tuple.
+    if row.get("supplied_only") and identity.get("covariate_columns") == ():
+        del identity["covariate_columns"]
     return {key: value for key, value in identity.items() if value is not None}
+
+
+def _sample_count(value: Any) -> int | None:
+    if _finite_float(value)[0] != "valid":
+        return None
+    # Validate decimal text before rounding can hide a fractional or changed count.
+    if isinstance(value, str):
+        try:
+            value = Decimal(value)
+        except InvalidOperation:
+            return None
+    return int(value) if value >= 0 and int(value) == value else None
+
+
+def _validate_used_count(row: Mapping[str, Any], rowset: str, index: int) -> None:
+    used, total = row.get("n_used"), row.get("n_total")
+    if used is not None and total is not None and used > total:
+        raise _AssociationMismatch(rowset, index, "invalid_count", "n_used cannot exceed n_total.")
+
+
+def _sample_count_evidence(row: Mapping[str, Any], rowset: str, index: int) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for key in (*_SAMPLE_COUNTS, "n_rows"):
+        if _is_missing_value(row.get(key)):
+            continue
+        count = _sample_count(row[key])
+        if count is None:
+            code = "malformed_supplied_numeric_field" if rowset == "model_result_rows" else "invalid_association_identity"
+            raise _AssociationMismatch(rowset, index, code, f"{key} must be a non-negative integer.", field_name=key)
+        if key == "n_rows" and counts.get("n", count) != count:
+            raise _AssociationMismatch(rowset, index, "invalid_association_identity", "has conflicting n and n_rows.")
+        counts["n" if key == "n_rows" else key] = count
+    _validate_used_count(counts, rowset, index)
+    return counts
 
 
 def _validate_association_identity(
@@ -7775,19 +7809,21 @@ def _validate_association_identity(
     for key in (*_IDENTITY_KEYS, *_FAMILY_KEYS, *_METHOD_KEYS):
         if row.get(key) is not None and not isinstance(row[key], str):
             raise invalid(f"requires text for {key}.")
-    for key in (*_SEQUENCE_KEYS, "covariate_id"):
-        value = row.get(key)
-        if value is None or isinstance(value, str):
-            continue
-        if not isinstance(value, Sequence) or any(not isinstance(item, str) or not item.strip() for item in value):
-            raise invalid(f"requires text identifiers for {key}.")
+    for key, alias in _COVARIATE_FIELDS:
+        for field_name in (key, alias):
+            value = row.get(field_name)
+            if value is None or isinstance(value, str):
+                continue
+            if not isinstance(value, Sequence) or any(not isinstance(item, str) or not item.strip() for item in value):
+                raise invalid(f"requires text identifiers for {field_name}.")
+        if row.get(key) is not None and row.get(alias) is not None:
+            if _publication_text_tuple(row[key]) != _publication_text_tuple(row[alias]):
+                raise invalid(f"has conflicting {key} and {alias}.")
     for keys in (_FAMILY_KEYS, _METHOD_KEYS):
         if len({text for key in keys if (text := _optional_text(row.get(key)))}) > 1:
             raise invalid(f"has conflicting aliases for {keys[0]}.")
-    if row.get("covariate_id") is not None and row.get("covariate_ids") is not None:
-        if _publication_text_tuple(row["covariate_id"]) != _publication_text_tuple(row["covariate_ids"]):
-            raise invalid("has conflicting covariate_ids and covariate_id.")
     identity = _association_identity(row)
+    identity.update(_sample_count_evidence(row, rowset, index))
     for key in _ESTIMATE_KEYS:
         status, estimate = _finite_float_or_missing(row.get(key))
         if status == "valid":
@@ -7970,6 +8006,7 @@ def _publication_multiplicity_matches(
         for key in identity:
             if key in correction and identity[key] != correction[key]:
                 raise _AssociationMismatch("association_rows", index, "conflicting_identity", f"conflicts on {key}.")
+        _validate_used_count(identity | correction, "association_rows", index)
         row = multiplicity_rows[position]
         _validate_matched_p_values(association_rows[index], row, index, position)
         key = next(key for key in _ASSOCIATION_IDS if key in identity and key in correction)
@@ -8024,9 +8061,9 @@ def _association_publication_table_row(
         statistic_value=statistic_value,
         p_value=p_value,
         q_value=q_value,
-        n=_publication_int_or_none(_first_present(row, "n", "n_rows"), field_name="n"),
-        n_used=_publication_int_or_none(row.get("n_used"), field_name="n_used"),
-        n_total=_publication_int_or_none(row.get("n_total"), field_name="n_total"),
+        n=_sample_count(row.get("n_rows") if _is_missing_value(row.get("n")) else row["n"]),
+        n_used=_sample_count(row.get("n_used")),
+        n_total=_sample_count(row.get("n_total")),
         status=_optional_text(row.get("status")) or "ok",
         warnings=row_warnings,
         errors=row_errors,
@@ -8586,9 +8623,57 @@ def _multiplicity_family_context(workflow: TabularAssociationWorkflowSpec) -> di
         "multiple_testing_by_id": {spec.family_id: spec for spec in workflow.multiple_testing},
         "method_by_id": {method.method_id: method for method in workflow.methods},
         "method_to_family_ids": method_to_family_ids,
+        "outcomes": {var.variable_id: var for var in workflow.outcomes},
+        "predictors": {var.variable_id: var for var in workflow.predictors},
+        "covariates": {var.variable_id: var for var in workflow.covariates},
         "declared_family_ids": {family.family_id for family in workflow.families}
         | {spec.family_id for spec in workflow.multiple_testing},
     }
+
+
+def _resolve_supplied_variables(
+    identity: dict[str, Any], method: AssociationMethodSpec | None, context: Mapping[str, Any], index: int
+) -> None:
+    """Bind only variables named on the supplied row to their declared source and column."""
+
+    def conflict(key: str) -> _AssociationMismatch:
+        return _AssociationMismatch(
+            "result_rows", index, "invalid_association_identity",
+            f"check {key} against the workflow's variable and method declarations.",
+        )
+
+    def bind(key: str, expected: str | tuple[str, ...]) -> None:
+        if identity.setdefault(key, expected) != expected:
+            raise conflict(key)
+
+    same_source = method is not None and method.method_name not in DEFERRED_ASSOCIATION_METHODS
+    for role in ("outcome", "predictor"):
+        key = f"{role}_id"
+        variable_id = identity.get(key)
+        allowed = getattr(method, f"{role}_ids", ())
+        if variable_id and allowed and variable_id not in allowed:
+            raise conflict(key)
+        variable = context[f"{role}s"].get(variable_id)
+        if variable is None:
+            continue
+        bind(f"{role}_column", variable.column_name)
+        bind(f"{role}_source_id", variable.source_id)
+
+    covariate_ids = identity.get("covariate_ids", ())
+    if method and method.covariate_ids and not set(covariate_ids).issubset(method.covariate_ids):
+        raise conflict("covariate_ids")
+    covariates = [context["covariates"][key] for key in covariate_ids if key in context["covariates"]]
+    if covariates:
+        if len(covariates) != len(covariate_ids):
+            raise conflict("covariate_ids")
+        bind("covariate_columns", tuple(variable.column_name for variable in covariates))
+        bind("covariate_source_ids", tuple(variable.source_id for variable in covariates))
+    if same_source:
+        for key in ("outcome_source_id", "predictor_source_id"):
+            if key in identity:
+                bind("source_id", identity[key])
+        for source_id in identity.get("covariate_source_ids", ()):
+            bind("source_id", source_id)
 
 
 def _multiplicity_row_info(
@@ -8640,6 +8725,7 @@ def _multiplicity_row_info(
     method_kind = identity.get("method_kind")
     if method_id is not None and method is None:
         raise _AssociationMismatch("result_rows", input_row_index, "invalid_association_identity", "unknown method_id.")
+    _resolve_supplied_variables(identity, method, context, input_row_index)
     if method is not None:
         method_name = method_name or method.method_name
         expected_kind = _multiplicity_method_kind(method.method_name)

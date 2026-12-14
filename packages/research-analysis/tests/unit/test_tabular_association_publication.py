@@ -456,6 +456,108 @@ def test_p_and_q_outside_float_range_invalidate_corrections(publish) -> None:
     _assert_invalid(publish([dict(row, p_value=10**500)], multiplicity_rows=[correction]), "conflicting_p_value")
 
 
+@pytest.mark.parametrize("key", [
+    "n", "n_rows", "n_used", "n_total", "observation_count", "participant_count", "cluster_count",
+])
+def test_same_hypothesis_and_p_value_with_a_changed_count_rejects_the_correction(key) -> None:
+    row = _pairs()[0] | {key: 101}
+    result = run_tabular_association_multiplicity(_workflow(), result_rows=[row])
+    assert result.valid
+    for publish in PUBLISHERS:
+        stale = publish([row | {key: 2}], multiplicity_rows=result.result_rows)
+        _assert_invalid(stale, "conflicting_identity")
+
+
+def test_declared_variable_sources_and_columns_survive_sparse_corrections() -> None:
+    row = _pairs()[0]
+    result = run_tabular_association_multiplicity(_workflow(), result_rows=[row])
+    for key in ("predictor_column", "outcome_column", "predictor_source_id", "outcome_source_id"):
+        stale = build_tabular_association_publication_tables([row | {key: "other"}], multiplicity_rows=result.result_rows)
+        _assert_invalid(stale, "conflicting_identity")
+
+
+@pytest.mark.parametrize("publish", PUBLISHERS)
+def test_family_only_correction_retains_declared_variable_evidence_without_method(publish) -> None:
+    row = _pairs()[0]
+    del row["method_id"]
+    result = run_tabular_association_multiplicity(_workflow(), result_rows=[row])
+    assert result.valid
+    assert result.result_rows[0]["method_id"] is None
+    assert publish([row], multiplicity_rows=result.result_rows).valid
+    for key in ("predictor_column", "outcome_column", "predictor_source_id", "outcome_source_id"):
+        stale = publish([row | {key: "other"}], multiplicity_rows=result.result_rows)
+        _assert_invalid(stale, "conflicting_identity")
+
+
+@pytest.mark.parametrize("publish", PUBLISHERS)
+def test_sparse_regression_preserves_covariate_columns_and_sources(publish) -> None:
+    workflow = _workflow()
+    workflow["methods"][0].update(method="regression", covariate_ids=["z"])
+    workflow["sources"][0]["schema"]["columns"].append("adjustment")
+    workflow["covariates"] = [{"variable_id": "z", "source_id": "s", "column_name": "adjustment"}]
+    row = dict(_pairs()[0], covariate_ids=["z"])
+    result = run_tabular_association_multiplicity(workflow, result_rows=[row])
+    assert result.valid, result.errors
+    assert publish([row], multiplicity_rows=result.result_rows).valid
+    for key in ("covariate_columns", "covariate_source_ids", "covariate_column", "covariate_source_id"):
+        changed = row | {key: "other" if not key.endswith("s") else ["other"]}
+        _assert_invalid(publish([changed], multiplicity_rows=result.result_rows), "conflicting_identity")
+        assert not run_tabular_association_multiplicity(workflow, result_rows=[changed]).valid
+    conflicting = dict(row, covariate_columns=["adjustment"], covariate_column="other")
+    _assert_invalid(publish([conflicting], multiplicity_rows=result.result_rows), "invalid_association_identity")
+
+
+@pytest.mark.parametrize("publish", PUBLISHERS)
+def test_used_count_cannot_exceed_total_in_one_row_or_across_matched_rows(publish) -> None:
+    row = _pairs()[0]
+    bad = dict(row, n_used=20, n_total=10)
+    assert not run_tabular_association_multiplicity(_workflow(), result_rows=[bad]).valid
+    assert not publish([bad]).valid
+    for association, correction in [
+        (bad, row), (row, bad), (dict(row, n_used=20), dict(row, n_total=10)),
+        (dict(row, n_total=10), dict(row, n_used=20)),
+    ]:
+        publication = publish([association], multiplicity_rows=[dict(correction, q_value=0.02)])
+        assert not publication.valid
+        assert "n_used" in publication.errors[0] and "n_total" in publication.errors[0]
+        assert publication.association_machine_rows[0]["q_value"] is None
+
+
+def test_count_above_float_precision_survives_publication() -> None:
+    n = 2**53 + 1
+    row = dict(_pairs()[0], n=str(n))
+    result = run_tabular_association_multiplicity(_workflow(), result_rows=[row])
+    publication = build_tabular_association_publication_tables([row], multiplicity_rows=result.result_rows)
+    assert publication.valid
+    assert publication.association_machine_rows[0]["n"] == n
+    assert publication.association_display_rows[0]["n"] == str(n)
+
+
+def test_only_n_and_n_rows_are_aliases() -> None:
+    row = dict(_pairs()[0], n=None, n_rows="101", n_used=98, n_total=110)
+    result = run_tabular_association_multiplicity(_workflow(), result_rows=[row])
+    assert result.valid
+    assert result.result_rows[0]["n"] == 101
+    publish = build_tabular_association_publication_tables
+    matched = publish([row], multiplicity_rows=result.result_rows)
+    assert matched.valid
+    assert matched.association_machine_rows[0]["n"] == 101
+    assert publish([dict(_pairs()[0], n=101)], multiplicity_rows=result.result_rows).valid
+    _assert_invalid(publish([dict(_pairs()[0], n=2)], multiplicity_rows=result.result_rows), "conflicting_identity")
+    _assert_invalid(publish([dict(row, n=2)], multiplicity_rows=result.result_rows), "invalid_association_identity")
+
+
+@pytest.mark.parametrize("value", [True, -1, 1.5, "1.0000000000000000001", math.inf])
+def test_invalid_count_is_never_rounded_or_ignored(value) -> None:
+    row = _pairs()[0]
+    bad = dict(row, n_used=value)
+    result = run_tabular_association_multiplicity(_workflow(), result_rows=[bad])
+    assert not result.valid
+    for association, correction in ((bad, row), (row, bad)):
+        stale = build_tabular_association_publication_tables([association], multiplicity_rows=[dict(correction, q_value=0.02)])
+        _assert_invalid(stale, "invalid_association_identity")
+
+
 def test_changed_statistic_with_same_raw_p_invalidates_producer_corrections() -> None:
     rows = [dict(_pairs()[0], statistic_value=0.35)]
     result = run_tabular_association_multiplicity(_workflow(), result_rows=rows)

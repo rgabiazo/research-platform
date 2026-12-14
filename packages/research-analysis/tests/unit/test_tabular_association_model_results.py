@@ -360,6 +360,43 @@ def test_model_normalization_keeps_only_the_supplied_identifier_namespace(key) -
     assert stale.association_machine_rows[0]["q_value"] is None
 
 
+def test_invalid_model_counts_keep_field_specific_numeric_qc() -> None:
+    source = _model_result_row(participant_count="1.0000000000000000001")
+    result = normalize_tabular_association_model_result_rows([source])
+    assert not result.valid
+    assert any(
+        row["code"] == "malformed_supplied_numeric_field" and row["field_name"] == "participant_count"
+        for row in result.qc_rows
+    )
+
+
+def test_normalized_model_with_declared_covariate_and_no_columns_uses_the_workflow() -> None:
+    source = _model_result_row()
+    del source["covariate_columns"]
+    contract = normalize_tabular_association_model_result_rows([source])
+    result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=contract.model_result_rows)
+    assert result.valid, result.errors
+    assert result.result_rows[0]["covariate_columns"] == ["covariate-alpha"]
+    publication = build_tabular_association_publication_tables(
+        contract.model_result_rows, multiplicity_rows=result.result_rows
+    )
+    assert publication.valid
+
+
+def test_mixed_model_counts_survive_normalization_without_requiring_a_predictor() -> None:
+    source = _model_result_row(
+        n_rows=10, n_used=8, n_total=20, predictor_id=None, predictor_column=None, term_id="intercept"
+    )
+    contract = normalize_tabular_association_model_result_rows([source])
+    result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=contract.model_result_rows)
+    assert result.valid, result.errors
+    assert result.result_rows[0]["n"] == 10
+    for key in ("participant_count", "cluster_count", "observation_count", "n_used", "n_total", "n_rows"):
+        stale = build_tabular_association_publication_tables([source | {key: 1}], multiplicity_rows=result.result_rows)
+        assert not stale.valid
+        assert stale.association_machine_rows[0]["q_value"] is None
+
+
 def test_model_normalization_preserves_secondary_ids_and_declared_raw_p() -> None:
     source = _model_result_row(
         row_id="row", pair_id="pair", association_id="association", raw_p=0.01, p_value=None, p_value_field="raw_p",

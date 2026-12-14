@@ -46,8 +46,8 @@ def _methods() -> list[dict[str, object]]:
         {
             "method_id": "method-alpha",
             "method": "pearson",
-            "outcome_ids": ["outcome-alpha"],
-            "predictor_ids": ["predictor-alpha"],
+            "outcome_ids": ["outcome-alpha", "outcome-beta"],
+            "predictor_ids": ["predictor-alpha", "predictor-beta"],
             "family_id": "family-alpha",
         },
         {
@@ -243,6 +243,34 @@ def test_producer_rejects_conflicting_inputs_before_adjustment(change) -> None:
     assert not result.valid
     assert result.workflow_validation_rows[0]["code"] == "invalid_association_identity"
     assert not result.result_rows
+
+
+@pytest.mark.parametrize("change", [
+    {"outcome_id": "absent"}, {"predictor_id": "absent"}, {"predictor_id": "predictor-alpha"},
+    {"outcome_id": "outcome-alpha"}, {"source_id": "other"}, {"outcome_source_id": "other"},
+    {"predictor_source_id": "other"}, {"outcome_column": "other"}, {"predictor_column": "other"},
+    {"covariate_columns": ["other"]}, {"covariate_source_ids": ["other"]},
+    {"covariate_ids": ["covariate-alpha"]},
+    {"covariate_ids": ["covariate-alpha", "unknown"], "method_id": None},
+])
+def test_producer_checks_declared_variables_and_sources_before_adjustment(change) -> None:
+    row = {
+        "method_id": "method-beta", "pair_id": "B", "outcome_id": "outcome-beta",
+        "predictor_id": "predictor-beta", "covariate_ids": ["covariate-beta"], "p_value": 0.01,
+    }
+    result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=[row | change])
+    assert not result.valid
+    assert not result.result_rows
+    assert next(iter(change)) in result.errors[0]
+
+
+def test_producer_allows_sparse_rows_and_uses_declared_column_names() -> None:
+    workflow = _workflow_doc()
+    workflow["predictors"][1]["column_name"] = "predictor-alpha"
+    row = {"method_id": "method-beta", "pair_id": "B", "p_value": 0.01}
+    assert run_tabular_association_multiplicity(workflow, result_rows=[row]).valid
+    supplied = dict(row, predictor_id="predictor-beta", predictor_column="predictor-alpha")
+    assert run_tabular_association_multiplicity(workflow, result_rows=[supplied]).valid
 
 
 def test_producer_rejects_inconsistent_declared_p_values() -> None:

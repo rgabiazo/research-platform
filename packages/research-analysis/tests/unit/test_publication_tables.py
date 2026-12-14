@@ -171,6 +171,13 @@ def _write_csv(path: Path, rows: list[dict[str, object]]) -> None:
         writer.writerows(rows)
 
 
+@pytest.mark.parametrize("value", [2**53 + 1, str(2**53 + 1), -(2**53 + 1)])
+def test_zero_decimal_integer_display_matches_exact_machine_value(value) -> None:
+    result = build_publication_table_rows([dict(_rows()[0], n=value)], table_spec=_mvpa_style_spec())
+    assert result["machine_rows"][0]["N"] == int(value)
+    assert result["display_rows"][0]["N"] == str(value)
+
+
 def test_in_memory_rows_build_display_and_machine_tables() -> None:
     result = build_publication_table_rows(_rows(), table_spec=_mvpa_style_spec())
 
