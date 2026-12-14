@@ -67,6 +67,23 @@ parameters, metrics, predictions, residuals or confusion counts, and provenance
 fields. The caller owns split integrity, persistence, access control, and any
 publication decision.
 
+## ElasticNet regression
+
+Choose a positive `alpha` and an `l1_ratio` between 0 and 1. Scikit-learn
+cautions that ratios at or below 0.01 can be unreliable without an explicit
+penalty sequence. This helper fits one specified penalty. A convergence warning
+stops the fit. Check feature scales and `max_iter` before retrying. Constant
+training targets give zero slopes and the constant as the intercept.
+
+To preserve small differences at large offsets, the fit subtracts the value
+nearest zero in each training range, including the target range. This keeps
+the units and the penalty unchanged. The model saves these offsets and the
+intercept in translated coordinates. Use `predict_regression` to score the
+original predictors. It reconstructs the intercept exactly from the fitted
+parameters and recomputes sums at risk of cancellation before rounding.
+The stored raw intercept is a float64 approximation.
+Complete older models without translation fields use their raw intercept.
+
 ## Regression scores and intervals
 
 Pass nonempty, aligned sequences of finite real values exactly representable

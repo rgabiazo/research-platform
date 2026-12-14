@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import numpy as np
 
 
-def _exact_sum(row: np.ndarray, vector: np.ndarray, intercept: float) -> float:
+def _exact_sum(row: np.ndarray, vector: np.ndarray, intercept: float | Fraction) -> float:
     """Accumulate binary products and the intercept exactly, then round once."""
     numerator, denominator = intercept.as_integer_ratio()
     for x, y in zip(row, vector, strict=True):
@@ -32,17 +33,23 @@ def _exact_sum(row: np.ndarray, vector: np.ndarray, intercept: float) -> float:
 
 
 def linear_sums(
-    matrix: np.ndarray, vector: np.ndarray, intercept: float = 0.0, *, gradient: bool = False
+    matrix: np.ndarray,
+    vector: np.ndarray,
+    intercept: float | Fraction = 0.0,
+    *,
+    gradient: bool = False,
+    target_offset: float = 0.0,
 ) -> np.ndarray:
     """Compute float64 row products with selective recovery of unstable sums."""
     import numpy as np
 
     count, width = matrix.shape
+    base = float(intercept)
     if not vector.any():
-        return np.full(count, intercept, dtype=np.float64)
+        return np.full(count, base, dtype=np.float64)
     info = np.finfo(np.float64)
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        sums = np.einsum("ij,j->i", matrix, vector) + intercept
+        sums = np.einsum("ij,j->i", matrix, vector) + base
         magnitude = np.empty(count)
         absolute = np.abs(vector)
         # Limit temporary absolute values to about 8 MiB or a single wide row.
@@ -51,13 +58,16 @@ def linear_sums(
             rows = matrix[start : start + block]
             magnitude[start : start + block] = np.einsum("ij,j->i", np.abs(rows), absolute)
         zero_magnitude = magnitude == 0
-        magnitude += abs(intercept)
+        magnitude += abs(base)
 
         # Screen each sum locally. Gradient tolerance applies to the per-row mean.
         error = 2 * (width + 1) * (info.eps * magnitude + info.smallest_subnormal)
         size = np.abs(sums)
         suspect = ~np.isfinite(sums) | ~np.isfinite(error)
         suspect |= error > 1e-10 * np.maximum(width if gradient else 1, size)
+        if target_offset:
+            # A large outcome baseline can hide errors in small predicted differences.
+            suspect |= error > 1e-10 * np.maximum(1, np.abs(sums - target_offset))
         if gradient:
             suspect |= (size <= error) | (magnitude <= width * info.tiny)
         else:

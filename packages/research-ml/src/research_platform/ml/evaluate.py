@@ -4,7 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ._validation import binary_targets, table_reference
+from ._regression import predict_elastic_net
+from ._validation import binary_targets, regression_kind, table_reference
 from .metrics import _RegressionSample
 from .train import _predict_probabilities, predict_regression
 
@@ -69,11 +70,7 @@ def evaluate_regression_model(
     bootstrap_seed: int = 23,
     confidence_level: float = 0.95,
 ) -> dict[str, Any]:
-    if model["kind"] not in {"elastic_net_regression", "xgboost_regression"}:
-        raise ValueError(
-            f"Unsupported regression model kind {model['kind']!r}. Use elastic_net_regression or xgboost_regression."
-        )
-    if model["kind"] == "elastic_net_regression":
+    if regression_kind(model) == "elastic_net_regression":
         return evaluate_elastic_net_regression(
             feature_rows=feature_rows,
             targets=targets,
@@ -107,8 +104,11 @@ def evaluate_elastic_net_regression(
     bootstrap_seed: int = 23,
     confidence_level: float = 0.95,
 ) -> dict[str, Any]:
+    predictions = predict_elastic_net(feature_rows, model)
+    if not isinstance(target_column, str) or target_column != model["target_column"]:
+        raise ValueError("Evaluation target_column must match the fitted target.")
     return _evaluate_regression_predictions(
-        feature_rows=feature_rows,
+        predictions=predictions,
         targets=targets,
         model=model,
         target_column=target_column,
@@ -130,8 +130,12 @@ def evaluate_xgboost_regression(
     bootstrap_seed: int = 23,
     confidence_level: float = 0.95,
 ) -> dict[str, Any]:
+    if regression_kind(model) != "xgboost_regression":
+        raise ValueError("Expected a fitted xgboost_regression model.")
+    if not feature_rows:
+        raise ValueError("Evaluation requires at least one row.")
     return _evaluate_regression_predictions(
-        feature_rows=feature_rows,
+        predictions=[predict_regression(row=row, model=model) for row in feature_rows],
         targets=targets,
         model=model,
         target_column=target_column,
@@ -144,7 +148,7 @@ def evaluate_xgboost_regression(
 
 def _evaluate_regression_predictions(
     *,
-    feature_rows: list[dict[str, float]],
+    predictions: list[float],
     targets: list[float],
     model: dict[str, Any],
     target_column: str,
@@ -153,10 +157,6 @@ def _evaluate_regression_predictions(
     bootstrap_seed: int,
     confidence_level: float,
 ) -> dict[str, Any]:
-    if not feature_rows:
-        raise ValueError("Evaluation requires at least one row.")
-
-    predictions = [predict_regression(row=row, model=model) for row in feature_rows]
     sample = _RegressionSample(targets, predictions, keep_rows=True)
     scores = sample.scores()
     r2_interval = sample.interval(
@@ -175,7 +175,7 @@ def _evaluate_regression_predictions(
     ]
     return {
         "kind": f"{model['kind']}_evaluation",
-        "table_path": str(Path(table_path)),
+        "table_path": table_reference(table_path),
         "target_column": target_column,
         "feature_columns": model["feature_columns"],
         "metrics": {

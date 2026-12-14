@@ -8,10 +8,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ._linear import linear_sums
+from ._regression import fit_elastic_terms, predict_elastic_net
 from ._validation import (
     binary_targets,
+    elastic_net_settings,
     feature_matrix,
     logistic_settings,
+    regression_kind,
     table_reference,
     validate_columns,
     validate_logistic_model,
@@ -108,6 +111,8 @@ def fit_regression_model(
     subsample: float = 1.0,
     colsample_bytree: float = 1.0,
 ) -> dict[str, Any]:
+    if not isinstance(kind, str):
+        raise ValueError("Supply a regression kind by name.")
     if kind == "elastic_net_regression":
         return fit_elastic_net_regression(
             feature_rows=feature_rows,
@@ -151,31 +156,23 @@ def fit_elastic_net_regression(
     max_iter: int = 1000,
     random_state: int = 23,
 ) -> dict[str, Any]:
-    if not feature_rows:
-        raise ValueError("Training requires at least one row.")
-
-    try:
-        from sklearn.linear_model import ElasticNet
-    except ModuleNotFoundError as exc:
-        raise RuntimeError("ElasticNet regression requires scikit-learn to be installed.") from exc
-
-    design_matrix = _design_matrix(feature_rows=feature_rows, feature_columns=feature_columns)
-    estimator = ElasticNet(alpha=alpha, l1_ratio=l1_ratio, max_iter=max_iter, random_state=random_state)
-    estimator.fit(design_matrix, targets)
-    predictions = [float(value) for value in estimator.predict(design_matrix)]
+    reference = table_reference(table_path)
+    columns = validate_columns(feature_columns, target_column)
+    alpha, l1_ratio, max_iter, random_state = elastic_net_settings(alpha, l1_ratio, max_iter, random_state)
+    terms, predictions = fit_elastic_terms(
+        feature_matrix(feature_rows, columns), targets, columns,
+        alpha=alpha, l1_ratio=l1_ratio, max_iter=max_iter, random_state=random_state,
+    )
     return {
         "kind": "elastic_net_regression",
-        "table_path": str(Path(table_path)),
+        "table_path": reference,
         "target_column": target_column,
-        "feature_columns": feature_columns,
+        "feature_columns": columns,
         "alpha": alpha,
         "l1_ratio": l1_ratio,
         "max_iter": max_iter,
         "random_state": random_state,
-        "intercept": float(estimator.intercept_),
-        "coefficients": {
-            column: float(coefficient) for column, coefficient in zip(feature_columns, estimator.coef_, strict=True)
-        },
+        **terms,
         "training_metrics": _regression_training_metrics(targets=targets, predictions=predictions),
     }
 
@@ -228,11 +225,8 @@ def fit_xgboost_regression(
 
 
 def predict_regression(*, row: dict[str, float], model: dict[str, Any]) -> float:
-    if model["kind"] == "elastic_net_regression":
-        score = float(model["intercept"])
-        for column in model["feature_columns"]:
-            score += float(model["coefficients"][column]) * float(row[column])
-        return score
+    if regression_kind(model) == "elastic_net_regression":
+        return predict_elastic_net([row], model)[0]
     if model["kind"] == "xgboost_regression":
         xgboost = _require_xgboost()
         booster = xgboost.Booster()

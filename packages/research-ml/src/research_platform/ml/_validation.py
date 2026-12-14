@@ -117,3 +117,52 @@ def validate_logistic_model(model: dict[str, Any]) -> tuple[list[str], list[floa
         raise ValueError("Model weights must match the feature columns exactly.")
     coefficients = [finite_float(weights[name], f"Weight for {name}") for name in columns]
     return columns, coefficients, finite_float(model.get("intercept"), "intercept")
+
+
+def regression_kind(model: dict[str, Any]) -> str:
+    kind = model.get("kind") if isinstance(model, Mapping) else None
+    if not isinstance(kind, str) or kind not in {"elastic_net_regression", "xgboost_regression"}:
+        raise ValueError("Expected an elastic_net_regression or xgboost_regression model.")
+    return kind
+
+
+def elastic_net_settings(
+    alpha: float, l1_ratio: float, max_iter: int, random_state: int
+) -> tuple[float, float, int, int]:
+    penalty = finite_float(alpha, "alpha")
+    ratio = finite_float(l1_ratio, "l1_ratio")
+    steps = integer(max_iter, "max_iter")
+    seed = integer(random_state, "random_state")
+    if penalty <= 0:
+        raise ValueError("ElasticNet requires positive alpha. For no penalty, use an explicit OLS estimator.")
+    if not 0 <= ratio <= 1:
+        raise ValueError("l1_ratio must be between 0 and 1 inclusive.")
+    if steps < 1:
+        raise ValueError("max_iter must be positive.")
+    if not 0 <= seed < 2**32:
+        raise ValueError("random_state must be between 0 and 2**32 - 1.")
+    return penalty, ratio, steps, seed
+
+
+def validate_regression_metrics(metrics: dict[str, Any], *, allow_legacy: bool) -> None:
+    if not isinstance(metrics, Mapping) or "r2" not in metrics:
+        raise ValueError("Expected regression training_metrics including r2.")
+    count = integer(metrics.get("train_count"), "train_count")
+    if count < 1 or finite_float(metrics.get("mse"), "mse") < 0:
+        raise ValueError("Expected positive train_count and nonnegative training MSE.")
+    r2 = metrics["r2"]
+    legacy = allow_legacy and "mae" not in metrics and "r2_reason" not in metrics
+    if legacy or r2 is not None:
+        if finite_float(r2, "r2") > 1:
+            raise ValueError("Training R² must be at most 1.")
+    if legacy:
+        return
+    if finite_float(metrics.get("mae"), "mae") < 0 or "r2_reason" not in metrics:
+        raise ValueError("Expected nonnegative training MAE and an r2_reason field.")
+    reason = metrics["r2_reason"]
+    if r2 is None:
+        expected = "insufficient_rows" if count == 1 else "constant_target"
+        if not isinstance(reason, str) or reason != expected:
+            raise ValueError("Undefined training R² requires a consistent reason.")
+    elif count < 2 or reason is not None:
+        raise ValueError("Defined training R² requires multiple rows and a null r2_reason.")
