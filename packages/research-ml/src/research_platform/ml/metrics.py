@@ -11,13 +11,13 @@ if TYPE_CHECKING:
     import numpy as np
 
 
-def _check_vector(values: Sequence[float], name: str) -> None:
+def _check_vector(values: Sequence[object], name: str) -> None:
     if isinstance(values, Sequence) and not isinstance(values, (str, bytes, bytearray, memoryview)):
         return
     import numpy as np
 
     if not isinstance(values, np.ndarray) or values.ndim != 1:
-        raise ValueError(f"{name} must be an ordered numeric vector.")
+        raise ValueError(f"{name} must be an ordered one-dimensional sequence.")
 
 
 def _classification_summary(labels: list[int], probabilities: np.ndarray) -> tuple[dict[str, Any], np.ndarray]:

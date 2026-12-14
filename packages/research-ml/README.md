@@ -22,6 +22,7 @@ status and limitations.
 - ElasticNet regression fit, prediction, and evaluation;
 - mean absolute error (MAE), mean squared error (MSE) and R²;
 - conditional percentile bootstrap intervals for R²;
+- stratified unit bootstrap intervals for accuracy, MAE and MSE with fixed predictions;
 - an optional XGBoost regression adapter with explicit dependency handling.
 
 It does not own:
@@ -146,6 +147,35 @@ returns the two remaining extremes. Bounds are null if R² is undefined, a tail
 contains fewer than one draw, or both endpoints coincide. The helper reports
 the reason in `reason` and evaluation uses `r2_ci_reason`.
 
+## Fixed-prediction intervals for independent units
+
+Use `bootstrap_prediction_intervals` from `research_platform.ml.uncertainty`
+when observations may repeat within an independent unit. Pass aligned
+`actuals`, `predictions` and text `units`. For `task="classification"`,
+use observed and predicted 0/1 labels for accuracy. For `task="regression"`,
+use numeric outcomes and predictions for MAE and MSE.
+
+Optional text `strata` assign each unit to one stratum. Otherwise all units
+share the `all` stratum. Choose units that are independent and exchangeable
+within each stratum. Each draw samples the original number of units in each
+stratum uniformly with replacement. Every selected occurrence contributes
+all its rows. Scores divide the total correct count or total loss by the
+drawn row count, so larger units have more weight. Predictions stay fixed.
+The intervals omit uncertainty from training, tuning and split selection.
+
+For replay, retain the inputs, seed, NumPy version, confidence level and
+iteration count. The helper sorts units by ID, orders strata by their first
+sorted ID and samples in that order within each draw using NumPy PCG64.
+The defaults are seed 23, confidence level 0.95 and 1,000 draws.
+For `B` draws and confidence level `c`, sort each metric's values and take
+zero-based positions `k` and `B - 1 - k`, where `k = floor((1 - c) * B / 2)`.
+
+Each entry in `intervals` includes the observed estimate, bounds and a reason
+when bounds are null. A singleton stratum, fewer than one draw per tail or
+equal endpoints prevents an interval. An estimate or draw outside the
+float64 range invalidates that metric's bounds. An unrepresentable estimate
+is itself null. No draws are discarded to obtain bounds.
+
 ## Binary logistic regression
 
 Supply distinct feature names in order and keep the target separate. Each row
@@ -176,6 +206,8 @@ check does not bound error across training iterations.
   steps, single-row and batch predictions, input validation and fitted models.
 - [`test_metrics.py`](tests/unit/test_metrics.py) checks numerical range,
   undefined scores, paired resampling and percentile ranks.
+- [`test_uncertainty.py`](tests/unit/test_uncertainty.py) checks whole-unit
+  resampling, per-row weighting, replay and unavailable bounds.
 - [`test_regression.py`](tests/unit/test_regression.py) covers synthetic
   ElasticNet fit and evaluation, score reporting and the missing-XGBoost error.
 - [`test_xgboost.py`](tests/unit/test_xgboost.py) checks batch scoring and
