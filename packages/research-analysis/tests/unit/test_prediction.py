@@ -238,6 +238,54 @@ def test_predictions_retain_source_indices_in_table_order(task: str, kind: str) 
     assert split["test_rows"] == [3, 0]
 
 
+@pytest.mark.parametrize("stage", [("prep", "fit"), ("model", "train")])
+def test_repeated_predictor_arguments_still_require_unique_names(
+    tmp_path: Path, stage: tuple[str, str], capsys: pytest.CaptureFixture[str],
+) -> None:
+    args = _inputs(tmp_path)
+    output = tmp_path / "result.json"
+    assert main([*stage, *args, "--feature-columns=x", "--feature-columns=x", "--output", str(output)]) != 0
+    assert "Duplicate feature columns" in capsys.readouterr().err
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("settings", [
+    [], {"kind": "alien"}, {"feature_columns": ["y", "x"]}, {"iteration": 100}, {"unknown": 1},
+])
+def test_input_validation_rejects_inconsistent_logistic_settings(settings: Any) -> None:
+    from research_platform.analysis.prediction import validate_tabular_inputs
+
+    with pytest.raises(ValueError):
+        validate_tabular_inputs(
+            source_bytes=b"x\ty\ttarget\n0\t1\t0\n1\t1\t0\n2\t2\t1\n3\t2\t1\n",
+            table_path="data.tsv", target_column="target", feature_columns=["x", "y"],
+            seed=23, test_fraction=0.5, model_settings=settings,
+        )
+
+
+def test_binary_input_validation_checks_all_rows_without_fitting(monkeypatch: pytest.MonkeyPatch) -> None:
+    from research_platform.analysis import prediction
+
+    def no_fit(**kwargs):
+        pytest.fail("Input validation must not fit an estimator.")
+
+    monkeypatch.setattr(prediction, "fit_logistic_regression", no_fit)
+    data = b"x\ttarget\n0\tA\n1\tA\n2\tB\n3\tB\n"
+    options = dict(table_path="data.tsv", target_column="target", feature_columns=["x"], seed=23, test_fraction=0.5)
+    assert prediction.validate_tabular_inputs(source_bytes=data, **options) is None
+    assert prediction.validate_tabular_inputs(source_bytes=data, model_settings={"positive_label": "B"}, **options) == "B"
+    with pytest.raises(ValueError, match="numeric"):
+        prediction.validate_tabular_inputs(source_bytes=data.replace(b"0\tA", b"1e-900\tA"), **options)
+    with pytest.raises(ValueError, match="positive"):
+        prediction.validate_tabular_inputs(source_bytes=data, model_settings={}, **options)
+    with pytest.raises(ValueError, match="batch size"):
+        prediction.validate_tabular_inputs(
+            source_bytes=data + data.split(b"\n", 1)[1],
+            model_settings={"learning_rate": 1e-323, "positive_label": "B"},
+            **options,
+        )
+
+
 def test_prepared_training_carries_both_labels_into_the_report(tmp_path: Path) -> None:
     args = _inputs(tmp_path, labels=["case", "case", "control", "control"])
     plan = tmp_path / "plan.json"
@@ -256,6 +304,18 @@ def test_prepared_training_carries_both_labels_into_the_report(tmp_path: Path) -
     scored = _tabular.read_json(report)
     assert (scored["positive_label"], scored["negative_label"]) == ("case", "control")
     assert [p["actual"] for p in scored["predictions"]] == [1, 0]
+
+    from research_platform.analysis.prediction import validate_tabular_model
+
+    _, rows = _tabular.read_rows(prepared)
+    reviewed = dict(
+        model_bytes=model.read_bytes(), rows=rows, split_manifest=_tabular.read_json(tmp_path / "split.json"),
+        plan=_tabular.read_json(plan), target_column="target", feature_columns=["x"], table_path=str(prepared),
+        kind="logistic_regression", learning_rate=0.2, iterations=350,
+    )
+    validate_tabular_model(**reviewed, positive_label="case")
+    with pytest.raises(ValueError, match="reviewed"):
+        validate_tabular_model(**reviewed, positive_label="control")
 
 
 @pytest.mark.parametrize("negative,positive", [

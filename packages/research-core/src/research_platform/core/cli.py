@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from contextlib import suppress
-import csv
 from dataclasses import dataclass
 from copy import deepcopy
 import hashlib
@@ -136,6 +135,7 @@ from .tabular_output_transaction import (
     OwnedStaging as TabularOwnedStaging,
     TabularOutputTransactionError,
     _TsvParseMemo,
+    _validate_finite_text as _validate_tabular_tsv_cell,
     _validate_json_bytes as _validate_tabular_json_bytes,
     atomic_no_replace_support_error as tabular_atomic_no_replace_support_error,
     build_transaction_plan as build_tabular_transaction_plan,
@@ -12684,8 +12684,17 @@ def _resolve_bids_runtime_metadata(*, context: dict[str, Any], output_dir: Path)
     return metadata
 
 
-def _resolve_tabular_predictor_contract(context: dict[str, Any]) -> dict[str, Any]:
-    """Validate and return the configuration-owned predictor contract."""
+def _check_tabular_copied_cell(value: str, column: str, number: int) -> None:
+    try:
+        _validate_tabular_tsv_cell(value)
+    except TabularOutputTransactionError as exc:
+        raise RunLifecycleError(f"Cannot copy column {column!r} at data row {number}. {exc}") from exc
+
+
+def _resolve_tabular_predictor_contract(
+    context: dict[str, Any], *, training: bool,
+) -> tuple[dict[str, Any], str, str | None]:
+    """Bind the selected predictors and training class to one verified source read."""
 
     model_config = context["models"].get("default", {})
     try:
@@ -12706,42 +12715,33 @@ def _resolve_tabular_predictor_contract(context: dict[str, Any]) -> dict[str, An
         )
 
     table_path = Path(context["feature_table_path"])
-    suffix = table_path.suffix.lower()
-    if suffix not in {".csv", ".tsv", ".txt"}:
-        raise SystemExit(
-            json.dumps(
-                {"error": f"Unsupported tabular format for predictor validation: {table_path}. Use .csv, .tsv, or .txt."},
-                indent=2,
-            )
-        )
-    delimiter = "," if suffix == ".csv" else "\t"
+    settings = context["preprocessing"]
+    fraction = settings.get("test_fraction", 0.25)
+    if isinstance(fraction, str):
+        raise RunLifecycleError("Set preprocessing.test_fraction to an unquoted decimal such as 0.25.")
+    if training and isinstance(model_config.get("learning_rate"), str):
+        raise RunLifecycleError("Set models.default.learning_rate to an unquoted decimal such as 0.00001.")
     try:
-        with table_path.open("r", encoding="utf-8", newline="") as handle:
-            reader = csv.DictReader(handle, delimiter=delimiter)
-            if reader.fieldnames is None:
-                raise ValueError(f"Feature table is missing a header row: {table_path}")
-            fieldnames = list(reader.fieldnames)
-            if target_column not in fieldnames:
-                raise ValueError(f"Selected target_column {target_column!r} is not present in the feature table.")
-            unknown = [column for column in feature_columns if column not in fieldnames]
-            if unknown:
-                raise ValueError(f"Unknown feature columns in the feature table: {', '.join(unknown)}")
-            for row_number, row in enumerate(reader, start=1):
-                for column in feature_columns:
-                    try:
-                        float(row.get(column, ""))
-                    except (TypeError, ValueError) as exc:
-                        raise ValueError(
-                            f"Configured feature column {column!r} must be numeric; invalid value at data row {row_number}."
-                        ) from exc
-    except (OSError, UnicodeError, csv.Error, ValueError) as exc:
-        raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
+        from research_platform.analysis.prediction import validate_tabular_inputs
+    except ImportError as exc:
+        raise RunLifecycleError("Install research-analysis and research-ml to plan tabular runs.") from exc
+    try:
+        source = _stable_regular_file_bytes(table_path, label="Tabular input table")
+        positive_label = validate_tabular_inputs(
+            source_bytes=source, table_path=table_path, target_column=target_column,
+            feature_columns=feature_columns, seed=settings.get("split_seed", 23), test_fraction=fraction,
+            model_settings=model_config if training else None,
+            check_copied_cell=_check_tabular_copied_cell,
+        )
+    except (OSError, ValueError) as exc:
+        raise RunLifecycleError(str(exc)) from exc
 
-    return {
+    predictors = {
         "target_column": target_column,
-        "feature_columns": list(feature_columns),
+        "feature_columns": feature_columns,
         "feature_count": len(feature_columns),
     }
+    return predictors, hashlib.sha256(source).hexdigest(), positive_label
 
 
 def _tabular_input_predictor_contract(*, run_id: str, manifest: dict[str, Any]) -> dict[str, Any]:
@@ -12873,6 +12873,7 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, args.run_action, args.run_target)
     input_run: dict[str, Any] | None = None
     tsv_memo = _TsvParseMemo()
+    model_config = dict(context["models"].get("default", {}))
     if args.run_action == "evaluate":
         input_run = (
             _load_tabular_input_run(context, getattr(args, "input_run"), tsv_memo=tsv_memo)
@@ -12880,8 +12881,22 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
             else _load_legacy_tabular_input_run(context, getattr(args, "input_run"))
         )
         predictor_contract = _tabular_input_predictor_contract(run_id=input_run["run_id"], manifest=input_run["manifest"])
+        source_table = Path(context["feature_table_path"])
+        if mode in {"plan", "local"}:
+            source_table_sha256 = _stable_regular_file_sha256(source_table, label="Tabular input table")
+            if source_table_sha256 != input_run["manifest"]["source_digests"].get("input_table_sha256"):
+                raise RunLifecycleError(
+                    "The current input table differs from the training source. "
+                    "Restore the original table or train again with a new run id."
+                )
+        else:
+            source_table_sha256 = _file_sha256(source_table)
     else:
-        predictor_contract = _resolve_tabular_predictor_contract(context)
+        predictor_contract, source_table_sha256, positive_label = _resolve_tabular_predictor_contract(
+            context, training=args.run_action == "train",
+        )
+        if positive_label is not None:
+            model_config["positive_label"] = positive_label
 
     run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _run_paths(context, run_id)
     slurm_run_paths = _resolve_slurm_run_paths(context=context, run_id=run_id) if mode == "slurm" else None
@@ -12899,27 +12914,16 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
     final_features_path = output_dir / "features.tsv"
     final_model_path = output_dir / "model.json"
     final_evaluation_path = output_dir / "evaluation.json"
-    model_config = context["models"].get("default", {})
     resources = _resolve_run_resources(context=context, workload=_run_resource_workload_key(args.run_action, args.run_target), mode=mode)
     commands: list[list[str]]
     outputs: dict[str, str]
     tool: dict[str, str]
     input_run_block: dict[str, Any] | None = None
-
-    source_table = Path(context["feature_table_path"])
-    if input_run is not None and mode in {"plan", "local"}:
-        source_table_sha256 = _stable_regular_file_sha256(source_table, label="Tabular input table")
-        if source_table_sha256 != input_run["manifest"]["source_digests"].get("input_table_sha256"):
-            raise RunLifecycleError(
-                "The current input table differs from the training source. "
-                "Restore the original table or train again with a new run id."
-            )
-    else:
-        source_table_sha256 = _file_sha256(source_table)
+    target = predictor_contract["target_column"]
+    target_args = [f"--target-column={target}"] if target.startswith("-") else ["--target-column", target]
 
     if args.run_action == "evaluate":
         assert input_run is not None
-        source_target_column = predictor_contract["target_column"]
         if slurm_run_paths:
             source_outputs = input_run["manifest"]["outputs"]
             source_split_value = str(source_outputs["split_manifest"])
@@ -12955,8 +12959,7 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
                 str(source_features_path),
                 "--split",
                 str(source_split_path),
-                "--target-column",
-                source_target_column,
+                *target_args,
                 "--model",
                 str(source_model_path),
                 *evaluation_integrity_args,
@@ -12990,6 +12993,12 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
             )
     else:
         feature_table_value = to_workspace_relative(context["feature_table_path"], context["workspace_root"])
+        columns = predictor_contract["feature_columns"]
+        feature_args = (
+            [f"--feature-columns={column}" for column in columns]
+            if any(column.startswith("-") for column in columns)
+            else ["--feature-columns", *columns]
+        )
         table_integrity_args = [] if slurm_run_paths else ["--expected-table-sha256", source_table_sha256]
         commands = [
             [
@@ -13001,8 +13010,7 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
                 "--table",
                 feature_table_value,
                 *table_integrity_args,
-                "--target-column",
-                context["batch"]["selected_row"]["target_column"],
+                *target_args,
                 "--seed",
                 str(context["preprocessing"].get("split_seed", 23)),
                 "--test-fraction",
@@ -13021,10 +13029,8 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
                 *table_integrity_args,
                 "--split",
                 split_path_value,
-                "--target-column",
-                context["batch"]["selected_row"]["target_column"],
-                "--feature-columns",
-                *predictor_contract["feature_columns"],
+                *target_args,
+                *feature_args,
                 "--output",
                 prep_path_value,
             ],
@@ -13065,12 +13071,11 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
                     prep_path_value,
                     "--split",
                     split_path_value,
-                    "--target-column",
-                    context["batch"]["selected_row"]["target_column"],
-                    "--feature-columns",
-                    *predictor_contract["feature_columns"],
+                    *target_args,
+                    *feature_args,
                     "--kind",
                     model_config.get("kind", "logistic_regression"),
+                    f"--positive-label={model_config['positive_label']}",
                     "--learning-rate",
                     str(model_config.get("learning_rate", 0.2)),
                     "--iterations",
@@ -14358,6 +14363,7 @@ def _validate_tabular_scientific_contract(
                 kind=manifest.get("tool", {}).get("model"),
                 learning_rate=model_settings.get("learning_rate", 0.2),
                 iterations=model_settings.get("iterations", 350),
+                positive_label=model_settings["positive_label"],
             )
         except ImportError as exc:
             raise TabularOutputTransactionError("Install research-analysis and research-ml to verify training.") from exc

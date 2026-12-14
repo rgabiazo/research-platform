@@ -189,6 +189,15 @@ the reviewed input bytes and compare them with the staged outputs.
 
 ### Fitting and evaluating a partition
 
+For binary workflows, `research_platform.analysis.prediction.validate_tabular_inputs`
+checks the source bytes, predictor values and requested split without fitting.
+Supplying logistic `model_settings` also checks the learning rate and iteration
+count for that training split and returns the resolved positive label.
+If supplied, `kind` must be `logistic_regression` and `feature_columns`
+must match the requested order. The optional `check_copied_cell` callback
+receives the text, column name and one-based row number of each cell copied
+unchanged, including target labels.
+
 Use `fit_partition_model` and `evaluate_partition_model` from
 `research_platform.analysis.prediction` for the same checks in Python.
 Both take ordered text `rows`, a `split_manifest`, `target_column` and
@@ -225,9 +234,9 @@ order even if the split lists test rows in another order. Regenerate
 earlier reports that numbered the test subset from zero. Standalone ML
 evaluators still number rows within the batch supplied by the caller.
 
-Local `rp` training also reproduces the logistic fit from the verified
-prepared rows and reviewed settings before publishing. It checks both
-the model digest and the portable `outputs/features.tsv` reference.
+Before publishing, local `rp` training repeats the logistic fit using the
+verified prepared rows and reviewed settings, including the positive label.
+It checks the model digest and the portable `outputs/features.tsv` reference.
 For local logistic evaluation, `validate_tabular_evaluation` scores the
 saved model again from the verified input bytes and compares every
 report field, including JSON types, before publication.

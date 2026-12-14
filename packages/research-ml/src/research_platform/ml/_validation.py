@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import operator
+import sys
 from collections.abc import Mapping
 from numbers import Integral, Real
 from pathlib import Path
@@ -90,12 +91,17 @@ def binary_targets(targets: list[int], count: int, *, training: bool) -> list[in
     return labels
 
 
-def logistic_settings(learning_rate: float, iterations: int) -> tuple[float, int]:
+def logistic_settings(learning_rate: float, iterations: int, *, training_rows: int = 2) -> tuple[float, int]:
+    """Use the smallest binary training set when checking a saved model without its rows."""
+
     rate = finite_float(learning_rate, "learning_rate")
     if rate <= 0:
         raise ValueError("learning_rate must be positive.")
-    if rate / 2 == 0:
-        raise ValueError("learning_rate is too small for even two training rows.")
+    count = integer(training_rows, "training_rows")
+    if not 2 <= count <= sys.maxsize:
+        raise ValueError("training_rows must be a valid sequence length of at least two.")
+    if rate / count == 0:
+        raise ValueError("learning_rate is too small for this batch size.")
     steps = integer(iterations, "iterations")
     if steps <= 0:
         raise ValueError("iterations must be a positive integer.")

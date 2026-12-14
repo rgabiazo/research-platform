@@ -61,6 +61,13 @@ rp config validate --project project-pilot-tabular
 
 ## Tested local tabular transaction
 
+Preprocessing and training plans require `research-analysis` and `research-ml`.
+Core hashes the same table bytes that Analysis checks for valid rows, finite
+predictors and a feasible binary split. Training plans also check the model
+settings and record the chosen `models.default.positive_label`. The exact
+labels `0` and `1` default to positive class `1`. Other pairs require an
+explicit text label. Evaluation uses the class mapping in the saved model.
+
 The checked-in synthetic tabular workflow is the primary runnable `rp` example:
 
 ```bash

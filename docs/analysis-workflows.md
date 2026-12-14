@@ -309,9 +309,17 @@ DATASETS_ROOT / canonical_dataset / canonical_features_root / feature_table
 ```
 
 Review that path with `rp config paths` and the batch row with `rp batch show`.
-Do not change the table between reviewed planning and execution: the plan binds
-its bytes by SHA-256 and execution fails closed on drift. For the public binary
-logistic path, encode the target as `0` and `1`.
+Keep the table unchanged through execution and evaluation. Before creating
+a preprocessing or training plan, Core reads the table once and records the
+SHA-256 of the bytes checked by Analysis. The binary split needs exactly two
+target classes with at least two rows each. Planning validates row structure,
+ordered predictors and split settings without fitting a model. A successful
+plan cannot establish that a later fit or remote job will succeed.
+
+Planning also checks cells that preprocessing copies unchanged into
+`features.tsv`, including annotations and target labels. Remove nonfinite
+tokens such as `NaN` or `Inf`. Embedded JSON arrays and objects must have
+unique keys and finite numbers that do not underflow to zero.
 
 The ordered, nonempty `models.default.feature_columns` list must name finite
 numeric predictors. Do not include identifiers, the selected target, alternate
@@ -384,11 +392,18 @@ is scientifically meaningful and is preserved in preprocessing, model, run,
 and evaluation provenance. Invalid contracts fail before a run directory or
 scientific output is written.
 
-In a tabular project, `models.default` accepts only `kind`,
-`feature_columns`, `learning_rate` and `iterations`. The last two are
-optional and default to 0.2 and 350. Write small learning rates as unquoted
-decimals, for example `learning_rate: 0.00001`. Generated YAML plans preserve
-the numeric value when reloaded. Remove any other settings before planning a run.
+In a tabular project, `models.default` accepts `kind`, `feature_columns`,
+`positive_label`, `learning_rate` and `iterations`. Remove any other settings.
+The default learning rate is 0.2 and the default iteration count is 350.
+Use a finite positive rate and a positive integer count. Write small rates
+as unquoted decimals, for example `learning_rate: 0.00001`.
+
+Training requires an exact positive class. For the text labels `0` and `1`,
+`1` is positive by default. Set `positive_label: "0"` to reverse that choice.
+For any other pair, specify the positive label as text, for example
+`positive_label: "case"`. Preserve case, spaces within labels and leading
+zeros. Check `settings.model.positive_label` in the training plan before
+execution. Evaluation uses the mapping saved in the fitted model.
 
 The public synthetic binary model uses this exact order:
 
@@ -440,7 +455,10 @@ Pass the same `--plan` when training on prepared features. Omit it only
 when training directly on the original table used to create the split.
 Supply an ordered `--feature-columns` list for `prep fit` and raw training.
 For prepared training, omit the list to use the plan's predictors or
-repeat them in the same order.
+repeat them in the same order. For names starting with a dash, use
+`--target-column=--target`. On `prep fit` and `model train`, use one
+argument per predictor in order, for example
+`--feature-columns=-x --feature-columns=plain --feature-columns=--other`.
 
 The fit uses the exact mean of each predictor's parsed training values
 and the population standard deviation. A constant training predictor
@@ -464,8 +482,7 @@ Training records `positive_label` and `negative_label`. Evaluation uses
 that same mapping. In predictions, `probability` refers to the positive
 class and `actual` and `predicted` use 1 for positive and 0 for negative.
 The model predicts the chosen positive class at probabilities of 0.5 or higher.
-Retrain older logistic models missing the labels. The `rp` workflow
-above still requires ASCII `0` and `1`.
+Retrain older logistic models missing the labels.
 
 For regression, supply only settings for the chosen estimator.
 For example, `--alpha` applies to ElasticNet and `--n-estimators` applies

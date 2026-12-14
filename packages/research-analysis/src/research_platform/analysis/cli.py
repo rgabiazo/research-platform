@@ -46,7 +46,7 @@ def _build_parser() -> argparse.ArgumentParser:
     prep_fit.add_argument("--expected-table-sha256", help="Optional expected SHA-256 of the exact table bytes.")
     prep_fit.add_argument("--expected-split-sha256", help="Optional expected SHA-256 of the exact split bytes.")
     prep_fit.add_argument("--target-column", required=True, help="Target column in the split.")
-    prep_fit.add_argument("--feature-columns", nargs="+", help="Required ordered predictor columns.")
+    prep_fit.add_argument("--feature-columns", nargs="+", action="extend", help="Required ordered predictor columns.")
     prep_fit.add_argument("--output", required=True, help="Output preprocessing plan path.")
     prep_fit.set_defaults(handler=_run_prep_fit)
 
@@ -76,7 +76,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--positive-label", action="append", metavar="LABEL",
         help="Exact target text encoded as 1. Required unless the two classes are 0 and 1.",
     )
-    model_train.add_argument("--feature-columns", nargs="+", help="Ordered predictors. Required without --plan.")
+    model_train.add_argument("--feature-columns", nargs="+", action="extend", help="Ordered predictors. Required without --plan.")
     model_train.add_argument("--kind", default="logistic_regression", help="Only logistic_regression is supported.")
     model_train.add_argument("--learning-rate", type=finite_float, default=argparse.SUPPRESS)
     model_train.add_argument("--iterations", type=int, default=argparse.SUPPRESS)

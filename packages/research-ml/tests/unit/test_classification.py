@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from research_platform.ml.evaluate import evaluate_logistic_regression
-from research_platform.ml.train import fit_logistic_regression, predict_probability
+from research_platform.ml.train import fit_logistic_regression, logistic_settings, predict_probability
 
 
 def _fit(**changes):
@@ -27,6 +27,17 @@ def _fit(**changes):
 def _evaluate(model, **changes):
     inputs = dict(feature_rows=[{"x": 0, "z": 1}], targets=[1.0], target_column="class", table_path="test.tsv")
     return evaluate_logistic_regression(model=model, **(inputs | changes))
+
+
+def test_logistic_settings_and_fit_agree_when_the_batch_step_underflows():
+    rate = 1e-323
+    assert logistic_settings(rate, 1, training_rows=2) == (rate, 1)
+    with pytest.raises(ValueError, match="training_rows"):
+        logistic_settings(rate, 1, training_rows=10**400)
+    with pytest.raises(ValueError, match="batch size"):
+        logistic_settings(rate, 1, training_rows=4)
+    with pytest.raises(ValueError, match="batch size"):
+        _fit(learning_rate=rate, feature_rows=[{"x": 1, "z": 0}] * 4, targets=[0, 1, 0, 1])
 
 
 def test_full_batch_gradient_steps_and_column_order():

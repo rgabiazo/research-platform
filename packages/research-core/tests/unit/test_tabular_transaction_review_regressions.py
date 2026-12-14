@@ -325,6 +325,196 @@ def _plan_and_execute_train(*, workspace_root: Path, artifact_root: Path, run_id
     return artifact_root / "runs" / run_id
 
 
+@pytest.mark.parametrize("mode", ["plan", "local"])
+@pytest.mark.parametrize("defect", [
+    "duplicate_header", "width", "malformed", "underflow", "infinite", "third_class", "rare_class",
+    "blank_target", "test_fraction", "split_seed",
+])
+def test_invalid_inputs_stop_before_preprocessing_or_training_plans(tmp_path: Path, mode: str, defect: str) -> None:
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    project, _, table = _write_workspace(workspace)
+    if defect in {"test_fraction", "split_seed"}:
+        path = project / "config" / "preprocessing.yaml"
+        doc = load_yaml(path)
+        doc["preprocessing"][defect] = 1.0
+        write_yaml(path, doc)
+    else:
+        original = table.read_bytes()
+        replacement = {
+            "duplicate_header": original.replace(b"record_id", b"feature_a"),
+            "width": original.replace(b"record-001", b"r\t1"),
+            "malformed": original + b'"bad',
+            "underflow": original.replace(b"\t4\t", b"\t1e-900\t"),
+            "infinite": original.replace(b"\t4\t", b"\tinf\t"),
+            "third_class": original.replace(b"\t4\t1", b"\t4\t2"),
+            "rare_class": original.replace(b"\t4\t1", b"\t4\t0"),
+            "blank_target": original.replace(b"\t4\t1", b"\t4\t"),
+        }
+        table.write_bytes(replacement[defect])
+    for action, target in (("preprocess", "tabular"), ("train", "model")):
+        args = ["run", mode, action, target, "--project", "test-tabular", "--run-id", action]
+        if mode == "local":
+            args.append("--dry-run")
+        code, output = _run_cli(args, workspace_root=workspace, artifact_root=artifacts)
+        assert code != 0 and "error" in output, output
+        assert not (artifacts / "runs" / action).exists()
+
+
+@pytest.mark.parametrize("key,value,diagnostic", [
+    ("learning_rate", 0, "positive"), ("learning_rate", True, "finite"),
+    ("learning_rate", "1e-5", "unquoted decimal"), ("learning_rate", ".25", "unquoted decimal"),
+    ("iterations", True, "integer"), ("iterations", -1, "positive"), ("iterations", 1.0, "integer"),
+    ("positive_label", None, "text"), ("positive_label", 1, "text"), ("positive_label", False, "text"),
+    ("positive_label", "other", "exact"),
+])
+def test_training_settings_checked_before_planning(tmp_path: Path, key: str, value: object, diagnostic: str) -> None:
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    project, _, _ = _write_workspace(workspace)
+    path = project / "config" / "models.yaml"
+    config = load_yaml(path)
+    config["models"]["default"][key] = value
+    write_yaml(path, config)
+    options = dict(workspace_root=workspace, artifact_root=artifacts)
+    code, output = _run_cli(
+        ["run", "local", "train", "model", "--project", "test-tabular", "--run-id", "train", "--dry-run"],
+        **options,
+    )
+    assert code != 0 and diagnostic in output, output
+    assert not (artifacts / "runs" / "train").exists()
+    assert _run_cli(_preprocess_args("preprocess", execute=False), **options)[0] == 0
+
+
+def test_planning_reports_missing_analysis_before_creating_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    _write_workspace(workspace)
+    monkeypatch.setitem(sys.modules, "research_platform.analysis.prediction", None)
+    code, output = _run_cli(
+        _preprocess_args("review", execute=False), workspace_root=workspace, artifact_root=artifacts,
+    )
+    assert code != 0 and "Install research-analysis" in output
+    assert not (artifacts / "runs" / "review").exists()
+
+
+def test_plan_hashes_the_same_bytes_it_validates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    _, _, table = _write_workspace(workspace)
+    digest = hashlib.sha256(table.read_bytes()).hexdigest()
+    validate = core_cli._resolve_tabular_predictor_contract
+
+    def replace_after_validation(*args, **kwargs):
+        result = validate(*args, **kwargs)
+        table.write_bytes(b"invalid\n")
+        return result
+
+    monkeypatch.setattr(core_cli, "_resolve_tabular_predictor_contract", replace_after_validation)
+    code, output = _run_cli(
+        _preprocess_args("review", execute=False), workspace_root=workspace, artifact_root=artifacts,
+    )
+    assert code == 0, output
+    plan = load_yaml(artifacts / "runs" / "review" / "run-manifest.yaml")
+    assert plan["source_digests"]["input_table_sha256"] == digest
+    for command in plan["plan"]["commands"]:
+        assert command[command.index("--expected-table-sha256") + 1] == digest
+
+
+@pytest.mark.parametrize("column,value", [
+    ("record_id", "NaN"), ("record_id", '{"x":NaN}'), ("binary_target", "Inf"),
+    ("binary_target", "[1e-900]"),
+])
+def test_plans_reject_cells_that_cannot_be_copied_to_tsv(tmp_path: Path, column: str, value: str) -> None:
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    project, _, table = _write_workspace(workspace)
+    path = project / "config" / "models.yaml"
+    config = load_yaml(path)
+    config["models"]["default"]["positive_label"] = "1"
+    write_yaml(path, config)
+    with table.open(encoding="utf-8", newline="") as source:
+        rows = list(csv.DictReader(source, delimiter="\t"))
+    for row in rows:
+        if row["binary_target"] == "0":
+            row[column] = value
+    with table.open("w", encoding="utf-8", newline="") as destination:
+        writer = csv.DictWriter(destination, fieldnames=list(rows[0]), delimiter="\t")
+        writer.writeheader()
+        writer.writerows(rows)
+    for action, target in (("preprocess", "tabular"), ("train", "model")):
+        code, output = _run_cli(
+            ["run", "plan", action, target, "--project", "test-tabular", "--run-id", action],
+            workspace_root=workspace, artifact_root=artifacts,
+        )
+        assert code != 0 and column in output, output
+        assert not (artifacts / "runs" / action).exists()
+
+
+def test_option_like_column_names_survive_real_training_and_evaluation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent), prepend=os.pathsep)
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    project, batch, table = _write_workspace(workspace)
+    path = project / "config" / "models.yaml"
+    config = load_yaml(path)
+    columns = ["-x", "plain", "--foo"]
+    config["models"]["default"]["feature_columns"] = columns
+    write_yaml(path, config)
+    batch.write_bytes(batch.read_bytes().replace(b"binary_target", b"--target"))
+    table.write_bytes(b"plain\t--foo\t-x\t--target\n1\t3\t0\t0\n2\t4\t1\t1\n3\t2\t2\t0\n4\t1\t3\t1\n")
+    for action, inputs in (("train", []), ("evaluate", ["--input-run", "train"])):
+        args = [action, "model", "--project", "test-tabular", "--run-id", action, *inputs]
+        for command in (["run", "plan", *args], ["run", "local", *args, "--execute"]):
+            code, output = _run_cli(command, workspace_root=workspace, artifact_root=artifacts)
+            assert code == 0, output
+    report = json.loads((artifacts / "runs" / "evaluate" / "outputs" / "evaluation.json").read_bytes())
+    assert report["target_column"] == "--target"
+    assert report["feature_columns"] == columns
+
+
+def test_project_training_and_evaluation_keep_the_reviewed_positive_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent), prepend=os.pathsep)
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    project, _, table = _write_workspace(workspace)
+    positive = "--group d'été"
+    table.write_text(
+        "record_id\tfeature_a\tbinary_target\n"
+        f"a\t1\tcontrol\nb\t2\t{positive}\nc\t3\tcontrol\nd\t4\t{positive}\n",
+        encoding="utf-8",
+    )
+    options = dict(workspace_root=workspace, artifact_root=artifacts)
+    train = ["train", "model", "--project", "test-tabular", "--run-id", "training"]
+    code, output = _run_cli(["run", "plan", *train], **options)
+    assert code != 0 and "positive_label" in output, output
+    path = project / "config" / "models.yaml"
+    config = load_yaml(path)
+    config["models"]["default"]["positive_label"] = positive
+    write_yaml(path, config)
+    for args in (["run", "plan", *train], ["run", "local", *train, "--execute"]):
+        code, output = _run_cli(args, **options)
+        assert code == 0, output
+    source = artifacts / "runs" / "training"
+    plan = load_yaml(source / "run-manifest.yaml")
+    assert plan["settings"]["model"]["positive_label"] == positive
+    assert f"--positive-label={positive}" in plan["plan"]["commands"][-1]
+    config["models"]["default"]["positive_label"] = "control"
+    write_yaml(path, config)
+    code, output = _run_cli(
+        ["run", "local", "evaluate", "model", "--project", "test-tabular",
+         "--run-id", "score", "--input-run", "training", "--execute"], **options,
+    )
+    assert code == 0, output
+    report = json.loads((artifacts / "runs" / "score" / "outputs" / "evaluation.json").read_bytes())
+    assert (report["positive_label"], report["negative_label"]) == (positive, "control")
+    assert [item["actual"] for item in report["predictions"]] == [0, 1]
+
+
 def test_small_decimal_learning_rate_survives_training_plan_and_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -344,6 +534,7 @@ def test_small_decimal_learning_rate_survives_training_plan_and_execution(
         assert code == 0, output
     manifest = load_yaml(run / "run-manifest.yaml")
     model = json.loads((run / "outputs" / "model.json").read_bytes())
+    assert manifest["settings"]["model"]["positive_label"] == model["positive_label"] == "1"
     assert manifest["settings"]["model"]["learning_rate"] == model["learning_rate"] == 0.00001
     assert load_yaml(run / "status.yaml")["state"] == "succeeded"
 

@@ -4460,7 +4460,10 @@ class CoreCliTests(unittest.TestCase):
             )
             table_path.write_text(
                 "record_id\tfeature_a\tfeature_b\tbinary_target\talternate_target\n"
-                "record-001\t1\t2\t0\t1\n",
+                "record-001\t1\t2\t0\t1\n"
+                "record-002\t2\t6\t1\t0\n"
+                "record-003\t3\t4\t0\t0\n"
+                "record-004\t4\t8\t1\t1\n",
                 encoding="utf-8",
             )
             return (
@@ -4493,11 +4496,7 @@ class CoreCliTests(unittest.TestCase):
             )
 
         def change_table(paths: tuple[Path, Path, Path, Path]) -> None:
-            paths[3].write_text(
-                "record_id\tfeature_a\tfeature_b\tbinary_target\talternate_target\n"
-                "record-001\t9\t2\t0\t1\n",
-                encoding="utf-8",
-            )
+            paths[3].write_bytes(paths[3].read_bytes().replace(b"record-001\t1", b"record-001\t9"))
 
         drift_cases = (
             ("predictors", "preprocess", "preprocess", change_predictors),

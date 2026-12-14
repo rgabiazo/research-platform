@@ -246,8 +246,8 @@ features.tsv	binary_target
 
 The public tabular commands have no row selector, automatic row iteration, or
 Cartesian expansion. The referenced table may contain many records, but its
-selected batch must contain one row. For the public logistic path, encode the
-binary target as `0` and `1`.
+selected batch must contain one row. Use two target classes with at least
+two rows each. With the exact labels `0` and `1`, `1` is positive by default.
 
 In `config/models.yaml`, replace the example names with a reviewed, ordered,
 nonempty predictor list:
@@ -262,6 +262,11 @@ models:
     learning_rate: 0.2
     iterations: 350
 ```
+
+For any other label pair, add the exact positive label under `models.default`,
+for example `positive_label: "case"`. Quote numeric labels as text. To reverse
+the default mapping use `positive_label: "0"`. Evaluation uses the saved
+training choice.
 
 Every predictor must exist and contain finite numeric values. Do not include
 identifiers, the selected target, alternate outcomes, group variables, or any

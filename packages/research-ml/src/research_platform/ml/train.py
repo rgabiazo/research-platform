@@ -44,15 +44,13 @@ def fit_logistic_regression(
     import numpy as np
 
     columns = validate_columns(feature_columns, target_column)
-    rate, steps = logistic_settings(learning_rate, iterations)
     reference = table_reference(table_path)
     matrix = feature_matrix(feature_rows, columns)
     labels = np.asarray(binary_targets(targets, len(matrix), training=True), dtype=np.float64)
+    rate, steps = logistic_settings(learning_rate, iterations, training_rows=len(matrix))
     weights = np.zeros(len(columns))
     intercept = 0.0
     scale = rate / len(matrix)
-    if scale == 0:
-        raise ValueError("learning_rate is too small for this batch size.")
 
     for _ in range(steps):
         errors = _probabilities(matrix, weights, intercept) - labels

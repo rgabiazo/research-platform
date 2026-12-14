@@ -1306,7 +1306,7 @@ def validate_project_bundle(
         default_model = _expect_mapping(models.get("default"), "config/models.yaml models.default", errors)
         if default_model.get("kind") != "logistic_regression":
             errors.append("Tabular training requires models.default.kind=logistic_regression.")
-        allowed = ("kind", "feature_columns", "learning_rate", "iterations")
+        allowed = ("kind", "feature_columns", "learning_rate", "iterations", "positive_label")
         unused = [str(key) for key in default_model if key not in allowed]
         if unused:
             errors.append(

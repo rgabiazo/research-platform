@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, TypedDict, TypeVar, Unpack
@@ -13,13 +13,14 @@ from research_platform.ml.train import (
     RegressionSettings,
     fit_logistic_regression,
     fit_regression_model,
+    logistic_settings,
     regression_setting_names,
 )
 
 from ._identity import SCHEMA_VERSION, _CANONICAL, model_sha256, table_sha256, valid_digest
 from ._tabular import _json_from_bytes, _rows_from_bytes, numeric_value
 from .prep import _check_plan, _predictors
-from .splits import _validate_split
+from .splits import _validate_split, create_split_manifest
 
 
 class TrainingSettings(RegressionSettings, total=False):
@@ -59,6 +60,7 @@ class _BinaryLabels(NamedTuple):
 
 def _training_labels(
     rows: list[dict[str, str]], indices: list[int], target: str, positive_label: str | None,
+    *, option: str = "--positive-label",
 ) -> _BinaryLabels:
     observed: set[str] = set()
     for index in indices:
@@ -81,12 +83,65 @@ def _training_labels(
         raise ValueError("Binary classification requires both classes in training.")
     if positive_label is None:
         if observed != {"0", "1"}:
-            raise ValueError("Supply --positive-label for binary classes other than the exact labels 0 and 1.")
+            raise ValueError(f"Supply {option} for binary classes other than the exact labels 0 and 1.")
         positive_label = "1"
     if not isinstance(positive_label, str) or positive_label not in observed:
-        raise ValueError("--positive-label must match one training class exactly.")
+        raise ValueError(f"{option} must match one training class exactly.")
     observed.remove(positive_label)
     return _BinaryLabels(positive_label, observed.pop())
+
+
+def validate_tabular_inputs(
+    *,
+    source_bytes: bytes,
+    table_path: str | Path,
+    target_column: str,
+    feature_columns: list[str],
+    seed: int,
+    test_fraction: float,
+    model_settings: Mapping[str, Any] | None = None,
+    check_copied_cell: Callable[[str, str, int], None] | None = None,
+) -> str | None:
+    """Check binary split and predictor inputs. Return the positive class for training only."""
+
+    names, rows = _rows_from_bytes(source_bytes, path=table_path)
+    if target_column not in names:
+        raise ValueError(f"Selected target_column {target_column!r} is not present in the feature table.")
+    columns = _predictors(names, target_column, feature_columns)
+    split = create_split_manifest(
+        rows=rows, table_path=table_path, target_column=target_column, seed=seed, test_fraction=test_fraction,
+    )
+    predictors = set(columns)
+    copied = [name for name in names if name not in predictors]
+    for number, row in enumerate(rows, 1):
+        for column in columns:
+            numeric_value(row[column], column=column, row_number=number)
+        if check_copied_cell is not None:
+            for column in copied:
+                check_copied_cell(row[column], column, number)
+    if model_settings is None:
+        return None
+
+    if not isinstance(model_settings, Mapping):
+        raise ValueError("model_settings must be a mapping of logistic training settings.")
+    allowed = {"kind", "feature_columns", "positive_label", "learning_rate", "iterations"}
+    unused = model_settings.keys() - allowed
+    if unused:
+        raise ValueError(f"Unsupported logistic settings: {', '.join(sorted(map(str, unused)))}.")
+    if model_settings.get("kind", "logistic_regression") != "logistic_regression":
+        raise ValueError("Binary training requires kind=logistic_regression.")
+    if model_settings.get("feature_columns", columns) != columns:
+        raise ValueError("Training feature_columns must match the selected predictors in order.")
+
+    training_rows = split["train_rows"]
+    logistic_settings(
+        model_settings.get("learning_rate", 0.2), model_settings.get("iterations", 350),
+        training_rows=len(training_rows),
+    )
+    positive = model_settings.get("positive_label")
+    if "positive_label" in model_settings and not isinstance(positive, str):
+        raise ValueError("positive_label must be text. Quote numeric labels.")
+    return _training_labels(rows, training_rows, target_column, positive, option="positive_label").positive
 
 
 def _continuous_target(value: str, column: str, number: int) -> float:
@@ -262,6 +317,7 @@ def validate_tabular_model(
     kind: str,
     learning_rate: float,
     iterations: int,
+    positive_label: str | None = None,
 ) -> None:
     """Reproduce the local logistic fit before publishing staged model bytes."""
 
@@ -272,7 +328,7 @@ def validate_tabular_model(
     expected = fit_partition_model(
         rows=rows, split_manifest=split_manifest, plan=plan, target_column=target_column,
         feature_columns=feature_columns, table_path=table_path, kind=kind,
-        learning_rate=learning_rate, iterations=iterations,
+        learning_rate=learning_rate, iterations=iterations, positive_label=positive_label,
     )
     if model["model_sha256"] != expected["model_sha256"]:
         raise ValueError("Model output differs from the reviewed training fit.")
