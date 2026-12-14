@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
 import json
+import struct
 import subprocess
 import sys
 import textwrap
@@ -89,6 +91,75 @@ def test_load_noise_true_extracts_noise_in_same_c_flat_voxel_order(tmp_path: Pat
     assert result.provenance["noise_loaded_count"] == 1
     assert result.provenance["noise_usable_count"] == 1
     assert result.provenance["noise_status_counts"] == {"ok": 1}
+
+
+def test_voxel_identity_binds_ordered_indices_to_exact_pe_grid(tmp_path: Path) -> None:
+    def extract(shape=(3, 3, 3), *, shift=0.0, scale=1.0, unit="mm", indices=(0, 4, 13)):
+        affine = np.eye(4)
+        affine[0, 0] = scale
+        affine[0, 3] = shift
+        mask = np.zeros(shape, dtype=np.uint8)
+        mask.flat[list(indices)] = 1
+        pe_path = _write_image(tmp_path / "pe.nii", np.ones(shape), affine=affine, unit=unit)
+        mask_path = _write_image(tmp_path / "mask.nii", mask, affine=affine, unit=unit)
+        result = extract_mvpa_patterns_from_discovery_plan(_plan(pe_path, mask_path, noise_path=pe_path), load_noise=True)
+        row = result.pattern_rows[0]
+        assert row.voxel_index_hash == row.noise_voxel_index_hash
+        return row, result.provenance
+
+    row, provenance = extract()
+    for changed, _ in (
+        extract((1, 3, 9)), extract(shift=40.0), extract(unit="meter"), extract(unit="unknown"),
+        extract(scale=np.nextafter(np.float32(1), np.float32(2))), extract(indices=(0, 4, 14)),
+    ):
+        assert changed.voxel_index_hash != row.voxel_index_hash
+        assert changed.pattern_id != row.pattern_id
+    assert extract(shift=-0.0)[0].voxel_index_hash == row.voxel_index_hash
+    domain = "research_platform.neuro.mvpa.voxel_index.v2"
+    expected = hashlib.sha256(
+        domain.encode("ascii") + b"\0" + struct.pack("<3Q16d", 3, 3, 3, *np.eye(4).flat)
+        + b"mm\0" + struct.pack("<3Q", 0, 4, 13)
+    ).hexdigest()
+    assert row.voxel_index_hash == expected
+    assert provenance["voxel_index_hash_version"] == domain
+
+
+@pytest.mark.parametrize("unit", ["unknown", "meter"])
+def test_mask_and_noise_spatial_units_must_match_pe(tmp_path: Path, unit: str) -> None:
+    data = np.ones((2, 2, 2))
+    pe = _write_image(tmp_path / "pe.nii", data, unit="mm")
+    other = _write_image(tmp_path / "other.nii", data, unit=unit)
+    result = extract_mvpa_patterns_from_discovery_plan(_plan(pe, other))
+    assert not result.pattern_rows
+    assert result.qc_rows[0].status == "geometry_mismatch"
+    result = extract_mvpa_patterns_from_discovery_plan(_plan(pe, pe, noise_path=other), load_noise=True)
+    row = result.pattern_rows[0]
+    assert row.usable and not row.noise_usable
+    assert row.noise_status == "noise_geometry_mismatch"
+    assert row.noise_voxel_index_hash is None
+
+
+@pytest.mark.parametrize("shift, valid", [(5e-6, True), (2e-5, False)])
+def test_mask_and_noise_affine_tolerance_within_a_unit(tmp_path: Path, shift: float, valid: bool) -> None:
+    data = np.ones((2, 2, 2))
+    affine = np.eye(4)
+    affine[0, 3] = shift
+    pe = _write_image(tmp_path / "pe.nii", data)
+    other = _write_image(tmp_path / "other.nii", data, affine=affine)
+    result = extract_mvpa_patterns_from_discovery_plan(_plan(pe, other))
+    assert bool(result.pattern_rows) == valid
+    result = extract_mvpa_patterns_from_discovery_plan(_plan(pe, pe, noise_path=other), load_noise=True)
+    assert result.pattern_rows[0].noise_usable == valid
+
+
+def test_nonfinite_chosen_affine_gives_geometry_qc(tmp_path: Path, monkeypatch) -> None:
+    path = _write_image(tmp_path / "pe.nii", np.ones((2, 2, 2)))
+    image = nib.load(path)
+    image.affine[0, 3] = np.inf
+    monkeypatch.setattr("research_platform.neuro.mvpa.extraction.load_nifti_image", lambda _: image)
+    result = extract_mvpa_patterns_from_discovery_plan(_plan(path, path))
+    assert not result.pattern_rows
+    assert result.qc_rows[0].status == "geometry_mismatch"
 
 
 def test_empty_roi_mask_emits_qc_without_pattern(tmp_path: Path) -> None:
@@ -403,6 +474,92 @@ def test_within_roi_mean_centering_preserves_noise_and_grouping_values(tmp_path:
     assert row.to_dict()["task_id"] == "task-alpha"
 
 
+def _vector_plan(tmp_path: Path, values: list[float]) -> dict[str, object]:
+    shape = (1, 1, len(values))
+    pe = _write_image(tmp_path / "pe.nii", np.array(values).reshape(shape))
+    mask = _write_image(tmp_path / "mask.nii", np.ones(shape, dtype=np.uint8))
+    return _plan(pe, mask, noise_path=pe)
+
+
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        ([1e15 + 0.5, 1e15 + 0.625], (-0.0625, 0.0625)),
+        ([0.2] * 3, (0.0,) * 3),
+        ([1e308] * 3, (0.0,) * 3),
+        ([0.0, 1e-323], (-5e-324, 5e-324)),
+        ([1e308, -1e308, 3.0], (1e308, -1e308, 2.0)),
+    ],
+)
+def test_centering_rounds_only_the_final_differences(tmp_path: Path, values, expected) -> None:
+    plan = _vector_plan(tmp_path, values)
+    assert extract_mvpa_patterns_from_discovery_plan(plan).pattern_rows[0].feature_values == tuple(values)
+    plan["mean_centering"] = {"enabled": True, "scope": "roi"}
+    result = extract_mvpa_patterns_from_discovery_plan(plan, load_noise=True)
+    assert result.pattern_rows[0].feature_values == expected
+    json.dumps(result.to_dict(), allow_nan=False)
+
+
+def test_noise_summary_stays_finite_when_the_sum_overflows(tmp_path: Path) -> None:
+    result = extract_mvpa_patterns_from_discovery_plan(_vector_plan(tmp_path, [1e308] * 3), load_noise=True)
+    assert result.pattern_rows[0].noise_mean == 1e308
+    assert result.qc_rows[0].noise_mean == 1e308
+    json.dumps(result.to_dict(), allow_nan=False)
+
+
+def test_mixed_extreme_noise_retains_nonpositive_qc_after_sum_overflow(tmp_path: Path) -> None:
+    values = [1e308, 1e308, -1e308, -1e308, 1.0]
+    result = extract_mvpa_patterns_from_discovery_plan(_vector_plan(tmp_path, values), load_noise=True)
+    row = result.pattern_rows[0]
+    assert row.noise_mean == result.qc_rows[0].noise_mean == 0.2
+    assert row.noise_status == "nonpositive_noise_values"
+    assert not row.noise_usable and row.noise_nonpositive_count == 2
+    assert row.feature_values == tuple(values)
+
+
+@pytest.mark.parametrize("values", [[0.0, 5e-324], [1.7e308, -1.7e308, -1.7e308]])
+def test_unrepresentable_centered_features_fail_qc(tmp_path: Path, values) -> None:
+    plan = _vector_plan(tmp_path, values)
+    plan["mean_centering"] = {"enabled": True}
+    result = extract_mvpa_patterns_from_discovery_plan(plan)
+    assert not result.pattern_rows
+    assert result.errors and not result.qc_rows[0].usable
+    assert result.qc_rows[0].status == "invalid_centered_values"
+    with pytest.raises(ValueError, match="centered"):
+        extract_mvpa_patterns_from_discovery_plan(plan, fail_fast=True)
+
+
+@pytest.mark.parametrize("counts", [
+    {"event_count": 1.5}, {"event_count": float("inf")}, {"n_events": True},
+    {"event_count": -1}, {"event_count": 1, "n_events": 2}, {"event_count": 1, "n_events": True},
+])
+def test_invalid_saved_event_counts_fail_before_image_loading(tmp_path: Path, counts) -> None:
+    plan = _plan(tmp_path / "missing.nii", tmp_path / "mask.nii")
+    plan["condition_pe_rows"][0].update(counts)
+    with pytest.raises(ValueError, match="event"):
+        extract_mvpa_patterns_from_discovery_plan(plan)
+
+
+@pytest.mark.parametrize("raw", [
+    True, {"enabled": "true"}, {"enabled": False, "scope": "roi"},
+    {"enabled": True, "scope": "none"}, {"enabled": True, "scope": "other"},
+])
+def test_invalid_saved_centering_fails_before_image_loading(tmp_path: Path, raw) -> None:
+    plan = _plan(tmp_path / "missing.nii", tmp_path / "mask.nii")
+    plan["mean_centering"] = raw
+    with pytest.raises(ValueError, match="mean_centering"):
+        extract_mvpa_patterns_from_discovery_plan(plan)
+
+
+def test_equivalent_event_counts_and_centering_aliases(tmp_path: Path) -> None:
+    plan = _vector_plan(tmp_path, [1.0, 2.0])
+    plan["condition_pe_rows"][0].update(event_count="03", n_events=3)
+    plan["mean_centering"] = {"enabled": True, "scope": "within_roi"}
+    row = extract_mvpa_patterns_from_discovery_plan(plan).pattern_rows[0]
+    assert row.event_count == 3 and row.mean_centering_scope == "roi"
+    assert row.feature_values == (-0.5, 0.5)
+
+
 def test_event_threshold_metadata_remains_not_evaluated(tmp_path: Path) -> None:
     pe_path = _write_image(tmp_path / "pe.nii.gz", np.ones((2, 2, 2), dtype=float))
     mask_path = _write_image(tmp_path / "mask.nii.gz", np.ones((2, 2, 2), dtype=np.uint8))
@@ -507,9 +664,10 @@ def test_extraction_imports_use_no_forbidden_dependencies() -> None:
     assert result.returncode == 0, result.stderr
 
 
-def _write_image(path: Path, data: object, *, affine: object | None = None) -> Path:
+def _write_image(path: Path, data: object, *, affine: object | None = None, unit: str = "unknown") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     image = nib.Nifti1Image(np.asarray(data), np.eye(4) if affine is None else affine)
+    image.header.set_xyzt_units(xyz=unit)
     nib.save(image, path)
     return path
 

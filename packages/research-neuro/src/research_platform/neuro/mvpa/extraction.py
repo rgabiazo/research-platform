@@ -9,9 +9,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 import hashlib
+import statistics
 
 import numpy as np
 
@@ -19,8 +21,11 @@ from research_platform.neuro.nifti import GeometryMismatchError, load_nifti_imag
 from research_platform.neuro.roi_masks import validate_binary_mask
 from research_platform.utils.text import optional_text as _optional_text
 
+from .config import MeanCenteringConfig, _count_alias, _resolve_mean_centering
+
 
 VOXEL_ORDER_C_FLAT_INDEX = "c_flat_index"
+_VOXEL_HASH_VERSION = "research_platform.neuro.mvpa.voxel_index.v2"
 _EXECUTABLE_STATUSES = frozenset({"", "ok", "warning"})
 _SKIPPED_STATUSES = frozenset({"skipped", "excluded"})
 _NON_EXECUTABLE_STATUSES = frozenset({"error", "invalid", "preview_only", "not_checked", "deferred"})
@@ -201,12 +206,6 @@ class _RunExclusionPolicy:
     source_config_field: str
 
 
-@dataclass(frozen=True)
-class _MeanCenteringPolicy:
-    enabled: bool = False
-    scope: str = "none"
-
-
 def extract_mvpa_patterns_from_discovery_plan(
     plan: Any,
     *,
@@ -222,6 +221,7 @@ def extract_mvpa_patterns_from_discovery_plan(
 
     payload = _coerce_plan_mapping(plan)
     condition_rows = _row_mappings(payload.get("condition_pe_rows"))
+    mean_centering = _validate_extraction_settings(payload, condition_rows)
     roi_rows = _row_mappings(payload.get("roi_source_rows"))
     pattern_unit_rows = _row_mappings(payload.get("pattern_source_rows"))
     input_checks = _row_mappings(payload.get("input_checks"))
@@ -231,7 +231,6 @@ def extract_mvpa_patterns_from_discovery_plan(
     cv_unit = _cv_unit(payload)
     grouping_columns = _grouping_columns(payload)
     run_exclusions = _run_exclusion_policies(payload)
-    mean_centering = _mean_centering_policy(payload)
     noise_nonpositive_policy = _noise_nonpositive_policy(payload)
 
     pattern_units = _index_pattern_units(pattern_unit_rows)
@@ -381,6 +380,7 @@ def extract_mvpa_patterns_from_discovery_plan(
             "scope": mean_centering.scope,
         },
         "voxel_order": VOXEL_ORDER_C_FLAT_INDEX,
+        "voxel_index_hash_version": _VOXEL_HASH_VERSION,
     }
     provenance.update(_noise_provenance(load_noise=load_noise, qc_rows=qc_rows))
     return MvpaPatternExtractionResult(
@@ -401,7 +401,7 @@ def _extract_joined_candidate(
     cv_unit: str | None,
     grouping_columns: Sequence[str],
     run_exclusions: Sequence["_RunExclusionPolicy"],
-    mean_centering: "_MeanCenteringPolicy",
+    mean_centering: MeanCenteringConfig,
     event_threshold_status: str,
     load_noise: bool,
     noise_nonpositive_policy: str,
@@ -511,8 +511,8 @@ def _extract_joined_candidate(
         return None, qc
 
     try:
-        validate_compatible_geometry(pe_image, mask_image)
-    except GeometryMismatchError as exc:
+        spatial_unit = _validate_image_grid(pe_image, mask_image)
+    except ValueError as exc:
         qc = _qc_row(
             metadata,
             status="geometry_mismatch",
@@ -598,12 +598,22 @@ def _extract_joined_candidate(
     selected_values = pe_values.ravel(order="C")[voxel_indices]
     finite = np.isfinite(selected_values)
     valid_voxel_count = int(np.count_nonzero(finite))
+    failure = None
     if valid_voxel_count != voxel_count:
+        failure = ("nonfinite_pe_values", "PE values inside the ROI must all be finite.")
+    else:
+        values = selected_values.tolist()
+        try:
+            feature_values = _mean_centered_feature_values(values) if mean_centering.enabled else tuple(values)
+        except ArithmeticError:
+            failure = ("invalid_centered_values", "A centered PE value overflows or underflows binary64.")
+    if failure is not None:
+        status, reason = failure
         qc = _qc_row(
             metadata,
-            status="nonfinite_pe_values",
+            status=status,
             usable=False,
-            reason="PE values inside the ROI must all be finite.",
+            reason=reason,
             pe_exists=pe_exists,
             mask_exists=mask_exists,
             noise_exists=noise_exists,
@@ -614,17 +624,12 @@ def _extract_joined_candidate(
             event_threshold_status=event_threshold_status,
             noise_status=_not_checked_or_not_requested(load_noise),
             warnings=row_warnings,
-            errors=(*row_errors, "PE values inside the ROI must all be finite."),
+            errors=(*row_errors, reason),
         )
         _raise_if_fail_fast(fail_fast, qc)
         return None, qc
 
-    voxel_index_hash = _voxel_index_hash(voxel_indices)
-    centered_values, mean_centering_applied, mean_centering_scope = _mean_centered_feature_values(
-        selected_values,
-        mean_centering,
-    )
-    feature_values = tuple(float(value) for value in centered_values.tolist())
+    voxel_index_hash = _voxel_index_hash(pe_image, spatial_unit, voxel_indices)
     noise = _extract_noise_values(
         metadata,
         pe_image,
@@ -658,8 +663,8 @@ def _extract_joined_candidate(
         voxel_index_hash=voxel_index_hash,
         usable=True,
         feature_values=feature_values,
-        mean_centering_applied=mean_centering_applied,
-        mean_centering_scope=mean_centering_scope,
+        mean_centering_applied=mean_centering.enabled,
+        mean_centering_scope=mean_centering.scope,
         grouping_values=metadata.grouping_values,
         event_count=metadata.event_count,
         noise_loaded=noise.loaded,
@@ -743,8 +748,8 @@ def _extract_noise_values(
         )
 
     try:
-        validate_compatible_geometry(pe_image, noise_image)
-    except GeometryMismatchError as exc:
+        _validate_image_grid(pe_image, noise_image)
+    except ValueError as exc:
         return _NoiseExtraction(
             loaded=True,
             status="noise_geometry_mismatch",
@@ -851,7 +856,7 @@ def _candidate_metadata(
         pe_image=_first_text((condition_row,) if condition_row is not None else (), "pe_image"),
         mask_path=_first_text((roi_row,) if roi_row is not None else (), "mask_path"),
         noise_image=_first_text(tuple(row for row in (condition_row, pattern_unit) if row is not None), "noise_image"),
-        event_count=_first_int((condition_row,) if condition_row is not None else (), "event_count", "n_events"),
+        event_count=condition_row.get("event_count") if condition_row is not None else None,
         grouping_values=_grouping_values(rows, grouping_columns),
     )
 
@@ -992,7 +997,7 @@ def _coerce_plan_mapping(plan: Any) -> Mapping[str, Any]:
     raise TypeError("plan must be an MvpaDiscoveryPlan-like object or a mapping.")
 
 
-def _row_mappings(value: Any) -> tuple[Mapping[str, Any], ...]:
+def _row_mappings(value: Any) -> tuple[dict[str, Any], ...]:
     if value is None:
         return ()
     if isinstance(value, Mapping):
@@ -1015,7 +1020,7 @@ def _row_to_mapping(row: Any) -> Mapping[str, Any]:
     return {"value": row}
 
 
-def _mapping_with_string_keys(row: Mapping[str, Any]) -> Mapping[str, Any]:
+def _mapping_with_string_keys(row: Mapping[str, Any]) -> dict[str, Any]:
     return {str(key): value for key, value in row.items()}
 
 
@@ -1216,26 +1221,40 @@ def _excluded_run_rows(qc_rows: Sequence[MvpaPatternQcRow]) -> tuple[Mapping[str
     return tuple(rows)
 
 
-def _mean_centering_policy(payload: Mapping[str, Any]) -> _MeanCenteringPolicy:
-    raw = payload.get("mean_centering")
-    if not isinstance(raw, Mapping):
-        return _MeanCenteringPolicy()
-    enabled = _truthy(raw.get("enabled"))
-    scope = _optional_text(raw.get("scope")) or ("roi" if enabled else "none")
-    if scope == "within_roi":
-        scope = "roi"
-    if not enabled:
-        scope = "none"
-    return _MeanCenteringPolicy(enabled=enabled, scope=scope)
+def _validate_extraction_settings(
+    payload: Mapping[str, Any], condition_rows: Sequence[dict[str, Any]]
+) -> MeanCenteringConfig:
+    """Resolve saved settings on the copied rows before opening images."""
+    if "mean_centering" in payload and not isinstance(payload["mean_centering"], Mapping):
+        raise ValueError("Saved plan mean_centering must contain a mapping.")
+    errors: list[str] = []
+    centering = _resolve_mean_centering(payload, errors)
+    keys = ("event_count", "n_events")
+    for index, row in enumerate(condition_rows):
+        counts = {key: row[key] for key in keys if row.get(key) is not None}
+        row["event_count"] = _count_alias(counts, keys, f"condition_pe_rows[{index}]", errors)
+    if errors:
+        raise ValueError("; ".join(errors))
+    return centering
 
 
-def _mean_centered_feature_values(
-    values: np.ndarray,
-    policy: _MeanCenteringPolicy,
-) -> tuple[np.ndarray, bool, str]:
-    if not policy.enabled or policy.scope != "roi":
-        return values, False, "none"
-    return values - float(np.mean(values)), True, "roi"
+def _mean_centered_feature_values(values: Sequence[float]) -> tuple[float, ...]:
+    """Sum by binary denominator, then round each exact difference once."""
+    totals: dict[int, int] = {}
+    for value in values:
+        numerator, denominator = value.as_integer_ratio()
+        totals[denominator] = totals.get(denominator, 0) + numerator
+    total = sum(Fraction(n, d) for d, n in totals.items())
+    mean_numerator, mean_denominator = (total / len(values)).as_integer_ratio()
+    centered = []
+    for value in values:
+        numerator, denominator = value.as_integer_ratio()
+        difference = numerator * mean_denominator - mean_numerator * denominator
+        result = difference / (denominator * mean_denominator)
+        if result == 0.0 and difference:
+            raise ArithmeticError("Nonzero centered PE value rounded to zero.")
+        centered.append(result)
+    return tuple(centered)
 
 
 def _not_checked_or_not_requested(load_noise: bool) -> str:
@@ -1354,18 +1373,6 @@ def _first_text(rows: Sequence[Mapping[str, Any]], *keys: str) -> str | None:
     return None
 
 
-def _first_int(rows: Sequence[Mapping[str, Any]], *keys: str) -> int | None:
-    for row in rows:
-        for key in keys:
-            if key not in row or row.get(key) is None:
-                continue
-            try:
-                return int(row.get(key))
-            except (TypeError, ValueError):
-                continue
-    return None
-
-
 def _strip_entity_prefix(value: str | None, prefix: str) -> str | None:
     if value is None:
         return None
@@ -1391,15 +1398,39 @@ def _path_exists(path: str | None) -> bool | None:
     return Path(path).exists()
 
 
-def _voxel_index_hash(voxel_indices: np.ndarray) -> str:
-    payload = ",".join(str(int(index)) for index in voxel_indices.tolist())
-    return hashlib.sha256(payload.encode("ascii")).hexdigest()
+def _validate_image_grid(pe_image: Any, other_image: Any) -> str:
+    validate_compatible_geometry(pe_image, other_image)
+    try:
+        unit = pe_image.header.get_xyzt_units()[0]
+        other_unit = other_image.header.get_xyzt_units()[0]
+    except (AttributeError, KeyError) as exc:
+        raise GeometryMismatchError("Invalid NIfTI spatial units.") from exc
+    if unit != other_unit:
+        raise GeometryMismatchError("NIfTI spatial units differ.")
+    return unit
+
+
+def _voxel_index_hash(pe_image: Any, spatial_unit: str, voxel_indices: np.ndarray) -> str:
+    """Bind the ordered C-flat indices to the exact PE grid in little-endian form."""
+    affine = np.array(pe_image.affine, dtype="<f8", copy=True)
+    affine[affine == 0.0] = 0.0
+    digest = hashlib.sha256(_VOXEL_HASH_VERSION.encode("ascii") + b"\0")
+    digest.update(np.asarray(pe_image.shape, dtype="<u8").tobytes())
+    digest.update(affine.tobytes())
+    digest.update(spatial_unit.encode("ascii") + b"\0")
+    digest.update(np.asarray(voxel_indices, dtype="<u8").tobytes())
+    return digest.hexdigest()
 
 
 def _finite_summary(values: np.ndarray) -> tuple[float | None, float | None, float | None]:
     if values.size == 0:
         return None, None, None
-    return float(np.min(values)), float(np.max(values)), float(np.mean(values))
+    raw = values.tolist()
+    try:
+        mean = statistics.fmean(raw)
+    except OverflowError:
+        mean = statistics.mean(raw)
+    return float(np.min(values)), float(np.max(values)), mean
 
 
 def _pattern_id(metadata: _CandidateMetadata, voxel_index_hash: str) -> str:

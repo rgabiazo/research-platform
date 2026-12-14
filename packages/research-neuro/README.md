@@ -195,6 +195,11 @@ execution, and deferred BIDS-derivative, Nilearn, or surface adapters are not
 covered by the prepared-vector example. No SPM adapter is implemented or
 claimed.
 
+For [image-backed MVPA extraction](../../docs/mvpa-crossnobis.md#image-grid-and-centering-checks),
+regenerate patterns and IDs together when moving from index-only hashes to
+grid-aware hashes. Matching voxel indices alone cannot establish common
+spatial coordinates. Check registration separately.
+
 ## Evidence and authority
 
 The support boundary comes from the accepted architecture, capability matrix,

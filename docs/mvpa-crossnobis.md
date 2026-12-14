@@ -218,13 +218,10 @@ paths; those details are execution audit material, not portable publication
 references. Materialized execution uses the private handle and digest from the
 exact plan; it does not replan the table or accept a replacement digest.
 
-`fsl_feat_pe` remains an advanced external-runtime image source. Its discovery,
-EV-to-PE mapping, extraction values, compatibility fields, and representation
-dispatch remain scientifically unchanged. Local CLI execution is deliberately
-not ready in this alpha because the image path does not provide the
-portable feature-space, ROI-definition, and noise-scope identities required by
-the successful-run manifest. Planning can therefore contain run-local host
-paths, while no unsafe image run is committed.
+`fsl_feat_pe` remains an advanced external-runtime image source. Local CLI
+execution remains unavailable because the image path lacks the portable
+feature-space, ROI-definition and noise-scope identities required by the
+successful-run manifest. Plans can contain run-local paths.
 
 These source schemas can be structurally valid but remain deferred:
 
@@ -234,6 +231,35 @@ These source schemas can be structurally valid but remain deferred:
 
 There is no SPM adapter, and this release neither implements nor claims SPM
 support.
+
+## Image grid and centering checks
+
+Within each unit, the ROI mask and any usable noise image must match the
+parameter-estimate (PE) image's spatial shape and NIfTI spatial unit label.
+Matching `unknown` labels are allowed. The affines selected by NiBabel must
+be finite and agree to absolute tolerance `1e-5` with zero relative tolerance.
+A mask mismatch blocks the pattern. A noise mismatch leaves the PE pattern
+available without noise normalization. Check registration independently.
+
+Across runs, compare only patterns with matching `voxel_index_hash` values.
+Image extraction binds the ordered C-flat voxel indices to the PE shape,
+spatial unit and exact selected affine. Signed zeros are equivalent. Even
+a one-step change in a stored affine value changes the hash. Aligned noise
+uses the same hash. Extraction provenance records `voxel_index_hash_version`
+as `research_platform.neuro.mvpa.voxel_index.v2`. Regenerate image-derived
+patterns and their IDs together before combining runs. Keep older index-only
+hashes separate. Materialized tables retain their producer-supplied hashes.
+
+Optional within-ROI centering subtracts the exact mean of the selected
+binary64 PE values and rounds each difference once. Overflow or a nonzero
+difference rounding to zero fails pattern QC. For a saved discovery plan,
+use a `mean_centering` mapping with a boolean `enabled` and a matching
+`scope` (`roi` or `none`). Omission disables centering. Supply known
+`event_count` values as nonnegative integers or decimal digit strings.
+If present, `n_events` must agree.
+
+`noise_mean` summarizes finite noise values for QC and can reflect
+floating-point rounding. Distance estimators use the noise vectors directly.
 
 ## Materialized pattern table v1
 
