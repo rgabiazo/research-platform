@@ -9,6 +9,7 @@ import pytest
 
 from research_platform.analysis import _tabular
 from research_platform.analysis.cli import main
+from research_platform.analysis.prediction import evaluate_partition_model, fit_partition_model
 from research_platform.analysis.splits import create_split_manifest
 
 
@@ -40,6 +41,8 @@ def test_model_and_report_bind_complete_fit_after_relocation(tmp_path: Path, com
     assert model["plan_sha256"] is None
     assert model["split_sha256"] == split["split_sha256"]
     assert model["input_table_sha256"] == split["table_sha256"]
+    if command == "regression":
+        assert "positive_label" not in model and "negative_label" not in model
     path.write_text(json.dumps({**model, "table_path": "elsewhere.tsv"}))
     assert main([command, "evaluate", *args, "--model", str(path), "--output", str(out)]) == 0
     report = _tabular.read_json(out)
@@ -53,6 +56,7 @@ def test_model_and_report_bind_complete_fit_after_relocation(tmp_path: Path, com
     {"weights": {"x": 9.0}}, {"training_metrics": {"accuracy": 0.123}}, {"iterations": 1},
     {"feature_columns": None}, {"feature_columns": [[]]}, {"feature_columns": ["unknown"]},
     {"plan_sha256": "a" * 64}, {"kind": []}, {"schema_version": True}, {"extra": 1},
+    {"positive_label": "0", "negative_label": "1"},
 ])
 def test_evaluation_rejects_changed_model_without_writing(tmp_path: Path, change: dict[str, Any]) -> None:
     args = _inputs(tmp_path)
@@ -64,7 +68,7 @@ def test_evaluation_rejects_changed_model_without_writing(tmp_path: Path, change
 
 
 @pytest.mark.parametrize("label", ["0.5", "1.1", "01", "１", "1.0", " 1"])
-def test_binary_targets_require_literal_zero_or_one(tmp_path: Path, label: str) -> None:
+def test_implicit_binary_targets_require_literal_zero_or_one(tmp_path: Path, label: str) -> None:
     args = _inputs(tmp_path, labels=["0", "0", label, label])
     out = tmp_path / "model.json"
     assert main(["model", "train", *args, "--feature-columns", "x", "--output", str(out)]) == 1
@@ -88,8 +92,6 @@ def test_regression_rejects_inapplicable_flags_even_at_default(
 
 
 def test_one_step_uses_train_rows_only_and_scores_in_table_order() -> None:
-    from research_platform.analysis.prediction import evaluate_partition_model, fit_partition_model
-
     rows = [{"x": x, "target": y} for x, y in zip(["8", "-1", "1", "-8"], "0011", strict=True)]
     split = create_split_manifest(rows=rows, target_column="target", table_path="table.tsv", seed=23, test_fraction=0.5)
     assert split["train_rows"] == [1, 2]
@@ -145,8 +147,6 @@ def test_rehashed_regression_model_still_requires_complete_valid_schema(tmp_path
 
 
 def test_held_out_binary_labels_checked_at_fit() -> None:
-    from research_platform.analysis.prediction import fit_partition_model
-
     rows = [{"x": str(i), "target": label} for i, label in enumerate(["0", "1.1", "0", "1"])]
     split = create_split_manifest(
         rows=rows, target_column="target", table_path="data.tsv", seed=2, test_fraction=0.5, split_strategy="random",
@@ -225,7 +225,6 @@ def test_elastic_net_distinguishes_exact_zero_from_underflow(
 ])
 def test_predictions_retain_source_indices_in_table_order(task: str, kind: str) -> None:
     from research_platform.analysis._identity import split_sha256
-    from research_platform.analysis.prediction import evaluate_partition_model, fit_partition_model
 
     rows = [{"x": str(i), "target": label} for i, label in enumerate("0011")]
     split = create_split_manifest(rows=rows, target_column="target", table_path="data.tsv", seed=23, test_fraction=0.5)
@@ -237,3 +236,122 @@ def test_predictions_retain_source_indices_in_table_order(task: str, kind: str) 
     report = evaluate_partition_model(**inputs, task=task, model=model)
     assert [(p["row_number"], p["actual"]) for p in report["predictions"]] == [(0, 0), (3, 1)]
     assert split["test_rows"] == [3, 0]
+
+
+def test_prepared_training_carries_both_labels_into_the_report(tmp_path: Path) -> None:
+    args = _inputs(tmp_path, labels=["case", "case", "control", "control"])
+    plan = tmp_path / "plan.json"
+    prepared = tmp_path / "prepared.tsv"
+    model, report = tmp_path / "model.json", tmp_path / "report.json"
+    assert main(["prep", "fit", *args, "--feature-columns", "x", "--output", str(plan)]) == 0
+    assert main([
+        "prep", "apply", "--table", str(tmp_path / "data.tsv"), "--split", str(tmp_path / "split.json"),
+        "--plan", str(plan), "--output", str(prepared),
+    ]) == 0
+    shared = ["--table", str(prepared), "--split", str(tmp_path / "split.json"), "--target-column", "target"]
+    assert main([
+        "model", "train", *shared, "--plan", str(plan), "--positive-label", "case", "--output", str(model),
+    ]) == 0
+    assert main(["model", "evaluate", *shared, "--model", str(model), "--output", str(report)]) == 0
+    scored = _tabular.read_json(report)
+    assert (scored["positive_label"], scored["negative_label"]) == ("case", "control")
+    assert [p["actual"] for p in scored["predictions"]] == [1, 0]
+
+
+@pytest.mark.parametrize("negative,positive", [
+    ("0", "1"), ("1", "0"), ("no", "yes"), ("1.0", "1"), ("01", "１"), ("é", "e\u0301"),
+    ("case", "Case"), ("-1", "study group"), ("1e-999", "-2"), ("0", "--flag"),
+])
+def test_cli_preserves_exact_binary_class_meaning(tmp_path: Path, negative: str, positive: str) -> None:
+    args = _inputs(tmp_path, labels=[negative, negative, positive, positive])
+    path, out = tmp_path / "model.json", tmp_path / "test.json"
+    assert main([
+        "model", "train", *args, "--feature-columns", "x", f"--positive-label={positive}", "--output", str(path),
+    ]) == 0
+    model = _tabular.read_json(path)
+    assert model["model_sha256"] == _digest(model)
+    assert main(["model", "evaluate", *args, "--model", str(path), "--output", str(out)]) == 0
+    report = _tabular.read_json(out)
+    for document in (model, report):
+        assert document["positive_label"] == positive
+        assert document["negative_label"] == negative
+    assert [(p["actual"], p["predicted"]) for p in report["predictions"]] == [(0, 0), (1, 1)]
+
+
+def test_reversing_binary_direction_changes_fitted_sign_and_complements_probabilities() -> None:
+    rows = [{"x": x, "target": y} for x, y in zip(["-2", "-1", "1", "2"], "0011", strict=True)]
+    split = create_split_manifest(rows=rows, target_column="target", table_path="table.tsv", seed=23, test_fraction=0.5)
+    inputs = dict(rows=rows, split_manifest=split, target_column="target", table_path="table.tsv")
+    training = dict(**inputs, feature_columns=["x"], kind="logistic_regression", iterations=1)
+    default = fit_partition_model(**training)
+    assert (default["positive_label"], default["negative_label"]) == ("1", "0")
+    assert fit_partition_model(**training, positive_label="1") == default
+    reverse = fit_partition_model(**training, positive_label="0")
+    assert default["weights"]["x"] == -reverse["weights"]["x"] == 0.1
+    original = evaluate_partition_model(**inputs, task="classification", model=default)
+    flipped = evaluate_partition_model(**inputs, task="classification", model=reverse)
+    for a, b in zip(original["predictions"], flipped["predictions"], strict=True):
+        assert a["actual"] == 1 - b["actual"]
+        assert a["predicted"] == 1 - b["predicted"]
+        assert a["probability"] == pytest.approx(1 - b["probability"], abs=1e-15)
+    with pytest.raises(ValueError):
+        evaluate_partition_model(**inputs, task="classification", model=default, positive_label="0")
+    with pytest.raises(ValueError):
+        fit_partition_model(**inputs, feature_columns=["x"], kind="elastic_net_regression", positive_label="1")
+
+
+@pytest.mark.parametrize("label", [
+    " yes", "yes ", "ab\x00c", "a\tb", "a\x7fb", "a\x85b", "a\u2028b", "a\u2029b",
+    "NaN", "-nAn", "+Inf", "inf", "+INFINITY", "-infinity",
+])
+def test_binary_training_rejects_invalid_class_text(tmp_path: Path, label: str) -> None:
+    args = _inputs(tmp_path, labels=[label, label, "yes", "yes"])
+    out = tmp_path / "model.json"
+    assert main([
+        "model", "train", *args, "--feature-columns", "x", "--positive-label=yes", "--output", str(out),
+    ]) == 1
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("change", [
+    {"positive_label": None}, {"positive_label": True}, {"positive_label": ["1"]},
+    {"negative_label": "1"}, {"negative_label": 0}, {"negative_label": "other"}, {"positive_label": "other"},
+    {},
+])
+def test_evaluation_checks_rehashed_class_pair(tmp_path: Path, change: dict[str, Any]) -> None:
+    args = _inputs(tmp_path)
+    path, out = tmp_path / "model.json", tmp_path / "test.json"
+    assert main(["model", "train", *args, "--feature-columns", "x", "--output", str(path)]) == 0
+    model = _tabular.read_json(path) | change
+    if not change:
+        del model["positive_label"], model["negative_label"]
+    model["model_sha256"] = _digest(model)
+    path.write_text(json.dumps(model))
+    assert main(["model", "evaluate", *args, "--model", str(path), "--output", str(out)]) == 1
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("options", [
+    [], ["--positive-label", ""], ["--positive-label", "Yes"], ["--positive-label", "yes", "--positive-label", "no"],
+])
+def test_noncanonical_classes_require_one_exact_choice(
+    tmp_path: Path, options: list[str], capsys: pytest.CaptureFixture[str],
+) -> None:
+    args = _inputs(tmp_path, labels=["no", "no", "yes", "yes"])
+    out = tmp_path / "model.json"
+    assert main(["model", "train", *args, "--feature-columns", "x", *options, "--output", str(out)]) == 1
+    assert "--positive-label" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_class_present_only_in_holdout_cannot_supply_a_training_class() -> None:
+    rows = [{"x": str(i), "target": label} for i, label in enumerate(["no", "yes", "yes", "no"])]
+    split = create_split_manifest(
+        rows=rows, target_column="target", table_path="table.tsv", seed=2, test_fraction=0.5, split_strategy="random",
+    )
+    assert split["train_rows"] == [0, 3]
+    with pytest.raises(ValueError, match="both classes in training"):
+        fit_partition_model(
+            rows=rows, split_manifest=split, target_column="target", table_path="table.tsv",
+            kind="logistic_regression", feature_columns=["x"], positive_label="yes",
+        )

@@ -450,11 +450,26 @@ The plan records a digest of the expected output for every row, so
 changed test values or labels invalidate prepared training. Refit plans
 that lack exact centers, scales or digests and regenerate the features.
 
-For logistic regression, encode every target as exactly `0` or `1`
-using ASCII digits. Include both classes in training. Decimal spellings
-and surrounding spaces are rejected. For regression, supply only settings
-for the chosen estimator. For example, `--alpha` applies to ElasticNet
-and `--n-estimators` applies to XGBoost. Numeric estimator options
+For logistic regression, the Analysis package accepts two exact text
+labels. Both must occur in training. For ASCII `0` and `1`, the positive
+class defaults to `1`. To reverse it, pass `--positive-label 0` to
+`model train`. For other pairs, choose the positive class explicitly,
+for example `--positive-label yes` for `no` and `yes`. Use the equals
+form for labels beginning with a dash, such as `--positive-label=-1`.
+
+Case, internal spaces and leading zeros matter. Exclude missing codes
+before splitting. Blank labels, surrounding whitespace, control characters
+and signed or unsigned spellings of NaN, Inf and Infinity are rejected.
+Training records `positive_label` and `negative_label`. Evaluation uses
+that same mapping. In predictions, `probability` refers to the positive
+class and `actual` and `predicted` use 1 for positive and 0 for negative.
+The model predicts the chosen positive class at probabilities of 0.5 or higher.
+Retrain older logistic models missing the labels. The `rp` workflow
+above still requires ASCII `0` and `1`.
+
+For regression, supply only settings for the chosen estimator.
+For example, `--alpha` applies to ElasticNet and `--n-estimators` applies
+to XGBoost. Numeric estimator options
 must be finite. A nonzero value that rounds to zero is rejected.
 
 Evaluation requires the same ordered table and split used for training.

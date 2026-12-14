@@ -195,8 +195,21 @@ Both take ordered text `rows`, a `split_manifest`, `target_column` and
 `table_path`. For fitting, supply the estimator `kind`, its settings,
 and either `feature_columns` or the fitted `plan`. Only training rows
 enter the estimator. All predictor and target cells must be valid,
-including held-out cells. Logistic regression requires literal ASCII
-`0` or `1` labels with both classes present in training.
+including held-out cells.
+
+For logistic regression, both classes must occur in training. Only the
+exact ASCII pair `0` and `1` has a default positive class (`1`). Set
+`positive_label="0"` to reverse it. For other labels, supply the exact
+positive text at fit time, for example `positive_label="case"` in Python
+or `--positive-label case` on `model train`. Unicode, case, internal spaces
+and numeric-looking text are preserved. Remove missing codes before
+splitting. Labels cannot be blank, padded, contain control characters
+or line breaks, or be signed or unsigned NaN, Inf or Infinity in any case.
+
+The logistic model digest covers `positive_label` and `negative_label`.
+Evaluation verifies these against the training classes and copies both to
+the report. Predictions use 1 for positive and 0 for negative. Probability
+is for the positive class. Retrain models missing the class labels.
 
 For evaluation, pass the fitted `model` and its `task` (`classification`
 or `regression`). The model identifies whether to use the original

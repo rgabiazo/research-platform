@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterator
 from itertools import zip_longest
 from pathlib import Path
-from typing import Any, Literal, TypedDict, TypeVar, Unpack
+from typing import Any, Literal, NamedTuple, TypedDict, TypeVar, Unpack
 
 from research_platform.ml.evaluate import evaluate_logistic_regression, evaluate_regression_model
 from research_platform.ml.train import (
@@ -46,10 +47,46 @@ def _partition(
 _Target = TypeVar("_Target", int, float)
 
 
-def _binary_label(value: str, column: str, number: int) -> int:
-    if value not in ("0", "1"):
-        raise ValueError(f"Binary target {column!r} must be exactly 0 or 1 at row {number}.")
-    return int(value)
+class _BinaryLabels(NamedTuple):
+    positive: str
+    negative: str
+
+    def encode(self, value: str, column: str, number: int) -> int:
+        if value not in self:
+            raise ValueError(f"Binary target {column!r} at row {number} is outside the two training classes.")
+        return int(value == self.positive)
+
+
+def _training_labels(
+    rows: list[dict[str, str]], indices: list[int], target: str, positive_label: str | None,
+) -> _BinaryLabels:
+    observed: set[str] = set()
+    for index in indices:
+        value = rows[index][target]
+        if value in observed:
+            continue
+        if (
+            not value or value != value.strip()
+            or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", value)
+            or re.fullmatch(r"[+-]?(?:nan|inf|infinity)", value.casefold())
+        ):
+            raise ValueError(
+                f"Invalid binary target at row {index + 1}. Use nonblank labels without padding, "
+                "control characters or nonfinite number names."
+            )
+        observed.add(value)
+        if len(observed) > 2:
+            raise ValueError(f"Binary target has more than two training classes at row {index + 1}.")
+    if len(observed) != 2:
+        raise ValueError("Binary classification requires both classes in training.")
+    if positive_label is None:
+        if observed != {"0", "1"}:
+            raise ValueError("Supply --positive-label for binary classes other than the exact labels 0 and 1.")
+        positive_label = "1"
+    if not isinstance(positive_label, str) or positive_label not in observed:
+        raise ValueError("--positive-label must match one training class exactly.")
+    observed.remove(positive_label)
+    return _BinaryLabels(positive_label, observed.pop())
 
 
 def _continuous_target(value: str, column: str, number: int) -> float:
@@ -82,6 +119,7 @@ def fit_partition_model(
     kind: str,
     feature_columns: list[str] | None = None,
     plan: dict[str, Any] | None = None,
+    positive_label: str | None = None,
     **settings: Unpack[TrainingSettings],
 ) -> dict[str, Any]:
     """Train on the split source or the exact output of an explicit preprocessing plan."""
@@ -99,13 +137,17 @@ def fit_partition_model(
     if kind == "logistic_regression":
         if settings.keys() - {"learning_rate", "iterations"}:
             raise ValueError("Logistic regression accepts only learning_rate and iterations.")
-        features, classes = _numeric_rows(rows, labels, columns, target_column, partition="train", parse=_binary_label)
+        mapping = _training_labels(rows, split_manifest["train_rows"], target_column, positive_label)
+        features, classes = _numeric_rows(rows, labels, columns, target_column, partition="train", parse=mapping.encode)
         model = fit_logistic_regression(
             feature_rows=features, targets=classes, feature_columns=columns, target_column=target_column,
             table_path=table_path, learning_rate=settings.get("learning_rate", 0.2),
             iterations=settings.get("iterations", 350),
         )
+        model.update(positive_label=mapping.positive, negative_label=mapping.negative)
     else:
+        if positive_label is not None:
+            raise ValueError("positive_label applies only to binary classification.")
         features, targets = _numeric_rows(rows, labels, columns, target_column, partition="train", parse=_continuous_target)
         model = fit_regression_model(
             kind=kind, feature_rows=features, targets=targets, feature_columns=columns,
@@ -129,7 +171,9 @@ def _check_model(model: dict[str, Any], *, task: str, target_column: str) -> Non
         raise ValueError("Model target_column must match --target-column.")
     kind = model["kind"]
     if task == "classification" and kind == "logistic_regression":
-        required.update({"learning_rate", "iterations", "intercept", "weights"})
+        required.update({"learning_rate", "iterations", "intercept", "weights", "positive_label", "negative_label"})
+        if not all(isinstance(model.get(key), str) for key in ("positive_label", "negative_label")):
+            raise ValueError("Missing or invalid binary class labels. Retrain before evaluation.")
         metric_fields = {"accuracy"}
     elif task == "regression" and kind in ("elastic_net_regression", "xgboost_regression"):
         required.update(regression_setting_names(kind))
@@ -171,6 +215,8 @@ def evaluate_partition_model(
 ) -> dict[str, Any]:
     """Evaluate a bound model on the held-out rows in table order."""
 
+    if "positive_label" in settings or "negative_label" in settings:
+        raise ValueError("Evaluation uses the fitted class labels. Choose the positive label at training only.")
     if settings.keys() - EvaluationSettings.__optional_keys__:
         raise ValueError("Only bootstrap_iterations and bootstrap_seed are supported for regression evaluation.")
     _check_model(model, task=task, target_column=target_column)
@@ -183,10 +229,14 @@ def evaluate_partition_model(
     if task == "classification":
         if settings:
             raise ValueError("Bootstrap settings apply only to regression.")
-        features, classes = _numeric_rows(rows, labels, columns, target_column, partition="test", parse=_binary_label)
+        mapping = _training_labels(rows, split_manifest["train_rows"], target_column, model["positive_label"])
+        if mapping.negative != model["negative_label"]:
+            raise ValueError("Model class labels differ from the training classes. Retrain before evaluation.")
+        features, classes = _numeric_rows(rows, labels, columns, target_column, partition="test", parse=mapping.encode)
         report = evaluate_logistic_regression(
             feature_rows=features, targets=classes, model=model, target_column=target_column, table_path=table_path,
         )
+        report.update(positive_label=mapping.positive, negative_label=mapping.negative)
     else:
         features, targets = _numeric_rows(rows, labels, columns, target_column, partition="test", parse=_continuous_target)
         report = evaluate_regression_model(

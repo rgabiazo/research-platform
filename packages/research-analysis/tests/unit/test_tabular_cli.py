@@ -66,13 +66,16 @@ def _write_feature_contract_inputs(tmp_path: Path) -> tuple[Path, Path]:
     table_path.write_text(
         "record_id\tfeature_a\tfeature_b\ttarget\talternate_outcome\n"
         "row-001\t1.0\t2.0\t0\t10.0\n"
-        "row-002\t3.0\t4.0\t1\t20.0\n",
+        "row-002\t3.0\t4.0\t1\t20.0\n"
+        "row-003\t5.0\t6.0\t0\t30.0\n"
+        "row-004\t7.0\t8.0\t1\t40.0\n",
         encoding="utf-8",
     )
     split_path = input_dir / "split.json"
     _, rows = read_rows(table_path)
     split = create_split_manifest(
-        rows=rows, target_column="target", table_path=table_path, test_fraction=0.5, seed=23, split_strategy="random",
+        rows=rows, target_column="target", table_path=table_path, test_fraction=0.5, seed=23,
+        split_strategy="stratified_binary",
     )
     write_split_manifest(split_path, split)
     return table_path, split_path

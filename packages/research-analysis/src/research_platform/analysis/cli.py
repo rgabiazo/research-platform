@@ -72,6 +72,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional metadata-only table reference; the input is still read from --table.",
     )
     model_train.add_argument("--target-column", required=True, help="Binary target column.")
+    model_train.add_argument(
+        "--positive-label", action="append", metavar="LABEL",
+        help="Exact target text encoded as 1. Required unless the two classes are 0 and 1.",
+    )
     model_train.add_argument("--feature-columns", nargs="+", help="Ordered predictors. Required without --plan.")
     model_train.add_argument("--kind", default="logistic_regression", help="Only logistic_regression is supported.")
     model_train.add_argument("--learning-rate", type=finite_float, default=argparse.SUPPRESS)
@@ -261,6 +265,9 @@ def _run_model_train(args: argparse.Namespace) -> int:
     try:
         if args.command == "model" and args.kind != "logistic_regression":
             raise ValueError("Use logistic_regression for binary classification.")
+        positive = getattr(args, "positive_label", None)
+        if positive and len(positive) > 1:
+            raise ValueError("Supply --positive-label only once.")
         if args.expected_plan_sha256 is not None and args.plan is None:
             raise ValueError("--expected-plan-sha256 requires --plan.")
         _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
@@ -268,6 +275,7 @@ def _run_model_train(args: argparse.Namespace) -> int:
         plan = read_json(args.plan, expected_sha256=args.expected_plan_sha256) if args.plan is not None else None
         model = fit_partition_model(
             rows=rows, split_manifest=split, plan=plan, kind=args.kind,
+            positive_label=positive[0] if positive else None,
             target_column=args.target_column, feature_columns=args.feature_columns,
             table_path=args.table_reference if args.table_reference is not None else args.table,
             **{name: value for name, value in vars(args).items() if name in TrainingSettings.__optional_keys__},
