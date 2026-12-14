@@ -3,8 +3,12 @@ from __future__ import annotations
 import random
 from collections.abc import Sequence
 from fractions import Fraction
+from typing import TYPE_CHECKING, Any
 
-from ._validation import finite_float, integer
+from ._validation import binary_targets, finite_float, integer
+
+if TYPE_CHECKING:
+    import numpy as np
 
 
 def _check_vector(values: Sequence[float], name: str) -> None:
@@ -14,6 +18,50 @@ def _check_vector(values: Sequence[float], name: str) -> None:
 
     if not isinstance(values, np.ndarray) or values.ndim != 1:
         raise ValueError(f"{name} must be an ordered numeric vector.")
+
+
+def _classification_summary(labels: list[int], probabilities: np.ndarray) -> tuple[dict[str, Any], np.ndarray]:
+    """Score validated pairs and return the decisions used for the confusion matrix."""
+    import numpy as np
+
+    actual = np.asarray(labels, dtype=bool)
+    predicted = probabilities >= 0.5
+    tp = int(np.count_nonzero(predicted & actual))
+    fp = int(np.count_nonzero(predicted & ~actual))
+    tn = int(np.count_nonzero(~predicted & ~actual))
+    fn = int(np.count_nonzero(~predicted & actual))
+    clipped = np.clip(probabilities, 1e-9, 1 - 1e-9)
+    metrics: dict[str, float | int | str | None] = {
+        "accuracy": (tp + tn) / len(labels),
+        "precision": tp / (tp + fp) if tp + fp else None,
+        "recall": tp / (tp + fn) if tp + fn else None,
+        "log_loss": float(-np.log(np.where(actual, clipped, 1 - clipped)).mean()),
+        "test_count": len(labels),
+    }
+    if metrics["precision"] is None:
+        metrics["precision_reason"] = "no_predicted_positives"
+    if metrics["recall"] is None:
+        metrics["recall_reason"] = "no_actual_positives"
+    confusion = {"tp": tp, "fp": fp, "tn": tn, "fn": fn}
+    return {"metrics": metrics, "confusion_matrix": confusion}, predicted
+
+
+def classification_scores(*, targets: Sequence[int], probabilities: Sequence[float]) -> dict[str, Any]:
+    """Score aligned binary labels and positive-class probabilities as one batch."""
+    import numpy as np
+
+    _check_vector(targets, "targets")
+    _check_vector(probabilities, "probabilities")
+    if len(probabilities) == 0 or len(targets) != len(probabilities):
+        raise ValueError("targets and probabilities must have the same nonzero length.")
+    if not isinstance(targets, (list, tuple)):
+        targets = list(targets)
+    labels = binary_targets(targets, len(probabilities), training=False)
+    values = np.fromiter((finite_float(p, "Probability") for p in probabilities), dtype=float, count=len(labels))
+    if np.any((values < 0) | (values > 1)):
+        raise ValueError("Probabilities must be between 0 and 1 inclusive.")
+    summary, _ = _classification_summary(labels, values)
+    return summary
 
 
 def _ratio(numerator: int, denominator: int, metric: str) -> float:
@@ -147,6 +195,11 @@ class _RegressionSample:
             "method": "conditional_paired_row_percentile_fixed_predictions",
             "reason": reason,
         }
+
+
+def regression_scores(*, actuals: Sequence[float], predictions: Sequence[float]) -> dict[str, float | str | None]:
+    """Compute R², MSE and MAE over all aligned rows without resampling."""
+    return _RegressionSample(actuals, predictions).scores()
 
 
 def mean_squared_error(*, actuals: Sequence[float], predictions: Sequence[float]) -> float:

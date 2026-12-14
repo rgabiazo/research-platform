@@ -484,6 +484,11 @@ class and `actual` and `predicted` use 1 for positive and 0 for negative.
 The model predicts the chosen positive class at probabilities of 0.5 or higher.
 Retrain older logistic models missing the labels.
 
+Read null precision as no predicted positives and null recall as no actual
+positives in the test rows. A numeric zero means the denominator was positive
+but there were no true positives. Only the log-loss calculation clips
+probabilities to the range from `1e-9` through `1 - 1e-9`.
+
 For regression, supply only settings for the chosen estimator.
 For example, `--alpha` applies to ElasticNet and `--n-estimators` applies
 to XGBoost. Numeric estimator options

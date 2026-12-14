@@ -77,6 +77,27 @@ def test_evaluation_includes_ties_and_one_class_samples():
     json.dumps(report, allow_nan=False)
 
 
+@pytest.mark.parametrize("x, target, precision, recall", [
+    (-1, 0, None, None),
+    (-1, 1, None, 0.0),
+    (1, 0, 0.0, None),
+    (1, 1, 1.0, 1.0),
+])
+def test_precision_and_recall_distinguish_zero_from_undefined(x, target, precision, recall):
+    report = _evaluate(_fit(), feature_rows=[{"x": x, "z": 1}], targets=[target])
+    scores = report["metrics"]
+    assert scores["precision"] == precision
+    assert scores["recall"] == recall
+    reasons = {}
+    if precision is None:
+        reasons["precision_reason"] = "no_predicted_positives"
+    if recall is None:
+        reasons["recall_reason"] = "no_actual_positives"
+    assert {k: v for k, v in scores.items() if k.endswith("_reason")} == reasons
+    assert scores["accuracy"] == float((x > 0) == target)
+    json.dumps(report, allow_nan=False)
+
+
 def test_scores_use_float64_and_clip_only_finite_logits():
     model = _fit() | {"weights": {"x": 1, "z": -1}, "intercept": -1.5}
     row = {"x": 2**42 + 1, "z": 2**42}

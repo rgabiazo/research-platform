@@ -71,6 +71,15 @@ assert mean_absolute_error(actuals=actuals, predictions=predictions) == 0.25
 assert r2_score(actuals=actuals, predictions=predictions) == 0.8
 ```
 
+To score pooled held-out predictions, align each row with its observed target.
+In `research_platform.ml.metrics`, use
+`classification_scores(targets=..., probabilities=...)` with binary labels
+and positive-class probabilities. It
+returns `metrics` and `confusion_matrix`. Use
+`regression_scores(actuals=..., predictions=...)` for `r2`, `r2_reason`,
+`mse` and `mae`. Both functions score the supplied rows together without
+fitting a model or resampling.
+
 Estimator helpers accept numeric feature-row mappings, explicit ordered feature
 columns, targets, model settings, and caller-supplied table metadata. They
 return JSON-compatible model and evaluation dictionaries containing model
@@ -116,6 +125,14 @@ even for perfect predictions. Older models reporting a numeric training R²
 for one row are rejected. Training and evaluation report a null `r2` with
 `r2_reason` and retain MAE and MSE.
 
+For point estimates alone, pass `bootstrap_iterations=None` to
+`evaluate_regression_model`, `evaluate_elastic_net_regression` or
+`evaluate_xgboost_regression` in `research_platform.ml.evaluate`.
+Leave the seed and confidence level at their defaults. The report retains
+predictions, point scores and `test_count`, sets both interval bounds to null
+with `r2_ci_reason="not_requested"`, and omits bootstrap details. Omitting
+`bootstrap_iterations` requests 1,000 draws.
+
 `bootstrap_r2_confidence_interval` assumes independent rows. Each draw samples
 the original number of actual and predicted pairs with replacement. Predictions
 stay fixed, so the interval excludes model fitting and selection uncertainty.
@@ -141,6 +158,11 @@ The estimator starts at zero and takes a positive integer number of full-batch
 gradient steps at a fixed positive learning rate. It clips logits to ±35 and
 predicts class 1 at probabilities of 0.5 or higher. The iteration count alone
 does not establish convergence.
+
+Log loss clips probabilities to `[1e-9, 1 - 1e-9]` without changing reported
+probabilities or decisions. Precision is null when there are no predicted
+positives. Recall is null when there are no actual positives. Only undefined
+metrics include their corresponding `precision_reason` or `recall_reason`.
 
 Scores and weight gradients use float64. The estimator screens individual sums
 for rounding risk, including cancellation near the decision threshold. It

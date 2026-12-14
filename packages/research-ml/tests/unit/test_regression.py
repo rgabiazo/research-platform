@@ -7,6 +7,7 @@ import math
 import numpy as np
 import pytest
 
+from research_platform.ml import metrics
 from research_platform.ml.evaluate import (
     evaluate_elastic_net_regression,
     evaluate_regression_model,
@@ -40,6 +41,37 @@ def _evaluate(model, **changes):
         target_column="score", table_path="test.tsv", bootstrap_iterations=10,
     )
     return evaluate_elastic_net_regression(**(inputs | changes))
+
+
+def test_point_only_regression_preserves_scores_without_resampling(monkeypatch):
+    inputs = dict(
+        model=_fit(), feature_rows=[{"x": -1}, {"x": 1}], targets=[0.5, -0.5],
+        target_column="score", table_path="test.tsv",
+    )
+    default = evaluate_regression_model(**inputs)
+    assert default["metrics"]["bootstrap_iterations"] == 1000
+
+    def unexpected_interval(*args, **kwargs):
+        pytest.fail("Point estimates must not draw a bootstrap sample.")
+
+    monkeypatch.setattr(metrics._RegressionSample, "interval", unexpected_interval)
+    for evaluate in (evaluate_regression_model, evaluate_elastic_net_regression):
+        report = evaluate(**inputs, bootstrap_iterations=None)
+        assert report["predictions"] == default["predictions"]
+        assert report["metrics"] == {
+            **{key: default["metrics"][key] for key in ("mse", "mae", "r2", "r2_reason", "test_count")},
+            "r2_ci_lower": None,
+            "r2_ci_upper": None,
+            "r2_ci_reason": "not_requested",
+        }
+
+
+@pytest.mark.parametrize("options", [
+    {"bootstrap_seed": 42}, {"bootstrap_seed": 23.0}, {"confidence_level": 0.9}, {"confidence_level": math.nan},
+])
+def test_point_only_rejects_conflicting_resampling_options(options):
+    with pytest.raises(ValueError, match="bootstrap_seed|confidence_level"):
+        _evaluate(_fit(), bootstrap_iterations=None, **options)
 
 
 @pytest.mark.parametrize("offset, target", [(1e12, 0), (-1e12, 0), (0, 1e12), (1e12, -1e12)])

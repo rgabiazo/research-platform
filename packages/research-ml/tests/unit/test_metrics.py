@@ -10,6 +10,37 @@ import pytest
 from research_platform.ml import metrics
 
 
+def test_pooled_classification_scores_use_all_rows_and_clip_log_loss_only():
+    scores = metrics.classification_scores(
+        targets=np.array([0, 1, 1, 0, 0]), probabilities=(0, 0.5, 0, 1, 0.75)
+    )
+    assert scores["confusion_matrix"] == {"tp": 1, "fp": 2, "tn": 1, "fn": 1}
+    likelihoods = [1 - 1e-9, 0.5, 1e-9, 1 - (1 - 1e-9), 0.25]
+    assert scores["metrics"] == pytest.approx({
+        "precision": 1 / 3, "recall": 1 / 2, "accuracy": 2 / 5, "test_count": 5,
+        "log_loss": -sum(math.log(p) for p in likelihoods) / 5,
+    }, abs=1e-14)
+    json.dumps(scores, allow_nan=False)
+
+
+@pytest.mark.parametrize("targets, probabilities", [
+    ([], []), ([1], [0.1, 0.2]), ([True], [0.2]), ([2], [0.2]), ([0], [False]),
+    ([0], [math.inf]), ([1], [math.nan]), ([0], [-1e-16]), ([1], [math.nextafter(1, 2)]),
+    ([0], ["0.5"]), ([0], np.zeros((1, 1))), ([0], {0.5}), ({1}, [0.5]),
+])
+def test_classification_scores_require_aligned_binary_targets_and_probabilities(targets, probabilities):
+    with pytest.raises(ValueError):
+        metrics.classification_scores(targets=targets, probabilities=probabilities)
+
+
+def test_pooled_regression_scores_use_variation_across_all_rows():
+    # Each pair has constant targets but the combined target variance is positive.
+    scores = metrics.regression_scores(actuals=[1, 1, 3, 3], predictions=[1, 2, 3, 1])
+    assert scores == {"r2": -0.25, "r2_reason": None, "mse": 1.25, "mae": 0.75}
+    single = metrics.regression_scores(actuals=[1], predictions=[3])
+    assert single == {"r2": None, "r2_reason": "insufficient_rows", "mse": 4, "mae": 2}
+
+
 @pytest.mark.parametrize("actuals, predictions", [([1], [1]), ([2, 2], [2, 2]), ([2, 2], [1, 3])])
 def test_constant_targets_have_no_r2(actuals, predictions):
     assert metrics.r2_score(actuals=actuals, predictions=predictions) is None

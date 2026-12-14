@@ -220,6 +220,12 @@ Evaluation verifies these against the training classes and copies both to
 the report. Predictions use 1 for positive and 0 for negative. Probability
 is for the positive class. Retrain models missing the class labels.
 
+Classification reports set `metrics.precision` to null with
+`precision_reason="no_predicted_positives"` if no row is predicted positive.
+With no positive test labels, `recall` is null with
+`recall_reason="no_actual_positives"`. Reasons appear only for undefined
+metrics. A defined metric can be zero.
+
 For evaluation, pass the fitted `model` and its `task` (`classification`
 or `regression`). The model identifies whether to use the original
 or prepared table. Evaluation requires the same split and ordered table

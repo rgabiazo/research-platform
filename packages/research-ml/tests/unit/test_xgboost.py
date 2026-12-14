@@ -48,6 +48,14 @@ def _evaluate(model, **changes):
     return evaluate_xgboost_regression(**(inputs | changes))
 
 
+def test_xgboost_point_estimate_distinguishes_missing_r2_from_unrequested_interval(backend):
+    report = _evaluate(_fit(), bootstrap_iterations=None)
+    assert report["metrics"] == {
+        "test_count": 1, "mae": 0, "mse": 0, "r2": None, "r2_reason": "insufficient_rows",
+        "r2_ci_lower": None, "r2_ci_upper": None, "r2_ci_reason": "not_requested",
+    }
+
+
 def test_saved_booster_scores_the_whole_batch_in_fitted_order(backend):
     model = _fit(max_depth=0)
     assert model["training_metrics"]["mse"] == 0
