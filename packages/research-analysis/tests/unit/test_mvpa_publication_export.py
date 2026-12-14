@@ -178,6 +178,19 @@ def test_student_inference_when_variance_is_unrepresentable(scale: float) -> Non
     assert row["p_two"] == pytest.approx(0.0741799002)
 
 
+@pytest.mark.parametrize(("values", "label"), [
+    ([-1e150, 1e150, 1e-298], "Student t"),
+    ([-0.01, -0.01, 0., 5e-324, 1., 2.], "median"),
+    ([0., 0.] + [5e-324] * 5 + [1.], "interquartile range"),
+    ([0., 5e-324, 1.], "first quartile"),
+    ([0., 1e-323, 1.], "bootstrap"),
+])
+def test_nonzero_statistics_cannot_silently_round_to_zero(values: list[float], label: str) -> None:
+    config = {"bootstrap": {"enabled": True, "draws": 31, "seed": 4}}
+    with pytest.raises(ValueError, match=label):
+        _group_stats(values, config)
+
+
 def test_participant_bootstrap_is_seeded_and_order_invariant() -> None:
     config = {"bootstrap": {"enabled": True, "draws": 31, "seed": 9}}
     values = [-2.0, 1.0, 3.0, 10.0]
@@ -1521,3 +1534,87 @@ def test_reported_student_count_range_checked_before_writes(tmp_path: Path, n: i
             if execute:
                 output = result["table_families"]["RDMGroupSummary"]["outputs"]["stats_tsv"]
                 assert _read_tsv(Path(output["path"]))[0]["N"] == str(n)
+
+
+def _execute_pooled_pairs(tmp_path: Path, pairs: list[tuple[float, float]]) -> tuple[dict, list[dict]]:
+    config = _config_without_figures()["mvpa_publication_export"]
+    config["tables"]["roi_group_inference"]["enabled"] = False
+    config["statistics"]["bootstrap"] = {"enabled": True, "draws": 31, "seed": 61}
+    _write_sources(tmp_path)
+    for source in ("subject_level_table", "audit_table"):
+        path = tmp_path / config["inputs"][source]["path"]
+        templates = {row["roi_label"]: row for row in _read_tsv(path) if row["analysis_variant"] == "main"}
+        rows = []
+        # Keep the second phase as a separate test with three positive participants.
+        for roi, values in (("RoiA", [a for a, _ in pairs]), ("RoiB", [b for _, b in pairs]), ("RoiC", [1., 2., 3.])):
+            for index, value in enumerate(values):
+                row = {**templates[roi], "participant_id": f"sub-{index}"}
+                if source == "audit_table":
+                    row["subject_id"] = row["participant_id"]
+                else:
+                    row["crossnobis"] = value
+                rows.append(row)
+        _write_tsv(path, rows[::-1])
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"], result["errors"]
+    json.dumps(result, allow_nan=False)
+    outputs = result["table_families"]["SubjectLevelPhasePooledGroupInference"]["outputs"]
+    stats = _read_tsv(Path(outputs["stats_tsv"]["path"]))
+    values = _read_tsv(Path(outputs["subject_values_tsv"]["path"]))
+    encoding, recognition = sorted(stats, key=lambda row: row["phase_id"])
+    assert float(recognition["p_signflip"]) == 0.25
+    return encoding, [row for row in values if row["phase_id"] == "encoding"]
+
+
+def test_pooled_precision_preserves_signflip_and_fdr(tmp_path: Path) -> None:
+    u = math.ulp(1.0)
+    pairs = [(1., 1.), (1 + u, 1 + u), (-2., -2 - 2 * u)] + [(1.5, 1.5)] * 2 + [(3., 3.)] * 3
+    stats, values = _execute_pooled_pairs(tmp_path, pairs)
+    assert int(stats["signflip_exceedances"]) == 14
+    assert float(stats["p_signflip"]) == 14 / 256
+    assert float(stats["q_FDR"]) == 28 / 256
+    means = sorted((Fraction(a) + Fraction(b)) / 2 for a, b in pairs)
+    sample_variance = sum((x - sum(means) / len(means)) ** 2 for x in means) / (len(means) - 1)
+    assert float(stats["variance"]) == float(sample_variance)
+    assert sorted(Fraction(row["pooled_mean_ratio"]) for row in values) == means
+    assert sorted(float(row["crossnobis"]) for row in values) == list(map(float, means))
+    assert all(math.isfinite(float(stats[key])) for key in ("median", "iqr", "min", "max", "q1", "q3"))
+
+
+def test_pooled_precision_preserves_wilcoxon_ties_and_zeros(tmp_path: Path) -> None:
+    pairs = [(1., 1. + math.ulp(1.)), (-1., -1.), (2., 2.), (3., 3.), (4., 4.), (5., 5.), (0., 0.)]
+    stats, _ = _execute_pooled_pairs(tmp_path, pairs)
+    assert float(stats["p_wilcoxon"]) == 0.0625
+    assert float(stats["p_signflip"]) == 0.0625
+
+
+def test_pooled_precision_preserves_bootstrap_interpolation(tmp_path: Path) -> None:
+    pairs = [(1e16, 1.), (-1e16, -0.25), (0., 1.)]
+    stats, _ = _execute_pooled_pairs(tmp_path, pairs)
+    rng = random.Random(61)
+    means = sorted((Fraction(x) + Fraction(y)) / 2 for x, y in pairs)
+    samples = sorted(sum(rng.choice(means) for _ in means) / len(means) for _ in range(31))
+    assert float(stats["bootstrap_ci_high"]) == float((samples[-1] + 3 * samples[-2]) / 4)
+    assert float(stats["mean_crossnobis"]) == 7 / 24
+
+
+def test_pooled_precision_monte_carlo_keeps_rational_weights() -> None:
+    values = [Fraction(1, 3), Fraction(1, 2), -Fraction(7, 4)]
+    weights, denominator = integer_weights(values)
+    assert weights == [4, 6, -21] and denominator == 12
+    near_ties = [Fraction(1) + Fraction(1, 2**53), Fraction(-1), Fraction(1)] * 10
+    rng = random.Random(13)
+    ordered = sorted(near_ties)
+    observed = abs(sum(ordered))
+    count = 0
+    for _ in range(200):
+        total = 0
+        for i, value in enumerate(ordered):
+            if i % 8 == 0:
+                mask = rng.getrandbits(min(8, len(ordered) - i))
+            total += -value if mask >> (i % 8) & 1 else value
+        count += abs(total) >= observed
+    assert count == 16
+    assert sign_flip(near_ties, seed=13, iterations=200).exceedances == count

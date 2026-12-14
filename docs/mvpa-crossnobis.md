@@ -534,6 +534,16 @@ a balanced mean. Supply a `levels` list in the aggregation mapping to
 require specific levels even when one is absent throughout. Check
 the participant rows for the included levels.
 
+Input distances are read as binary64 numbers. Pooling retains the exact
+rational average of those represented values through group means, sample
+variance, sign comparisons, rank ordering and bootstrap interpolation.
+The numeric `crossnobis` field rounds the participant mean for plotting and
+display. For an independent check, read `pooled_mean_ratio` as text from
+the figure plot data, RDM participant pairs or publication phase values.
+It gives the exact mean as an integer or a fraction such as `1/3`.
+Keep the original distances and level membership for reruns. Reusing
+rounded participant values can change ties and adjusted p-values.
+
 A publication RDM summary marks imported counts as `count_source: reported`.
 It cannot establish participant membership from those estimates alone.
 Use neutral output labels for pooled visits, tasks or runs. For example,
@@ -558,8 +568,11 @@ without error bars. Check `ci_method` for `student_t_two_sided` or
 `not_available`. A blank variance
 with `variance_status` set to `out_of_range` means the squared SD cannot
 be represented even though the SD itself can. Rescale source distances
-when an input or nonzero mean rounds to zero or the standard error is
-too small for reliable inference. Compact tables and annotations retain
+when an input, mean, quartile, interquartile range or bootstrap bound
+rounds from a nonzero value to zero, or the standard error is too small
+for reliable inference. A nonzero mean with a t statistic or standardized
+effect that rounds to zero also stops the export. Check the participant
+values since changing units cannot fix these ratios. Compact tables and annotations retain
 extra digits when rounding would collapse an interval or displace its mean.
 
 Publication imports RDM bounds as `ci_source: reported`. The compact
@@ -597,12 +610,14 @@ statistics:
 - `p_two` and `p_one_greater` test a zero mean using Student's t.
   `dz` divides the mean by the sample SD. The supplementary two-sided
   Wilcoxon signed-rank test assumes symmetry about zero under the null.
+  The test encodes distinct absolute magnitudes in order and restores
+  their signs, preserving exact ties and zeros for SciPy to rank.
   SciPy chooses the calculation with `method="auto"` and drops zeros
   with `zero_method="wilcox"`. Ties, zeros and SciPy version can affect
   the calculation. An unavailable test leaves `p_wilcoxon` blank.
 - `p_signflip` tests a zero center assuming the joint null distribution
   is invariant under independent sign reversals. It compares absolute sums
-  including ties using exact binary values. Through 28 participants
+  including ties using the exact participant means. Through 28 participants
   the method counts all sign assignments, including repeats due to zeros.
   Larger groups use 100,000 independent assignments with replacement.
   With `b` exceedances among `B` draws the Monte Carlo p-value is
@@ -638,7 +653,9 @@ Use nonempty display labels. Plans reject conflicting destinations.
 Execution checks for Matplotlib before writing publication tables if
 figures are requested. A later rendering failure can leave partial files.
 
-Regenerate publication tables and figures together. Older error bars
+Regenerate pooled figures, RDMs, publication tables and adjusted values
+from original inputs if earlier exports rounded participant means before
+inference. Keep related outputs together. Older error bars
 could use a normal approximation. Seeded bootstrap and Monte Carlo
 results can change because both now use sorted participant values.
 `monte_carlo_block8_plus_one_v1` samples a uniform bit mask per block of

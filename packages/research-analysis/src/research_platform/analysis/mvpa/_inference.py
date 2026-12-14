@@ -2,12 +2,11 @@
 
 from collections.abc import Mapping, Sequence
 from decimal import Context, Decimal, localcontext
+from fractions import Fraction
 import math
 import statistics
 import sys
 from typing import Any
-
-from .._signflip import integer_weights
 
 
 STUDENT_METHOD = "student_t_two_sided"
@@ -34,12 +33,20 @@ def validate_interval(
         errors.append(f"{label}.ci_method must be {STUDENT_METHOD}.")
 
 
-def checked_mean(values: Sequence[float]) -> float:
-    mean = statistics.mean(values)
-    if mean == 0 and any(values):
-        weights, _ = integer_weights(values)
-        if sum(weights):
-            raise ValueError("A nonzero mean rounded to zero. Rescale the distances.")
+def summary_float(value: Fraction, label: str) -> float:
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"Cannot represent the {label}. Rescale the distances.") from exc
+    if value and number == 0:
+        raise ValueError(f"A nonzero {label} rounded to zero. Rescale the distances.")
+    return number
+
+
+def checked_mean(values: Sequence[float | Fraction]) -> Fraction:
+    """Keep the exact binary observations through both levels of averaging."""
+    mean = sum(map(Fraction, values), start=Fraction()) / len(values)
+    summary_float(mean, "mean")
     return mean
 
 
@@ -95,12 +102,12 @@ def _check_rounded_bounds(row: Mapping[str, str], n: int, level: float | None) -
             raise ValueError("Student t bounds disagree with ci_level, dispersion and n.")
 
 
-def student_summary(values: Sequence[float], level: float, *, test_zero: bool = False) -> dict[str, Any]:
+def student_summary(values: Sequence[float | Fraction], level: float, *, test_zero: bool = False) -> dict[str, Any]:
     """Compute a two-sided t interval and optional tests against zero."""
     n = len(values)
     if n < 2 or not all(math.isfinite(x) for x in values):
         raise ValueError("Provide at least two finite participant values.")
-    mean = checked_mean(values)
+    mean = float(checked_mean(values))
     sd = statistics.stdev(values)
     sem = sd / math.sqrt(n)
     row: dict[str, Any] = {
@@ -119,12 +126,14 @@ def student_summary(values: Sequence[float], level: float, *, test_zero: bool = 
         raise ValueError("Student t bounds are out of range. Check ci_level and the scale of the distances.")
     row.update(ci_method=STUDENT_METHOD, ci_low=low, ci_high=high)
     if test_zero:
-        t = mean / sem
+        t, dz = mean / sem, mean / sd
+        if mean and (t == 0 or dz == 0):
+            raise ValueError("Student t statistic or effect size rounded to zero. Check participant values.")
         two = 2 * float(distribution.sf(abs(t), df))
         greater = float(distribution.sf(t, df))
         if not math.isfinite(t) or not 0 < two <= 1 or not 0 < greater <= 1:
             raise ValueError("Student t statistic or tail probability is out of range. Check participant values.")
-        row.update(t=t, p_two=two, p_one_greater=greater, dz=mean / sd)
+        row.update(t=t, p_two=two, p_one_greater=greater, dz=dz)
     return row
 
 

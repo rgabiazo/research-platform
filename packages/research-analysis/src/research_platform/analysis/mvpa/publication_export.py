@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 import csv
 import io
 import json
@@ -23,6 +24,7 @@ from ._inference import (
     format_mean_interval,
     reject_inference_settings,
     student_summary,
+    summary_float,
     validate_interval,
 )
 from ._participants import (
@@ -163,6 +165,7 @@ PHASE_SUBJECT_COLUMNS = (
     "roi_family",
     "roi_count",
     "crossnobis",
+    "pooled_mean_ratio",
     "feature_count_mean",
     "cv_unit_count_mean",
     "observation_count_mean",
@@ -215,6 +218,7 @@ MANUSCRIPT_PHASE_SUBJECT_COLUMNS = (
     "roi_set_id",
     "roi_family",
     "crossnobis",
+    "pooled_mean_ratio",
     "plot_value",
     "x_position",
     "jittered_x_position",
@@ -787,6 +791,8 @@ def _phase_pooled_group_inference(
         stats_rows.append(stat)
     _apply_fdr(stats_rows, config.get("fdr_by", ("analysis_variant", "roi_set_id")))
     result["stats_rows"] = _ordered_rows(stats_rows, PHASE_STATS_COLUMNS)
+    for row in subject_values:
+        row["crossnobis"] = float(row["crossnobis"])
     result["subject_rows"] = _ordered_rows(subject_values, PHASE_SUBJECT_COLUMNS)
     result["table_rows"] = _compact_table_rows(result["stats_rows"], labels=labels, config=_mapping(config.get("compact_table")))
     result["table_full_precision_rows"] = _compact_table_rows(result["stats_rows"], labels=labels, config=_mapping(config.get("compact_table")), full_precision=True)
@@ -950,12 +956,17 @@ def _rdm_group_summary(
     return result
 
 
-def _wilcoxon(values: Sequence[float]) -> tuple[float | str, str]:
+def _wilcoxon(values: Sequence[Fraction]) -> tuple[float | str, str]:
     if any(values):
         try:
             from scipy import stats
 
-            result = stats.wilcoxon(values, alternative="two-sided", zero_method="wilcox", method="auto")
+            # Preserve exact order, ties and zeros before SciPy computes signed ranks.
+            magnitudes = sorted({abs(x) for x in values if x})
+            codes = {value: rank for rank, value in enumerate(magnitudes, 1)}
+            codes[Fraction(0)] = 0
+            signed = [codes[x] if x >= 0 else -codes[-x] for x in values]
+            result = stats.wilcoxon(signed, alternative="two-sided", zero_method="wilcox", method="auto")
             p = float(result.pvalue)
             if 0 < p <= 1:
                 return p, "scipy_auto_wilcox_two_sided"
@@ -964,17 +975,18 @@ def _wilcoxon(values: Sequence[float]) -> tuple[float | str, str]:
     return "", "not_available"
 
 
-def _group_stats(values: Sequence[float], stats_config: Mapping[str, Any]) -> dict[str, Any]:
-    ordered = sorted(values)
+def _group_stats(values: Sequence[float | Fraction], stats_config: Mapping[str, Any]) -> dict[str, Any]:
+    ordered = sorted(map(Fraction, values))
     n = len(ordered)
     summary = student_summary(ordered, 0.95, test_zero=True)
     sd = summary.pop("sd")
-    variance = sd * sd
-    in_range = sd == 0 or 0 < variance < math.inf
+    try:
+        variance = float(statistics.variance(ordered))
+    except OverflowError:
+        variance = None
+    in_range = variance is not None and (sd == 0 or variance > 0)
     p_wilcoxon, wilcoxon_method = _wilcoxon(ordered)
-    q1, median, q3 = (_percentile(ordered, q) for q in (0.25, 0.5, 0.75))
-    if not math.isfinite(q3 - q1):
-        raise ValueError("Cannot represent the interquartile range. Rescale the distances.")
+    q1, median, q3 = (_percentile(ordered, Fraction(i, 4)) for i in (1, 2, 3))
     seed = stats_config.get("signflip_seed", 12345)
     test = sign_flip(ordered, seed=seed)
     return {
@@ -986,12 +998,12 @@ def _group_stats(values: Sequence[float], stats_config: Mapping[str, Any]) -> di
         "SEM": summary.pop("sem"),
         "df": n - 1,
         **summary,
-        "median": median,
-        "q1": q1,
-        "q3": q3,
-        "iqr": q3 - q1,
-        "min": ordered[0],
-        "max": ordered[-1],
+        "median": summary_float(median, "median"),
+        "q1": summary_float(q1, "first quartile"),
+        "q3": summary_float(q3, "third quartile"),
+        "iqr": summary_float(q3 - q1, "interquartile range"),
+        "min": float(ordered[0]),
+        "max": float(ordered[-1]),
         "percent_positive": 100.0 * sum(value > 0 for value in ordered) / n,
         "p_signflip": test.p_value,
         "signflip_method": test.method,
@@ -2084,18 +2096,14 @@ def _ordered_rows(rows: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> 
     return [{column: row.get(column, "") for column in columns} for row in rows]
 
 
-def _percentile(ordered: Sequence[float], q: float) -> float:
-    if len(ordered) == 1:
-        return ordered[0]
+def _percentile(ordered: Sequence[int | Fraction], q: Fraction) -> Fraction:
     position = (len(ordered) - 1) * q
     low = math.floor(position)
     high = math.ceil(position)
-    if low == high:
-        return ordered[int(position)]
-    return ordered[low] * (high - position) + ordered[high] * (position - low)
+    return Fraction(ordered[low]) + (position - low) * (ordered[high] - ordered[low])
 
 
-def _bootstrap_ci(ordered: Sequence[float], config: Mapping[str, Any]) -> dict[str, Any]:
+def _bootstrap_ci(ordered: Sequence[Fraction], config: Mapping[str, Any]) -> dict[str, Any]:
     if not config.get("enabled", False):
         return {"bootstrap_method": "disabled"}
     draws = config.get("draws", 1000)
@@ -2109,8 +2117,9 @@ def _bootstrap_ci(ordered: Sequence[float], config: Mapping[str, Any]) -> dict[s
     rng = random.Random(seed)
     weights, denominator = integer_weights(ordered)
     divisor = len(weights) * denominator
-    means = sorted(sum(rng.choice(weights) for _ in weights) / divisor for _ in range(draws))
-    low, high = _percentile(means, 0.025), _percentile(means, 0.975)
+    totals = sorted(sum(rng.choice(weights) for _ in weights) for _ in range(draws))
+    low, high = (summary_float(_percentile(totals, Fraction(i, 40)) / divisor, "bootstrap bound")
+                 for i in (1, 39))
     result["bootstrap_draws"] = draws
     if low < high:
         result.update(bootstrap_method="percentile_95_sorted_v1", bootstrap_ci_low=low, bootstrap_ci_high=high)

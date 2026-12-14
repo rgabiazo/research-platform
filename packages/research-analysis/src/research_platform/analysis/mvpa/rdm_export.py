@@ -598,6 +598,8 @@ def _prepare_rdm(
     pair_records = _pair_records(rdm, conditions)
     subject_pair_rows = _subject_pair_rows(rdm, filtered_rows, pair_records=pair_records, errors=errors)
     long_rows = _long_summary_rows(rdm, subject_pair_rows=subject_pair_rows, pair_records=pair_records, conditions=conditions, errors=errors)
+    for row in subject_pair_rows:
+        row["crossnobis"] = float(row["crossnobis"])
     matrix_rows = _matrix_rows(rdm, long_rows=long_rows, conditions=conditions, errors=errors)
     if published_value_contains_local_path_reference([*matrix_rows, *long_rows, *subject_pair_rows]):
         errors.append(f"RDM {rdm_id} export rows contain an absolute local path.")
@@ -724,7 +726,7 @@ def _long_summary_rows(
         if len(participants) < 2:
             errors.append(f"RDM {rdm_id} pair {pair_key[0]!r}/{pair_key[1]!r} must have at least two participants.")
             continue
-        values = [float(row["crossnobis"]) for row in rows]
+        values = [row["crossnobis"] for row in rows]
         pair = pair_records[pair_key]
         try:
             summary = student_summary(values, ci_level)

@@ -185,6 +185,9 @@ Table A retains supplied condition pairs and source labels. The audit
 includes distances and measurement counts. Older tables can verify only
 the fields they contain. Inference uses one
 finite value per participant in each cell, with at least two participants.
+Pooled inference retains exact averages of the binary64 input values.
+Use `pooled_mean_ratio` to check a participant mean. Regenerate older
+pooled estimates from original observations before comparing results.
 For complete, equally weighted means over repeated levels, see the
 [participant configuration and migration guidance](../../docs/mvpa-crossnobis.md#participant-values-in-experimental-exports).
 

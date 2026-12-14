@@ -453,7 +453,7 @@ def _prepare_figure(
                     category_index=category_index,
                     jitter_width=jitter_width,
                     rng=rng,
-                    value=row["crossnobis"],
+                    value=float(row["crossnobis"]),
                 )
             )
         try:

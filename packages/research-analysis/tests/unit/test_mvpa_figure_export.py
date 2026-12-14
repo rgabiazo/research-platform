@@ -674,3 +674,24 @@ def test_figure_rejects_underflowed_group_mean(tmp_path: Path) -> None:
 ])
 def test_figure_rejects_ignored_settings_or_bad_labels(options: dict) -> None:
     assert validate_mvpa_figure_export_document(_config(figures=[_strip_figure(**options)]))
+
+
+@pytest.mark.parametrize("pairs,key,expected", [
+    ([(1e16, 1.), (-1e16, -0.25), (0., 1.)], "mean", 7 / 24),
+    ([(1e16, 1.), (1e16, 3.)], "sd", 0.5 ** 0.5),
+])
+def test_pooled_precision_reaches_figure_summary(tmp_path: Path, pairs: list, key: str, expected: float) -> None:
+    rows = [
+        {"participant_id": f"sub-{index}", "roi_label": roi, "crossnobis": value}
+        for index, pair in enumerate(pairs) for roi, value in zip(("RoiA", "RoiB"), pair)
+    ]
+    _write_table(tmp_path, rows)
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[_category_figure()]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert result["valid"], result["errors"]
+    export = result["figures"][0]
+    assert export["summary_rows"][0][key] == expected
+    assert all(isinstance(row["crossnobis"], float) for row in export["plot_data_rows"])
+    assert export["plot_data_rows"][0]["pooled_mean_ratio"] == "10000000000000001/2"
+    json.dumps(result, allow_nan=False)

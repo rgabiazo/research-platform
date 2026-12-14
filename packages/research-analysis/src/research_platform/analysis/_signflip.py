@@ -1,8 +1,10 @@
-"""Sign flips of the sum, with exact comparisons for represented float inputs."""
+"""Sign flips of the sum, with exact comparisons for binary floats and rational means."""
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
+from fractions import Fraction
+from math import lcm
 import random
 
 
@@ -14,10 +16,10 @@ class SignFlipResult:
     exceedances: int
 
 
-def integer_weights(values: Sequence[float]) -> tuple[list[int], int]:
-    """Scale finite binary floats to a common denominator without changing order."""
-    ratios = [float(value).as_integer_ratio() for value in values]
-    denominator = max(d for _, d in ratios)
+def integer_weights(values: Sequence[float | Fraction]) -> tuple[list[int], int]:
+    """Scale observations to a common denominator without changing order."""
+    ratios = [(value if isinstance(value, Fraction) else float(value)).as_integer_ratio() for value in values]
+    denominator = lcm(*{d for _, d in ratios})
     return [n * (denominator // d) for n, d in ratios], denominator
 
 
@@ -45,7 +47,7 @@ def _exact_count(weights: Sequence[int], observed: int, alternative: str) -> int
 
 
 def sign_flip(
-    values: Sequence[float],
+    values: Sequence[float | Fraction],
     *,
     seed: int,
     alternative: str = "two_sided",

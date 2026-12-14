@@ -26,7 +26,7 @@ COUNTS = tuple(COUNT_MINIMUMS)
 METHODS = ("metric", "engine_name", "normalization_method")
 MEASUREMENT_CONTEXT = (*ENTITIES, *METHODS, *SOURCE_COLUMNS, "roi_sources")
 CONTEXT = (*MEASUREMENT_CONTEXT, "analysis_variant", "family_id", "phase_id", "contrast_id", "roi_label")
-POOL_COLUMNS = ("pooled_across", "pooled_levels", "pooled_row_count", "pooled_roi_count")
+POOL_COLUMNS = ("pooled_across", "pooled_levels", "pooled_row_count", "pooled_roi_count", "pooled_mean_ratio")
 
 
 def finite_number(value: Any) -> float | None:
@@ -225,7 +225,8 @@ def _check_pooling(row: dict[str, str], label: str, errors: list[str], *, report
         repeated = any(row.get(key) and count(row[key]) != 1 for key in (
             "pooled_row_count", "pooled_roi_count", "source_rows_count", "roi_count",
         ))
-        if repeated or across or row.get("pooled_levels") or row.get("roi_labels") or method not in (None, "none"):
+        if (repeated or across or row.get("pooled_levels") or row.get("pooled_mean_ratio")
+                or row.get("roi_labels") or method not in (None, "none")):
             errors.append(f"{label} is already pooled. Supply original unpooled participant distances.")
         return
     if across and (method == "none" or (method == "mean_across_rois" and across != "roi_label")):
@@ -411,7 +412,7 @@ def participant_values(
     output: list[dict[str, Any]] = []
     for participant, values in by_person.items():
         try:
-            mean = checked_mean(list(values.values()))
+            mean = checked_mean(list(values.values())) if across else values[""]
         except ValueError as exc:
             errors.append(f"{label} within-participant aggregation failed. {exc}")
             return []
@@ -419,6 +420,7 @@ def participant_values(
             **context,
             "participant_id": participant,
             "crossnobis": mean,
+            "pooled_mean_ratio": str(mean) if across else "",
             "pooled_across": across or "",
             "pooled_levels": json.dumps(sorted(values)) if across else "",
             "pooled_row_count": len(values),
