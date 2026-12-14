@@ -433,9 +433,10 @@ For prepared diagonal distances, each contributing row needs an ordered
 vector of finite variances with the pattern's feature count and voxel
 index hash. Positive vectors require `noise_usable=True`. When supplied,
 `noise_status` must be `ok`, `warning` or `usable` and `noise_value_kind`
-must be `variance`. Both fields are case-insensitive. Supplied
-`noise_voxel_order`, `noise_feature_space_id` and `noise_roi_definition_id`
-must match the corresponding pattern fields on the same row.
+must be `variance`. These three statuses and the variance kind accept
+mixed case. Supplied `noise_voxel_order`, `noise_feature_space_id` and
+`noise_roi_definition_id` must match the corresponding pattern fields on
+the same row.
 
 A failed noise check blocks every estimate using that row. When checking
 a prepared vector, distance QC gives the first zero-based `feature_index`
@@ -444,7 +445,8 @@ already discarded a malformed raw vector, see the row warning instead.
 
 For prepared manual estimates, explicit `drop_features` also accepts
 finite vectors containing zero or negative variances when the producer
-reported `noise_usable=False` and `noise_status=nonpositive_noise_values`.
+reported `noise_usable=False` and the exact lowercase status
+`noise_status=nonpositive_noise_values`.
 If older rows lack that evidence, repeat extraction with feature dropping
 enabled. Each affected feature is removed across all runs of that estimate.
 Filtering requires at least `max(2, min_retained_features)` features
@@ -701,10 +703,26 @@ Regenerate both tables from the same source to check the values. Counts
 must agree with any duplicated counts in the JSON `context`. Supply at
 least one feature, two cross-validation units and four total observations.
 The observation count must be at least twice the cross-validation unit
-count. For the manual diagonal estimator, supplied `n_voxels_used` must
-match the feature count and `valid_runs` must list one distinct run per
-cross-validation unit. These checks cannot establish that the original
-design was balanced or independent.
+count.
+
+Keep the prepared JSON `context` when available. Supplied `cv_labels` and
+`pattern_ids` must be distinct within each list, match their respective
+unit and observation counts and exclude omitted labels and patterns.
+When supplying `observation_counts`, retain both `condition_id_a` and
+`condition_id_b` as table columns. The two keys must match these endpoints.
+Their counts must sum to the total and each must be at least the number
+of CV units. These totals cannot establish which observations contributed
+in each unit or whether the units were independent.
+
+For manual diagonal estimates, retain `engine_name=manual_diagonal_crossnobis_v1`.
+Any `estimator` in the JSON context must agree with that engine.
+The manual method uses crossnobis with diagonal normalization and requires
+at least two retained features. The `valid_runs`, `sigma_pooling_source_runs`
+and `cv_labels` lists must identify the same runs when supplied. Omit excluded
+and invalid runs from those lists. The optional `run-` prefix does not
+distinguish two runs. Check that `n_voxels_used` and `retained_feature_count`
+match the feature count and that adding `dropped_feature_count` recovers
+`original_feature_count`.
 
 Each ROI, phase pool, figure category or RDM pair needs at least two
 participants and one finite value per person after any declared averaging.
@@ -738,6 +756,32 @@ For RDMs, participants and pairs define the groups. Enable
 a balanced mean. Supply a `levels` list in the aggregation mapping to
 require specific levels even when one is absent throughout. Check
 the participant rows for the included levels.
+
+Use one measurement context throughout each group RDM. Keep the method,
+session, task, run, direction, model, sources, variant, family, phase and
+ROI fixed, or use identical levels across pairs for a pooled dimension.
+A pooled ROI must also retain the same source across pairs. If you set
+`aggregate_within_participant.group_by`, include `participant_id` and
+omit the dimension being averaged. Additional grouping columns beyond
+participant and pair identifiers must stay constant across the matrix.
+Participant feature widths and the CV units contributing to a pair can vary.
+
+Inspect `participant_support` in the RDM manifest. The value `common`
+means every estimated pair used the same people. A value of
+`pair_specific` triggers a warning even when counts agree. Each cell
+averages everyone available for that pair. Check the subject-pairs TSV
+before interpreting differences between cells, which may also reflect
+differences in who contributed.
+
+Give each condition a unique text ID and an optional display label.
+Use no surrounding spaces. Matrix columns use the label when supplied
+and the ID otherwise. These column names must be unique and cannot use
+`condition_id`. Each `pair_mappings` entry links one `contrast_id` to
+two distinct IDs in `condition_a` and `condition_b`. By default, map every
+unordered pair once. Set `strict_all_pairs: false` and select only mapped
+contrasts for a partial matrix. Set `symmetric: false` to fill only the
+mapped direction. The diagonal is zero. Unmapped off-diagonal cells stay
+blank and contribute no long rows.
 
 Input distances are read as binary64 numbers. Pooling retains the exact
 rational average of those represented values through group means, sample

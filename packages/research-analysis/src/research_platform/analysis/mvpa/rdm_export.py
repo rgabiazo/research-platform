@@ -28,6 +28,7 @@ from ._participants import (
     validate_selection,
 )
 from ._path_safety import configured_path_is_unsafe, published_value_contains_local_path_reference, safe_stem, validate_targets
+from .contracts import _real_number
 
 
 SUPPORTED_RDM_KINDS = ("rdm_heatmap",)
@@ -76,9 +77,9 @@ def validate_mvpa_rdm_export_document(document: Mapping[str, Any] | Any) -> list
     errors: list[str] = []
     validate_selection(payload, "mvpa_rdm_export", errors, filters_allowed=False)
     reject_inference_settings(payload, "mvpa_rdm_export", errors)
-    rdm_set = _optional_text(payload.get("name") or payload.get("id") or payload.get("rdm_set"))
+    rdm_set = _identifier(payload, "name", "id", "rdm_set")
     if rdm_set is None:
-        errors.append("mvpa_rdm_export.name must be defined.")
+        errors.append("mvpa_rdm_export.name must be defined as consistent, trimmed text.")
     elif not _safe_label(rdm_set):
         errors.append("mvpa_rdm_export.name must be a safe label.")
 
@@ -255,13 +256,30 @@ def plan_or_execute_mvpa_rdm_export(
     }
 
 
+def _identifier(config: Mapping[str, Any], *keys: str) -> str | None:
+    values = [config[key] for key in keys if key in config]
+    for value in values:
+        if not isinstance(value, str) or not value or str(value).strip() != value or value != values[0]:
+            return None
+    return values[0] if values else None
+
+
 def _validate_rdm_mapping(rdm: Mapping[str, Any], *, index: int, seen_ids: set[str]) -> list[str]:
     errors: list[str] = []
     validate_selection(rdm, f"rdms[{index}]", errors)
     enabled = bool(rdm.get("enabled", True))
-    rdm_id = _optional_text(rdm.get("rdm_id") or rdm.get("id"))
+    rdm_id = _identifier(rdm, "rdm_id", "id")
+    for flag in ("strict_all_pairs", "symmetric", "annotate_cells", "annotation_text_contrast", "fail_on_layout_warning"):
+        if flag in rdm and not isinstance(rdm[flag], bool):
+            errors.append(f"RDM {rdm_id} {flag} must be true or false, without quotes.")
+    message = f"RDM {rdm_id} diagonal_value must be finite and zero."
+    try:
+        if _real_number(rdm.get("diagonal_value", 0), message=message) != 0:
+            errors.append(message)
+    except ValueError:
+        errors.append(message)
     if rdm_id is None:
-        errors.append(f"mvpa_rdm_export.rdms[{index}].rdm_id must be defined.")
+        errors.append(f"mvpa_rdm_export.rdms[{index}].rdm_id must be defined as consistent, trimmed text.")
     elif not _safe_label(rdm_id):
         errors.append(f"mvpa_rdm_export.rdms[{index}].rdm_id must be a safe label.")
     elif rdm_id in seen_ids:
@@ -297,31 +315,43 @@ def _validate_rdm_mapping(rdm: Mapping[str, Any], *, index: int, seen_ids: set[s
     conditions = _condition_mappings(rdm)
     if len(conditions) < 2:
         errors.append(f"mvpa_rdm_export.rdms[{index}].conditions must define at least two conditions.")
-    condition_ids: list[str] = []
+    elif len(conditions) != len(rdm["conditions"]):
+        errors.append(f"RDM {rdm_id} conditions must contain only mappings.")
+    condition_ids: set[str] = set()
+    labels: set[str] = set()
     for condition_index, condition in enumerate(conditions, start=1):
-        if "label" in condition and not _optional_text(condition["label"]):
-            errors.append(f"RDM {rdm_id} requires nonempty condition labels.")
-        condition_id = _optional_text(condition.get("condition_id") or condition.get("id"))
+        condition_id = _identifier(condition, "condition_id", "id")
+        label = _identifier(condition, "label") if "label" in condition else condition_id
+        if label is None or label in labels or label == MATRIX_FIRST_COLUMN:
+            errors.append(
+                f"RDM {rdm_id} requires unique, trimmed, nonempty text labels distinct from {MATRIX_FIRST_COLUMN}."
+            )
+        else:
+            labels.add(label)
         if condition_id is None:
-            errors.append(f"mvpa_rdm_export.rdms[{index}].conditions[{condition_index}].condition_id must be defined.")
+            errors.append(f"RDM {rdm_id} condition {condition_index} requires a consistent, trimmed text condition_id.")
         elif not _safe_label(condition_id):
             errors.append(f"mvpa_rdm_export.rdms[{index}].conditions[{condition_index}].condition_id must be a safe label.")
+        elif condition_id in condition_ids:
+            errors.append(f"RDM {rdm_id} has a duplicate condition_id {condition_id!r}.")
         else:
-            condition_ids.append(condition_id)
-    duplicates = sorted({condition_id for condition_id in condition_ids if condition_ids.count(condition_id) > 1})
-    if duplicates:
-        errors.append(f"mvpa_rdm_export.rdms[{index}].conditions contain duplicate condition_id(s): {', '.join(duplicates)}.")
+            condition_ids.add(condition_id)
 
-    condition_set = set(condition_ids)
     pair_mappings = _pair_mappings(rdm)
+    if "pair_mappings" in rdm and "pairs" in rdm and rdm["pairs"] != rdm["pair_mappings"]:
+        errors.append(f"RDM {rdm_id} pairs and pair_mappings must agree.")
+    raw_pairs = rdm.get("pair_mappings", rdm.get("pairs", ()))
+    if (not isinstance(raw_pairs, Sequence) or isinstance(raw_pairs, (str, bytes, bytearray))
+            or len(pair_mappings) != len(raw_pairs) or (enabled and not pair_mappings)):
+        errors.append(f"RDM {rdm_id} requires a list of condition pair mappings.")
     seen_pairs: set[tuple[str, str]] = set()
     seen_contrasts: set[str] = set()
     for pair_index, pair in enumerate(pair_mappings, start=1):
-        contrast_id = _optional_text(pair.get("contrast_id") or pair.get("source_contrast_id"))
-        condition_a = _optional_text(pair.get("condition_a"))
-        condition_b = _optional_text(pair.get("condition_b"))
+        contrast_id = _identifier(pair, "contrast_id", "source_contrast_id")
+        condition_a = _identifier(pair, "condition_a")
+        condition_b = _identifier(pair, "condition_b")
         if contrast_id is None:
-            errors.append(f"mvpa_rdm_export.rdms[{index}].pair_mappings[{pair_index}].contrast_id must be defined.")
+            errors.append(f"RDM {rdm_id} pair {pair_index} requires a consistent, trimmed text contrast_id.")
         elif not _safe_label(contrast_id):
             errors.append(f"mvpa_rdm_export.rdms[{index}].pair_mappings[{pair_index}].contrast_id must be a safe label.")
         elif contrast_id in seen_contrasts:
@@ -330,8 +360,8 @@ def _validate_rdm_mapping(rdm: Mapping[str, Any], *, index: int, seen_ids: set[s
             seen_contrasts.add(contrast_id)
         for key, value in (("condition_a", condition_a), ("condition_b", condition_b)):
             if value is None:
-                errors.append(f"mvpa_rdm_export.rdms[{index}].pair_mappings[{pair_index}].{key} must be defined.")
-            elif value not in condition_set:
+                errors.append(f"RDM {rdm_id} pair {pair_index} requires a trimmed text {key}.")
+            elif value not in condition_ids:
                 errors.append(
                     f"mvpa_rdm_export.rdms[{index}].pair_mappings[{pair_index}].{key} "
                     f"{value!r} is not defined in conditions."
@@ -348,7 +378,7 @@ def _validate_rdm_mapping(rdm: Mapping[str, Any], *, index: int, seen_ids: set[s
             seen_pairs.add(pair_key)
 
     if enabled and bool(rdm.get("strict_all_pairs", True)) and len(conditions) >= 2:
-        missing_pairs = sorted(_required_pair_keys(condition_ids).difference(seen_pairs))
+        missing_pairs = sorted(_required_pair_keys(tuple(condition_ids)).difference(seen_pairs))
         if missing_pairs:
             formatted = ", ".join(f"{a}/{b}" for a, b in missing_pairs)
             errors.append(f"mvpa_rdm_export.rdms[{index}] strict_all_pairs is missing pair mapping(s): {formatted}.")
@@ -589,6 +619,7 @@ def _prepare_rdm(
 
     filtered_rows = filter_rows(source_rows, _mapping(rdm.get("filters")))
     check_entities(filtered_rows, entities, f"RDM {rdm_id}", errors, basename=str(rdm["output_basename"]))
+    check_entities(filtered_rows, configured_entities(rdm), f"RDM {rdm_id}", errors)
     if any("rdm_id" in row and row["rdm_id"] != rdm_id for row in filtered_rows):
         errors.append(f"Selected rows do not match rdm_id {rdm_id!r}. Check filters.")
     if not filtered_rows:
@@ -597,10 +628,17 @@ def _prepare_rdm(
     conditions = _condition_records(rdm)
     pair_records = _pair_records(rdm, conditions)
     subject_pair_rows = _subject_pair_rows(rdm, filtered_rows, pair_records=pair_records, errors=errors)
-    long_rows = _long_summary_rows(rdm, subject_pair_rows=subject_pair_rows, pair_records=pair_records, conditions=conditions, errors=errors)
+    long_rows, support = _long_summary_rows(
+        rdm, subject_pair_rows=subject_pair_rows, pair_records=pair_records, conditions=conditions, errors=errors,
+    )
+    if support == "pair_specific":
+        warnings.append(
+            f"RDM {rdm_id} uses different participants across pairs. "
+            "Each mean uses all participants for that pair. Check the subject-pairs table before comparing cells."
+        )
     for row in subject_pair_rows:
         row["crossnobis"] = float(row["crossnobis"])
-    matrix_rows = _matrix_rows(rdm, long_rows=long_rows, conditions=conditions, errors=errors)
+    matrix_rows = _matrix_rows(rdm, long_rows=long_rows, conditions=conditions)
     if published_value_contains_local_path_reference([*matrix_rows, *long_rows, *subject_pair_rows]):
         errors.append(f"RDM {rdm_id} export rows contain an absolute local path.")
     return _rdm_result(
@@ -612,6 +650,7 @@ def _prepare_rdm(
         long_rows=long_rows,
         subject_pair_rows=subject_pair_rows,
         summary_rows=long_rows,
+        participant_support=support,
         warnings=warnings,
         errors=errors,
     )
@@ -669,6 +708,11 @@ def _subject_pair_rows(
     aggregate = _mapping(rdm.get("aggregate_within_participant"))
     across = _optional_text(aggregate.get("across")) if aggregate.get("enabled", False) else None
     levels = declared_levels(aggregate, _mapping(rdm.get("filters")), across, errors)
+    for column in _text_sequence(aggregate.get("group_by")) if across else ():
+        if column in ("participant_id", "subject_id", "contrast_id", "condition_pair_id", *ENDPOINTS):
+            continue
+        if len({row[column] for row in rows}) > 1:
+            errors.append(f"RDM {rdm_id} contains multiple {column} groups. Filter or separate the matrices.")
     cells: dict[str, list[Mapping[str, Any]]] = {}
     for row in rows:
         cells.setdefault(row["contrast_id"], []).append(row)
@@ -682,9 +726,6 @@ def _subject_pair_rows(
         if any(row.get("condition_id_a") and {row.get(key) for key in ENDPOINTS} != expected for row in cell):
             errors.append(f"{label} disagrees with the supplied condition endpoints. Check pair_mappings.")
             continue
-        for column in _text_sequence(aggregate.get("group_by")) if across else ():
-            if column != "participant_id" and len({row[column] for row in cell}) > 1:
-                errors.append(f"{label} contains multiple {column} groups. Filter or separate the cells.")
         participants = participant_values(
             cell, label=label, errors=errors, value=_value_column(rdm), across=across, levels=levels,
         )
@@ -708,7 +749,7 @@ def _long_summary_rows(
     pair_records: Mapping[tuple[str, str], Mapping[str, str]],
     conditions: Mapping[str, Mapping[str, str]],
     errors: list[str],
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], str | None]:
     rdm_id = _rdm_id(rdm)
     ci_level = _mapping(rdm.get("group_summary")).get("ci_level", 0.95)
     rows_by_pair: OrderedDict[tuple[str, str], list[Mapping[str, Any]]] = OrderedDict()
@@ -719,6 +760,8 @@ def _long_summary_rows(
         pair_key = _pair_key(str(row["condition_a"]), str(row["condition_b"]))
         rows_by_pair.setdefault(pair_key, []).append(row)
     summaries: list[dict[str, Any]] = []
+    first_roster = None
+    support = None
     for pair_key, rows in rows_by_pair.items():
         if not rows:
             continue
@@ -726,6 +769,11 @@ def _long_summary_rows(
         if len(participants) < 2:
             errors.append(f"RDM {rdm_id} pair {pair_key[0]!r}/{pair_key[1]!r} must have at least two participants.")
             continue
+        if first_roster is None:
+            first_roster = participants
+            support = "common"
+        elif first_roster != participants:
+            support = "pair_specific"
         values = [row["crossnobis"] for row in rows]
         pair = pair_records[pair_key]
         try:
@@ -749,7 +797,10 @@ def _long_summary_rows(
                 "source_contrast_id": pair["source_contrast_id"],
             }
         )
-    return summaries
+    for column in (*CONTEXT, "pooled_across", "pooled_levels"):
+        if column != "contrast_id" and len({row[column] for row in summaries}) > 1:
+            errors.append(f"RDM {rdm_id} mixes {column} across pairs. Filter or separate the matrices.")
+    return summaries, support
 
 
 def _matrix_rows(
@@ -757,32 +808,19 @@ def _matrix_rows(
     *,
     long_rows: Sequence[Mapping[str, Any]],
     conditions: Mapping[str, Mapping[str, str]],
-    errors: list[str],
 ) -> list[dict[str, Any]]:
-    del errors
-    diagonal_value = float(_number_or_default(rdm.get("diagonal_value"), 0.0))
-    symmetric = bool(rdm.get("symmetric", True))
     labels = {condition_id: record["label"] for condition_id, record in conditions.items()}
-    values: dict[tuple[str, str], float] = {}
+    matrix: dict[str, dict[str, Any]] = {}
+    for condition, label in labels.items():
+        row: dict[str, Any] = {MATRIX_FIRST_COLUMN: condition, **dict.fromkeys(labels.values(), "")}
+        row[label] = 0.0
+        matrix[condition] = row
     for row in long_rows:
-        condition_a = str(row["condition_a"])
-        condition_b = str(row["condition_b"])
-        value = float(row["group_mean_crossnobis"])
-        values[(condition_a, condition_b)] = value
-        if symmetric:
-            values[(condition_b, condition_a)] = value
-    matrix: list[dict[str, Any]] = []
-    for condition_a in conditions:
-        row: OrderedDict[str, Any] = OrderedDict()
-        row[MATRIX_FIRST_COLUMN] = condition_a
-        for condition_b in conditions:
-            label = labels[condition_b]
-            if condition_a == condition_b:
-                row[label] = diagonal_value
-            else:
-                row[label] = values.get((condition_a, condition_b), "")
-        matrix.append(row)
-    return [dict(row) for row in matrix]
+        a, b = row["condition_a"], row["condition_b"]
+        matrix[a][labels[b]] = row["group_mean_crossnobis"]
+        if rdm.get("symmetric", True):
+            matrix[b][labels[a]] = row["group_mean_crossnobis"]
+    return list(matrix.values())
 
 
 def _render_and_write_rdm(
@@ -904,14 +942,16 @@ def _rdm_result(
     targets: Mapping[str, Mapping[str, Any]],
     input_table: Mapping[str, Any] | None = None,
     status: str,
-    matrix_rows: Sequence[Mapping[str, Any]],
+    matrix_rows: list[dict[str, Any]],
     long_rows: Sequence[Mapping[str, Any]],
     subject_pair_rows: Sequence[Mapping[str, Any]],
     summary_rows: Sequence[Mapping[str, Any]],
     warnings: Sequence[str],
     errors: Sequence[str],
+    participant_support: str | None = None,
 ) -> dict[str, Any]:
     return {
+        "participant_support": participant_support,
         "rdm_id": _rdm_id(rdm),
         "kind": str(rdm.get("kind") or ""),
         "enabled": bool(rdm.get("enabled", True)),
@@ -920,7 +960,7 @@ def _rdm_result(
         "config": dict(rdm),
         "input_table": dict(input_table or {}),
         "outputs": _json_targets(targets, executed=False, status="disabled" if status == "disabled" else "planned"),
-        "matrix_rows": [dict(row) for row in matrix_rows],
+        "matrix_rows": matrix_rows,
         "long_rows": [dict(row) for row in long_rows],
         "subject_pair_rows": [dict(row) for row in subject_pair_rows],
         "summary_rows": [dict(row) for row in summary_rows],
@@ -1016,6 +1056,8 @@ def _rdm_manifest(
         "condition_count": len(conditions),
         "conditions": list(conditions.values()),
         "pair_count": len(rdm_result["long_rows"]),
+        "participant_support": rdm_result["participant_support"],
+        "symmetric": _mapping(rdm_result.get("config")).get("symmetric", True),
         "strict_all_pairs": bool(_mapping(rdm_result.get("config")).get("strict_all_pairs", True)),
         "aggregation_within_participant_only": True,
         "matrix_columns": _matrix_columns(rdm_result["matrix_rows"]),

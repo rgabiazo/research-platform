@@ -14,6 +14,7 @@ from typing import Any
 from research_platform.utils.text import optional_text
 
 from ._inference import checked_mean
+from .contracts import _count, _unique_labels
 from .manual_crossnobis import ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1
 
 
@@ -171,29 +172,139 @@ def check_condition_pairs(rows: Sequence[Mapping[str, Any]], errors: list[str]) 
                 errors.append("Use one unordered condition pair per variant, family, phase and contrast.")
 
 
+def check_manual_method(
+    context: Mapping[str, Any], engine: str | None, metric: str | None, normalization: str | None,
+) -> bool:
+    manual = ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1
+    estimator = context.get("estimator", engine)
+    if optional_text(engine) != manual and optional_text(estimator) != manual:
+        return False
+    if engine != manual or estimator != manual:
+        raise ValueError(f"Supply engine_name={manual} and a matching estimator when declared.")
+    if metric not in (None, "crossnobis") or normalization not in (None, "diagonal"):
+        raise ValueError(f"{manual} requires crossnobis and diagonal normalization.")
+    return True
+
+
+def original_feature_count(
+    context: Mapping[str, Any], *, manual: bool, retained: int | None = None,
+) -> int | None:
+    """Reconcile a pair's mask with its original width."""
+
+    def width(keys: tuple[str, ...], known: int | None = None) -> int | None:
+        for key in keys:
+            if key in context:
+                size = _count(context[key], field_name=key, minimum=1)
+                if known is not None and size != known:
+                    raise ValueError(f"{key} disagrees with the supplied feature count.")
+                known = size
+        return known
+
+    retained = width(("feature_count", "retained_feature_count", "n_voxels_used"), retained)
+    original = width(("original_feature_count", "n_voxels_raw"))
+    if "dropped_feature_count" in context:
+        dropped = _count(context["dropped_feature_count"], field_name="dropped_feature_count")
+        if original is not None and (dropped >= original or (retained is not None and retained + dropped != original)):
+            raise ValueError("dropped_feature_count conflicts with the original or retained feature count.")
+        if retained is not None:
+            original = retained + dropped
+        elif original is not None:
+            retained = original - dropped
+    if manual and (retained == 1 or original == 1):
+        raise ValueError("Manual diagonal crossnobis requires at least two retained features.")
+    if original is not None and retained is not None and retained > original:
+        raise ValueError("The retained feature count exceeds the original feature count.")
+    return original or retained
+
+
+def _membership(values: Any, key: str, *, runs: bool = False, allow_empty: bool = False) -> set[str]:
+    if not isinstance(values, (tuple, list)):
+        raise ValueError(f"{key} must be a list of distinct labels.")
+    labels = _unique_labels(values, field_name=key, allow_empty=allow_empty)
+    if not runs:
+        return set(labels)
+    normalized = {entity_value("run_id", name) for name in labels}
+    if "" in normalized or len(normalized) != len(labels):
+        raise ValueError(f"{key} must list distinct runs.")
+    return normalized
+
+
+def check_pair_support(
+    context: Mapping[str, Any], *, units: int | None, observations: int | None,
+    endpoints: tuple[str, str], manual: bool, crossnobis: bool = True,
+) -> None:
+    """Check supplied membership evidence without inferring missing IDs."""
+    included = ("cv_labels", "valid_runs", "sigma_pooling_source_runs") if manual else ("cv_labels",)
+    excluded = ("excluded_cv_labels", "excluded_runs", "invalid_runs") if manual else ("excluded_cv_labels",)
+    contributors = None
+    for key in included:
+        if key not in context:
+            continue
+        names = _membership(context[key], key, runs=manual, allow_empty=not crossnobis and units == 0)
+        if units is not None and len(names) != units:
+            raise ValueError(f"{key} must list one distinct label per CV unit.")
+        if contributors is not None and names != contributors:
+            raise ValueError(f"{key} disagrees with the contributing runs.")
+        contributors = names
+        units = len(names)
+    for key in excluded:
+        if key in context:
+            omitted = _membership(context[key], key, runs=manual, allow_empty=True)
+            if contributors and contributors & omitted:
+                raise ValueError(f"{key} includes a contributing CV unit.")
+
+    patterns = set()
+    if "pattern_ids" in context:
+        patterns = _membership(context["pattern_ids"], "pattern_ids")
+        if observations is not None and len(patterns) != observations:
+            raise ValueError("pattern_ids must list one distinct pattern per observation.")
+        observations = len(patterns)
+    if "excluded_pattern_ids" in context:
+        omitted = _membership(context["excluded_pattern_ids"], "excluded_pattern_ids", allow_empty=True)
+        if patterns & omitted:
+            raise ValueError("pattern_ids and excluded_pattern_ids must be disjoint.")
+
+    if crossnobis and units is not None and units < 2:
+        raise ValueError("Crossnobis requires at least two CV units.")
+    per_condition = (units or 2) if crossnobis else 1
+    if "observation_counts" in context:
+        cells = context["observation_counts"]
+        if not isinstance(cells, Mapping) or len(cells) != 2 or not all(endpoints) or set(cells) != set(endpoints):
+            raise ValueError("Supply condition_id_a and condition_id_b matching the two keys of observation_counts.")
+        total = sum(_count(n, field_name="observation_counts", minimum=per_condition) for n in cells.values())
+        if observations is not None and total != observations:
+            raise ValueError("observation_counts must sum to observation_count.")
+    if crossnobis and observations is not None and observations < 2 * per_condition:
+        raise ValueError("observation_count must cover both conditions for each CV unit.")
+
+
 def _check_counts(row: dict[str, str], label: str, errors: list[str], *, reported_summary: bool) -> None:
-    counts = {column: count(row[column]) for column in COUNTS if column in row}
-    context = _evidence(row, "context", label, errors) if not reported_summary else {}
-    for column, number in counts.items():
+    context = {} if reported_summary else _evidence(row, "context", label, errors)
+    counts = {}
+    for column, minimum in COUNT_MINIMUMS.items():
+        if column not in row and column not in context:
+            continue
+        number = count(row.get(column, context.get(column)))
         if column in context and count(context[column]) != number:
             errors.append(f"{label} {column} disagrees with context. Regenerate the distance rows.")
-        minimum = COUNT_MINIMUMS[column]
         if number is None or number < minimum or finite_number(number) is None:
             errors.append(f"{label} {column} must be an integer of at least {minimum}.")
-        else:
+            continue
+        counts[column] = number
+        if column in row:
             row[column] = str(number)
-    units, observations = counts.get("cv_unit_count"), counts.get("observation_count")
-    if row.get("engine_name") == ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1:
-        if "n_voxels_used" in context and count(context["n_voxels_used"]) != counts.get("feature_count"):
-            errors.append(f"{label} n_voxels_used must match feature_count.")
-        if "valid_runs" in context:
-            runs = context["valid_runs"]
-            if (not isinstance(runs, list) or len(runs) != units
-                    or any(not isinstance(run, str) or not entity_value("run_id", run) for run in runs)
-                    or len({entity_value("run_id", run) for run in runs}) != units):
-                errors.append(f"{label} valid_runs must list one distinct run per CV unit.")
-    if units is not None and observations is not None and observations < 2 * units:
-        errors.append(f"{label} observation_count must cover both conditions for each CV unit.")
+        if column in context:
+            context[column] = number
+    try:
+        manual = check_manual_method(context, row.get("engine_name"), row.get("metric"), row.get("normalization_method"))
+        original_feature_count(context, manual=manual, retained=counts.get("feature_count"))
+        check_pair_support(
+            context, units=counts.get("cv_unit_count"), observations=counts.get("observation_count"),
+            endpoints=(row.get("condition_id_a", ""), row.get("condition_id_b", "")),
+            manual=manual,
+        )
+    except ValueError as exc:
+        errors.append(f"{label} {exc}")
 
 
 def _check_row(row: dict[str, str], label: str, errors: list[str], *, reported_summary: bool) -> None:

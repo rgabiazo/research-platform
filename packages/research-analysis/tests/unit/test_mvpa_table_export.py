@@ -565,7 +565,8 @@ def test_table_retains_variable_context_and_run_identity(tmp_path: Path) -> None
     config["expected"] = {"participant_count": 1}
     _write_source(tmp_path, "encoding_main", [
         {"subject_id": "2", "run_id": "01", "task_id": ""},
-        {"subject_id": "sub-2", "run_id": "02", "normalization_method": "identity"},
+        {"subject_id": "sub-2", "run_id": "02", "engine_name": "native_reference",
+         "normalization_method": "identity", "feature_count": 1},
     ])
     result = plan_or_execute_mvpa_table_export(
         config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
@@ -578,6 +579,8 @@ def test_table_retains_variable_context_and_run_identity(tmp_path: Path) -> None
         assert [row["task_id"] for row in rows] == ["", "memory"]
         assert [row["run_id"] for row in rows] == ["01", "02"]
         assert [row["normalization_method"] for row in rows] == ["diagonal", "identity"]
+        assert [row["engine_name"] for row in rows] == ["manual_diagonal_crossnobis_v1", "native_reference"]
+        assert [row["feature_count"] for row in rows] == ["12", "1"]
 
 
 def test_table_preserves_distinct_numeric_labels_and_rejects_prefix_aliases(tmp_path: Path) -> None:
@@ -631,6 +634,8 @@ def test_table_validates_metric_and_exact_counts_and_exports_audit_values(tmp_pa
     {"context": '{"feature_count":100}'}, {"context": '{"observation_count":6.0000000000000001}'},
     {"context": '{"cv_unit_count":4}'}, {"context": '{"feature_count":4,"feature_count":12}'},
     {"context": "not JSON"}, {"run": "01"},
+    {"context": '{"estimator":"manual_diagonal_crossnobis_v1"}', "engine_name": "native_reference"},
+    {"feature_count": 1}, {"normalization_method": "identity"},
     {"context": '{"n_voxels_used":100}'}, {"context": '{"valid_runs":["01","02"]}'},
     {"context": '{"valid_runs":["01","run-01","03"]}'}, {"context": '{"valid_runs":["01","02",null]}'},
     {"mvpa_set": "other"}, {"mvpa_set": "other", "group_key": '{"mvpa_set":"other"}'},

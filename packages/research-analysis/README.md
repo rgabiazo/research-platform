@@ -143,6 +143,30 @@ for any nonpositive variance. Centering requires at least two retained
 features, even when `min_valid_voxels=1`. Prepared strict mode requires
 positive finite variances in each eligible run.
 
+### Building an RDM from estimates
+
+Pass `DistanceEstimate` values to `rdm_long_rows_from_estimates` or
+`rdm_wide_rows_from_estimates`. Use one metric, engine, normalization and
+original feature space per matrix. Supplied feature widths refer to the
+retained features. For pair-specific masks, give the original width in
+`original_feature_count` or include the dropped count with the retained
+width. Keep the original estimates to inspect each mask.
+The `manual_diagonal_crossnobis_v1` engine requires crossnobis, diagonal
+normalization and at least two retained features. A supplied manual
+`estimator` in the context must match `engine_name`.
+
+Supply at most one estimate per unordered pair. Crossnobis can be negative.
+A supplied CV count needs at least two units for each crossnobis pair.
+The long rows retain a `cv_unit_count` supplied in the estimate or its
+context. Both counts must agree when present. The `cv_labels` column
+holds the supplied labels as a tuple or `None` if unavailable. Euclidean
+distances must be nonnegative and correlation distances must lie in [0, 2].
+
+Use distinct, exact text IDs in `condition_order` or omit it for first-seen
+order. The wide matrix reserves `condition_id` for row IDs. Its diagonal
+is zero. Explicit self-distances must be zero and appear once in long
+output. Missing pairs have two symmetric `None` cells and no long row.
+
 ## Preparing MVPA rows in Python
 
 `prepare_mvpa_pattern_row_groups` accepts mappings. Use nonblank text
@@ -179,12 +203,13 @@ Use an integer `noise_feature_count` equal to the pattern width on
 caller-built rows. Preparation infers an omitted count from the vector.
 Valid optional `noise_status` values are `ok`, `warning` and `usable`.
 On raw mappings, supply `variance` if declaring `noise_value_kind`.
-Status and kind accept mixed case. When declaring `noise_voxel_order`,
-`noise_feature_space_id` or `noise_roi_definition_id`, supply the same
-label in the corresponding pattern field without the `noise_` prefix.
+These three statuses and the variance kind accept mixed case.
+When declaring `noise_voxel_order`, `noise_feature_space_id` or
+`noise_roi_definition_id`, supply the same label in the corresponding
+pattern field without the `noise_` prefix.
 
 Prepared manual `drop_features` also accepts finite vectors containing
-nonpositive values with `noise_usable=False` and
+nonpositive values with `noise_usable=False` and the exact lowercase status
 `noise_status="nonpositive_noise_values"`. Regenerate older unusable
 rows missing the status. All contributing observations in a run must
 agree on one vector, even across disjoint pairs. See
