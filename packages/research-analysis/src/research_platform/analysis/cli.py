@@ -10,7 +10,7 @@ from research_platform.ml.train import fit_logistic_regression, fit_regression_m
 
 from ._tabular import infer_numeric_feature_columns, numeric_value, read_json, read_rows, write_json, write_rows
 from .prep import apply_standardization_plan, fit_standardization_plan
-from .splits import create_split_manifest, load_split_manifest, split_membership, write_split_manifest
+from .splits import _validate_split, create_split_manifest, load_split_manifest, write_split_manifest
 from .statistics import anova_report, correlation_report, linear_model_report, mixed_effects_report, summary_table_report
 
 
@@ -217,16 +217,30 @@ def _run_split_create(args: argparse.Namespace) -> int:
     return 0
 
 
+def _training_inputs(args: argparse.Namespace) -> tuple[list[dict[str, str]], dict[str, Any], list[str]]:
+    fieldnames, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
+    split = load_split_manifest(
+        args.split, expected_sha256=args.expected_split_sha256, rows=rows, target_column=args.target_column
+    )
+    columns = infer_numeric_feature_columns(
+        rows=rows,
+        fieldnames=fieldnames,
+        target_column=args.target_column,
+        feature_columns=args.feature_columns,
+    )
+    return rows, split, columns
+
+
+def _evaluation_model(args: argparse.Namespace) -> dict[str, Any]:
+    model = read_json(args.model, expected_sha256=args.expected_model_sha256)
+    if not isinstance(model, dict) or model.get("target_column") != args.target_column:
+        raise ValueError("Model target_column must match --target-column.")
+    return model
+
+
 def _run_prep_fit(args: argparse.Namespace) -> int:
     try:
-        fieldnames, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
-        split_manifest = load_split_manifest(args.split, expected_sha256=args.expected_split_sha256)
-        feature_columns = infer_numeric_feature_columns(
-            rows=rows,
-            fieldnames=fieldnames,
-            target_column=args.target_column,
-            feature_columns=args.feature_columns,
-        )
+        rows, split_manifest, feature_columns = _training_inputs(args)
         plan = fit_standardization_plan(
             rows=rows,
             feature_columns=feature_columns,
@@ -247,7 +261,7 @@ def _run_prep_apply(args: argparse.Namespace) -> int:
         fieldnames, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
         plan = read_json(args.plan, expected_sha256=args.expected_plan_sha256)
         split_manifest = (
-            load_split_manifest(args.split, expected_sha256=args.expected_split_sha256) if args.split else None
+            load_split_manifest(args.split, expected_sha256=args.expected_split_sha256) if args.split is not None else None
         )
         output_fields, output_rows = apply_standardization_plan(
             rows=rows,
@@ -267,14 +281,7 @@ def _run_model_train(args: argparse.Namespace) -> int:
     try:
         if args.kind != "logistic_regression":
             raise ValueError("Only logistic_regression is supported in this slice.")
-        fieldnames, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
-        split_manifest = load_split_manifest(args.split, expected_sha256=args.expected_split_sha256)
-        feature_columns = infer_numeric_feature_columns(
-            rows=rows,
-            fieldnames=fieldnames,
-            target_column=args.target_column,
-            feature_columns=args.feature_columns,
-        )
+        rows, split_manifest, feature_columns = _training_inputs(args)
         feature_rows, targets = _numeric_split_rows(
             rows=rows,
             split_manifest=split_manifest,
@@ -303,7 +310,7 @@ def _run_model_evaluate(args: argparse.Namespace) -> int:
     try:
         _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
         split_manifest = load_split_manifest(args.split, expected_sha256=args.expected_split_sha256)
-        model = read_json(args.model, expected_sha256=args.expected_model_sha256)
+        model = _evaluation_model(args)
         feature_rows, targets = _numeric_split_rows(
             rows=rows,
             split_manifest=split_manifest,
@@ -328,14 +335,7 @@ def _run_model_evaluate(args: argparse.Namespace) -> int:
 
 def _run_regression_train(args: argparse.Namespace) -> int:
     try:
-        fieldnames, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
-        split_manifest = load_split_manifest(args.split, expected_sha256=args.expected_split_sha256)
-        feature_columns = infer_numeric_feature_columns(
-            rows=rows,
-            fieldnames=fieldnames,
-            target_column=args.target_column,
-            feature_columns=args.feature_columns,
-        )
+        rows, split_manifest, feature_columns = _training_inputs(args)
         feature_rows, targets = _typed_numeric_split_rows(
             rows=rows,
             split_manifest=split_manifest,
@@ -378,7 +378,7 @@ def _run_regression_evaluate(args: argparse.Namespace) -> int:
     try:
         _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
         split_manifest = load_split_manifest(args.split, expected_sha256=args.expected_split_sha256)
-        model = read_json(args.model, expected_sha256=args.expected_model_sha256)
+        model = _evaluation_model(args)
         feature_rows, targets = _typed_numeric_split_rows(
             rows=rows,
             split_manifest=split_manifest,
@@ -506,17 +506,19 @@ def _typed_numeric_split_rows(
     target_column: str,
     target_parser: Callable[[float], TargetValue],
 ) -> tuple[list[dict[str, float]], list[TargetValue]]:
-    membership = split_membership(split_manifest)
-    selected_indices = sorted(index for index, split in membership.items() if split == split_name)
+    labels = _validate_split(split_manifest, rows=rows, target_column=target_column)
     numeric_rows: list[dict[str, float]] = []
     targets: list[TargetValue] = []
-    for index in selected_indices:
-        row = rows[index]
+    for index, (row, label) in enumerate(zip(rows, labels, strict=True)):
+        if label != split_name:
+            continue
         numeric_rows.append(
             {column: numeric_value(row[column], column=column, row_number=index + 1) for column in feature_columns}
         )
-        target_value = numeric_value(row[target_column], column=target_column, row_number=index + 1)
-        targets.append(target_parser(target_value))
+        try:
+            targets.append(target_parser(float(row[target_column])))
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"Target must be numeric at row {index + 1}.") from None
     return numeric_rows, targets
 
 

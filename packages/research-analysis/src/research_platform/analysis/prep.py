@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from ._tabular import format_float, numeric_value
-from .splits import split_membership
+from .splits import _validate_split
 
 
 def fit_standardization_plan(
@@ -16,10 +16,8 @@ def fit_standardization_plan(
     split_manifest: dict[str, Any],
     table_path: str | Path,
 ) -> dict[str, Any]:
-    membership = split_membership(split_manifest)
-    train_rows = [rows[index] for index, split in membership.items() if split == "train"]
-    if not train_rows:
-        raise ValueError("Split manifest does not contain any training rows.")
+    _validate_split(split_manifest, rows=rows, target_column=target_column)
+    train_rows = [rows[index] for index in split_manifest["train_rows"]]
 
     statistics: dict[str, dict[str, float]] = {}
     for column in feature_columns:
@@ -46,11 +44,14 @@ def apply_standardization_plan(
     split_manifest: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[dict[str, str]]]:
     output_rows: list[dict[str, str]] = []
-    membership = split_membership(split_manifest) if split_manifest else {}
-
     output_fields = list(fieldnames)
-    if split_manifest and "split_set" not in output_fields:
-        output_fields.append("split_set")
+    labels = None
+    if split_manifest is not None:
+        if not isinstance(plan, dict) or "target_column" not in plan:
+            raise ValueError("A preprocessing plan used with a split must declare its target_column.")
+        labels = _validate_split(split_manifest, rows=rows, target_column=plan["target_column"])
+        if "split_set" not in output_fields:
+            output_fields.append("split_set")
 
     for row_number, row in enumerate(rows):
         transformed = dict(row)
@@ -58,8 +59,8 @@ def apply_standardization_plan(
             stats = plan["statistics"][column]
             value = numeric_value(row[column], column=column, row_number=row_number + 1)
             transformed[column] = format_float((value - float(stats["mean"])) / float(stats["std"]))
-        if split_manifest:
-            transformed["split_set"] = membership.get(row_number, "")
+        if labels is not None:
+            transformed["split_set"] = next(labels)
         output_rows.append(transformed)
 
     return output_fields, output_rows

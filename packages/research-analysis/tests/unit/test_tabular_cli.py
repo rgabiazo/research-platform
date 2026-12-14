@@ -78,7 +78,7 @@ def _write_feature_contract_inputs(tmp_path: Path) -> tuple[Path, Path]:
                 "row_count": 2,
                 "seed": 23,
                 "test_fraction": 0.5,
-                "split_strategy": "stratified_binary",
+                "split_strategy": "random",
                 "train_rows": [0],
                 "test_rows": [1],
             },

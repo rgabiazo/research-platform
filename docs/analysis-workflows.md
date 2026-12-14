@@ -371,6 +371,19 @@ one complete file at a time, with owner-only permissions on POSIX systems.
 Earlier files remain if a later command fails. Use the `rp` workflow above
 for local run transactions.
 
+Every row needs a nonblank target. For binary stratification, supply two
+classes with at least two rows each. Binned stratification uses finite
+numbers and needs at least two rows per bin. Reduce `--stratify-bin-count`
+if there are too few rows. Use `--strategy random` when an unstratified
+split is appropriate.
+
+Keep the table in its original order and use the same target throughout.
+Reserve `split_set` for the generated train and test labels. For a
+stratified split, both sets must contain every class or bin.
+If a split is incomplete or the table changes, recreate the split and
+rerun the downstream steps. Row counts and indices alone cannot detect a
+reordered table.
+
 ```bash
 python -m research_platform.io.cli merge \
   datasets/ds-derivatives-example/derivatives/features/project-pilot-tabular/sources/toy_core.tsv \

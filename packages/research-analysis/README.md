@@ -100,6 +100,31 @@ publication, check the reported output and temporary paths before retrying.
 This applies to one file at a time. Local `rp` runs manage their own
 multi-file transactions.
 
+### Tabular split manifests
+
+Each zero-based integer index must appear exactly once across the two
+nonempty lists `train_rows` and `test_rows`. The declared `row_count`
+must match the table. Use the same `target_column` for the split,
+preprocessing plan, model and evaluation. Every row needs an observed,
+nonblank target. The generated column `split_set` is reserved for train
+and test labels. When given rows, the validator also checks that both
+sets contain every declared class or rank bin.
+The loader treats a missing legacy `split_strategy` as
+`stratified_binary`. Recreate malformed splits and rerun dependent steps.
+These checks cannot establish row identity or independence between rows.
+
+Split creation shuffles with the integer seed (default 23). The requested
+test fraction (default 0.25) must be strictly between zero and one. Each
+stratum rounds its test count to the nearest integer with ties to even,
+then reserves at least one row for each set. This can change the overall
+fraction. Random splitting uses one stratum. Binary stratification needs
+two classes with at least two rows each. Binned splitting ranks finite
+targets in ascending order, preserving input order for ties, then assigns
+equal-width rank intervals to at least two bins (default five). Each bin
+needs at least two rows.
+
+### MVPA inputs and outputs
+
 MVPA inputs are already prepared numeric pattern vectors with explicit
 condition, grouping, and cross-validation labels and optional noise values.
 Outputs are package-owned distance estimates, long-form distance rows,

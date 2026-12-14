@@ -116,6 +116,9 @@ def test_cli_preserves_input_when_output_aliases_it(
 
 @pytest.mark.parametrize("kind", ["file", "directory", "dangling", "fifo"])
 def test_split_writer_requires_unused_name(tmp_path: Path, kind: str) -> None:
+    source = tmp_path / "inputs"
+    source.mkdir()
+    split = _tabular.read_json(_write_inputs(source)["split"])
     output = tmp_path / "split.json"
     if kind == "directory":
         output.mkdir()
@@ -130,14 +133,111 @@ def test_split_writer_requires_unused_name(tmp_path: Path, kind: str) -> None:
     reader = os.open(output, os.O_RDONLY | os.O_NONBLOCK) if kind == "fifo" else None
     try:
         with pytest.raises(FileExistsError, match="new path"):
-            write_split_manifest(output, {"kind": "tabular_split"})
+            write_split_manifest(output, split)
     finally:
         if reader is not None:
             os.close(reader)
     assert output.lstat().st_ino == before.st_ino
-    assert list(tmp_path.iterdir()) == [output]
+    assert set(tmp_path.iterdir()) == {source, output}
     if kind == "file":
         assert output.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize(
+    "command", ["prep fit", "prep apply", "model train", "model evaluate", "regression train", "regression evaluate"]
+)
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"train_rows": [-1, 3]}, {"test_rows": [1, 4]}, {"train_rows": [False, 3]},
+        {"test_rows": [1.5, 2]}, {"train_rows": ["0", 3]}, {"test_rows": [1, 1]},
+        {"train_rows": [1, 3]}, {"train_rows": [0]}, {"test_rows": []},
+        {"row_count": 5, "test_rows": [1, 2, 4]}, {"row_count": 3, "train_rows": [0]},
+        {"target_column": "x"}, {"row_count": "4"}, {"split_strategy": "other"}, {"seed": False},
+        {"train_rows": [0, 1], "test_rows": [2, 3]},
+        {"train_rows": [0, 1], "test_rows": [2, 3], "split_strategy": "stratified_binned", "stratify_bin_count": 2},
+    ],
+)
+def test_cli_rejects_bad_splits_before_preprocessing_or_modeling(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str, change: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs = _write_inputs(tmp_path)
+    split = {**_tabular.read_json(inputs["split"]), **change}
+    inputs["split"].write_text(json.dumps(split), encoding="utf-8")
+    output = tmp_path / "out" / "result.tsv"
+    arguments = ["--table", str(inputs["table"]), "--split", str(inputs["split"]), "--output", str(output)]
+    if command == "prep apply":
+        arguments += ["--plan", str(inputs["plan"])]
+    else:
+        arguments += ["--target-column", "target"]
+        if command.endswith("evaluate"):
+            arguments += ["--model", str(inputs["model"])]
+        else:
+            arguments += ["--feature-columns", "x"]
+
+    def unexpected_processing(**kwargs: Any) -> None:
+        pytest.fail("invalid split reached feature inference or model code")
+
+    for function in (
+        "fit_regression_model", "evaluate_regression_model", "fit_logistic_regression",
+        "evaluate_logistic_regression", "infer_numeric_feature_columns",
+    ):
+        monkeypatch.setattr(f"research_platform.analysis.cli.{function}", unexpected_processing)
+
+    assert main([*command.split(), *arguments]) == 1
+    captured = capsys.readouterr()
+    assert not captured.out and "split" in captured.err.lower()
+    assert not output.parent.exists()
+
+
+def test_cli_rejects_singleton_bins_without_writing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    table = tmp_path / "input.csv"
+    table.write_text("target\n1\n2\n3\n4\n5\n", encoding="utf-8")
+    output = tmp_path / "out" / "split.json"
+    result = main([
+        "split", "create", "--table", str(table), "--target-column", "target",
+        "--strategy", "stratified_binned", "--output", str(output),
+    ])
+    assert result == 1
+    assert "bin" in capsys.readouterr().err
+    assert not output.parent.exists()
+
+
+@pytest.mark.parametrize("command", ["model", "regression"])
+def test_evaluation_requires_matching_model_target(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    inputs = _write_inputs(tmp_path)
+    model = {**_tabular.read_json(inputs["model"]), "target_column": "alternate"}
+    inputs["model"].write_text(json.dumps(model), encoding="utf-8")
+    output = tmp_path / "result.json"
+    result = main([
+        command, "evaluate", "--table", str(inputs["table"]), "--target-column", "target",
+        "--model", str(inputs["model"]), "--split", str(inputs["split"]), "--output", str(output),
+    ])
+    assert result == 1
+    assert "target" in capsys.readouterr().err
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("value", ["", "private-cell"])
+def test_cli_rejects_invalid_target_without_echoing_cell(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    inputs = _write_inputs(tmp_path)
+    split = {**_tabular.read_json(inputs["split"]), "split_strategy": "random"}
+    inputs["split"].write_text(json.dumps(split), encoding="utf-8")
+    inputs["table"].write_text(f"x\ttarget\n-2\t0\n-1\t{value}\n1\t1\n2\t1\n", encoding="utf-8")
+    output = tmp_path / "result.json"
+    result = main([
+        "model", "evaluate", "--table", str(inputs["table"]), "--target-column", "target",
+        "--model", str(inputs["model"]), "--split", str(inputs["split"]), "--output", str(output),
+    ])
+    assert result == 1
+    error = capsys.readouterr().err
+    assert "row 2" in error and "private-cell" not in error
+    assert not output.exists()
 
 
 def test_contending_writers_publish_one_complete_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
