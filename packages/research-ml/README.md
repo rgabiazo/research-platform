@@ -66,8 +66,29 @@ parameters, metrics, predictions, residuals or confusion counts, and provenance
 fields. The caller owns split integrity, persistence, access control, and any
 publication decision.
 
+## Binary logistic regression
+
+Supply distinct feature names in order and keep the target separate. Each row
+must contain all selected features. Use finite real values exactly representable
+as float64 and numeric labels of 0 or 1. The Python helpers reject booleans,
+strings and missing values. Training requires both classes. Evaluation accepts
+a single class and requires the fitted target name and complete model metadata.
+
+The estimator starts at zero and takes a positive integer number of full-batch
+gradient steps at a fixed positive learning rate. It clips logits to ±35 and
+predicts class 1 at probabilities of 0.5 or higher. The iteration count alone
+does not establish convergence.
+
+Scores and weight gradients use float64. The estimator screens individual sums
+for rounding risk, including cancellation near the decision threshold. It
+recomputes flagged sums with exact products before rounding once to float64.
+Rescale features if a sum falls outside the representable range. This local
+check does not bound error across training iterations.
+
 ## Evidence
 
+- [`test_classification.py`](tests/unit/test_classification.py) checks gradient
+  steps, single-row and batch predictions, input validation and fitted models.
 - [`test_regression.py`](tests/unit/test_regression.py) covers metric values,
   deterministic bootstrap behaviour, synthetic ElasticNet fit/evaluation, and
   the missing-XGBoost error.

@@ -1,12 +1,12 @@
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from typing import Any
 
+from ._validation import binary_targets, table_reference
 from .metrics import bootstrap_r2_confidence_interval, mean_squared_error, r2_score
-from .train import predict_probability, predict_regression
+from .train import _predict_probabilities, predict_regression
 
 
 def evaluate_logistic_regression(
@@ -17,43 +17,40 @@ def evaluate_logistic_regression(
     target_column: str,
     table_path: str | Path,
 ) -> dict[str, Any]:
-    if not feature_rows:
-        raise ValueError("Evaluation requires at least one row.")
+    import numpy as np
 
-    tp = fp = tn = fn = 0
-    log_loss = 0.0
-    predictions: list[dict[str, Any]] = []
-
-    for row_number, (row, target) in enumerate(zip(feature_rows, targets, strict=True)):
-        probability = predict_probability(row=row, model=model)
-        predicted = 1 if probability >= 0.5 else 0
-        clipped = min(max(probability, 1e-9), 1 - 1e-9)
-        log_loss += -(target * math.log(clipped) + (1 - target) * math.log(1 - clipped))
-        predictions.append({"row_number": row_number, "probability": probability, "predicted": predicted, "actual": target})
-
-        if predicted == 1 and target == 1:
-            tp += 1
-        elif predicted == 1:
-            fp += 1
-        elif target == 1:
-            fn += 1
-        else:
-            tn += 1
-
-    total = len(feature_rows)
+    probabilities = _predict_probabilities(feature_rows, model)
+    if not isinstance(target_column, str) or target_column != model["target_column"]:
+        raise ValueError("Evaluation target_column must match the fitted target.")
+    total = len(probabilities)
+    labels = binary_targets(targets, total, training=False)
+    actual = np.asarray(labels, dtype=bool)
+    predicted = probabilities >= 0.5
+    tp = int(np.count_nonzero(predicted & actual))
+    fp = int(np.count_nonzero(predicted & ~actual))
+    tn = int(np.count_nonzero(~predicted & ~actual))
+    fn = int(np.count_nonzero(~predicted & actual))
+    clipped = np.clip(probabilities, 1e-9, 1 - 1e-9)
+    log_loss = -np.log(np.where(actual, clipped, 1 - clipped)).mean()
+    predictions = [
+        {"row_number": index, "probability": probability, "predicted": int(label), "actual": target}
+        for index, (probability, label, target) in enumerate(
+            zip(probabilities.tolist(), predicted.tolist(), labels, strict=True)
+        )
+    ]
     precision = tp / (tp + fp) if tp + fp else 0.0
     recall = tp / (tp + fn) if tp + fn else 0.0
     accuracy = (tp + tn) / total
     return {
         "kind": "logistic_regression_evaluation",
-        "table_path": str(Path(table_path)),
+        "table_path": table_reference(table_path),
         "target_column": target_column,
-        "feature_columns": model["feature_columns"],
+        "feature_columns": list(model["feature_columns"]),
         "metrics": {
             "accuracy": accuracy,
             "precision": precision,
             "recall": recall,
-            "log_loss": log_loss / total,
+            "log_loss": float(log_loss),
             "test_count": total,
         },
         "confusion_matrix": {"tp": tp, "fp": fp, "tn": tn, "fn": fn},

@@ -5,14 +5,28 @@ import base64
 import importlib
 import math
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from ._linear import linear_sums
+from ._validation import (
+    binary_targets,
+    feature_matrix,
+    logistic_settings,
+    table_reference,
+    validate_columns,
+    validate_logistic_model,
+)
 from .metrics import mean_squared_error, r2_score
 
+if TYPE_CHECKING:
+    import numpy as np
 
-def _sigmoid(value: float) -> float:
-    clipped = max(min(value, 35.0), -35.0)
-    return 1.0 / (1.0 + math.exp(-clipped))
+
+def _probabilities(matrix: np.ndarray, weights: np.ndarray, intercept: float) -> np.ndarray:
+    import numpy as np
+
+    scores = linear_sums(matrix, weights, intercept)
+    return 1.0 / (1.0 + np.exp(-np.clip(scores, -35.0, 35.0)))
 
 
 def fit_logistic_regression(
@@ -25,76 +39,55 @@ def fit_logistic_regression(
     iterations: int,
     table_path: str | Path,
 ) -> dict[str, Any]:
-    if not feature_rows:
-        raise ValueError("Training requires at least one row.")
+    import numpy as np
 
-    weights = [0.0 for _ in feature_columns]
+    columns = validate_columns(feature_columns, target_column)
+    rate, steps = logistic_settings(learning_rate, iterations)
+    reference = table_reference(table_path)
+    matrix = feature_matrix(feature_rows, columns)
+    labels = np.asarray(binary_targets(targets, len(matrix), training=True), dtype=np.float64)
+    weights = np.zeros(len(columns))
     intercept = 0.0
+    scale = rate / len(matrix)
+    if scale == 0:
+        raise ValueError("learning_rate is too small for this batch size.")
 
-    for _ in range(iterations):
-        weight_gradient = [0.0 for _ in feature_columns]
-        intercept_gradient = 0.0
-        for row, target in zip(feature_rows, targets, strict=True):
-            features = [float(row[column]) for column in feature_columns]
-            prediction = _sigmoid(intercept + sum(weight * value for weight, value in zip(weights, features, strict=True)))
-            error = prediction - target
-            intercept_gradient += error
-            for feature_index, value in enumerate(features):
-                weight_gradient[feature_index] += error * value
+    for _ in range(steps):
+        errors = _probabilities(matrix, weights, intercept) - labels
+        gradient = linear_sums(matrix.T, errors, gradient=True)
+        intercept_gradient = math.fsum(errors)
+        if intercept_gradient == 0 and not gradient.any():
+            # All remaining full-batch steps would repeat this exact state.
+            break
+        with np.errstate(over="ignore", invalid="ignore"):
+            weights -= scale * gradient
+            intercept -= scale * intercept_gradient
+        if not np.isfinite(weights).all() or not math.isfinite(intercept):
+            raise ValueError("Logistic updates must be finite. Check the learning rate and feature scales.")
 
-        scale = learning_rate / len(feature_rows)
-        intercept -= scale * intercept_gradient
-        weights = [weight - scale * gradient for weight, gradient in zip(weights, weight_gradient, strict=True)]
-
-    metrics = _training_metrics(
-        feature_rows=feature_rows,
-        targets=targets,
-        weights=weights,
-        intercept=intercept,
-        feature_columns=feature_columns,
-    )
+    predicted = _probabilities(matrix, weights, intercept) >= 0.5
     return {
         "kind": "logistic_regression",
-        "table_path": str(Path(table_path)),
+        "table_path": reference,
         "target_column": target_column,
-        "feature_columns": feature_columns,
-        "learning_rate": learning_rate,
-        "iterations": iterations,
+        "feature_columns": columns,
+        "learning_rate": rate,
+        "iterations": steps,
         "intercept": intercept,
-        "weights": {column: weight for column, weight in zip(feature_columns, weights, strict=True)},
-        "training_metrics": metrics,
+        "weights": dict(zip(columns, weights.tolist(), strict=True)),
+        "training_metrics": {"accuracy": float(np.mean(predicted == labels))},
     }
 
 
-def _training_metrics(
-    *,
-    feature_rows: list[dict[str, float]],
-    targets: list[int],
-    weights: list[float],
-    intercept: float,
-    feature_columns: list[str],
-) -> dict[str, float]:
-    correct = 0
-    for row, target in zip(feature_rows, targets, strict=True):
-        probability = predict_probability(
-            row=row,
-            model={
-                "feature_columns": feature_columns,
-                "intercept": intercept,
-                "weights": dict(zip(feature_columns, weights, strict=True)),
-            },
-        )
-        predicted = 1.0 if probability >= 0.5 else 0.0
-        if predicted == target:
-            correct += 1
-    return {"accuracy": correct / len(feature_rows)}
+def _predict_probabilities(feature_rows: list[dict[str, float]], model: dict[str, Any]) -> np.ndarray:
+    import numpy as np
+
+    columns, weights, intercept = validate_logistic_model(model)
+    return _probabilities(feature_matrix(feature_rows, columns), np.asarray(weights), intercept)
 
 
 def predict_probability(*, row: dict[str, float], model: dict[str, Any]) -> float:
-    score = float(model["intercept"])
-    for column in model["feature_columns"]:
-        score += float(model["weights"][column]) * float(row[column])
-    return _sigmoid(score)
+    return float(_predict_probabilities([row], model)[0])
 
 
 def fit_regression_model(
