@@ -445,6 +445,100 @@ Review command help and the relevant configuration before using these
 surfaces. Export and publication commands remain separate from the local
 runtime transaction described here.
 
+### Participant values in experimental exports
+
+Use one exact text label for each person. Only a single optional `sub-`
+prefix is normalized. For example, `2` matches `sub-2` and differs from
+`sub-002`. Harmonize inconsistent labels upstream. Regenerate older Table A
+and audit files together if bare numeric IDs were padded. Review the original
+labels before combining studies or visits. The same session, task or run
+with and without its `ses-`, `task-` or `run-` prefix counts as one level.
+The same rule applies to direction labels with and without `dir-`.
+Use consistent entity values in the top-level settings and `entities`.
+Normalization applies to join keys, filters and aggregation levels.
+
+Publication compares the full subject and audit tables **before filters**.
+Each participant, analysis variant, phase, ROI and contrast must match
+exactly once within its session, task and run. Keep `subject_id` and
+`family_id` in the audit. Shared context must agree. Table A retains
+varying entities and run labels. To restore an omitted session or task,
+the entire audit must give one value matching an explicit output entity.
+For multi-visit sources, keep a neutral table filename. Filter each enabled
+inference table to the intended session and use matching output labels.
+Place `filters` on each inference table, figure or RDM. Use a mapping to
+nonempty values or lists, with no null choices. Set `enabled` with unquoted
+booleans. Individual phase groups select their phase and ROI labels only.
+
+Start with unpooled crossnobis distances for Table A, participant figures,
+RDMs and publication inference. Keep the metric, engine and normalization
+in prepared distances. If the source supplies a JSON `group_key`, the flat
+participant, visit, task, run and ROI labels must agree with it. Retain
+`run_id` for run-specific distances. Use one unordered condition pair per
+contrast within each analysis variant, family and phase. A custom contrast
+label is fine. Reversing the pair leaves the distance unchanged. Table A
+retains supplied condition endpoints. RDM pair mappings must agree with
+those endpoints. Publication checks the combined endpoint evidence from
+both tables before applying filters.
+
+Table A and its audit retain supplied `direction`, `model`,
+`pattern_source_name` and `roi_source_name`. Inspect them before analysis.
+Within an inference cell, keep direction, model and pattern source fixed.
+A missing value cannot be mixed with a known one. Different ROIs in an
+explicit ROI mean may have different sources, provided each ROI has one
+consistent source across participants. Check `roi_sources` in the pooled
+output for the mapping. Older inputs lacking a field leave that evidence
+unknown, even when an output filename includes a label.
+
+New audits record the condition endpoints when available, `crossnobis`,
+`feature_count`, `cv_unit_count` and `observation_count`. Publication
+compares supplied evidence. Older audits verify only the fields they carry.
+Regenerate both tables from the same source to check the values. Counts
+must agree with any duplicated counts in the JSON `context`. Supply at
+least one feature, two cross-validation units and four total observations.
+The observation count must be at least twice the cross-validation unit
+count. For the manual diagonal estimator, supplied `n_voxels_used` must
+match the feature count and `valid_runs` must list one distinct run per
+cross-validation unit. These checks cannot establish that the original
+design was balanced or independent.
+
+Each ROI, phase pool, figure category or RDM pair needs at least two
+participants and one finite value per person after any declared averaging.
+Separate cells can use different participants. Exports reject hidden repeats
+and mixtures of visits, tasks, runs or computation methods within a cell.
+For example, to summarize one visit across two equally weighted ROIs,
+use this publication configuration fragment.
+
+```yaml
+entities: {session_id: ses-01, task_id: memory}
+tables:
+  roi_group_inference:
+    filters: {session_id: ses-01}
+  phase_pooled_group_inference:
+    filters: {session_id: ses-01}
+    groups:
+      - roi_set_id: encoding_pair
+        phase_id: encoding
+        roi_labels: [RoiA, RoiB]
+```
+
+Disable phase pooling with `enabled: false` if unused. Explicit
+`roi_labels: "*"` uses the observed ROI set within each cell. Every
+participant must supply every level exactly once. A wildcard cannot detect a
+level absent for everyone, so list expected ROIs when the design fixes them.
+
+For figures, set `aggregate.group_by` to include `participant_id` and
+the category column, and name the repeated dimension in `aggregate.across`.
+For RDMs, participants and pairs define the groups. Enable
+`aggregate_within_participant` and specify `across` there. Both use
+a balanced mean. Supply a `levels` list in the aggregation mapping to
+require specific levels even when one is absent throughout. Check
+the participant rows for the included levels.
+
+A publication RDM summary marks imported counts as `count_source: reported`.
+It cannot establish participant membership from those estimates alone.
+Use neutral output labels for pooled visits, tasks or runs. For example,
+omit the session label when publishing an RDM averaged across sessions.
+
 ## Layer boundaries
 
 - `packages/research-analysis` owns reusable pattern preparation, distance,

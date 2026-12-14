@@ -96,6 +96,19 @@ prepared vectors and local crossnobis. It is not evidence for real-data
 analysis, image extraction, HPC execution, publication rendering, or a
 supported RDM-export workflow.
 
+## Experimental MVPA exports
+
+Check `valid` and `errors` in the plan before writing exports. Preserve
+subject labels exactly, including leading zeros. Regenerate paired distance
+and audit tables if an older export padded numeric IDs. Publication requires
+a one-to-one join before selecting rows. Use original unpooled distances.
+Table A retains supplied condition pairs and source labels. The audit
+includes distances and measurement counts. Older tables can verify only
+the fields they contain. Inference uses one
+finite value per participant in each cell, with at least two participants.
+For complete, equally weighted means over repeated levels, see the
+[participant configuration and migration guidance](../../docs/mvpa-crossnobis.md#participant-values-in-experimental-exports).
+
 ## Publishing adjusted association rows
 
 Give each hypothesis a stable text identifier before running

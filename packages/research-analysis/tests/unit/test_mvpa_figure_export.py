@@ -450,3 +450,153 @@ def test_manifest_records_layout_warnings(tmp_path: Path) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["layout_qc"]["status"] == "warning"
     assert manifest["layout_qc"]["warnings"]
+
+
+@pytest.mark.parametrize("problem", ["repeat", "missing", "duplicate", "no_across", "no_participant", "mixed_visit"])
+def test_figure_rejects_ambiguous_participant_values(tmp_path: Path, problem: str) -> None:
+    figure = _category_figure()
+    rows = _rows_for_strip()[:-1]
+    if problem == "repeat":
+        figure = _strip_figure(order=["RoiA"])
+        rows = [{"participant_id": key, "crossnobis": value} for key, value in (("001", 1), ("sub-001", 2), ("002", 9))]
+    elif problem == "missing":
+        rows.pop()
+    elif problem == "duplicate":
+        rows.append(rows[0])
+    elif problem == "no_across":
+        del figure["aggregate"]["across"]
+    elif problem == "no_participant":
+        figure["aggregate"]["group_by"] = ["phase_id"]
+    elif problem == "mixed_visit":
+        for row in rows:
+            row["session_id"] = "ses-01" if row["roi_label"] == "RoiA" else "ses-02"
+    columns = ["participant_id", "roi_label", "crossnobis", "analysis_variant", "phase_id", "contrast_id"]
+    if problem == "mixed_visit":
+        columns.append("session_id")
+    path = _write_table(tmp_path, rows, columns=columns)
+    for execute in (False, True):
+        result = plan_or_execute_mvpa_figure_export(
+            _config(figures=[figure]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+        )
+        assert not result["valid"] and result["errors"] and not result["executed"]
+        assert not (path.parent / "figures").exists()
+
+
+def test_figure_explicit_visit_mean_reports_levels_and_unique_participants(tmp_path: Path) -> None:
+    rows = [{"participant_id": person, "session_id": visit, "crossnobis": value}
+            for person, visit, value in (("1", "ses-01", 1), ("sub-1", "ses-02", 3),
+                                         ("001", "ses-01", 5), ("sub-001", "ses-02", 7))]
+    _write_table(tmp_path, rows, columns=["participant_id", "session_id", "crossnobis", "roi_label"])
+    figure = _strip_figure(filters={}, order=["RoiA"], output_basename="visits",
+                           aggregate={"group_by": ["participant_id", "roi_label"], "across": "session_id"})
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[figure]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert result["valid"], result["errors"]
+    plot = result["figures"][0]
+    assert [row["crossnobis"] for row in plot["plot_data_rows"]] == [2, 6]
+    assert [row["participant_id"] for row in plot["plot_data_rows"]] == ["sub-1", "sub-001"]
+    assert json.loads(plot["plot_data_rows"][0]["pooled_levels"]) == ["ses-01", "ses-02"]
+    summary = plot["summary_rows"][0]
+    assert summary["n"] == summary["participant_count"] == 2
+    assert summary["mean"] == 4
+
+
+def test_figure_balanced_mean_is_independent_of_row_order(tmp_path: Path) -> None:
+    rows = [
+        {"participant_id": person, "roi_label": roi, "crossnobis": value}
+        for person in ("A", "B")
+        for roi, value in (("A", 1e16), ("B", 1), ("C", -1e16))
+    ]
+    for order in (rows, rows[::2] + rows[1::2]):
+        _write_table(tmp_path, order)
+        result = plan_or_execute_mvpa_figure_export(
+            _config(figures=[_category_figure()]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+        )
+        assert result["valid"], result["errors"]
+        assert result["figures"][0]["summary_rows"][0]["mean"] == 1 / 3
+
+
+def test_figure_does_not_drop_globally_missing_declared_levels(tmp_path: Path) -> None:
+    _write_table(tmp_path, _rows_for_strip())
+    figure = _category_figure()
+    figure["aggregate"]["levels"] = ["RoiA", "RoiB", "RoiC"]
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[figure]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and result["errors"]
+
+
+@pytest.mark.parametrize("problem", ["aliases", "filter_alias", "malformed", "null", "metric"])
+def test_figure_rejects_ambiguous_selection(tmp_path: Path, problem: str) -> None:
+    rows = [
+        {"participant_id": person, "session_id": visit, "metric": "crossnobis"}
+        for person in ("A", "B") for visit in ("01", "ses-01")
+    ]
+    figure = _strip_figure(filters={}, order=["RoiA"], output_basename="visits")
+    if problem == "aliases":
+        figure["aggregate"] = {"group_by": ["participant_id"], "across": "session_id"}
+    elif problem == "filter_alias":
+        figure["filters"] = {"session_id": "01"}
+    else:
+        rows = rows[::2]
+        if problem == "metric":
+            for row in rows:
+                row["metric"] = "euclidean"
+        else:
+            figure["filters"] = "session_id=ses-02" if problem == "malformed" else {"session_id": None}
+    _write_table(tmp_path, rows, columns=["participant_id", "session_id", "roi_label", "crossnobis", "metric"])
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[figure]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and result["errors"]
+
+
+def test_figure_visit_categories_use_canonical_order(tmp_path: Path) -> None:
+    rows = [{"participant_id": person, "session_id": visit} for person in ("A", "B") for visit in ("01", "ses-02")]
+    _write_table(tmp_path, rows, columns=["participant_id", "session_id", "crossnobis"])
+    figure = _strip_figure(x="session_id", filters={}, order=["02", "ses-01"], output_basename="visits",
+                           display_labels={"02": "Follow up", "01": "Baseline"})
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[figure]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert result["valid"], result["errors"]
+    assert [row["category_label"] for row in result["figures"][0]["summary_rows"]] == ["Follow up", "Baseline"]
+
+
+def test_figure_rejects_previously_pooled_rows(tmp_path: Path) -> None:
+    rows = [
+        {"participant_id": person, "pooled_across": "run_id", "pooled_levels": levels}
+        for person, levels in (("A", '["01","02"]'), ("B", '["01","03"]'))
+    ]
+    _write_table(tmp_path, rows, columns=["participant_id", "roi_label", "crossnobis", "pooled_across", "pooled_levels"])
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[_strip_figure(order=["RoiA"], filters={})]),
+        workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and any("pool" in error for error in result["errors"])
+
+
+def test_observation_count_alone_must_cover_two_conditions_and_two_units(tmp_path: Path) -> None:
+    rows = [{"participant_id": person, "observation_count": "3"} for person in ("A", "B")]
+    _write_table(tmp_path, rows, columns=["participant_id", "roi_label", "crossnobis", "observation_count"])
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[_strip_figure(order=["RoiA"], filters={})]),
+        workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and any("observation_count" in error for error in result["errors"])
+
+
+@pytest.mark.parametrize("field", ["model", "direction", "pattern_source_name", "roi_source_name"])
+def test_figure_rejects_mixed_source_context(tmp_path: Path, field: str) -> None:
+    rows = _rows_for_strip()
+    for row in rows:
+        row[field] = "first"
+    rows[0][field] = "second"
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id", "crossnobis", field,
+    ])
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[_category_figure()]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and result["errors"]

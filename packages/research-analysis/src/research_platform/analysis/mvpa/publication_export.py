@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from bisect import bisect_left, bisect_right
+from decimal import Decimal, InvalidOperation
 import csv
 import io
 import itertools
@@ -10,11 +11,30 @@ import math
 from pathlib import Path
 import random
 import re
+import statistics
 import tempfile
 from typing import Any
 
 from research_platform.utils.text import optional_text as _optional_text
 
+from ._participants import (
+    CONTEXT,
+    COUNTS,
+    ENDPOINTS,
+    ENTITIES,
+    MEASUREMENT_CONTEXT,
+    METHODS,
+    SOURCE_COLUMNS,
+    check_condition_pairs,
+    check_entities,
+    check_identity,
+    configured_entities,
+    count,
+    filter_rows,
+    participant_values,
+    read_table,
+    validate_selection,
+)
 from ._path_safety import configured_path_is_unsafe, published_text_contains_local_path_reference
 
 
@@ -69,6 +89,7 @@ ROI_STATS_COLUMNS = (
     "ci_method",
     "bootstrap_method",
     "source_table_relpath",
+    *MEASUREMENT_CONTEXT,
 )
 PHASE_STATS_COLUMNS = (
     "analysis_variant",
@@ -118,6 +139,8 @@ PHASE_STATS_COLUMNS = (
     "ci_method",
     "bootstrap_method",
     "source_table_relpath",
+    *MEASUREMENT_CONTEXT,
+    "roi_labels",
 )
 PHASE_SUBJECT_COLUMNS = (
     "participant_id",
@@ -133,6 +156,8 @@ PHASE_SUBJECT_COLUMNS = (
     "cv_unit_count_mean",
     "observation_count_mean",
     "source_rows_count",
+    *MEASUREMENT_CONTEXT,
+    "roi_labels",
 )
 RDM_STATS_COLUMNS = (
     "rdm_id",
@@ -144,12 +169,16 @@ RDM_STATS_COLUMNS = (
     "condition_a_label",
     "condition_b_label",
     "source_contrast_id",
+    "count_source",
     "N",
     "mean_crossnobis",
     "ci_low",
     "ci_high",
     "SD",
     "SEM",
+    "pooled_across",
+    "pooled_levels",
+    *CONTEXT,
 )
 DEFAULT_COMPACT_COLUMNS = (
     "Functional ROIs",
@@ -175,6 +204,8 @@ MANUSCRIPT_PHASE_SUBJECT_COLUMNS = (
     "plot_value",
     "x_position",
     "jittered_x_position",
+    *MEASUREMENT_CONTEXT,
+    "roi_labels",
 )
 MANUSCRIPT_ROI_SUBJECT_COLUMNS = (
     "participant_id",
@@ -189,6 +220,7 @@ MANUSCRIPT_ROI_SUBJECT_COLUMNS = (
     "x_position",
     "y_position",
     "jittered_y_position",
+    *MEASUREMENT_CONTEXT,
 )
 MANUSCRIPT_PHASE_STATS_COLUMNS = (
     "phase_id",
@@ -210,6 +242,8 @@ MANUSCRIPT_PHASE_STATS_COLUMNS = (
     "q_FDR",
     "dz",
     "x_position",
+    *MEASUREMENT_CONTEXT,
+    "roi_labels",
 )
 MANUSCRIPT_ROI_STATS_COLUMNS = (
     "roi_label",
@@ -231,6 +265,7 @@ MANUSCRIPT_ROI_STATS_COLUMNS = (
     "q_FDR",
     "dz",
     "y_position",
+    *MEASUREMENT_CONTEXT,
 )
 
 
@@ -239,6 +274,7 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
         return ["MVPA publication export config must contain a mapping."]
     payload = _payload(document)
     errors: list[str] = []
+    validate_selection(payload, "mvpa_publication_export", errors, filters_allowed=False)
     publication_set = _optional_text(payload.get("name") or payload.get("id") or payload.get("publication_set"))
     if publication_set is None:
         errors.append("mvpa_publication_export.name must be defined.")
@@ -263,6 +299,25 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
         root_ref = _optional_text(outputs.get("root_ref"))
         if root_ref is not None and not _safe_label(root_ref):
             errors.append("mvpa_publication_export.outputs.root_ref must be a safe label.")
+    tables = _mapping(payload.get("tables"))
+    for table in ("roi_group_inference", "phase_pooled_group_inference", "rdm_group_summary"):
+        config = tables.get(table, {})
+        if not isinstance(config, Mapping):
+            errors.append(f"{table} must be a mapping.")
+            continue
+        validate_selection(config, table, errors, filters_allowed=table != "rdm_group_summary")
+        for group in _sequence(config.get("groups")):
+            if isinstance(group, Mapping):
+                validate_selection(group, f"{table}.groups", errors, filters_allowed=False)
+        for source in _sequence(config.get("sources")):
+            if isinstance(source, Mapping):
+                validate_selection(source, f"{table}.sources", errors, filters_allowed=False)
+    figures = _mapping(payload.get("figures"))
+    for figure in _sequence(figures.get("items")):
+        if isinstance(figure, Mapping):
+            validate_selection(figure, "publication figure", errors)
+    for key in ("manuscript_primary_main", "manuscript_primary_figures"):
+        validate_selection(_mapping(figures.get(key)), key, errors)
     return errors
 
 
@@ -297,15 +352,15 @@ def plan_or_execute_mvpa_publication_export(
         if not subject_path.is_file():
             errors.append(f"MVPA publication subject-level table is missing: {subject_relpath}.")
         else:
-            subject_rows = _read_tsv(subject_path)
+            subject_rows, _ = read_table(subject_path, errors)
         if not audit_path.is_file():
             errors.append(f"MVPA publication audit table is missing: {audit_relpath}.")
         else:
-            audit_rows = _read_tsv(audit_path)
-    if not errors:
-        subject_rows = _attach_audit_metadata(subject_rows, audit_rows)
+            audit_rows, _ = read_table(audit_path, errors)
     labels = _mapping(payload.get("labels"))
-    entities = _entities(payload)
+    entities = configured_entities(payload)
+    if not errors:
+        subject_rows = _attach_audit_metadata(subject_rows, audit_rows, entities, errors)
     prefix = _entity_prefix(**entities)
     stats_config = _mapping(payload.get("statistics"))
     table_config = _mapping(payload.get("tables"))
@@ -319,6 +374,7 @@ def plan_or_execute_mvpa_publication_export(
     if not errors:
         roi_result = _roi_group_inference(
             subject_rows,
+            entities=entities,
             labels=labels,
             config=_mapping(table_config.get("roi_group_inference")),
             stats_config=stats_config,
@@ -329,6 +385,7 @@ def plan_or_execute_mvpa_publication_export(
         )
         phase_result = _phase_pooled_group_inference(
             subject_rows,
+            entities=entities,
             labels=labels,
             config=_mapping(table_config.get("phase_pooled_group_inference")),
             stats_config=stats_config,
@@ -375,9 +432,8 @@ def plan_or_execute_mvpa_publication_export(
         warnings.extend(manuscript_result["warnings"])
 
     output_records = [
-        *roi_result["outputs"].values(),
-        *phase_result["outputs"].values(),
-        *rdm_result["outputs"].values(),
+        *(output for family in (roi_result, phase_result, rdm_result) if family["enabled"]
+          for output in family["outputs"].values()),
         *(output for figure in figure_results for output in figure["outputs"].values()),
         *(manuscript_result["companion_outputs"].values() if manuscript_result.get("enabled", True) else []),
         *(output for figure in manuscript_result["figures"] for output in figure["outputs"].values() if manuscript_result.get("enabled", True)),
@@ -387,9 +443,11 @@ def plan_or_execute_mvpa_publication_export(
         if existing:
             errors.append(f"MVPA publication export refuses to overwrite existing output(s): {', '.join(sorted(existing))}.")
     if execute and not errors:
-        _write_family_outputs(roi_result)
-        _write_family_outputs(phase_result)
-        _write_rdm_outputs(rdm_result)
+        for family in (roi_result, phase_result):
+            if family["enabled"]:
+                _write_family_outputs(family)
+        if rdm_result["enabled"]:
+            _write_rdm_outputs(rdm_result)
         _write_figures(figure_results)
         manuscript_result = _write_manuscript_primary_outputs(manuscript_result)
         errors.extend(manuscript_result["errors"])
@@ -427,6 +485,7 @@ def _payload(document: Mapping[str, Any]) -> Mapping[str, Any]:
 def _roi_group_inference(
     rows: Sequence[Mapping[str, str]],
     *,
+    entities: Mapping[str, Any],
     labels: Mapping[str, Any],
     config: Mapping[str, Any],
     stats_config: Mapping[str, Any],
@@ -441,17 +500,23 @@ def _roi_group_inference(
     if not enabled:
         result["enabled"] = False
         return result
-    filtered = _filter_rows(rows, _mapping(config.get("filters")))
+    filtered = filter_rows(rows, _mapping(config.get("filters")))
+    if not filtered:
+        result["errors"].append("ROI inference selected no rows. Check filters.")
+    check_entities(filtered, entities, "ROI inference", result["errors"])
     groups = _group_rows(filtered, ("analysis_variant", "family_id", "phase_id", "roi_label", "contrast_id"))
     stats_rows: list[dict[str, Any]] = []
     subject_values: list[dict[str, Any]] = []
     for key, group_rows in sorted(groups.items()):
         analysis_variant, family_id, phase_id, roi_label, contrast_id = key
-        values = [_float(row.get("crossnobis")) for row in group_rows]
-        values = [value for value in values if value is not None and math.isfinite(value)]
-        stat = _group_stats(values, stats_config)
+        participants = participant_values(group_rows, label=f"ROI {key}", errors=result["errors"])
+        if not participants:
+            continue
+        subject_values.extend(participants)
+        stat = _group_stats([row["crossnobis"] for row in participants], stats_config)
         stat.update(
             {
+                **{column: participants[0].get(column, "") for column in MEASUREMENT_CONTEXT},
                 "analysis_variant": analysis_variant,
                 "family_id": family_id,
                 "phase_id": phase_id,
@@ -475,8 +540,6 @@ def _roi_group_inference(
             }
         )
         stats_rows.append(stat)
-        for row in group_rows:
-            subject_values.append({**{column: row.get(column, "") for column in ("participant_id", "analysis_variant", "family_id", "phase_id", "roi_label", "contrast_id")}, "crossnobis": row.get("crossnobis", "")})
     _apply_fdr(stats_rows, _text_sequence(config.get("fdr_by")) or ("analysis_variant", "phase_id"))
     result["stats_rows"] = _ordered_rows(stats_rows, ROI_STATS_COLUMNS)
     result["subject_rows"] = subject_values
@@ -494,6 +557,7 @@ def _roi_group_inference(
 def _phase_pooled_group_inference(
     rows: Sequence[Mapping[str, str]],
     *,
+    entities: Mapping[str, Any],
     labels: Mapping[str, Any],
     config: Mapping[str, Any],
     stats_config: Mapping[str, Any],
@@ -509,52 +573,78 @@ def _phase_pooled_group_inference(
         result["enabled"] = False
         return result
     subject_values: list[dict[str, Any]] = []
-    group_defs = config.get("groups")
-    if not isinstance(group_defs, Sequence) or isinstance(group_defs, (str, bytes, bytearray)) or not group_defs:
-        phases = sorted({row.get("phase_id", "") for row in rows if row.get("phase_id")})
-        group_defs = [{"roi_set_id": phase, "phase_id": phase, "roi_labels": "*"} for phase in phases]
-    for group_def in group_defs:
-        if not isinstance(group_def, Mapping):
+    errors = result["errors"]
+    groups = _sequence(config.get("groups"))
+    if not groups:
+        errors.append("Define phase_pooled_group_inference.groups or disable phase pooling.")
+        return result
+    selected = filter_rows(rows, _mapping(config.get("filters")))
+    seen: set[tuple[str, str]] = set()
+    memberships: set[tuple[tuple[str, ...], frozenset[str]]] = set()
+    for group in groups:
+        if not isinstance(group, Mapping):
+            errors.append("Each phase group must be a mapping.")
             continue
-        roi_set_id = str(group_def.get("roi_set_id") or group_def.get("roi_family") or group_def.get("phase_id") or "roi_set")
-        phase_id = str(group_def.get("phase_id") or "")
-        roi_family = str(group_def.get("roi_family") or roi_set_id)
-        roi_labels = group_def.get("roi_labels", "*")
-        base_rows = _filter_rows(rows, {**_mapping(config.get("filters")), **({"phase_id": phase_id} if phase_id else {})})
-        if roi_labels != "*":
-            allowed = {str(label) for label in _text_sequence(roi_labels)}
-            base_rows = [row for row in base_rows if row.get("roi_label") in allowed]
-        grouped = _group_rows(base_rows, ("participant_id", "analysis_variant", "family_id", "phase_id", "contrast_id"))
-        for (participant_id, analysis_variant, family_id, row_phase, contrast_id), group_rows in grouped.items():
-            values = [_float(row.get("crossnobis")) for row in group_rows]
-            values = [value for value in values if value is not None and math.isfinite(value)]
-            if not values:
+        roi_set_id = _optional_text(group.get("roi_set_id"))
+        phase_id = _optional_text(group.get("phase_id"))
+        if not roi_set_id or not phase_id or (phase_id, roi_set_id) in seen:
+            errors.append("Provide a unique phase_id and roi_set_id combination for each group.")
+            continue
+        seen.add((phase_id, roi_set_id))
+        if any(definition.get("method", "mean") != "mean"
+               or definition.get("across", "roi_label") != "roi_label"
+               or definition.get("within_participant_aggregation", "mean_across_rois") != "mean_across_rois"
+               for definition in (config, group)):
+            errors.append(f"Group {roi_set_id} supports only a within-participant mean across roi_label.")
+            continue
+        labels_raw = group.get("roi_labels")
+        levels = None
+        if labels_raw != "*":
+            names = _sequence(labels_raw)
+            if (not names or any(not isinstance(name, str) or not name.strip() or name == "*" for name in names)
+                    or len(set(names)) != len(names)):
+                errors.append(f"Group {roi_set_id} needs distinct roi_labels or an explicit '*'.")
                 continue
-            subject_values.append(
-                {
-                    "participant_id": participant_id,
-                    "analysis_variant": analysis_variant,
-                    "family_id": family_id,
-                    "phase_id": row_phase,
-                    "contrast_id": contrast_id,
-                    "roi_set_id": roi_set_id,
-                    "roi_family": roi_family,
-                    "roi_count": len({row.get("roi_label") for row in group_rows if row.get("roi_label")}),
-                    "crossnobis": sum(values) / len(values),
-                    "feature_count_mean": _mean_number(group_rows, "feature_count"),
-                    "cv_unit_count_mean": _mean_number(group_rows, "cv_unit_count"),
-                    "observation_count_mean": _mean_number(group_rows, "observation_count"),
-                    "source_rows_count": len(group_rows),
-                }
+            levels = set(names)
+        base_rows = [row for row in selected if row["phase_id"] == phase_id
+                     and (levels is None or row["roi_label"] in levels)]
+        if not base_rows:
+            errors.append(f"Group {roi_set_id} selected no rows. Check phase, ROI labels and filters.")
+            continue
+        check_entities(base_rows, entities, f"Group {roi_set_id}", errors)
+        cells = _group_rows(base_rows, ("analysis_variant", "family_id", "phase_id", "contrast_id"))
+        for key, cell in cells.items():
+            membership = key, frozenset(row["roi_label"] for row in cell)
+            if membership in memberships:
+                errors.append(f"Group {roi_set_id} duplicates the same ROI set for {key}.")
+                continue
+            memberships.add(membership)
+            participants = participant_values(
+                cell, label=f"Group {roi_set_id} {key}", errors=errors, across="roi_label", levels=levels,
             )
+            sources = _group_rows(cell, ("participant_id",))
+            for participant in participants:
+                source_rows = sources[(participant["participant_id"],)]
+                subject_values.append({
+                    **participant,
+                    "roi_set_id": roi_set_id,
+                    "roi_family": _optional_text(group.get("roi_family")) or roi_set_id,
+                    "roi_count": participant["pooled_roi_count"],
+                    "roi_labels": participant["pooled_levels"],
+                    "feature_count_mean": _mean_number(source_rows, "feature_count"),
+                    "cv_unit_count_mean": _mean_number(source_rows, "cv_unit_count"),
+                    "observation_count_mean": _mean_number(source_rows, "observation_count"),
+                    "source_rows_count": len(source_rows),
+                })
+    if errors:
+        return result
     stats_rows: list[dict[str, Any]] = []
     for key, group_rows in sorted(_group_rows(subject_values, ("analysis_variant", "family_id", "phase_id", "contrast_id", "roi_set_id", "roi_family")).items()):
         analysis_variant, family_id, phase_id, contrast_id, roi_set_id, roi_family = key
-        values = [_float(row.get("crossnobis")) for row in group_rows]
-        values = [value for value in values if value is not None and math.isfinite(value)]
-        stat = _group_stats(values, stats_config)
+        stat = _group_stats([row["crossnobis"] for row in group_rows], stats_config)
         stat.update(
             {
+                **{column: group_rows[0].get(column, "") for column in (*MEASUREMENT_CONTEXT, "roi_labels")},
                 "analysis_variant": analysis_variant,
                 "family_id": family_id,
                 "phase_id": phase_id,
@@ -607,14 +697,18 @@ def _rdm_group_summary(
 ) -> dict[str, Any]:
     result = _empty_rdm_result(output_root, output_relroot, prefix)
     config = _mapping(_mapping(payload.get("tables")).get("rdm_group_summary"))
-    if not bool(config.get("enabled", True)):
+    if not config.get("enabled", bool(config)):
         result["enabled"] = False
         return result
     rows: list[dict[str, Any]] = []
     warnings: list[str] = []
     errors: list[str] = []
+    pairs: set[tuple[str, str, str]] = set()
+    if not _sequence(config.get("sources")):
+        errors.append("Provide RDM summary sources or disable the summary.")
     for source in _sequence(config.get("sources")):
         if not isinstance(source, Mapping):
+            errors.append("Each RDM summary source must be a mapping.")
             continue
         path, relpath, path_errors = _configured_path(source, roots=roots, default_root_ref="artifact_root")
         errors.extend(path_errors)
@@ -624,19 +718,46 @@ def _rdm_group_summary(
         if not path.is_file():
             errors.append(f"RDM group summary source is missing: {relpath}.")
             continue
-        for row in _read_tsv(path):
+        source_rows, _ = read_table(path, errors, reported_summary=True)
+        if not source_rows:
+            errors.append(f"RDM group summary source has no rows: {relpath}.")
+        configured = configured_entities(payload)
+        reported = {
+            column: value for column, value in configured.items()
+            if any(row.get(column) or row.get("pooled_across") == column for row in source_rows)
+        }
+        check_entities(source_rows, reported, "RDM group summary", errors)
+        for row in source_rows:
+            n, mean = count(row.get("n")), _float(row.get("group_mean_crossnobis"))
+            if n is None or n < 2 or mean is None or not math.isfinite(mean):
+                errors.append(f"RDM group summary requires n >= 2 and a finite group mean: {relpath}.")
+                continue
+            name = row.get("rdm_id") or rdm_id
+            conditions = sorted((row.get("condition_a", ""), row.get("condition_b", "")))
+            pair = (name, conditions[0], conditions[1])
+            if (not all(pair) or pair in pairs or conditions[0] == conditions[1] or (rdm_id and name != rdm_id)):
+                errors.append(f"Supply one row per matching RDM and distinct condition pair: {relpath}.")
+                continue
+            pairs.add(pair)
+            declared = source.get("within_participant_aggregation")
+            method = row.get("within_participant_aggregation")
+            if (method and declared and method != declared) or (row.get("pooled_across") and declared == "none"):
+                errors.append(f"RDM summary aggregation conflicts with its source: {relpath}.")
+                continue
             rows.append(
                 {
-                    "rdm_id": row.get("rdm_id") or rdm_id,
+                    **{column: row.get(column, "") for column in (*CONTEXT, "pooled_across", "pooled_levels")},
+                    "rdm_id": name,
                     "aggregation_level": "rdm_condition_pair",
-                    "within_participant_aggregation": str(source.get("within_participant_aggregation") or "mean_across_rois"),
-                    "aggregation_across": "participant",
+                    "within_participant_aggregation": str(method or declared or "unknown"),
+                    "aggregation_across": row.get("aggregation_across") or "unknown",
                     "condition_a": row.get("condition_a", ""),
                     "condition_b": row.get("condition_b", ""),
                     "condition_a_label": row.get("condition_a_label") or _display_label(labels, "condition_display_labels", row.get("condition_a", "")),
                     "condition_b_label": row.get("condition_b_label") or _display_label(labels, "condition_display_labels", row.get("condition_b", "")),
                     "source_contrast_id": row.get("source_contrast_id", ""),
-                    "N": row.get("n", ""),
+                    "count_source": "reported",
+                    "N": n,
                     "mean_crossnobis": row.get("group_mean_crossnobis", ""),
                     "ci_low": row.get("ci_low", ""),
                     "ci_high": row.get("ci_high", ""),
@@ -648,6 +769,7 @@ def _rdm_group_summary(
     result["table_rows"] = _rdm_compact_rows(result["stats_rows"])
     result["manifest"] = {
         "table_family": "RDMGroupSummary",
+        "count_source": "reported",
         "description": "RDM/condition-pair group summary output. This is not ROI-level group inference and not phase-pooled group inference.",
         "row_count": len(rows),
         "warnings": warnings,
@@ -663,7 +785,7 @@ def _group_stats(values: Sequence[float], stats_config: Mapping[str, Any]) -> di
     n = len(clean)
     if n == 0:
         return _empty_stats()
-    mean = sum(clean) / n
+    mean = statistics.mean(clean)
     sd = _sample_sd(clean)
     variance = sd * sd if math.isfinite(sd) else ""
     sem = sd / math.sqrt(n) if n > 0 and math.isfinite(sd) else ""
@@ -822,10 +944,10 @@ def _prepare_manuscript_primary_main_figures(
         }
 
     filters = _mapping(config.get("filters")) or {"analysis_variant": "main", "family_id": "primary_main"}
-    phase_subject_rows = _filter_rows_when_columns_exist(list(phase_result.get("subject_rows", [])), filters)
-    phase_stats_rows = _filter_rows_when_columns_exist(list(phase_result.get("stats_rows", [])), filters)
-    roi_subject_rows = _filter_rows_when_columns_exist(list(roi_result.get("subject_rows", [])), filters)
-    roi_stats_rows = _filter_rows_when_columns_exist(list(roi_result.get("stats_rows", [])), filters)
+    phase_subject_rows = filter_rows(list(phase_result.get("subject_rows", [])), filters)
+    phase_stats_rows = filter_rows(list(phase_result.get("stats_rows", [])), filters)
+    roi_subject_rows = filter_rows(list(roi_result.get("subject_rows", [])), filters)
+    roi_stats_rows = filter_rows(list(roi_result.get("stats_rows", [])), filters)
 
     phase_order = _text_sequence(config.get("phase_order")) or tuple(
         phase for phase in ("encoding", "recognition") if any(row.get("phase_id") == phase for row in [*phase_subject_rows, *phase_stats_rows])
@@ -841,6 +963,14 @@ def _prepare_manuscript_primary_main_figures(
     recognition_roi_order = _text_sequence(config.get("recognition_roi_order")) or tuple(
         roi for roi in roi_order if any(row.get("roi_label") == roi and row.get("phase_id") == "recognition" for row in [*roi_subject_rows, *roi_stats_rows])
     )
+    for key, stats, order in (("phase_id", phase_stats_rows, phase_order), ("roi_label", roi_stats_rows, roi_order)):
+        values = [row[key] for row in stats]
+        if not values or len(set(values)) != len(values) or set(order) != set(values) or len(order) != len(values):
+            result["errors"].append(f"Manuscript figures require one inference cell per {key}. Check filters and order.")
+    if not phase_subject_rows or not roi_subject_rows:
+        result["errors"].append("Manuscript filters must retain complete participant cells.")
+    if result["errors"]:
+        return result
     jitter_seed = int(config.get("jitter_seed", 3107))
     jitter_width = float(config.get("jitter_width", 0.08))
     phase_subject_plot = _manuscript_phase_subject_rows(
@@ -955,6 +1085,11 @@ def _prepare_manuscript_primary_main_figures(
             filters={**dict(filters), "phase_id": "recognition"},
         ),
     ]
+    for figure in result["figures"]:
+        if not figure["summary_rows"]:
+            result["errors"].append(f"Figure {figure['figure_id']} has no selected cells. Check ROI order and filters.")
+        basename = str(figure["config"].get("output_basename", ""))
+        check_entities(figure["summary_rows"], {}, figure["figure_id"], result["errors"], basename=basename)
     return result
 
 
@@ -1382,21 +1517,45 @@ def _manuscript_expected_count_errors(expected: Mapping[str, Any], actual: Mappi
     return errors
 
 
-def _filter_rows_when_columns_exist(rows: Sequence[Mapping[str, Any]], filters: Mapping[str, Any]) -> list[dict[str, Any]]:
-    available_filters = {
-        key: value
-        for key, value in filters.items()
-        if any(str(row.get(str(key), "")) != "" for row in rows)
-    }
-    return _filter_rows(rows, available_filters)
-
-
 def _sort_by_order(rows: Sequence[Mapping[str, Any]], key: str, order: Sequence[str]) -> list[dict[str, Any]]:
     positions = {value: index for index, value in enumerate(order)}
     return sorted(
         [dict(row) for row in rows],
         key=lambda row: (positions.get(str(row.get(key, "")), len(positions)), str(row.get(key, "")), str(row.get("participant_id", ""))),
     )
+
+
+def _label_figure_cells(
+    plot_rows: list[dict[str, Any]],
+    summaries: list[dict[str, Any]],
+    figure: Mapping[str, Any],
+    *,
+    phase: bool,
+    errors: list[str],
+) -> None:
+    category = "phase_id" if phase else "roi_label"
+    columns = ("analysis_variant", "family_id", "phase_id", "contrast_id", "roi_set_id" if phase else "roi_label")
+    display = _mapping(figure.get("display_labels"))
+    counts = _group_rows(summaries, (category,))
+    labels = {}
+    for summary in summaries:
+        key = tuple(summary[column] for column in columns)
+        raw = summary[category]
+        label = str(display.get(raw, summary.get("phase_display_label" if phase else "roi_display_label") or raw))
+        same_category = counts[(raw,)]
+        if len(same_category) > 1:
+            details = [summary[column] for column in columns if len({row[column] for row in same_category}) > 1]
+            label = " · ".join([label, *details])
+        labels[key] = label
+        summary["cell_label"] = label
+    if len(set(labels.values())) != len(summaries):
+        errors.append("Figure labels must distinguish all inference cells. Check display_labels.")
+    for row in plot_rows:
+        key = tuple(row[column] for column in columns)
+        if key not in labels:
+            errors.append("Figure filters must select complete inference cells.")
+            return
+        row["cell_label"] = labels[key]
 
 
 def _prepare_figures(
@@ -1416,6 +1575,8 @@ def _prepare_figures(
             {"figure_id": "roi_group_inference_violin_dot", "kind": "roi_group_violin_dot", "title": "ROI subject values"},
             {"figure_id": "phase_pooled_group_inference_violin_dot", "kind": "phase_pooled_violin_dot", "title": "Phase-pooled subject values"},
         ]
+        figure_defs = [item for item in figure_defs
+                       if (phase_result if item["kind"].startswith("phase") else roi_result)["enabled"]]
     results: list[dict[str, Any]] = []
     for figure in figure_defs:
         if not isinstance(figure, Mapping) or not bool(figure.get("enabled", True)):
@@ -1437,6 +1598,14 @@ def _prepare_figures(
         else:
             results.append({"figure_id": str(figure.get("figure_id") or kind), "kind": kind, "outputs": outputs, "plot_rows": [], "summary_rows": [], "manifest": {}, "warnings": [], "errors": [f"Unsupported publication figure kind: {kind}."]})
             continue
+        errors: list[str] = []
+        filters = _mapping(figure.get("filters"))
+        plot_rows = filter_rows(plot_rows, filters)
+        summary_rows = filter_rows(summary_rows, filters)
+        if not plot_rows or not summary_rows:
+            errors.append(f"Figure {kind} selected no complete inference cells. Check filters and enabled tables.")
+        check_entities(summary_rows, {}, kind, errors, basename=basename)
+        _label_figure_cells(plot_rows, summary_rows, figure, phase=normalized_kind == "phase_pooled_violin_dot", errors=errors)
         results.append(
             {
                 "figure_id": str(figure.get("figure_id") or kind),
@@ -1452,7 +1621,7 @@ def _prepare_figures(
                     "row_counts": {"plot_data": len(plot_rows), "summary": len(summary_rows)},
                 },
                 "warnings": [],
-                "errors": [],
+                "errors": errors,
             }
         )
     return results
@@ -1487,7 +1656,7 @@ def _render_publication_figure(plt: Any, figure: Mapping[str, Any]) -> None:
     ylabel = str(config.get("ylabel") or "Crossnobis distance")
     xlabel = str(config.get("xlabel") or "")
     if kind == "roi_group_forest":
-        labels = [str(row.get("roi_display_label") or row.get("roi_label")) for row in plot_rows]
+        labels = [row["cell_label"] for row in plot_rows]
         y_positions = list(range(len(labels)))
         means = [_float(row.get("mean_crossnobis")) or 0.0 for row in plot_rows]
         lows = [_float(row.get("ci_low")) for row in plot_rows]
@@ -1502,7 +1671,7 @@ def _render_publication_figure(plt: Any, figure: Mapping[str, Any]) -> None:
         ax.axvline(0.0, linestyle="--", color="0.4", linewidth=1)
         ax.set_xlabel(ylabel)
     else:
-        category_key = "roi_label" if kind == "roi_group_violin_dot" else "phase_id"
+        category_key = "cell_label"
         categories = sorted({str(row.get(category_key, "")) for row in plot_rows if row.get(category_key)})
         by_category = {category: [_float(row.get("crossnobis")) for row in plot_rows if str(row.get(category_key, "")) == category] for category in categories}
         positions = list(range(1, len(categories) + 1))
@@ -1514,13 +1683,12 @@ def _render_publication_figure(plt: Any, figure: Mapping[str, Any]) -> None:
             xs = [position + rng.uniform(-0.08, 0.08) for _ in values]
             ax.scatter(xs, values, s=16, alpha=0.75, color="#2f6f4e")
             if values:
-                mean = sum(values) / len(values)
+                mean = statistics.mean(values)
                 sd = _sample_sd(values)
                 sem = sd / math.sqrt(len(values)) if len(values) > 1 else 0.0
                 ax.errorbar([position], [mean], yerr=[[1.96 * sem], [1.96 * sem]], fmt="D", color="#111111", capsize=4)
-        display = _mapping(config.get("display_labels"))
         ax.set_xticks(positions)
-        ax.set_xticklabels([str(display.get(category, category)) for category in categories], rotation=float(config.get("tick_rotation", 25)), ha="right")
+        ax.set_xticklabels(categories, rotation=float(config.get("tick_rotation", 25)), ha="right")
         ax.axhline(0.0, linestyle="--", color="0.4", linewidth=1)
         ax.set_ylabel(ylabel)
         ax.set_xlabel(xlabel)
@@ -1580,6 +1748,7 @@ def _rdm_compact_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]
             "Condition A": row.get("condition_a_label", ""),
             "Condition B": row.get("condition_b_label", ""),
             "N": row.get("N", ""),
+            "Count source": row["count_source"],
             "Mean Distance": _format_number(row.get("mean_crossnobis")),
             "95% CI": _format_ci(row.get("ci_low"), row.get("ci_high")),
         }
@@ -1723,37 +1892,97 @@ def _normalize_figure_kind(kind: str) -> str:
     return aliases.get(kind, kind)
 
 
-def _attach_audit_metadata(subject_rows: Sequence[Mapping[str, str]], audit_rows: Sequence[Mapping[str, str]]) -> list[dict[str, str]]:
-    lookup = {
-        tuple(row.get(column, "") for column in ("participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id")): row
-        for row in audit_rows
-    }
-    output: list[dict[str, str]] = []
-    for row in subject_rows:
-        merged = dict(row)
-        audit = lookup.get(tuple(row.get(column, "") for column in ("participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id")), {})
-        merged["family_id"] = row.get("family_id") or audit.get("family_id") or row.get("analysis_variant", "")
-        output.append(merged)
-    return output
+def _attach_audit_metadata(
+    subject_rows: list[dict[str, str]],
+    audit_rows: list[dict[str, str]],
+    entities: Mapping[str, str],
+    errors: list[str],
+) -> list[dict[str, str]]:
+    if not subject_rows or not audit_rows:
+        errors.append("Supply nonempty subject and audit tables from the same export.")
+        return subject_rows
 
+    context = ("analysis_variant", "phase_id", "roi_label", "contrast_id")
+    metadata = ("family_id", *METHODS, *SOURCE_COLUMNS, "mvpa_set")
+    key = ["participant_id", *context]
+    task_present = bool(entities.get("task_id")) or any(
+        row.get("task_id") for table in (subject_rows, audit_rows) for row in table
+    )
+    for column in ENTITIES:
+        if column == "task_id" and not task_present:
+            continue
+        if column == "run_id" and not any(row.get(column) for table in (subject_rows, audit_rows) for row in table):
+            if entities.get(column):
+                errors.append("Output run_id requires a matching run_id in both tables.")
+            continue
+        if column in subject_rows[0]:
+            key.append(column)
+        elif column == "run_id":
+            errors.append("Retain run_id in both tables when the audit contains runs.")
+        else:
+            # Table A may omit session/task only when invariant across the *entire* audit.
+            if not entities.get(column) or len({row.get(column) for row in audit_rows}) != 1:
+                errors.append(f"Retain {column} in both tables or explicitly label its single audit value.")
+            else:
+                check_entities(audit_rows, {column: entities[column]}, "Audit", errors)
+    if "family_id" in subject_rows[0]:
+        key.append("family_id")
 
-def _filter_rows(rows: Sequence[Mapping[str, Any]], filters: Mapping[str, Any]) -> list[dict[str, Any]]:
-    output: list[dict[str, Any]] = []
-    for row in rows:
-        keep = True
-        for key, expected in filters.items():
-            if expected is None:
+    def indexed(rows: list[dict[str, str]], name: str) -> dict[tuple[str, ...], dict[str, str]]:
+        required = [*key]
+        if name == "audit":
+            required.extend(("subject_id", "family_id", "session_id"))
+            if task_present:
+                required.append("task_id")
+        index: dict[tuple[str, ...], dict[str, str]] = {}
+        for number, row in enumerate(rows, start=2):
+            label = f"Publication {name} row {number}"
+            row["participant_id"] = check_identity(row, label, errors)
+            for column in required:
+                if not _optional_text(row.get(column)) or row[column] != row[column].strip():
+                    errors.append(f"{label} needs a nonempty, trimmed {column}.")
+            identity = tuple(row.get(column, "") for column in key)
+            if identity in index:
+                errors.append(f"{label} duplicates a participant/context key. Regenerate both tables.")
+            else:
+                index[identity] = row
+        return index
+
+    subjects = indexed(subject_rows, "subject")
+    audits = indexed(audit_rows, "audit")
+    if subjects.keys() != audits.keys():
+        errors.append(f"Subject and audit keys must match one-to-one on {', '.join(key)}. Regenerate both tables.")
+    if errors:
+        return subject_rows
+
+    for identity, row in subjects.items():
+        audit = audits[identity]
+        for column in (*ENTITIES, *metadata):
+            if column in SOURCE_COLUMNS and column not in audit:
                 continue
-            if isinstance(expected, Sequence) and not isinstance(expected, (str, bytes, bytearray)):
-                if row.get(str(key)) not in {str(value) for value in expected}:
-                    keep = False
-                    break
-            elif str(row.get(str(key), "")) != str(expected):
-                keep = False
-                break
-        if keep:
-            output.append(dict(row))
-    return output
+            if column in row and row[column] != audit.get(column, ""):
+                errors.append(f"Subject and audit {column} disagree. Regenerate both tables.")
+            elif column in audit:
+                row[column] = audit[column]
+        if audit.get("condition_id_a"):
+            if row.get("condition_id_a") and {row[key] for key in ENDPOINTS} != {audit[key] for key in ENDPOINTS}:
+                errors.append("Subject and audit condition pairs disagree. Regenerate both tables.")
+            row.update({key: audit[key] for key in ENDPOINTS})
+        for column in COUNTS:
+            if column in audit and audit[column] != row.get(column):
+                errors.append(f"Subject and audit {column} disagree. Regenerate both tables.")
+        if "crossnobis" in audit:
+            try:
+                matched = Decimal(audit["crossnobis"]) == Decimal(row.get("crossnobis", ""))
+            except InvalidOperation:
+                matched = False
+            if not matched:
+                errors.append("Subject and audit crossnobis disagree. Regenerate both tables.")
+        value = _float(row.get("crossnobis"))
+        if value is None or not math.isfinite(value):
+            errors.append("Every subject crossnobis must be finite numeric. Check the source distances.")
+    check_condition_pairs(subject_rows, errors)
+    return subject_rows
 
 
 def _group_rows(rows: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> dict[tuple[str, ...], list[dict[str, Any]]]:
@@ -1775,7 +2004,7 @@ def _empty_stats() -> dict[str, Any]:
 def _sample_sd(values: Sequence[float]) -> float:
     if len(values) < 2:
         return 0.0
-    mean = sum(values) / len(values)
+    mean = statistics.mean(values)
     return math.sqrt(sum((value - mean) ** 2 for value in values) / (len(values) - 1))
 
 
@@ -1894,28 +2123,11 @@ def _configured_path(config: Mapping[str, Any], *, roots: Mapping[str, Path], de
     return (root / relative).resolve(), relative, errors
 
 
-def _entities(payload: Mapping[str, Any]) -> dict[str, str]:
-    entities = _mapping(payload.get("entities"))
-    session = str(entities.get("session_id") or payload.get("session_id") or "ses-01")
-    if not session.startswith("ses-"):
-        session = f"ses-{session}"
-    return {
-        "session_id": session,
-        "task_id": str(entities.get("task_id") or payload.get("task_id") or "task"),
-        "direction": str(entities.get("direction") or payload.get("direction") or ""),
-    }
-
-
-def _entity_prefix(*, session_id: str, task_id: str, direction: str) -> str:
-    parts = [session_id, f"task-{task_id}"]
-    if direction:
-        parts.append(f"dir-{direction}")
-    return "_".join(parts)
-
-
-def _read_tsv(path: Path) -> list[dict[str, str]]:
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        return [dict(row) for row in csv.DictReader(handle, delimiter="\t")]
+def _entity_prefix(*, session_id: str, task_id: str, run_id: str, direction: str) -> str:
+    parts = [prefix + value.removeprefix(prefix) for prefix, value in (
+        ("ses-", session_id), ("task-", task_id), ("dir-", direction), ("run-", run_id),
+    ) if value]
+    return "_".join(parts) or "group"
 
 
 def _write_tsv_atomic(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:

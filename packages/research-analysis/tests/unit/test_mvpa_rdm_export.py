@@ -245,7 +245,7 @@ def test_recognition_like_two_condition_heatmap_has_no_layout_warnings(tmp_path:
             {
                 "participant_id": "sub-002",
                 "phase_id": "recognition",
-                "roi_label": "RecognitionTemporalOccipitalFusiformLingual",
+                "roi_label": "RecognitionPrecuneus",
                 "contrast_id": "recog_minus_item",
                 "crossnobis": 0.2,
             },
@@ -547,3 +547,106 @@ def test_manifest_records_layout_warnings(tmp_path: Path) -> None:
     manifest = json.loads(Path(result["rdms"][0]["outputs"]["manifest_json"]["path"]).read_text(encoding="utf-8"))
     assert manifest["layout_qc"]["status"] == "warning"
     assert manifest["layout_qc"]["warnings"]
+
+
+@pytest.mark.parametrize("problem", ["missing", "duplicate", "no_across", "mixed_run", "blank_level", "disjoint", "wrong_id"])
+def test_rdm_rejects_ambiguous_participant_means(tmp_path: Path, problem: str) -> None:
+    rdm = _two_condition_rdm()
+    rows = _rows_for_two_condition()[:-1]
+    columns = ["participant_id", "roi_label", "crossnobis", "analysis_variant", "phase_id", "contrast_id"]
+    if problem == "missing":
+        rows.pop()
+    elif problem == "duplicate":
+        rows.append({**rows[0], "participant_id": "001"})
+    elif problem == "no_across":
+        del rdm["aggregate_within_participant"]["across"]
+    elif problem == "mixed_run":
+        columns.append("run_id")
+        for row in rows:
+            row["run_id"] = "01" if row["roi_label"] == "RoiA" else "02"
+    elif problem == "blank_level":
+        rows[0]["roi_label"] = ""
+    elif problem == "disjoint":
+        rows = [rows[0], rows[3]]
+    elif problem == "wrong_id":
+        columns.append("rdm_id")
+        for row in rows:
+            row["rdm_id"] = "other"
+    path = _write_table(tmp_path, rows, columns=columns)
+    for execute in (False, True):
+        result = plan_or_execute_mvpa_rdm_export(
+            _config(rdms=[rdm]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+        )
+        assert not result["valid"] and result["errors"] and not result["executed"]
+        assert not (path.parent / "rdms").exists()
+
+
+def test_rdm_balanced_repeated_runs_keep_pair_membership(tmp_path: Path) -> None:
+    rows = _rows_for_two_condition()[:-1]
+    for row in rows:
+        row["run_id"] = "01" if row["roi_label"] == "RoiA" else "02"
+        row["roi_label"] = "RoiA"
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "roi_label", "run_id", "crossnobis", "analysis_variant", "phase_id", "contrast_id",
+    ])
+    rdm = _two_condition_rdm(aggregate_within_participant={"enabled": True, "across": "run_id"})
+    result = plan_or_execute_mvpa_rdm_export(
+        _config(rdms=[rdm]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert result["valid"], result["errors"]
+    participants = result["rdms"][0]["subject_pair_rows"]
+    assert [row["crossnobis"] for row in participants] == [2, 6]
+    assert all(json.loads(row["pooled_levels"]) == ["01", "02"] for row in participants)
+    summary = result["rdms"][0]["long_rows"][0]
+    assert summary["n"] == 2 and summary["group_mean_crossnobis"] == 4
+    assert summary["pooled_across"] == "run_id"
+    assert summary["within_participant_aggregation"] == "mean"
+
+
+@pytest.mark.parametrize("problem", ["aliases", "enabled", "null_filter", "metric"])
+def test_rdm_rejects_ambiguous_selection(tmp_path: Path, problem: str) -> None:
+    rows = _rows_for_two_condition()[:-1]
+    rdm = _two_condition_rdm()
+    for row in rows:
+        row["metric"] = "euclidean" if problem == "metric" else "crossnobis"
+    if problem == "aliases":
+        for row in rows:
+            row["run_id"] = "01" if row["roi_label"] == "RoiA" else "run-01"
+            row["roi_label"] = "RoiA"
+        rdm["aggregate_within_participant"]["across"] = "run_id"
+    if problem == "enabled":
+        rdm["aggregate_within_participant"]["enabled"] = "false"
+    if problem == "null_filter":
+        rdm["filters"]["analysis_variant"] = ["main", None]
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "roi_label", "run_id", "metric", "crossnobis", "analysis_variant", "phase_id", "contrast_id",
+    ])
+    result = plan_or_execute_mvpa_rdm_export(
+        _config(rdms=[rdm]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and result["errors"]
+
+
+def test_rdm_rejects_previously_pooled_rows(tmp_path: Path) -> None:
+    rows = [{**row, "within_participant_aggregation": "mean"} for row in _rows_for_two_condition()[:4]]
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id",
+        "crossnobis", "within_participant_aggregation",
+    ])
+    result = plan_or_execute_mvpa_rdm_export(
+        _config(), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and any("pool" in error for error in result["errors"])
+
+
+@pytest.mark.parametrize("left,right,valid", [("face", "place", False), ("pair", "item", True), ("", "", True)])
+def test_rdm_matches_supplied_endpoint_evidence(tmp_path: Path, left: str, right: str, valid: bool) -> None:
+    rows = [{**row, "condition_id_a": left, "condition_id_b": right} for row in _rows_for_two_condition()]
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id",
+        "crossnobis", "condition_id_a", "condition_id_b",
+    ])
+    result = plan_or_execute_mvpa_rdm_export(
+        _config(), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert result["valid"] is valid, result["errors"]

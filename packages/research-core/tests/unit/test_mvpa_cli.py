@@ -1244,6 +1244,8 @@ class MvpaCliTests(unittest.TestCase):
             "feature_count",
             "cv_unit_count",
             "observation_count",
+            "condition_id_a",
+            "condition_id_b",
         ])
         self.assertEqual(payload["row_counts"]["table_a"], 2)
         self.assertFalse(any("reports/baseline_crossnobis" in path for path in after))

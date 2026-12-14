@@ -8,12 +8,25 @@ import math
 import os
 from pathlib import Path
 import random
+import statistics
 import tempfile
 from typing import Any
 
 from research_platform.utils.hashing import file_sha256 as _sha256
 from research_platform.utils.text import optional_text as _optional_text
 
+from ._participants import (
+    CONTEXT,
+    POOL_COLUMNS,
+    check_entities,
+    configured_entities,
+    declared_levels,
+    entity_value,
+    filter_rows,
+    participant_values,
+    read_table,
+    validate_selection,
+)
 from ._path_safety import configured_path_is_unsafe, published_value_contains_local_path_reference
 
 
@@ -31,12 +44,8 @@ PLOT_DATA_COLUMNS = (
     "x_position",
     "jittered_x",
     "crossnobis",
-    "analysis_variant",
-    "phase_id",
-    "contrast_id",
-    "roi_label",
-    "pooled_row_count",
-    "pooled_roi_count",
+    *CONTEXT,
+    *POOL_COLUMNS,
 )
 SUMMARY_COLUMNS = (
     "figure_id",
@@ -59,6 +68,7 @@ def validate_mvpa_figure_export_document(document: Mapping[str, Any] | Any) -> l
         return ["MVPA figure export config must contain a mapping."]
     payload = _payload(document)
     errors: list[str] = []
+    validate_selection(payload, "mvpa_figure_export", errors, filters_allowed=False)
     figure_set = _optional_text(payload.get("name") or payload.get("id") or payload.get("figure_set"))
     if figure_set is None:
         errors.append("mvpa_figure_export.name must be defined.")
@@ -96,6 +106,7 @@ def validate_mvpa_figure_export_document(document: Mapping[str, Any] | Any) -> l
             if not isinstance(figure, Mapping):
                 errors.append(f"mvpa_figure_export.figures[{index}] must be a mapping.")
                 continue
+            validate_selection(figure, f"figures[{index}]", errors)
             figure_id = _optional_text(figure.get("figure_id") or figure.get("id"))
             if figure_id is None:
                 errors.append(f"mvpa_figure_export.figures[{index}].figure_id must be defined.")
@@ -132,11 +143,18 @@ def validate_mvpa_figure_export_document(document: Mapping[str, Any] | Any) -> l
             if aggregate is not None and not isinstance(aggregate, Mapping):
                 errors.append(f"mvpa_figure_export.figures[{index}].aggregate must be a mapping when defined.")
             elif isinstance(aggregate, Mapping):
+                validate_selection(aggregate, f"Figure {figure_id} aggregate", errors, filters_allowed=False)
+                if aggregate.get("enabled") is False:
+                    errors.append(f"Figure {figure_id} must omit aggregate to disable averaging.")
                 method = _optional_text(aggregate.get("method")) or "mean"
                 if method != "mean":
                     errors.append(f"mvpa_figure_export.figures[{index}].aggregate.method must be mean.")
-                if not _text_sequence(aggregate.get("group_by")):
-                    errors.append(f"mvpa_figure_export.figures[{index}].aggregate.group_by must define columns.")
+                group_by = _text_sequence(aggregate.get("group_by"))
+                across = _optional_text(aggregate.get("across"))
+                if "participant_id" not in group_by:
+                    errors.append(f"Figure {figure_id} aggregate.group_by must include participant_id.")
+                if not across or across in group_by or across == figure.get("x"):
+                    errors.append(f"Figure {figure_id} aggregate.across must name a distinct level column outside group_by and x.")
 
     return errors
 
@@ -168,13 +186,14 @@ def plan_or_execute_mvpa_figure_export(
         if not input_path.is_file():
             errors.append(f"MVPA subject-level table is missing: {input_relative_path}.")
         else:
-            source_rows, input_columns = _read_subject_table(input_path)
+            source_rows, input_columns = read_table(input_path, errors)
 
     figure_results: list[dict[str, Any]] = []
     if not errors:
         for figure in _figure_mappings(payload):
             result = _prepare_figure(
                 figure,
+                entities=configured_entities(payload),
                 source_rows=source_rows,
                 input_columns=input_columns,
                 targets=figure_targets[_figure_id(figure)],
@@ -342,16 +361,10 @@ def _figure_targets(
     }
 
 
-def _read_subject_table(path: Path) -> tuple[list[dict[str, str]], tuple[str, ...]]:
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-        rows = [dict(row) for row in reader]
-        return rows, tuple(reader.fieldnames or ())
-
-
 def _prepare_figure(
     figure: Mapping[str, Any],
     *,
+    entities: Mapping[str, Any],
     source_rows: Sequence[Mapping[str, Any]],
     input_columns: Sequence[str],
     targets: Mapping[str, Mapping[str, Any]],
@@ -375,15 +388,30 @@ def _prepare_figure(
             errors=errors,
             categories=[],
         )
-    filtered_rows = _filter_rows(source_rows, _mapping(figure.get("filters")))
+    filtered_rows = filter_rows(source_rows, _mapping(figure.get("filters")))
+    check_entities(filtered_rows, entities, f"Figure {figure_id}", errors, basename=str(figure["output_basename"]))
+    if any("figure_id" in row and row["figure_id"] != figure_id for row in filtered_rows):
+        errors.append(f"Selected rows do not match figure_id {figure_id!r}. Check filters.")
     if not filtered_rows:
         errors.append(f"Figure {figure_id} has no rows after filters.")
-    figure_rows = (
-        _aggregate_rows(filtered_rows, figure, errors=errors)
-        if isinstance(figure.get("aggregate"), Mapping)
-        else [dict(row) for row in filtered_rows]
-    )
-    categories = _categories(figure_rows, x_column=x_column, configured_order=_text_sequence(figure.get("order") or figure.get("category_order") or figure.get("roi_order")))
+    aggregate = _mapping(figure.get("aggregate"))
+    across = _optional_text(aggregate.get("across"))
+    group_by = _text_sequence(aggregate.get("group_by"))
+    levels = declared_levels(aggregate, _mapping(figure.get("filters")), across, errors)
+    value_column = _optional_text(aggregate.get("value")) or y_column
+    cells: dict[str, list[Mapping[str, Any]]] = {}
+    for row in filtered_rows:
+        category = _optional_text(row[x_column])
+        if not category:
+            errors.append(f"Figure {figure_id} requires a nonempty {x_column}.")
+            continue
+        cells.setdefault(category, []).append(row)
+    order = _text_sequence(figure.get("order") or figure.get("category_order") or figure.get("roi_order"))
+    categories = [entity_value(x_column, name) for name in order] if order else list(cells)
+    if len(set(categories)) != len(categories) or set(categories) != set(cells):
+        errors.append(f"Figure {figure_id} order must list each selected category once. Check filters and order.")
+    if across and len(cells) > 1 and x_column not in group_by:
+        errors.append(f"Figure {figure_id} aggregate.group_by must include {x_column} for multiple categories.")
     label_mapping = _label_mapping(figure)
     plot_rows: list[dict[str, Any]] = []
     summary_rows: list[dict[str, Any]] = []
@@ -391,34 +419,31 @@ def _prepare_figure(
     jitter_width = float(_number_or_default(figure.get("jitter_width"), 0.14))
     ci_level = float(_number_or_default(figure.get("ci_level"), 0.95))
     for category_index, category in enumerate(categories, start=1):
-        category_rows = [row for row in figure_rows if str(row.get(x_column) or "") == category]
-        values: list[float] = []
-        participants: set[str] = set()
-        for row in category_rows:
-            participant_id = _optional_text(row.get("participant_id"))
-            if participant_id is None:
-                errors.append(f"Figure {figure_id} row has missing participant_id.")
-                continue
-            value = _finite_number(row.get(y_column), f"Figure {figure_id} {y_column}", errors)
-            if math.isfinite(value):
-                values.append(value)
-                participants.add(participant_id)
-                plot_rows.append(
-                    _plot_row(
-                        figure_id=figure_id,
-                        kind=kind,
-                        row=row,
-                        category=category,
-                        category_label=label_mapping.get(category, category),
-                        category_index=category_index,
-                        jitter_width=jitter_width,
-                        rng=rng,
-                        value=value,
-                    )
-                )
-        if len(participants) < 2:
-            errors.append(f"Figure {figure_id} category {category!r} must have at least two participants.")
+        cell = cells.get(category, [])
+        label = f"Figure {figure_id} category {category!r}"
+        for column in group_by:
+            if column != "participant_id" and len({row[column] for row in cell}) > 1:
+                errors.append(f"{label} contains multiple {column} groups. Filter or separate the cells.")
+        participants = participant_values(
+            cell, label=label, errors=errors, value=value_column, across=across, levels=levels,
+        )
+        if not participants:
             continue
+        values = [row["crossnobis"] for row in participants]
+        for row in participants:
+            plot_rows.append(
+                _plot_row(
+                    figure_id=figure_id,
+                    kind=kind,
+                    row=row,
+                    category=category,
+                    category_label=label_mapping.get(category, category),
+                    category_index=category_index,
+                    jitter_width=jitter_width,
+                    rng=rng,
+                    value=row["crossnobis"],
+                )
+            )
         summary_rows.append(
             _summary_row(
                 figure_id=figure_id,
@@ -456,73 +481,6 @@ def _required_columns(figure: Mapping[str, Any]) -> set[str]:
     return {column for column in columns if column}
 
 
-def _filter_rows(rows: Sequence[Mapping[str, Any]], filters: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    if not filters:
-        return list(rows)
-    selected: list[Mapping[str, Any]] = []
-    for row in rows:
-        keep = True
-        for column, expected in filters.items():
-            values = set(_text_sequence(expected))
-            if not values:
-                expected_text = _optional_text(expected)
-                values = {expected_text} if expected_text is not None else set()
-            if values and str(row.get(str(column)) or "") not in values:
-                keep = False
-                break
-        if keep:
-            selected.append(row)
-    return selected
-
-
-def _aggregate_rows(rows: Sequence[Mapping[str, Any]], figure: Mapping[str, Any], *, errors: list[str]) -> list[dict[str, Any]]:
-    aggregate = _mapping(figure.get("aggregate"))
-    group_by = _text_sequence(aggregate.get("group_by"))
-    value_column = _optional_text(aggregate.get("value")) or str(figure["y"])
-    across_column = _optional_text(aggregate.get("across"))
-    groups: OrderedDict[tuple[str, ...], list[Mapping[str, Any]]] = OrderedDict()
-    for row in rows:
-        key = tuple(str(row.get(column) or "") for column in group_by)
-        groups.setdefault(key, []).append(row)
-    aggregated: list[dict[str, Any]] = []
-    for key, group_rows in groups.items():
-        values = [_finite_number(row.get(value_column), f"Figure {_figure_id(figure)} {value_column}", errors) for row in group_rows]
-        values = [value for value in values if math.isfinite(value)]
-        if not values:
-            continue
-        base = {column: key[index] for index, column in enumerate(group_by)}
-        for column in ("participant_id", "analysis_variant", "phase_id", "contrast_id", "roi_label", str(figure["x"])):
-            if column in base:
-                continue
-            column_values = sorted({str(row.get(column) or "") for row in group_rows if str(row.get(column) or "")})
-            if len(column_values) == 1:
-                base[column] = column_values[0]
-        base[str(figure["y"])] = sum(values) / len(values)
-        base["pooled_row_count"] = len(group_rows)
-        if across_column:
-            base["pooled_roi_count"] = len({str(row.get(across_column) or "") for row in group_rows if str(row.get(across_column) or "")})
-        else:
-            base["pooled_roi_count"] = ""
-        aggregated.append(base)
-    return aggregated
-
-
-def _categories(
-    rows: Sequence[Mapping[str, Any]],
-    *,
-    x_column: str,
-    configured_order: Sequence[str],
-) -> list[str]:
-    observed: OrderedDict[str, None] = OrderedDict()
-    for row in rows:
-        value = _optional_text(row.get(x_column))
-        if value is not None:
-            observed[value] = None
-    if configured_order:
-        return [category for category in configured_order if category in observed]
-    return list(observed)
-
-
 def _plot_row(
     *,
     figure_id: str,
@@ -545,12 +503,7 @@ def _plot_row(
         "x_position": category_index,
         "jittered_x": jittered_x,
         "crossnobis": value,
-        "analysis_variant": row.get("analysis_variant", ""),
-        "phase_id": row.get("phase_id", ""),
-        "contrast_id": row.get("contrast_id", ""),
-        "roi_label": row.get("roi_label", ""),
-        "pooled_row_count": row.get("pooled_row_count", ""),
-        "pooled_roi_count": row.get("pooled_roi_count", ""),
+        **{column: row.get(column, "") for column in (*CONTEXT, *POOL_COLUMNS)},
     }
 
 
@@ -565,7 +518,7 @@ def _summary_row(
     ci_level: float,
 ) -> dict[str, Any]:
     n = len(values)
-    mean = sum(values) / n
+    mean = statistics.mean(values)
     sd = _sample_sd(values)
     sem = sd / math.sqrt(n) if n > 0 else math.nan
     margin = _t_critical(ci_level, n - 1) * sem if n > 1 else math.nan
@@ -907,7 +860,7 @@ def _label_mapping(figure: Mapping[str, Any]) -> dict[str, str]:
     configured = figure.get("display_labels") or figure.get("label_mapping") or {}
     if not isinstance(configured, Mapping):
         return {}
-    return {str(key): str(value) for key, value in configured.items()}
+    return {entity_value(str(figure["x"]), key): str(value) for key, value in configured.items()}
 
 
 def _annotation_text(summary: Mapping[str, Any]) -> str:
@@ -917,7 +870,7 @@ def _annotation_text(summary: Mapping[str, Any]) -> str:
 def _sample_sd(values: Sequence[float]) -> float:
     if len(values) < 2:
         return math.nan
-    mean = sum(values) / len(values)
+    mean = statistics.mean(values)
     return math.sqrt(sum((value - mean) ** 2 for value in values) / (len(values) - 1))
 
 
@@ -964,17 +917,6 @@ def _t_critical(ci_level: float, df: int) -> float:
         if math.isclose(ci_level, 0.95) and df in table_95:
             return table_95[df]
         return 1.9599639845
-
-
-def _finite_number(value: Any, label: str, errors: list[str]) -> float:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        errors.append(f"{label} must be finite numeric.")
-        return math.nan
-    if not math.isfinite(number):
-        errors.append(f"{label} must be finite numeric.")
-    return number
 
 
 def _number_or_default(value: Any, default: float) -> float:

@@ -488,6 +488,9 @@ def test_publication_outputs_rdm_group_summary_without_plotting(tmp_path: Path) 
     )
 
     assert result["valid"] is True
+    stats = _read_tsv(Path(result["table_families"]["RDMGroupSummary"]["outputs"]["stats_tsv"]["path"]))
+    assert stats[0]["within_participant_aggregation"] == stats[0]["aggregation_across"] == "unknown"
+    assert stats[0]["count_source"] == "reported"
     assert "not ROI-level group inference" in rdm_manifest["description"]
     assert "not phase-pooled group inference" in rdm_manifest["description"]
     assert not (output_root / "figures").exists()
@@ -702,3 +705,375 @@ def test_execute_refuses_overwrite(tmp_path: Path) -> None:
     assert first["valid"] is True
     assert second["valid"] is False
     assert any("refuses to overwrite" in error for error in second["errors"])
+
+
+@pytest.mark.parametrize("execute", [False, True])
+@pytest.mark.parametrize("problem", [
+    "duplicate_subject", "duplicate_audit", "missing_audit", "extra_audit", "wrong_subject",
+    "blank_family", "stale_family", "stale_session", "stale_task", "missing_entities",
+    "stale_run", "hidden_run", "mixed_normalization", "blank_contrast", "nonfinite", "empty",
+    "single_person", "repeated_visit", "incomplete_pool", "duplicate_group", "implicit_pool",
+    "missing_roi", "duplicate_roi", "wrong_method", "empty_selection",
+])
+def test_invalid_publication_input_stops_before_writes(tmp_path: Path, problem: str, execute: bool) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    subjects = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    audits = tmp_path / config["inputs"]["audit_table"]["path"]
+    rows, audit = _read_tsv(subjects), _read_tsv(audits)
+    roi = config["tables"]["roi_group_inference"]
+    phase = config["tables"]["phase_pooled_group_inference"]
+    group = phase["groups"][0]
+    if problem == "duplicate_subject":
+        rows.append({**rows[0], "participant_id": "001"})
+    elif problem == "duplicate_audit":
+        audit.append(audit[0])
+    elif problem == "missing_audit":
+        phase["enabled"] = False
+        audit.pop()  # Outside the ROI filter
+    elif problem == "extra_audit":
+        audit.append({**audit[0], "participant_id": "sub-099", "subject_id": "099"})
+    elif problem == "wrong_subject":
+        audit[0]["subject_id"] = "sub-099"
+    elif problem == "blank_family":
+        audit[0]["family_id"] = ""
+    elif problem == "stale_family":
+        for row in rows:
+            row["family_id"] = "other"
+    elif problem in {"stale_session", "stale_task"}:
+        config["entities"][problem.removeprefix("stale_") + "_id"] = "other"
+    elif problem == "missing_entities":
+        del config["entities"]
+    elif problem in {"stale_run", "hidden_run"}:
+        for row in rows + audit:
+            row["run_id"] = "01"
+        audit[0]["run_id"] = "02"
+        if problem == "hidden_run":
+            rows[0]["run_id"] = "02"
+    elif problem == "mixed_normalization":
+        audit[0]["normalization_method"] = "identity"
+    elif problem == "blank_contrast":
+        rows[0]["contrast_id"] = audit[0]["contrast_id"] = ""
+    elif problem == "nonfinite":
+        rows[0]["crossnobis"] = "nan"
+    elif problem == "empty":
+        rows, audit = [], []
+    elif problem in {"single_person", "repeated_visit"}:
+        phase["enabled"] = False
+        rows, audit = rows[:1], audit[:1]
+        if problem == "repeated_visit":
+            rows[0]["session_id"] = "ses-01"
+            rows.append({**rows[0], "session_id": "ses-02"})
+            audit.append({**audit[0], "session_id": "ses-02"})
+    elif problem == "incomplete_pool":
+        rows.pop(0)
+        audit.pop(0)
+    elif problem == "duplicate_group":
+        phase["groups"].append(group)
+    elif problem == "implicit_pool":
+        del phase["groups"]
+    elif problem in {"missing_roi", "duplicate_roi"}:
+        group["roi_labels"].append("RoiA" if problem == "duplicate_roi" else "RoiD")
+    elif problem == "wrong_method":
+        group["method"] = "median"
+    elif problem == "empty_selection":
+        roi["filters"]["session_id"] = "absent"
+    _write_tsv(subjects, rows)
+    _write_tsv(audits, audit)
+
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+    )
+
+    assert not result["valid"] and result["errors"] and not result["executed"]
+    assert not (tmp_path / config["outputs"]["path"]).exists()
+
+
+def test_publication_joins_visits_before_selection_and_reports_membership(tmp_path: Path) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    subjects = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    audits = tmp_path / config["inputs"]["audit_table"]["path"]
+    rows, audit = _read_tsv(subjects), _read_tsv(audits)
+    for row in rows:
+        row["session_id"] = "ses-01"
+    for row in audit:
+        row["subject_id"] = row["participant_id"].removeprefix("sub-")
+    _write_tsv(subjects, rows + [{**row, "session_id": "ses-02", "crossnobis": "9"} for row in rows])
+    _write_tsv(audits, [{**row, "session_id": "ses-02"} for row in audit] + audit[::-1])
+    for key in ("roi_group_inference", "phase_pooled_group_inference"):
+        config["tables"][key]["filters"] = {"session_id": "ses-01", "task_id": "memory"}
+    config["tables"]["phase_pooled_group_inference"]["groups"][0]["roi_labels"] = "*"
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"], result["errors"]
+    for key, expected in (("ROI", 0.2), ("PhasePooled", 0.3)):
+        outputs = result["table_families"][f"SubjectLevel{key}GroupInference"]["outputs"]
+        stats = _read_tsv(Path(outputs["stats_tsv"]["path"]))[0]
+        assert stats["N"] == "3" and float(stats["mean_crossnobis"]) == pytest.approx(expected)
+        assert (stats["session_id"], stats["task_id"]) == ("ses-01", "memory")
+        membership = _read_tsv(Path(outputs["subject_values_tsv"]["path"]))
+        assert all(row["session_id"] == "ses-01" for row in membership)
+        if key == "PhasePooled":
+            assert json.loads(membership[0]["roi_labels"]) == ["RoiA", "RoiB"]
+
+
+def test_publication_violin_keeps_variants_separate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from research_platform.analysis.mvpa import publication_export
+
+    _write_sources(tmp_path)
+    plots = []
+    monkeypatch.setattr(publication_export, "_write_figures", plots.extend)
+    result = plan_or_execute_mvpa_publication_export(
+        _config(), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"], result["errors"]
+    phase = next(plot for plot in plots if plot["kind"] == "phase_pooled_violin_dot")
+    for summary in phase["summary_rows"]:
+        category = summary["cell_label"]
+        members = [row for row in phase["plot_rows"] if row["cell_label"] == category]
+        assert len(members) == len({row["participant_id"] for row in members}) == summary["N"] == 3
+        assert {row["analysis_variant"] for row in members} == {summary["analysis_variant"]}
+
+
+@pytest.mark.parametrize("problem", ["missing_context", "mismatched_session", "stale_visit", "bad_header",
+                                     "duplicate_pool", "conflicting_figure_label", "empty_rdm", "invalid_rdm_n"])
+def test_publication_rejects_conflicting_context(tmp_path: Path, problem: str) -> None:
+    config = _config()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    subjects = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    audit = tmp_path / config["inputs"]["audit_table"]["path"]
+    rows, audits = _read_tsv(subjects), _read_tsv(audit)
+    if problem == "missing_context":
+        for row in audits:
+            del row["subject_id"]
+        _write_tsv(audit, audits)
+    elif problem == "mismatched_session":
+        for row in rows:
+            row["session_id"] = "ses-01"
+        rows[-1]["session_id"] = "ses-02"
+        _write_tsv(subjects, rows)
+    elif problem == "stale_visit":
+        audits[-1]["session_id"] = "ses-02"
+        _write_tsv(audit, audits)
+    elif problem == "bad_header":
+        subjects.write_text(subjects.read_text().replace("feature_count", "crossnobis"))
+    elif problem == "duplicate_pool":
+        groups = config["tables"]["phase_pooled_group_inference"]["groups"]
+        groups.append({**groups[0], "roi_set_id": "copy"})
+    elif problem == "conflicting_figure_label":
+        config["figures"]["items"][0]["output_basename"] = "ses-02_task-memory_desc-other"
+    else:
+        summary = tmp_path / config["tables"]["rdm_group_summary"]["sources"][0]["path"]
+        _write_tsv(summary, [] if problem == "empty_rdm" else [{**_read_tsv(summary)[0], "n": "1"}])
+    result = plan_or_execute_mvpa_publication_export(config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path})
+    assert not result["valid"] and result["errors"]
+
+
+def test_publication_keeps_unclaimed_absent_task_absent(tmp_path: Path) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    audits = tmp_path / config["inputs"]["audit_table"]["path"]
+    _write_tsv(audits, [{**row, "task_id": ""} for row in _read_tsv(audits)])
+    del config["entities"]["task_id"]
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"], result["errors"]
+    stats = result["table_families"]["SubjectLevelROIGroupInference"]["outputs"]["stats_tsv"]
+    assert "task-" not in stats["filename"]
+    assert all(not row["task_id"] for row in _read_tsv(Path(stats["path"])))
+
+
+@pytest.mark.parametrize("problem", [
+    "aliases", "enabled", "invalid_filter", "group_filter", "metric", "negative_count", "crossnobis",
+    "feature_count", "observation_count", "cv_unit_count", "pooled_session", "rdm_count", "rdm_metric",
+])
+def test_publication_rejects_ambiguous_selection_or_evidence(tmp_path: Path, problem: str) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    subjects = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    audits = tmp_path / config["inputs"]["audit_table"]["path"]
+    rows, audit = _read_tsv(subjects), _read_tsv(audits)
+    phase = config["tables"]["phase_pooled_group_inference"]
+    if problem == "aliases":
+        for row in rows:
+            row["session_id"] = "ses-01"
+        rows.append({**rows[0], "session_id": "01"})
+        audit.append({**audit[0], "session_id": "01"})
+        for key in ("roi_group_inference", "phase_pooled_group_inference"):
+            config["tables"][key]["filters"] = {"session_id": "ses-01"}
+    elif problem == "enabled":
+        phase["enabled"] = "false"
+    elif problem == "invalid_filter":
+        phase["filters"] = "session_id=ses-02"
+    elif problem == "group_filter":
+        phase["groups"][0]["filters"] = {"session_id": "ses-02"}
+    elif problem == "metric":
+        for row in audit:
+            row["metric"] = "euclidean"
+    elif problem == "negative_count":
+        rows[0]["feature_count"] = "-1"
+    elif problem in {"pooled_session", "rdm_count", "rdm_metric"}:
+        path = tmp_path / config["tables"]["rdm_group_summary"]["sources"][0]["path"]
+        summary = _read_tsv(path)
+        if problem == "pooled_session":
+            summary[0].update(session_id="", pooled_across="session_id", pooled_levels='["ses-01","ses-02"]')
+        elif problem == "rdm_metric":
+            summary[0]["metric"] = "euclidean"
+        else:
+            summary[0]["n"] = "2.0000000000000001"
+        _write_tsv(path, summary)
+    else:
+        for subject, evidence in zip(rows, audit, strict=True):
+            evidence[problem] = subject[problem]
+        audit[-1][problem] = "999"
+    _write_tsv(subjects, rows)
+    _write_tsv(audits, audit)
+    for execute in (False, True):
+        result = plan_or_execute_mvpa_publication_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+        )
+        assert not result["valid"] and result["errors"] and not result["executed"]
+        assert not (tmp_path / config["outputs"]["path"]).exists()
+
+
+def test_publication_preserves_neutral_pooled_rdm_and_aliases(tmp_path: Path) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    subjects = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    audits = tmp_path / config["inputs"]["audit_table"]["path"]
+    rows = [{**row, "session_id": "01", "run_id": "run-01"} for row in _read_tsv(subjects)]
+    _write_tsv(subjects, rows)
+    _write_tsv(audits, [{**row, "run_id": "01", "task_id": "task-memory"} for row in _read_tsv(audits)])
+    del config["entities"]["session_id"]
+    for key in ("roi_group_inference", "phase_pooled_group_inference"):
+        config["tables"][key]["filters"] = {"session_id": "ses-01", "task_id": "task-memory", "run_id": "01"}
+    summary = tmp_path / config["tables"]["rdm_group_summary"]["sources"][0]["path"]
+    source = _read_tsv(summary)[0]
+    source.update(session_id="", task_id="", pooled_across="session_id", pooled_levels='["01","ses-02"]')
+    _write_tsv(summary, [source])
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"], result["errors"]
+    stats = result["table_families"]["RDMGroupSummary"]["outputs"]["stats_tsv"]
+    assert "ses-" not in stats["filename"]
+    row = _read_tsv(Path(stats["path"]))[0]
+    assert row["count_source"] == "reported"
+    assert json.loads(row["pooled_levels"]) == ["ses-01", "ses-02"]
+
+
+@pytest.mark.parametrize("problem", ["subject_pool", "audit_pool", "both_pooled", "bad_count", "rdm_pool"])
+def test_publication_rejects_invalid_pool_or_count_evidence(tmp_path: Path, problem: str) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    subjects = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    audits = tmp_path / config["inputs"]["audit_table"]["path"]
+    rows, audit = _read_tsv(subjects), _read_tsv(audits)
+    if problem == "bad_count":
+        rows[0]["observation_count"] = "5"
+    if problem in {"subject_pool", "both_pooled"}:
+        for row in rows:
+            row.update(pooled_across="run_id", pooled_levels='["01","02"]')
+    if problem in {"audit_pool", "both_pooled"}:
+        for row in audit:
+            row.update(pooled_across="run_id", pooled_levels='["01","03"]')
+    if problem == "rdm_pool":
+        path = tmp_path / config["tables"]["rdm_group_summary"]["sources"][0]["path"]
+        source = _read_tsv(path)[0]
+        source.update(pooled_across="run_id", pooled_levels='["01","02"]', within_participant_aggregation="none")
+        _write_tsv(path, [source])
+    _write_tsv(subjects, rows)
+    _write_tsv(audits, audit)
+    for execute in (False, True):
+        result = plan_or_execute_mvpa_publication_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+        )
+        assert not result["valid"] and result["errors"] and not result["executed"]
+        assert not (tmp_path / config["outputs"]["path"]).exists()
+
+
+@pytest.mark.parametrize("problem", [
+    "direction", "model", "pattern_source_name", "roi_source_name", "missing_direction",
+    "sparse_endpoints", "conflicting_alias", "stale_source", "different_models_by_roi",
+])
+def test_publication_reconciles_prepared_grouping_evidence(tmp_path: Path, problem: str) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    subjects = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    audits = tmp_path / config["inputs"]["audit_table"]["path"]
+    rows, audit = _read_tsv(subjects), _read_tsv(audits)
+    for row in audit:
+        row.update(direction="dir-AP", model="beta", pattern_source_name="signals", roi_source_name="atlas")
+    if problem == "sparse_endpoints":
+        rows[-1].update(condition_id_a="pair", condition_id_b="item")
+        audit[-2].update(condition_id_a="face", condition_id_b="place")
+        config["tables"]["phase_pooled_group_inference"]["enabled"] = False
+    elif problem == "conflicting_alias":
+        config["direction"] = "PA"
+    elif problem == "direction":
+        for row in audit:
+            row["direction"] = "PA"
+    elif problem == "missing_direction":
+        audit[0]["direction"] = ""
+    elif problem == "different_models_by_roi":
+        for row in audit:
+            if row["roi_label"] == "RoiB":
+                row["model"] = "second"
+    elif problem == "stale_source":
+        for row in rows:
+            row["pattern_source_name"] = "other"
+    else:
+        audit[0][problem] = "other"
+    _write_tsv(subjects, rows)
+    _write_tsv(audits, audit)
+    for execute in (False, True):
+        result = plan_or_execute_mvpa_publication_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+        )
+        assert not result["valid"] and result["errors"] and not result["executed"]
+        assert not (tmp_path / config["outputs"]["path"]).exists()
+
+
+def test_publication_keeps_consistent_sources_for_each_roi(tmp_path: Path) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    subjects = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    audits = tmp_path / config["inputs"]["audit_table"]["path"]
+    rows, audit = _read_tsv(subjects), _read_tsv(audits)
+    for row in audit:
+        row.update(direction="dir-AP", model="beta", pattern_source_name="signals", roi_source_name=row["roi_label"] + "Source")
+    rows[0].update(condition_id_a="pair", condition_id_b="item")
+    audit[1].update(condition_id_a="item", condition_id_b="pair")
+    _write_tsv(subjects, rows)
+    _write_tsv(audits, audit)
+    config["session_id"] = "01"
+    config["direction"] = "dir-AP"
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"], result["errors"]
+    outputs = result["table_families"]["SubjectLevelPhasePooledGroupInference"]["outputs"]
+    row = _read_tsv(Path(outputs["stats_tsv"]["path"]))[0]
+    assert (row["direction"], row["model"], row["pattern_source_name"]) == ("AP", "beta", "signals")
+    assert json.loads(row["roi_sources"]) == {"RoiA": "RoiASource", "RoiB": "RoiBSource"}
+
+
+def test_legacy_audit_does_not_erase_subject_source_evidence(tmp_path: Path) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    subjects = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    rows = _read_tsv(subjects)
+    for row in rows:
+        row["model"] = "modelA"
+    _write_tsv(subjects, rows)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"], result["errors"]
+    outputs = result["table_families"]["SubjectLevelROIGroupInference"]["outputs"]
+    row = _read_tsv(Path(outputs["stats_tsv"]["path"]))[0]
+    assert row["model"] == "modelA"
+    assert row["direction"] == ""
