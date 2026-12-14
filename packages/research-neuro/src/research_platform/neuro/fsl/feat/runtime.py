@@ -22,7 +22,7 @@ from .models import (
     validate_confounds_rows,
     write_text_file,
 )
-from .selection import resolve_first_level_inputs
+from .selection import _file_key, resolve_first_level_inputs
 from ..common import (
     FslRuntimeBackendSpec,
     build_fsl_container_prepare_shell,
@@ -47,7 +47,6 @@ def build_runtime_plan(
     if stage_name != "first_level":
         raise ValueError("FEAT runtime planning supports only analysis stage first_level.")
 
-    model = load_model_spec(str(analysis_block.get("model_ref", "default")), dict(analysis_block.get("model", {})))
     stage_config = dict(analysis_block.get("stage_config", {}))
     validation_config = dict(stage_config.get("validation", {}))
     settings = dict(stage_config.get("settings", {}))
@@ -68,13 +67,44 @@ def build_runtime_plan(
         workspace_root=workspace_root,
     )
 
+    model = load_model_spec(str(analysis_block.get("model_ref", "default")), dict(analysis_block.get("model", {})))
     output_root = _resolve_manifest_path(workspace_root, manifest["execution"]["output_dir"])
-    output_data_dirname = (
-        manifest.get("tool", {}).get("runtime_metadata", {}).get("output_data_dirname") or "fsl_feat"
-    )
+    metadata = manifest.get("tool", {}).get("runtime_metadata", {})
+    output_data_dirname = metadata.get("output_data_dirname") or "fsl_feat"
     output_data_root = (output_root / output_data_dirname).resolve()
     fsf_root = (output_root / "fsf").resolve()
     unit_marker_root = (output_root / "runtime-plan-markers" / "feat").resolve()
+    targets = []
+    inputs = {batch_path}
+    for resolved in resolved_inputs:
+        inputs.add(resolved["bold_path"])
+        inputs.update(resolved["ev_paths_by_name"].values())
+        if resolved["confounds_path"] is not None:
+            inputs.add(resolved["confounds_path"])
+        stem = _feat_output_stem(resolved["bids_base"], output_desc=output_desc)
+        parent = _feat_output_parent(row=resolved["row"], entities=resolved["entities"])
+        out_dir = (output_data_root / parent / f"{stem}.feat").resolve()
+        fsf_path = (fsf_root / parent / f"{stem}.fsf").resolve()
+        targets.append((_sanitize_unit_id(stem), out_dir, fsf_path))
+
+    # The workflow writes its preparation marker even when no image pull is needed.
+    files = [Path(plan_path), Path(command_script_path), unit_marker_root / "_container-ready.txt"]
+    markers = set()
+    if metadata.get("completion_marker_filename"):
+        markers.add((output_root / metadata["completion_marker_filename"]).resolve())
+    completion = manifest.get("outputs", {}).get("completion_marker")
+    if completion:
+        markers.add(_resolve_manifest_path(workspace_root, completion))
+    files.extend(markers)
+    for label, _, fsf_path in targets:
+        files.extend((fsf_path, unit_marker_root / f"{label}.txt"))
+    _check_targets(
+        inputs=inputs,
+        files=files,
+        results=[out_dir for _, out_dir, _ in targets],
+        roots=[output_data_root, fsf_root, unit_marker_root],
+    )
+
     output_data_root.mkdir(parents=True, exist_ok=True)
     fsf_root.mkdir(parents=True, exist_ok=True)
     unit_marker_root.mkdir(parents=True, exist_ok=True)
@@ -93,20 +123,10 @@ def build_runtime_plan(
     steps: list[dict[str, Any]] = []
     units: list[dict[str, Any]] = []
     runtime_environment = build_fsl_headless_env(backend_spec.environment)
-    allow_missing_evs = bool(validation_config.get("allow_missing_evs", False))
-    require_confounds = bool(validation_config.get("require_confounds", False))
     empty_ev_policy = _resolve_empty_ev_policy(validation_config.get("empty_ev_policy"))
     overwrite_results = bool(stage_config.get("overwrite", {}).get("results", False))
 
-    for resolved in resolved_inputs:
-        output_stem = _feat_output_stem(str(resolved["bids_base"]), output_desc=output_desc)
-        unit_label = _sanitize_unit_id(output_stem)
-        output_parent = _feat_output_parent(
-            row=resolved["row"],
-            entities=resolved["entities"],
-        )
-        out_dir = (output_data_root / output_parent / f"{output_stem}.feat").resolve()
-        fsf_path = (fsf_root / output_parent / f"{output_stem}.fsf").resolve()
+    for resolved, (unit_label, out_dir, fsf_path) in zip(resolved_inputs, targets):
         out_dir.parent.mkdir(parents=True, exist_ok=True)
         fsf_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -139,12 +159,6 @@ def build_runtime_plan(
             tr=tr,
         )
 
-        if plan.missing_evs and not allow_missing_evs:
-            raise ValueError(f"Missing EV files for {plan.bids_base}: {', '.join(plan.missing_evs)}")
-
-        if require_confounds and plan.confounds_path is None:
-            raise ValueError(f"Confounds are required but were not resolved for {plan.bids_base}.")
-
         if ev_problems:
             raise ValueError(f"Invalid EV files for {plan.bids_base}: {'; '.join(ev_problems)}")
 
@@ -171,10 +185,10 @@ def build_runtime_plan(
             npts=nvols,
             settings=settings | {"overwrite_design": bool(stage_config.get("overwrite", {}).get("design", False))},
         )
-        write_text_file(fsf_path, fsf_text)
-        preflight_ok, preflight_message = preflight_feat_model(fsf_path)
+        preflight_ok, preflight_message = preflight_feat_model(fsf_path, fsf_text=fsf_text)
         if not preflight_ok:
             raise ValueError(f"FEAT preflight failed for {plan.bids_base}: {preflight_message}")
+        write_text_file(fsf_path, fsf_text)
 
         marker_path = unit_marker_root / f"{unit_label}.txt"
         command = _build_feat_runtime_command(
@@ -188,6 +202,8 @@ def build_runtime_plan(
             "row": plan.row,
             "bids_base": plan.bids_base,
             "bold_path": str(plan.bold_path),
+            "confounds_path": str(plan.confounds_path) if plan.confounds_path else None,
+            "ev_paths_by_name": {name: str(path) for name, path in plan.ev_paths_by_name.items()},
             "output_dir": str(out_dir),
             "fsf_path": str(fsf_path),
             "command": command,
@@ -233,6 +249,37 @@ def build_runtime_plan(
     write_runtime_plan(plan, plan_path)
     write_command_script(plan, command_script_path)
     return plan
+
+
+def _check_targets(*, inputs: set[Path], files: list[Path], results: list[Path], roots: list[Path]) -> None:
+    """Reserve each output file and complete .feat tree before creating directories."""
+    occupied = {str(path).casefold() for path in inputs}
+    identities = {_file_key(path) for path in inputs}
+    directories = set(roots)
+    for path in inputs:
+        directories.update(path.parents)
+
+    for paths, is_result in ((files, False), (results, True)):
+        for target in paths:
+            path = target.resolve()
+            identity = None
+            if path.exists():
+                if not (path.is_dir() if is_result else path.is_file()):
+                    raise ValueError(f"FEAT output type collision: {path}. Check output files and directories.")
+                identity = _file_key(path)
+            key = str(path).casefold()
+            if key in occupied or identity in identities:
+                raise ValueError(f"FEAT output path collision: {path}. Choose distinct inputs and output targets.")
+            occupied.add(key)
+            if identity is not None:
+                identities.add(identity)
+            directories.update(path.parents)
+
+    for root in roots:
+        directories.update(root.parents)
+    for directory in directories:
+        if str(directory).casefold() in occupied or (directory.exists() and not directory.is_dir()):
+            raise ValueError(f"FEAT directory collision: {directory}. Choose separate files and output directories.")
 
 
 def write_runtime_plan(plan: Mapping[str, Any], plan_path: str | Path) -> Path:

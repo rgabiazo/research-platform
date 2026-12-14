@@ -471,8 +471,6 @@ def _apply_fmripost_aroma_first_level_template(
             "patterns": [
                 "{derivative_root}/{subject_dir}/{session_dir}/func/{bids_base}_space-MNI152NLin6Asym_res-2_desc-nonaggrDenoised_bold.nii.gz",
                 "{derivative_root}/{subject_dir}/func/{bids_base}_space-MNI152NLin6Asym_res-2_desc-nonaggrDenoised_bold.nii.gz",
-                "{derivative_root}/{subject_dir}/{session_dir}/func/{bids_base}_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz",
-                "{derivative_root}/{subject_dir}/func/{bids_base}_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz",
             ],
         },
         "confounds": {

@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from typing import Any
 
 
@@ -312,20 +313,26 @@ def feat_results_complete(out_dir: Path) -> bool:
     return (out_dir / "report.html").exists()
 
 
-def preflight_feat_model(fsf_path: Path) -> tuple[bool, str]:
+def preflight_feat_model(fsf_path: Path, *, fsf_text: str | None = None) -> tuple[bool, str]:
     feat_model_path = shutil.which("feat_model")
     if not feat_model_path:
         return True, "feat_model not found; skipping preflight."
 
-    base_name = fsf_path.with_suffix("").name
     try:
-        completed = subprocess.run(
-            [feat_model_path, base_name],
-            cwd=fsf_path.parent,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        # feat_model writes matrices and other sidecars beside its design.
+        with tempfile.TemporaryDirectory(prefix="feat-model-") as scratch:
+            design = Path(scratch) / fsf_path.name
+            if fsf_text is None:
+                shutil.copyfile(fsf_path, design)
+            else:
+                design.write_text(fsf_text, encoding="utf-8")
+            completed = subprocess.run(
+                [feat_model_path, design.stem],
+                cwd=design.parent,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
     except Exception as exc:
         return False, f"feat_model preflight failed: {exc}"
 

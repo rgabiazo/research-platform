@@ -16,6 +16,9 @@ from research_platform.neuro.fsl.feat.adapter import FeatAnalysisAdapter
 
 
 class FeatAnalysisAdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch("shutil.which", return_value=None))
+
     def test_scaffold_project_defaults_make_slurm_container_ready_without_tool_profile_modules(self) -> None:
         defaults = FeatAnalysisAdapter().scaffold_project_defaults(
             project_name="project-demo",
@@ -72,6 +75,7 @@ class FeatAnalysisAdapterTests(unittest.TestCase):
         self.assertEqual(defaults["inputs"]["confounds"]["root_ref"], "feat_confounds")
         self.assertEqual(defaults["inputs"]["evs"]["root_ref"], "evs")
         self.assertIn("desc-nonaggrDenoised_bold.nii.gz", "\n".join(defaults["inputs"]["bold"]["patterns"]))
+        self.assertNotIn("desc-preproc", "\n".join(defaults["inputs"]["bold"]["patterns"]))
         self.assertIn("desc-confounds_noGSR.txt", "\n".join(defaults["inputs"]["confounds"]["patterns"]))
         self.assertEqual(defaults["stage"]["settings"]["norm"], 1)
 

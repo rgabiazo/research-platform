@@ -13,14 +13,14 @@ outputs under `artifacts/runs/<run-id>/`.
 ## Prerequisites and environment
 
 - The project has `config/analysis.yaml` and a first-level model under `config/analysis/models/`.
-- Preprocessed BOLD data, events, and confounds are available locally and remotely.
+- The intended BOLD derivative, events and confounds are available locally and remotely.
 - The selected SLURM target can run the configured FSL backend.
 
 Use synthetic labels while validating the workflow:
 
 ```bash
 export PROJECT="<project>"
-export MODEL="<model>"
+export MODEL="task_glm"
 export BATCH="synthetic-first-level"
 export TASK="exampletask"
 export SUBJECT="synthetic01"
@@ -28,7 +28,7 @@ export HPC_LOGIN_USER="<cluster-user>"
 export HPC_LOGIN_HOST="<login-host>"
 
 export LOCAL_BIDS_ROOT="/path/to/synthetic-bids"
-export LOCAL_DERIV_ROOT="/path/to/synthetic-bids/derivatives/preprocessed"
+export LOCAL_DERIV_ROOT="/path/to/synthetic-bids/derivatives/fmripost_aroma"
 export LOCAL_EVENTS_ROOT="/path/to/synthetic-bids/derivatives/events"
 
 export REMOTE_BIDS_ROOT="<remote-bids-root>"
@@ -91,6 +91,11 @@ rp project init bids-analysis \
   --task-id "$TASK"
 ```
 
+The AROMA template requires `desc-nonaggrDenoised` BOLD files. For older
+projects, remove preproc and wildcard fallback patterns from
+`analysis.inputs.bold.patterns` in `config/analysis.yaml` before discovery.
+[Choose one image and compatible auxiliary files per run](../analysis-workflows.md#choose-one-input-per-run).
+
 Use `--template deepprep-t1w-first-level` when the configured BOLD input is a DeepPrep T1w-space
 derivative. Adjust design settings through `rp analysis design configure first-level` or project
 configuration, not one-off edits to generated FSFs.
@@ -123,7 +128,9 @@ rp batch discover analysis bids \
   --task-id "$TASK"
 ```
 
-Review the selected manifest before planning or syncing data.
+Review the selected manifest before planning or syncing data. Discovery
+checks BOLD images. Use the local preflight below to check timing files
+and confounds for the selected runs.
 
 ## Run a local preflight
 
@@ -146,6 +153,10 @@ python pipelines/analysis-bids/scripts/run_bids_analysis.py \
   --plan-only
 ```
 
+When available, `feat_model` checks each design in a temporary directory
+before the planner writes its FSF. The plan records skipped checks when
+the tool is unavailable.
+
 Inspect the filtered batch and a representative synthetic FSF:
 
 ```bash
@@ -155,7 +166,11 @@ FSF="artifacts/runs/$PLAN_RUN_ID/outputs/fsf/sub-synthetic01/ses-01/sub-syntheti
 grep -n 'evs_real\|evtitle1\|shape1\|convolve1\|custom1' "$FSF"
 ```
 
-Check TR, volume count, confounds, EV ordering, empty-EV policy, contrasts, and registration settings.
+Compare each step in `artifacts/runs/$PLAN_RUN_ID/outputs/fsl-feat-plan.json`
+with the intended image, confounds and timing files. The scaffold's `task_glm`
+model needs a file for each of `condition_a`, `condition_b` and `button_press`.
+Check TR, volume count, EV ordering, empty-EV policy, contrasts and
+registration settings before syncing.
 
 ## Sync and verify remote inputs
 

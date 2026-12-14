@@ -833,7 +833,7 @@ rp project init bids-analysis \
 
 The fMRIPost-AROMA template generates:
 
-- non-aggressive AROMA BOLD input patterns with a preprocessed-BOLD fallback
+- non-aggressively denoised AROMA BOLD inputs ending in `_desc-nonaggrDenoised_bold.nii.gz`
 - external EV and confound roots under `analysis.external_input_roots`
 - `*_desc-confounds_noGSR.txt` confound patterns
 - `*_desc-<ev>_events.txt` EV patterns
@@ -859,6 +859,59 @@ rp project init bids-analysis \
 The DeepPrep T1w template generates `*_space-T1w_desc-preproc_bold.nii.gz` BOLD patterns, external
 EV/confound roots, noGSR confound patterns, and first-level settings for already-preprocessed inputs
 with registration, motion correction, slice timing, BET, normalization, and smoothing off.
+
+#### Choose one input per run
+
+Batch discovery checks BOLD files only. A row identifies a subject, optional
+session, task and optional run. Use the labels exactly as written, including
+case, plus signs and zero padding. If a selector is blank, it can select
+several distinct runs. Avoid duplicate or overlapping rows. Runtime planning
+requires a BOLD match for every row.
+
+All configured patterns contribute matches. A run must have one regular
+`_bold.nii` or `_bold.nii.gz` file across those patterns. Narrow
+`analysis.inputs.bold.patterns` in `config/analysis.yaml` to the intended
+acquisition, direction, echo, space, resolution and description. Separate
+files with the same four batch labels are ambiguous. Repeated matches to
+the same resolved file are fine if the labels agree.
+
+For older fMRIPost-AROMA projects, remove `desc-preproc` and wildcard fallback
+patterns. Keep only the session and sessionless patterns for
+`space-MNI152NLin6Asym_res-2_desc-nonaggrDenoised_bold.nii.gz`. If your model
+needs preprocessed images, configure preproc-only patterns explicitly.
+Rediscover the batch and review the selected runs before planning.
+
+Runtime planning also checks all patterns for each model EV and for
+confounds. Each EV needs its own regular timing file. Use `{bids_base}`
+and `{ev_name}` to select run-specific timings. To reuse an identical
+schedule for one condition across runs, specify an exact path such as
+`{input_root}/shared/{ev_name}.txt`. Wildcard matches cannot authorize
+reuse. Confounds must be run-specific. Optional confounds may be absent.
+Ambiguous matches or conflicting run labels stop planning even for
+optional inputs. Check `bold_path`, `ev_paths_by_name` and `confounds_path`
+in each runtime plan step.
+
+For example, suppose the synthetic run `sub-synthetic01_ses-01_task-exampletask_run-01`
+has two images in `sub-synthetic01/ses-01/func/`. For an AROMA analysis, keep
+the first pattern below and remove the second from the older project.
+
+```text
+{derivative_root}/{subject_dir}/{session_dir}/func/{bids_base}_space-MNI152NLin6Asym_res-2_desc-nonaggrDenoised_bold.nii.gz
+{derivative_root}/{subject_dir}/{session_dir}/func/{bids_base}_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz
+```
+
+Here `{bids_base}` is the run label above. It retains acquisition, direction
+and echo when present and drops `space`, `res` and `desc`. For the scaffold's
+`task_glm` model, check these filenames under the corresponding derivative,
+EV and confound roots in `outputs/fsl-feat-plan.json` after local preflight.
+
+```text
+sub-synthetic01_ses-01_task-exampletask_run-01_space-MNI152NLin6Asym_res-2_desc-nonaggrDenoised_bold.nii.gz
+sub-synthetic01_ses-01_task-exampletask_run-01_desc-condition_a_events.txt
+sub-synthetic01_ses-01_task-exampletask_run-01_desc-condition_b_events.txt
+sub-synthetic01_ses-01_task-exampletask_run-01_desc-button_press_events.txt
+sub-synthetic01_ses-01_task-exampletask_run-01_desc-confounds_noGSR.txt
+```
 
 #### Design configure
 
@@ -905,8 +958,12 @@ Supported values:
   temporal derivative is disabled for that run, and no custom EV file is attached for that EV.
 - `fail`: an existing empty EV file is treated as a validation error.
 
-Missing EV files remain controlled by `allow_missing_evs`; malformed non-empty EV files always fail
-validation. A run command can override the project default for one plan or submission:
+Every EV in `ev_order` needs a file, even when `allow_missing_evs` is set.
+Use an empty file with `as_zero` only when the run truly had zero events
+for that condition. Recover missing timing data before planning. If you
+change the EVs or their order, update the model's contrast weights to match.
+Malformed non-empty EV files fail validation. A run command can override
+the empty-file policy for one plan or submission:
 
 ```bash
 rp run plan analysis bids \

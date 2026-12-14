@@ -2,17 +2,29 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
+from dataclasses import dataclass
 import glob
 from pathlib import Path, PurePosixPath
+import re
 from typing import Any
 
-from ..common import (
-    build_bids_base,
-    normalize_entity_label,
-    parse_bidsish_entities,
-    render_path_pattern,
-    resolve_reference_path,
-)
+from ..._bold import IMAGE_ENTITIES, RUN_FIELDS, parse_bold_entities, validate_run_identity
+from ..common import normalize_entity_label, render_path_pattern, resolve_reference_path
+
+
+@dataclass(frozen=True)
+class _Bold:
+    path: Path
+    entities: dict[str, str]
+
+    @property
+    def row(self) -> dict[str, str]:
+        return {field: self.entities.get(field, "") for field in RUN_FIELDS.values()}
+
+    @property
+    def base(self) -> str:
+        return "_".join(value for key, value in self.entities.items() if key not in IMAGE_ENTITIES)
 
 
 def discover_batch_rows(
@@ -21,22 +33,8 @@ def discover_batch_rows(
     selectors: dict[str, str | None],
     context: dict[str, Any],
 ) -> list[dict[str, str]]:
-    bold_matches = _discover_bold_matches(Path(derivative_root), context=context)
-    discovered: dict[tuple[str, str, str, str], dict[str, str]] = {}
-    normalized_selectors = _normalize_selectors(selectors)
-    for bold_path in bold_matches:
-        entities = parse_bidsish_entities(bold_path)
-        row = {
-            "subject_id": entities.get("subject_id", ""),
-            "session_id": entities.get("session_id", ""),
-            "task_id": entities.get("task_id", ""),
-            "run_id": entities.get("run_id", ""),
-        }
-        if not _row_matches_selectors(row, normalized_selectors):
-            continue
-        key = (row["subject_id"], row["session_id"], row["task_id"], row["run_id"])
-        discovered[key] = row
-    return [discovered[key] for key in sorted(discovered)]
+    images = _select_bold(Path(derivative_root).resolve(), [selectors], context, discovery=True)
+    return [image.row for image in images]
 
 
 def resolve_first_level_inputs(
@@ -46,55 +44,100 @@ def resolve_first_level_inputs(
     context: dict[str, Any],
     workspace_root: str | Path,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    derivative_root_path = Path(derivative_root).resolve()
-    resolved: list[dict[str, Any]] = []
-    skipped_rows: list[dict[str, str]] = []
+    root = Path(derivative_root).resolve()
+    images = _select_bold(root, batch_rows, context)
+    specs = _auxiliary_specs(context, workspace_root)
+    assignments = {_file_key(image.path): (image.base, "BOLD", set()) for image in images}
+    resolved = []
+    for image in images:
+        confounds = None
+        timings = {}
+        values = {
+            "derivative_root": str(root),
+            "subject_dir": image.entities["subject_id"],
+            "session_dir": image.entities.get("session_id", ""),
+            "bids_base": image.base,
+        }
+        for spec in specs:
+            path, explicit = _select_auxiliary(image, spec, values | spec.values)
+            if path is None:
+                if spec.required:
+                    raise ValueError(f"Missing required {spec.label} for {image.base}. Check input patterns and root.")
+                continue
 
-    for row in batch_rows:
-        bold_matches = _resolve_row_bold_matches(
-            derivative_root_path=derivative_root_path,
-            row=row,
-            context=context,
+            key = _file_key(path)
+            if key in assignments:
+                unit, prior, previous_explicit = assignments[key]
+                # Only a common literal timing path can express intentional reuse.
+                explicit &= previous_explicit
+                if spec.ev is None or spec.label != prior or not explicit:
+                    raise ValueError(
+                        f"{image.base} {spec.label} reuses {unit} {prior}: {path}. "
+                        "Narrow the patterns or specify an exact shared timing path for the same EV."
+                    )
+            assignments[key] = image.base, spec.label, explicit
+            if spec.ev is None:
+                confounds = path
+            else:
+                timings[spec.ev] = path
+
+        resolved.append({
+            "row": image.row,
+            "entities": image.entities,
+            "bids_base": image.base,
+            "bold_path": image.path,
+            "confounds_path": confounds,
+            "ev_paths_by_name": timings,
+            "missing_evs": [],
+        })
+    return resolved, []
+
+
+def _file_key(path: Path) -> tuple[int, int]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino
+
+
+@dataclass(frozen=True)
+class _Auxiliary:
+    ev: str | None
+    required: bool
+    patterns: list[str]
+    values: dict[str, str]
+
+    @property
+    def label(self) -> str:
+        return f"EV {self.ev}" if self.ev is not None else "confounds"
+
+
+def _auxiliary_specs(context: dict[str, Any], workspace_root: str | Path) -> list[_Auxiliary]:
+    inputs = context.get("analysis_inputs", {})
+    stage = context.get("analysis_stage", context.get("stage_config", {}))
+    validation = stage.get("validation", {})
+    ev_order = context.get("analysis_model", {}).get("ev_order", [])
+    if not isinstance(ev_order, (list, tuple)) or any(
+        not isinstance(name, str) or not name.strip() for name in ev_order
+    ):
+        raise ValueError("FEAT ev_order must be a sequence of nonempty EV names.")
+    ev_order = [name.strip() for name in ev_order]
+    if len(set(ev_order)) != len(ev_order):
+        raise ValueError("FEAT ev_order must name each EV only once.")
+    specs = []
+    for name in ("confounds", "evs"):
+        config = inputs.get(name, {})
+        root = _resolve_analysis_input_root(
+            input_name=name, input_config=config, context=context, workspace_root=workspace_root
         )
-        if not bold_matches:
-            skipped_rows.append(
-                {
-                    "subject_id": row.get("subject_id", ""),
-                    "session_id": row.get("session_id", ""),
-                    "task_id": row.get("task_id", ""),
-                    "run_id": row.get("run_id", ""),
-                    "reason": "No matching FEAT input BOLD runs were resolved from the configured patterns.",
-                }
-            )
-            continue
-
-        for bold_path in bold_matches:
-            entities = parse_bidsish_entities(bold_path)
-            bids_base = build_bids_base(entities)
-            ev_paths_by_name, missing_evs = _resolve_ev_paths(
-                workspace_root=workspace_root,
-                entities=entities,
-                bids_base=bids_base,
-                context=context,
-            )
-            resolved.append(
-                {
-                    "row": {name: row.get(name, "") for name in ("subject_id", "session_id", "task_id", "run_id")},
-                    "entities": entities,
-                    "bids_base": bids_base,
-                    "bold_path": bold_path,
-                    "confounds_path": _resolve_confounds_path(
-                        derivative_root_path=derivative_root_path,
-                        workspace_root=workspace_root,
-                        entities=entities,
-                        bids_base=bids_base,
-                        context=context,
-                    ),
-                    "ev_paths_by_name": ev_paths_by_name,
-                    "missing_evs": missing_evs,
-                }
-            )
-    return resolved, skipped_rows
+        values = {}
+        if root is not None:
+            values["input_root"] = values["ev_root" if name == "evs" else "confounds_root"] = str(root)
+        patterns = _string_list(config.get("patterns"))
+        if name == "confounds":
+            required = bool(config.get("required") or validation.get("require_confounds"))
+            specs.append(_Auxiliary(None, required, patterns, values))
+        else:
+            specs.extend(_Auxiliary(ev, True, patterns, values | {"ev_name": ev}) for ev in ev_order)
+    return specs
 
 
 def expected_remote_input_files(
@@ -149,169 +192,175 @@ def expected_remote_input_files(
     return deduped
 
 
-def _discover_bold_matches(derivative_root: Path, *, context: dict[str, Any]) -> list[Path]:
-    inputs = context.get("analysis_inputs", {})
-    bold_config = inputs.get("bold", {}) if isinstance(inputs, dict) else {}
-    patterns = _string_list(bold_config.get("patterns"))
-    if not patterns:
-        return []
-    render_values = {
-        "derivative_root": str(derivative_root),
-        "subject_dir": "sub-*",
-        "session_dir": "ses-*",
-        "bids_base": "*",
-    }
+def _comparison_label(label: str) -> str:
+    if label.startswith("run-"):
+        return "run-" + (label[4:].lstrip("0") or "0")
+    return label.casefold()
+
+
+def _may_be_selected(path: Path, selectors: list[dict[str, str]]) -> bool:
+    """Use available identity hints to scope errors in malformed matches."""
+    hints: dict[str, set[str]] = defaultdict(set)
+    for token in (*path.parent.parts, *path.name.split(".", 1)[0].split("_")):
+        key, _, label = token.partition("-")
+        if key in RUN_FIELDS and re.fullmatch("[A-Za-z0-9+]+", label):
+            hints[RUN_FIELDS[key]].add(_comparison_label(token))
+    return any(
+        all(key not in hints or _comparison_label(value) in hints[key] for key, value in row.items())
+        for row in selectors
+    )
+
+
+def _render_pattern(pattern: str, values: dict[str, str], label: str) -> str:
+    unknown = set(re.findall(r"{([a-zA-Z0-9_]+)}", pattern)) - values.keys()
+    if unknown:
+        raise ValueError(f"Unresolved {label} pattern: {pattern}. Check {sorted(unknown)}.")
+    return render_path_pattern(pattern, values)
+
+
+def _check_discovery_rows(images: dict[tuple[str, ...], _Bold]) -> None:
+    # A missing session or run becomes a wildcard when the batch is read.
+    for identity, image in images.items():
+        sub, ses, task, run = identity
+        for key in ((sub, "", task, run), (sub, ses, task, ""), (sub, "", task, "")):
+            if key != identity and key in images:
+                raise ValueError(
+                    f"Overlapping FEAT discovery rows for {image.row}: {images[key].path} and {image.path}. "
+                    "Narrow analysis.inputs.bold.patterns to disjoint runs."
+                )
+
+
+def _select_bold(
+    root: Path,
+    rows: list[dict[str, str | None]],
+    context: dict[str, Any],
+    *,
+    discovery: bool = False,
+) -> list[_Bold]:
+    patterns = _string_list(context.get("analysis_inputs", {}).get("bold", {}).get("patterns"))
+    values = {"derivative_root": glob.escape(str(root)), "subject_dir": "sub-*", "session_dir": "ses-*", "bids_base": "*"}
     matches: set[Path] = set()
+    denoised: set[Path] | None = None
     for pattern in patterns:
-        rendered = render_path_pattern(pattern, render_values)
+        paths = {Path(match) for match in glob.glob(_render_pattern(pattern, values, "BOLD"), recursive=True)}
+        matches.update(paths)
+        if re.search(r"desc-[^_]*denois|aggrDenoised", Path(pattern).name, re.IGNORECASE):
+            if denoised is None:
+                denoised = set()
+            denoised.update(paths)
+
+    # Index requested selectors by the fields they constrain. Each candidate
+    # needs at most sixteen lookups, even for a large fully specified batch.
+    selectors = []
+    requests = defaultdict(dict)
+    for index, row in enumerate(rows):
+        selector = {
+            key: label for prefix, key in RUN_FIELDS.items()
+            if (label := normalize_entity_label(row.get(key), prefix=prefix))
+        }
+        fields = tuple(selector)
+        key = tuple(map(_comparison_label, selector.values()))
+        if key in requests[fields]:
+            raise ValueError(f"Duplicate FEAT batch row: {selector}")
+        requests[fields][key] = index
+        selectors.append(selector)
+
+    selected: list[list[_Bold]] = [[] for _ in rows]
+    seen: dict[tuple[str, ...], _Bold] = {}
+    files: dict[tuple[int, int], Path] = {}
+    for path in sorted(matches):
+        target = path.resolve()
+        try:
+            entities = parse_bold_entities(path, root=root)
+            if path != target and parse_bold_entities(target, root=root) != entities:
+                raise ValueError(f"Incompatible BOLD alias: {path} -> {target}")
+        except ValueError as exc:
+            if any(
+                _may_be_selected(item.relative_to(root) if item.is_relative_to(root) else item, selectors)
+                for item in {path, target}
+            ):
+                raise ValueError(f"{exc}. Check BOLD patterns and run labels.") from exc
+            continue
+        image = _Bold(target, entities)
+        row = image.row
+        identity = {key: _comparison_label(value) for key, value in row.items()}
+        owners = [
+            lookup[key] for fields, lookup in requests.items()
+            if (key := tuple(identity[field] for field in fields)) in lookup
+        ]
+        if not owners:
+            continue
+        if len(owners) > 1:
+            raise ValueError(f"Overlapping FEAT batch rows select {image.base}: {path}")
+        index = owners[0]
+        if not target.is_file():
+            raise ValueError(f"Expected a regular BOLD file for {image.base}: {path}")
+        key = tuple(identity.values())
+        if key in seen:
+            prior = seen[key]
+            if prior.path == target:
+                continue
+            raise ValueError(
+                f"Ambiguous BOLD inputs for {row}: {prior.path} and {target}. "
+                "Narrow analysis.inputs.bold.patterns to one image per run."
+            )
+        file_key = _file_key(target)
+        if file_key in files:
+            raise ValueError(
+                f"One BOLD file has conflicting run labels: {files[file_key]} and {target}. "
+                "Narrow analysis.inputs.bold.patterns or correct the input files."
+            )
+        files[file_key] = target
+        seen[key] = image
+        selected[index].append(image)
+
+    if discovery:
+        _check_discovery_rows(seen)
+    eligible = {path.resolve() for path in denoised} if denoised is not None else None
+    for selector, group in zip(selectors, selected):
+        if not group and not discovery:
+            raise ValueError(f"No matching FEAT BOLD input for {selector}. Check analysis.inputs.bold.patterns.")
+        group.sort(key=lambda image: tuple(image.row.values()))
+        for image in group:
+            if any(image.row[field] != label for field, label in selector.items()):
+                raise ValueError(f"BOLD labels must match {selector} exactly: {image.path}")
+            if eligible is not None and image.path not in eligible:
+                raise ValueError(
+                    f"Expected denoised BOLD for {image.base}, found {image.path}. "
+                    "Remove fallback patterns or configure preproc-only patterns explicitly."
+                )
+    return [image for group in selected for image in group]
+
+
+def _select_auxiliary(
+    image: _Bold, spec: _Auxiliary, values: dict[str, str]
+) -> tuple[Path | None, set[Path]]:
+    label = spec.label
+    candidates: dict[Path, set[Path]] = defaultdict(set)
+    root = Path(values.get("input_root", values["derivative_root"]))
+    escaped = {name: glob.escape(value) for name, value in values.items()}
+    for pattern in spec.patterns:
+        rendered = _render_pattern(pattern, escaped, f"{label} for {image.base}")
         for match in glob.glob(rendered, recursive=True):
             path = Path(match)
-            if path.exists():
-                matches.add(path.resolve())
-    return sorted(matches)
-
-
-def _resolve_row_bold_matches(
-    *,
-    derivative_root_path: Path,
-    row: dict[str, str],
-    context: dict[str, Any],
-) -> list[Path]:
-    normalized_row = _normalize_selectors(row)
-    matches = _discover_bold_matches(derivative_root_path, context=context)
-    selected: list[Path] = []
-    for path in matches:
-        entities = parse_bidsish_entities(path)
-        candidate = {
-            "subject_id": entities.get("subject_id", ""),
-            "session_id": entities.get("session_id", ""),
-            "task_id": entities.get("task_id", ""),
-            "run_id": entities.get("run_id", ""),
-        }
-        if _row_matches_selectors(candidate, normalized_row):
-            selected.append(path)
-    return selected
-
-
-def _resolve_confounds_path(
-    *,
-    derivative_root_path: Path,
-    workspace_root: str | Path,
-    entities: dict[str, str],
-    bids_base: str,
-    context: dict[str, Any],
-) -> Path | None:
-    inputs = context.get("analysis_inputs", {})
-    confounds_config = inputs.get("confounds", {}) if isinstance(inputs, dict) else {}
-    patterns = _string_list(confounds_config.get("patterns"))
-    if not patterns:
-        return None
-    input_root = _resolve_analysis_input_root(
-        input_name="confounds",
-        input_config=confounds_config,
-        context=context,
-        workspace_root=workspace_root,
-    )
-    render_values = _pattern_values(
-        derivative_root=str(derivative_root_path),
-        entities=entities,
-        bids_base=bids_base,
-        input_root=str(input_root) if input_root is not None else "",
-    ) | {"confounds_root": str(input_root) if input_root is not None else ""}
-    for pattern in patterns:
-        rendered = render_path_pattern(pattern, render_values)
-        for match in sorted(glob.glob(rendered, recursive=True)):
-            path = Path(match)
-            if path.exists():
-                return path.resolve()
-    return None
-
-
-def _resolve_ev_paths(
-    *,
-    workspace_root: str | Path,
-    entities: dict[str, str],
-    bids_base: str,
-    context: dict[str, Any],
-) -> tuple[dict[str, Path], list[str]]:
-    inputs = context.get("analysis_inputs", {})
-    ev_config = inputs.get("evs", {}) if isinstance(inputs, dict) else {}
-    ev_patterns = _string_list(ev_config.get("patterns"))
-    if not ev_patterns:
-        return {}, list(context.get("analysis_model", {}).get("ev_order", []))
-
-    ev_root = _resolve_analysis_input_root(
-        input_name="evs",
-        input_config=ev_config,
-        context=context,
-        workspace_root=workspace_root,
-    )
-    if ev_root is None:
-        return {}, list(context.get("analysis_model", {}).get("ev_order", []))
-
-    model = context.get("analysis_model", {})
-    ev_order = [str(name).strip() for name in model.get("ev_order", []) if str(name).strip()]
-    resolved: dict[str, Path] = {}
-    missing: list[str] = []
-    render_values = _pattern_values(
-        derivative_root="",
-        entities=entities,
-        bids_base=bids_base,
-        input_root=str(ev_root),
-    ) | {"ev_root": str(ev_root)}
-    for ev_name in ev_order:
-        ev_path = None
-        for pattern in ev_patterns:
-            rendered = render_path_pattern(pattern, render_values | {"ev_name": ev_name})
-            matches = [Path(match) for match in sorted(glob.glob(rendered, recursive=True))]
-            existing = [match.resolve() for match in matches if match.exists()]
-            if existing:
-                ev_path = existing[0]
-                break
-        if ev_path is None:
-            missing.append(ev_name)
-        else:
-            resolved[ev_name] = ev_path
-    return resolved, missing
-
-
-def _pattern_values(*, derivative_root: str, entities: dict[str, str], bids_base: str, input_root: str = "") -> dict[str, str]:
-    return {
-        "derivative_root": derivative_root,
-        "input_root": input_root,
-        "subject_dir": entities.get("subject_id", ""),
-        "session_dir": entities.get("session_id", ""),
-        "bids_base": bids_base,
-    }
-
-
-def _normalize_selectors(values: dict[str, str | None]) -> dict[str, str | None]:
-    return {
-        "subject_id": normalize_entity_label(values.get("subject_id"), prefix="sub"),
-        "session_id": normalize_entity_label(values.get("session_id"), prefix="ses"),
-        "task_id": normalize_entity_label(values.get("task_id"), prefix="task"),
-        "run_id": normalize_entity_label(values.get("run_id"), prefix="run"),
-    }
-
-
-def _row_matches_selectors(row: dict[str, str], selectors: dict[str, str | None]) -> bool:
-    for key in ("subject_id", "session_id", "task_id", "run_id"):
-        expected = selectors.get(key)
-        if expected is None:
-            continue
-        actual = normalize_entity_label(row.get(key), prefix=_selector_prefix(key))
-        if actual != expected:
-            return False
-    return True
-
-
-def _selector_prefix(key: str) -> str:
-    return {
-        "subject_id": "sub",
-        "session_id": "ses",
-        "task_id": "task",
-        "run_id": "run",
-    }[key]
+            target = path.resolve()
+            if not target.is_file():
+                raise ValueError(f"Expected a regular {label} file for {image.base}: {path}")
+            exact = candidates[target]
+            if not any(char in pattern for char in "*?["):
+                exact.add(path)
+            try:
+                for candidate in {path, target}:
+                    validate_run_identity(candidate, image.entities, root=root, auxiliary=True)
+                    event = re.search(r"(?:^|_)desc-(.*)_events[.]txt$", candidate.name)
+                    if event and event.group(1) != spec.ev:
+                        raise ValueError(f"Conflicting event name: {candidate}")
+            except ValueError as exc:
+                raise ValueError(f"{label} for {image.base}: {exc}") from exc
+    if len(candidates) > 1:
+        paths = ", ".join(map(str, sorted(candidates)))
+        raise ValueError(f"Ambiguous {label} for {image.base}: {paths}. Narrow the input patterns.")
+    return next(iter(candidates.items()), (None, set()))
 
 
 def _string_list(value: Any) -> list[str]:
