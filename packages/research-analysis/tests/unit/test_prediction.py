@@ -46,6 +46,7 @@ def test_model_and_report_bind_complete_fit_after_relocation(tmp_path: Path, com
     for field in ("model_sha256", "plan_sha256", "split_sha256", "input_table_sha256"):
         assert report[field] == model[field]
     assert report["metrics"]["test_count"] == len(split["test_rows"])
+    assert [p["row_number"] for p in report["predictions"]] == split["test_rows"]
 
 
 @pytest.mark.parametrize("change", [
@@ -101,6 +102,9 @@ def test_one_step_uses_train_rows_only_and_scores_in_table_order() -> None:
     report = evaluate_partition_model(**inputs, task="classification", model=model)
     assert report["metrics"]["accuracy"] == 0
     assert [(p["actual"], p["predicted"]) for p in report["predictions"]] == [(0, 1), (1, 0)]
+    assert [p["probability"] for p in report["predictions"]] == pytest.approx(
+        [0.6899744811276125, 0.31002551887238755], abs=1e-15,
+    )
 
 
 @pytest.mark.parametrize("mutation", [
@@ -214,3 +218,22 @@ def test_elastic_net_distinguishes_exact_zero_from_underflow(
     else:
         assert main(args) == 0
         assert _tabular.read_json(out)["l1_ratio"] == 0.0
+
+
+@pytest.mark.parametrize("task,kind", [
+    ("classification", "logistic_regression"), ("regression", "elastic_net_regression"),
+])
+def test_predictions_retain_source_indices_in_table_order(task: str, kind: str) -> None:
+    from research_platform.analysis._identity import split_sha256
+    from research_platform.analysis.prediction import evaluate_partition_model, fit_partition_model
+
+    rows = [{"x": str(i), "target": label} for i, label in enumerate("0011")]
+    split = create_split_manifest(rows=rows, target_column="target", table_path="data.tsv", seed=23, test_fraction=0.5)
+    split["test_rows"].reverse()
+    assert split["test_rows"] == [3, 0]
+    split["split_sha256"] = split_sha256(split)
+    inputs = dict(rows=rows, target_column="target", table_path="data.tsv", split_manifest=split)
+    model = fit_partition_model(**inputs, kind=kind, feature_columns=["x"])
+    report = evaluate_partition_model(**inputs, task=task, model=model)
+    assert [(p["row_number"], p["actual"]) for p in report["predictions"]] == [(0, 0), (3, 1)]
+    assert split["test_rows"] == [3, 0]

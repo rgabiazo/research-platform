@@ -206,9 +206,18 @@ and scores only test rows. The report carries `model_sha256`,
 uses the table format above, including labels for prepared inputs.
 Retrain older models without this binding.
 
+For both tasks, `predictions[].row_number` is the zero-based index in
+the full input table, excluding the header. Predictions follow table
+order even if the split lists test rows in another order. Regenerate
+earlier reports that numbered the test subset from zero. Standalone ML
+evaluators still number rows within the batch supplied by the caller.
+
 Local `rp` training also reproduces the logistic fit from the verified
 prepared rows and reviewed settings before publishing. It checks both
 the model digest and the portable `outputs/features.tsv` reference.
+For local logistic evaluation, `validate_tabular_evaluation` scores the
+saved model again from the verified input bytes and compares every
+report field, including JSON types, before publication.
 
 ### MVPA inputs and outputs
 

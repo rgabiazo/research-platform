@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from copy import deepcopy
 import hashlib
 import importlib.util
-import io
 import json
 import math
 import os
@@ -14035,13 +14034,6 @@ def _transaction_json(
     return _transaction_json_bytes(data, label=relative_path)
 
 
-def _transaction_json_from_path(path: Path) -> dict[str, Any]:
-    return _transaction_json_bytes(
-        _stable_regular_file_bytes(path, label="Tabular transaction JSON"),
-        label=str(path),
-    )
-
-
 def _transaction_json_bytes(data: bytes, *, label: str) -> dict[str, Any]:
     try:
         value = json.loads(
@@ -14200,7 +14192,7 @@ def _validate_tabular_scientific_contract(
     manifest: dict[str, Any],
     specs: tuple[TabularOutputSpec, ...],
 ) -> tuple[TabularOutputRecord, ...]:
-    """Verify scientific outputs and reproduce preparation and model fitting before publication."""
+    """Check scientific outputs against the reviewed inputs before publication."""
 
     validated_records = validate_tabular_staged_outputs(staging, specs)
     digests = {record.relative_path: record.sha256 for record in validated_records}
@@ -14215,7 +14207,7 @@ def _validate_tabular_scientific_contract(
             raise TabularOutputTransactionError(
                 f"Tabular output {spec.relative_path!r} contains a temporary staging reference."
             )
-        if spec.relative_path in {"split.json", "prep.json", "features.tsv", "model.json"}:
+        if spec.relative_path in {"split.json", "prep.json", "features.tsv", "model.json", "evaluation.json"}:
             checked[spec.relative_path] = data
         del data
 
@@ -14265,70 +14257,32 @@ def _validate_tabular_scientific_contract(
         raise TabularOutputTransactionError("Tabular predictor provenance is invalid.")
 
     if workflow == {"action": "evaluate", "target": "model"}:
-        evaluation = _transaction_json(
-            staging,
-            "evaluation.json",
-            expected_sha256=digests["evaluation.json"],
-        )
-        input_run = manifest.get("input_run")
-        if not isinstance(input_run, dict) or not isinstance(input_run.get("run_id"), str):
+        source = _revalidate_tabular_evaluation_input(context=context, manifest=manifest)
+        if source is None:
             raise TabularOutputTransactionError("Evaluation input-run provenance is incomplete.")
-        source = _load_tabular_input_run(context, input_run["run_id"])
-        source_split = _transaction_json_from_path(Path(source["consumed"]["split_manifest"]["path"]))
-        test_rows = source_split.get("test_rows")
-        metrics = evaluation.get("metrics")
-        predictions = evaluation.get("predictions")
-        if evaluation.get("target_column") != target or evaluation.get("feature_columns") != features:
-            raise TabularOutputTransactionError("Evaluation output conflicts with the reviewed predictor contract.")
-        confusion = evaluation.get("confusion_matrix")
-        if (
-            evaluation.get("kind") != "logistic_regression_evaluation"
-            or not isinstance(test_rows, list)
-            or not isinstance(metrics, dict)
-            or metrics.get("test_count") != len(test_rows)
-            or not isinstance(predictions, list)
-            or len(predictions) != len(test_rows)
-            or evaluation.get("table_path") != str(source["consumed"]["features_table"]["path"])
-            or set(metrics) != {"accuracy", "log_loss", "precision", "recall", "test_count"}
-            or not all(
-                _is_finite_json_number(metrics.get(name))
-                for name in ("accuracy", "log_loss", "precision", "recall")
-            )
-            or not all(0.0 <= float(metrics[name]) <= 1.0 for name in ("accuracy", "precision", "recall"))
-            or float(metrics["log_loss"]) < 0.0
-            or not isinstance(confusion, dict)
-            or set(confusion) != {"tn", "fp", "fn", "tp"}
-            or not all(_is_nonnegative_json_integer(value) for value in confusion.values())
-            or sum(confusion.values()) != len(test_rows)
-        ):
-            raise TabularOutputTransactionError("Evaluation output conflicts with its source split or model contract.")
-        source_features_bytes = _stable_regular_file_bytes(
-            Path(source["consumed"]["features_table"]["path"]),
-            label="Evaluation source features",
-        )
+        consumed = source["consumed"]
+        inputs = {}
+        for name, record in consumed.items():
+            data = _stable_regular_file_bytes(record["path"], label=f"Evaluation input {name}")
+            if hashlib.sha256(data).hexdigest() != record["sha256"]:
+                raise TabularOutputTransactionError(f"Evaluation input {name} changed during verification.")
+            inputs[name] = data
         try:
-            stream = io.StringIO(source_features_bytes.decode("utf-8"), newline="")
-            source_reader = csv.reader(stream, delimiter="\t", strict=True)
-            names = next(source_reader)
-            source_feature_rows = [dict(zip(names, row, strict=True)) for row in source_reader]
-        except (StopIteration, ValueError, csv.Error) as exc:
-            raise TabularOutputTransactionError("Evaluation source features are malformed.") from exc
-        if any(
-            not isinstance(prediction, dict)
-            or set(prediction) != {"actual", "predicted", "probability", "row_number"}
-            or prediction.get("row_number") != index
-            or prediction.get("actual") not in {0, 1}
-            or prediction.get("predicted") not in {0, 1}
-            or not _is_finite_json_number(prediction.get("probability"))
-            or not 0.0 <= float(prediction["probability"]) <= 1.0
-            or test_rows[index] < 0
-            or test_rows[index] >= len(source_feature_rows)
-            or float(source_feature_rows[test_rows[index]][target]) != float(prediction["actual"])
-            for index, prediction in enumerate(predictions)
-        ):
-            raise TabularOutputTransactionError(
-                "Evaluation predictions conflict with source row identity or binary result structure."
+            from research_platform.analysis.prediction import validate_tabular_evaluation
+
+            validate_tabular_evaluation(
+                evaluation_bytes=checked["evaluation.json"],
+                model_bytes=inputs["model"],
+                split_bytes=inputs["split_manifest"],
+                features_bytes=inputs["features_table"],
+                table_path=consumed["features_table"]["path"],
+                target_column=target,
+                feature_columns=features,
             )
+        except ImportError as exc:
+            raise TabularOutputTransactionError("Install research-analysis and research-ml to verify evaluation.") from exc
+        except (ValueError, RuntimeError) as exc:
+            raise TabularOutputTransactionError(f"Tabular evaluation verification failed. {exc}") from exc
         return _confirm_tabular_scientific_records(
             staging=staging,
             specs=specs,
@@ -15163,7 +15117,9 @@ def _stable_regular_file_sha256(path: Path, *, label: str) -> str:
     return hashlib.sha256(_stable_regular_file_bytes(path, label=label)).hexdigest()
 
 
-def _revalidate_tabular_evaluation_input(*, context: dict[str, Any], manifest: dict[str, Any]) -> None:
+def _revalidate_tabular_evaluation_input(
+    *, context: dict[str, Any], manifest: dict[str, Any],
+) -> dict[str, Any] | None:
     if manifest.get("workflow") != {"action": "evaluate", "target": "model"}:
         return
     stored = manifest.get("input_run")
@@ -15176,6 +15132,7 @@ def _revalidate_tabular_evaluation_input(*, context: dict[str, Any], manifest: d
         raise RunLifecycleError(
             "The successful training transaction changed after evaluation planning; choose a new evaluation run id."
         )
+    return current
 
 
 def _revalidate_tabular_source_inputs(*, context: dict[str, Any], manifest: dict[str, Any]) -> None:

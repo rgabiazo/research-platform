@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Literal, TypedDict, TypeVar, Unpack
 
@@ -14,8 +15,8 @@ from research_platform.ml.train import (
     regression_setting_names,
 )
 
-from ._identity import SCHEMA_VERSION, model_sha256, table_sha256, valid_digest
-from ._tabular import _json_from_bytes, numeric_value
+from ._identity import SCHEMA_VERSION, _CANONICAL, model_sha256, table_sha256, valid_digest
+from ._tabular import _json_from_bytes, _rows_from_bytes, numeric_value
 from .prep import _check_plan, _predictors
 from .splits import _validate_split
 
@@ -192,6 +193,9 @@ def evaluate_partition_model(
             feature_rows=features, targets=targets, model=model, target_column=target_column,
             table_path=table_path, **settings,
         )
+    # ML numbers its input batch. We selected held-out rows in source-table order.
+    for prediction, index in zip(report["predictions"], sorted(split_manifest["test_rows"]), strict=True):
+        prediction["row_number"] = index
     report.update({key: model[key] for key in _IDENTITY})
     return report
 
@@ -222,3 +226,32 @@ def validate_tabular_model(
     )
     if model["model_sha256"] != expected["model_sha256"]:
         raise ValueError("Model output differs from the reviewed training fit.")
+
+
+def validate_tabular_evaluation(
+    *,
+    evaluation_bytes: bytes,
+    model_bytes: bytes,
+    split_bytes: bytes,
+    features_bytes: bytes,
+    table_path: str | Path,
+    target_column: str,
+    feature_columns: list[str],
+) -> None:
+    """Rescore the reviewed local logistic model and verify the entire staged report."""
+
+    model = _json_from_bytes(model_bytes, path="model.json")
+    if model.get("feature_columns") != feature_columns:
+        raise ValueError("Model predictors differ from the reviewed evaluation predictors.")
+    split = _json_from_bytes(split_bytes, path="split.json")
+    _, rows = _rows_from_bytes(features_bytes, path=table_path)
+    expected = evaluate_partition_model(
+        rows=rows, split_manifest=split, model=model, target_column=target_column,
+        table_path=table_path, task="classification",
+    )
+    del rows
+    report = _json_from_bytes(evaluation_bytes, path="evaluation.json")
+    # Compare JSON types as well as values without building two full serialized reports.
+    chunks = zip_longest(_CANONICAL.iterencode(report), _CANONICAL.iterencode(expected))
+    if any(actual != wanted for actual, wanted in chunks):
+        raise ValueError("Evaluation report differs from the reviewed model's held-out predictions or metrics.")

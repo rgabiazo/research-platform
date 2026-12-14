@@ -218,7 +218,10 @@ the preprocessing plan using training rows and checks the staged feature
 table against the expected transformed values, unchanged cells and labels.
 For local training it also repeats the logistic fit with the reviewed
 settings and verifies the complete model and its portable table reference.
-Local publication does not independently recalculate evaluation metrics.
+For local evaluation it scores the held-out rows again with the saved
+model. Publication requires the entire staged report to match, including
+input digests, source row numbers, labels, probabilities, confusion counts
+and metrics. Evaluation never refits the model.
 
 The batch and selected input-table bytes are checked against the reviewed
 digests before computation, after staged validation, and immediately before
@@ -255,9 +258,16 @@ feature-table, and model digests. The complete upstream transaction is checked
 again after the evaluation claim is acquired, immediately before the consumer,
 and after output validation before promotion. The low-level consumer reads each
 input once, checks the expected digest over those bytes, and parses those same
-bytes; it does not validate a path and reopen it. Source drift after planning or
-during execution therefore publishes no evaluation output. Keep the rejected
-plan intact and choose a new run ID.
+bytes. Before publication, the verifier checks the training transaction
+again and verifies the exact bytes used for rescoring against the reviewed
+digests. A mismatch stops publication. Keep the rejected plan intact and
+choose a new run ID.
+
+Each prediction's `row_number` is the zero-based data row in the full input
+table. The first row after the header is row 0. Predictions follow table
+order, so their row numbers match the sorted `test_rows` in `split.json`.
+Earlier reports numbered rows within the test subset. Regenerate those
+reports before joining predictions to the original table by row number.
 
 Remote and SLURM tabular plans retain their existing experimental or plan-only
 boundary. They are not covered by local staging, output attestation, downstream

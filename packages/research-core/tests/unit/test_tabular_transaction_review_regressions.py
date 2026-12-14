@@ -232,40 +232,18 @@ def _write_mock_outputs(kwargs: dict[str, object]) -> Path:
         )
 
     if workflow == {"action": "evaluate", "target": "model"}:
-        input_run = manifest["input_run"]
-        source_root = run_root.parent / input_run["run_id"] / "outputs"
-        split = json.loads((source_root / "split.json").read_text(encoding="utf-8"))
-        test_rows = list(split["test_rows"])
-        predictor = manifest["predictor_contract"]
-        with (source_root / "features.tsv").open(encoding="utf-8", newline="") as handle:
-            source_rows = list(csv.DictReader(handle, delimiter="\t"))
-        actuals = [int(source_rows[index][predictor["target_column"]]) for index in test_rows]
-        write_json(
-            "evaluation.json",
-            {
-                "kind": "logistic_regression_evaluation",
-                "target_column": predictor["target_column"],
-                "feature_columns": predictor["feature_columns"],
-                "table_path": str(source_root / "features.tsv"),
-                "metrics": {
-                    "accuracy": 1.0,
-                    "log_loss": 0.2876820724517809,
-                    "precision": 1.0,
-                    "recall": 1.0,
-                    "test_count": len(test_rows),
-                },
-                "confusion_matrix": {"tn": actuals.count(0), "fp": 0, "fn": 0, "tp": actuals.count(1)},
-                "predictions": [
-                    {
-                        "actual": actual,
-                        "predicted": actual,
-                        "probability": 0.75 if actual else 0.25,
-                        "row_number": index,
-                    }
-                    for index, actual in enumerate(actuals)
-                ],
-            },
+        from research_platform.analysis.prediction import evaluate_partition_model
+
+        source = run_root.parent / manifest["input_run"]["run_id"] / "outputs"
+        with (source / "features.tsv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        report = evaluate_partition_model(
+            rows=rows, table_path=source / "features.tsv", task="classification",
+            target_column=manifest["predictor_contract"]["target_column"],
+            split_manifest=json.loads((source / "split.json").read_bytes()),
+            model=json.loads((source / "model.json").read_bytes()),
         )
+        write_json("evaluation.json", report)
         return output_root
 
     source_reference = manifest["dataset"]["feature_table"]
@@ -1231,3 +1209,94 @@ def test_tabular_training_rejects_unused_model_settings_before_planning(
     assert code != 0 and "models.default" in output and setting in output, output
     process.assert_not_called()
     assert not (artifact_root / "runs" / run_id).exists()
+
+
+@pytest.mark.parametrize("change", [
+    "none", "probability", "predicted", "boolean", "index", "metrics", "confusion", "perfect", "extra",
+    "model_sha256", "input_table_sha256", "plan_sha256", "split_sha256", "path",
+    "split.json", "features.tsv", "model.json", "transaction",
+])
+def test_publication_reproduces_evaluation_from_reviewed_bytes(
+    tmp_path: Path, change: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    _write_workspace(workspace)
+    source = _plan_and_execute_train(workspace_root=workspace, artifact_root=artifacts, run_id="training") / "outputs"
+
+    def unexpected_fit(**kwargs: object) -> None:
+        pytest.fail("Evaluation must use the saved model without refitting.")
+
+    monkeypatch.setattr("research_platform.analysis.prediction.fit_partition_model", unexpected_fit)
+    run = artifacts / "runs" / "evaluation"
+    read = core_cli._stable_regular_file_bytes
+    load = core_cli._load_tabular_input_run
+
+    def changed_read(path: Path, *, label: str) -> bytes:
+        data = read(path, label=label)
+        if path == source / change:
+            # Only the scientific check sees these equivalent but differently encoded bytes.
+            return data.replace(b"\r\n", b"\n") if change == "features.tsv" else data + b"\n"
+        return data
+
+    def changed_transaction(context, run_id):
+        current = load(context, run_id)
+        monkeypatch.setattr(core_cli, "_load_tabular_input_run", load)
+        current["transaction_manifest_sha256"] = "f" * 64
+        return current
+
+    def stage(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[list[str]]:
+        path = _write_mock_outputs(kwargs) / "evaluation.json"
+        report = json.loads(path.read_bytes())
+        first = report["predictions"][0]
+        if change == "probability":
+            first["probability"] = 0.4
+        elif change == "predicted":
+            first["predicted"] = 1 - first["predicted"]
+        elif change == "boolean":
+            first["actual"] = bool(first["actual"])
+        elif change == "index":
+            for i, prediction in enumerate(report["predictions"]):
+                prediction["row_number"] = i
+        elif change == "metrics":
+            report["metrics"]["log_loss"] += 0.01
+        elif change == "confusion":
+            report["confusion_matrix"] = {"tp": 2, "tn": 0, "fp": 0, "fn": 0}
+        elif change == "perfect":
+            for prediction in report["predictions"]:
+                prediction.update(predicted=prediction["actual"], probability=0.75 if prediction["actual"] else 0.25)
+            report["metrics"].update(accuracy=1.0, precision=1.0, recall=1.0, log_loss=0.2876820724517809)
+            report["confusion_matrix"] = {"tp": 1, "tn": 1, "fp": 0, "fn": 0}
+        elif change == "extra":
+            report["extra"] = 1
+        elif change.endswith("_sha256"):
+            report[change] = "0" * 64
+        elif change == "path":
+            report["table_path"] = "other.tsv"
+        elif change == "transaction":
+            monkeypatch.setattr(core_cli, "_load_tabular_input_run", changed_transaction)
+        elif change != "none":
+            monkeypatch.setattr(core_cli, "_stable_regular_file_bytes", changed_read)
+        path.write_text(json.dumps(report), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0)
+
+    with mock.patch("research_platform.core.cli.shutil.which", return_value="/bin/bash"), mock.patch(
+        "research_platform.core.cli.subprocess.run", side_effect=stage
+    ) as process:
+        code, output = _run_cli(
+            ["run", "local", "evaluate", "model", "--project", "test-tabular",
+             "--input-run", "training", "--run-id", run.name, "--execute"],
+            workspace_root=workspace, artifact_root=artifacts,
+        )
+    process.assert_called_once()
+    assert (code == 0) == (change == "none"), output
+    assert (run / "outputs").exists() == (change == "none")
+    if change == "none":
+        report = json.loads((run / "outputs" / "evaluation.json").read_bytes())
+        split = json.loads((source / "split.json").read_bytes())
+        assert [p["row_number"] for p in report["predictions"]] == split["test_rows"]
+    else:
+        assert "evaluation" in output.lower()
+        assert load_yaml(run / "status.yaml")["state"] == "failed"
+    assert not tuple(run.glob(".outputs.*.staging"))
+    assert not (run.parent / f".{run.name}.claim").exists()

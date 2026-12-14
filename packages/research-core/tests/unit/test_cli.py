@@ -166,30 +166,18 @@ def _write_mock_tabular_scientific_outputs(execution_kwargs: object) -> Path:
     target = predictor["target_column"]
     features = list(predictor["feature_columns"])
     if workflow == {"action": "evaluate", "target": "model"}:
-        input_run = manifest["input_run"]
-        source_output_root = run_root.parent / input_run["run_id"] / "outputs"
-        source_split = json.loads((source_output_root / "split.json").read_text(encoding="utf-8"))
-        test_rows = list(source_split["test_rows"])
-        with (source_output_root / "features.tsv").open("r", encoding="utf-8", newline="") as handle:
-            source_rows = list(csv.DictReader(handle, delimiter="\t"))
-        predictions = []
-        for index, row_index in enumerate(test_rows):
-            actual = int(float(source_rows[row_index][target]))
-            predictions.append({"actual": actual, "predicted": actual, "probability": 0.9 if actual else 0.1, "row_number": index})
-        true_positive = sum(item["actual"] == 1 for item in predictions)
-        true_negative = len(predictions) - true_positive
-        write_json(
-            "evaluation.json",
-            {
-                "kind": "logistic_regression_evaluation",
-                "target_column": target,
-                "feature_columns": features,
-                "table_path": str(source_output_root / "features.tsv"),
-                "metrics": {"test_count": len(test_rows), "accuracy": 1.0, "log_loss": 0.1, "precision": 1.0, "recall": 1.0},
-                "confusion_matrix": {"tn": true_negative, "fp": 0, "fn": 0, "tp": true_positive},
-                "predictions": predictions,
-            },
+        from research_platform.analysis.prediction import evaluate_partition_model
+
+        source = run_root.parent / manifest["input_run"]["run_id"] / "outputs"
+        with (source / "features.tsv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        report = evaluate_partition_model(
+            rows=rows, table_path=source / "features.tsv", task="classification",
+            target_column=manifest["predictor_contract"]["target_column"],
+            split_manifest=json.loads((source / "split.json").read_bytes()),
+            model=json.loads((source / "model.json").read_bytes()),
         )
+        write_json("evaluation.json", report)
         return run_root
 
     workspace_root = Path(str(execution_kwargs.get("cwd")))
