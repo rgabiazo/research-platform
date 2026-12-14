@@ -196,6 +196,10 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def read_json(path: str | Path, *, expected_sha256: str | None = None) -> dict[str, Any]:
     payload = read_input_bytes(path, expected_sha256=expected_sha256)
+    return _json_from_bytes(payload, path=path)
+
+
+def _json_from_bytes(payload: bytes, *, path: str | Path) -> dict[str, Any]:
     try:
         result = json.loads(
             payload.decode("utf-8"), object_pairs_hook=_unique_object,
@@ -287,6 +291,8 @@ def format_float(value: float) -> str:
 
 def numeric_value(value: str | None, *, column: str, row_number: int) -> float:
     try:
-        return float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Column {column!r} must be numeric. Invalid value {value!r} at row {row_number}.") from exc
+        if value is not None:
+            return finite_float(value)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    raise ValueError(f"Column {column!r} must be numeric and finite within floating-point range at row {row_number}.")

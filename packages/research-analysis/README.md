@@ -139,21 +139,34 @@ literal Unicode and no spaces between fields. Each record ends in LF.
   followed by the manifest object excluding `table_path` and
   `split_sha256`. The object includes `schema_version` (1), `kind`,
   `table_sha256`, row count, target, split settings and ordered index lists.
+- `prepared_table_sha256` uses the table format above for the expected
+  standardized table, including unchanged cells and the final `split_set`
+  column. Fitting computes means and population standard deviations on
+  training rows only, then transforms every row to calculate this digest.
+- `plan_sha256` starts with `research-platform:tabular-plan:v1` and LF,
+  followed by the plan object excluding `table_path` and `plan_sha256`.
+  It covers the target, ordered predictors, fitted statistics, source,
+  split, expected prepared table, version and kind.
 
 Relocation or conversion between CSV and tab-delimited files preserves
 identity when the parsed table stays identical. An optional expected file
 SHA-256 checks the exact bytes before parsing. These checks detect changes
 but cannot authenticate a manifest or guarantee independent observations.
 
-When applying a plan with a split, both digests must match. Without a
-split, application accepts compatible new rows and produces no labels.
+Supply ordered `--feature-columns` to `prep fit` and to training commands
+using original tables. Refit older plans without the new digests. When
+applying a plan with a split, the source, split and prepared values must
+match. Without a split, application checks the plan and accepts compatible
+new rows without assigning labels.
 
 For `model train` and `regression train`, omit `--plan` for the exact
 original table. Supply `--plan` for prepared tables with a final
 `split_set` column. Optionally verify the plan file with
-`--expected-plan-sha256`. Training checks the plan's target, source,
-split and predictor order, plus the table's labels and stratum coverage.
-It cannot verify that the plan produced the transformed feature values.
+`--expected-plan-sha256`. Prepared training uses the plan's ordered
+predictors when omitted and checks the entire table against the plan.
+Before local publication, `rp` uses `validate_tabular_preparation` in
+`research_platform.analysis.prep` to reproduce the split and plan from
+the reviewed input bytes and compare them with the staged outputs.
 
 Models record `split_sha256` and `input_table_sha256`. The latter uses
 the same table digest format, including labels for prepared inputs.

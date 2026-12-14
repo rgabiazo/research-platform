@@ -237,6 +237,9 @@ def _write_mock_outputs(kwargs: dict[str, object]) -> Path:
         split = json.loads((source_root / "split.json").read_text(encoding="utf-8"))
         test_rows = list(split["test_rows"])
         predictor = manifest["predictor_contract"]
+        with (source_root / "features.tsv").open(encoding="utf-8", newline="") as handle:
+            source_rows = list(csv.DictReader(handle, delimiter="\t"))
+        actuals = [int(source_rows[index][predictor["target_column"]]) for index in test_rows]
         write_json(
             "evaluation.json",
             {
@@ -251,21 +254,22 @@ def _write_mock_outputs(kwargs: dict[str, object]) -> Path:
                     "recall": 1.0,
                     "test_count": len(test_rows),
                 },
-                "confusion_matrix": {"tn": 0, "fp": 0, "fn": 0, "tp": 1},
+                "confusion_matrix": {"tn": actuals.count(0), "fp": 0, "fn": 0, "tp": actuals.count(1)},
                 "predictions": [
                     {
-                        "actual": 1,
-                        "predicted": 1,
-                        "probability": 0.75,
+                        "actual": actual,
+                        "predicted": actual,
+                        "probability": 0.75 if actual else 0.25,
                         "row_number": index,
                     }
-                    for index, _ in enumerate(test_rows)
+                    for index, actual in enumerate(actuals)
                 ],
             },
         )
         return output_root
 
-    source_path = Path(str(kwargs["cwd"])) / manifest["dataset"]["feature_table"]
+    source_reference = manifest["dataset"]["feature_table"]
+    source_path = Path(str(kwargs["cwd"])) / source_reference
     with source_path.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         assert reader.fieldnames is not None
@@ -274,39 +278,27 @@ def _write_mock_outputs(kwargs: dict[str, object]) -> Path:
     predictor = manifest["predictor_contract"]
     features = list(predictor["feature_columns"])
     target = str(predictor["target_column"])
-    train_rows = [0, 1, 2]
-    test_rows = [3]
-    write_json(
-        "split.json",
-        {
-            "kind": "tabular_split",
-            "table_path": manifest["dataset"]["feature_table"],
-            "target_column": target,
-            "row_count": len(source_rows),
-            "seed": manifest["settings"]["preprocessing"]["split_seed"],
-            "test_fraction": manifest["settings"]["preprocessing"]["test_fraction"],
-            "split_strategy": "stratified_binary",
-            "train_rows": train_rows,
-            "test_rows": test_rows,
-        },
+    from research_platform.analysis.prep import apply_standardization_plan, fit_standardization_plan
+    from research_platform.analysis.splits import create_split_manifest
+
+    settings = manifest["settings"]["preprocessing"]
+    split = create_split_manifest(
+        rows=source_rows, target_column=target, table_path=source_reference,
+        seed=settings["split_seed"], test_fraction=settings["test_fraction"],
     )
-    write_json(
-        "prep.json",
-        {
-            "kind": "standardize_numeric",
-            "table_path": manifest["dataset"]["feature_table"],
-            "target_column": target,
-            "feature_columns": features,
-            "statistics": {feature: {"mean": 2.0, "std": 1.0} for feature in features},
-        },
+    plan = fit_standardization_plan(
+        rows=source_rows, target_column=target, table_path=source_reference,
+        feature_columns=features, split_manifest=split,
     )
-    membership = {index: "train" for index in train_rows} | {index: "test" for index in test_rows}
-    columns = [*source_columns, "split_set"]
+    columns, prepared = apply_standardization_plan(
+        rows=source_rows, fieldnames=source_columns, plan=plan, split_manifest=split,
+    )
+    write_json("split.json", split)
+    write_json("prep.json", plan)
     with (output_root / "features.tsv").open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-        writer.writerow(columns)
-        for index, row in enumerate(source_rows):
-            writer.writerow([*(row[column] for column in source_columns), membership[index]])
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t")
+        writer.writeheader()
+        writer.writerows(prepared)
     if workflow == {"action": "train", "target": "model"}:
         write_json(
             "model.json",
@@ -745,6 +737,44 @@ def test_unreviewed_split_strategy_is_rejected_without_output_or_claim_residue(
     assert not tuple(run_root.glob(".outputs.*.staging"))
     assert not (artifact_root / "runs" / f".{run_id}.claim").exists()
     process_mock.assert_called_once()
+
+
+@pytest.mark.parametrize("mutation", ["none", "stats", "feature"])
+def test_publication_preserves_quoted_text_and_rejects_wrong_preparation(tmp_path: Path, mutation: str) -> None:
+    workspace_root = tmp_path / "workspace"
+    artifact_root = workspace_root / "artifacts"
+    _, _, table_path = _write_workspace(workspace_root)
+    table_path.write_text(
+        table_path.read_text(encoding="utf-8").replace("record-001", '"record\né\u2028\u0085"'), encoding="utf-8"
+    )
+    run_id = f"prepared-{mutation}"
+
+    def stage(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[list[str]]:
+        root = _write_mock_outputs(kwargs)
+        if mutation == "stats":
+            path = root / "prep.json"
+            plan = json.loads(path.read_text(encoding="utf-8"))
+            plan["statistics"]["feature_a"]["mean"] += 0.5
+            path.write_text(json.dumps(plan), encoding="utf-8")
+        elif mutation == "feature":
+            path = root / "features.tsv"
+            with path.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.reader(handle, delimiter="\t"))
+            rows[1][1] = "99"
+            with path.open("w", encoding="utf-8", newline="") as handle:
+                csv.writer(handle, delimiter="\t").writerows(rows)
+        return subprocess.CompletedProcess(command, 0)
+
+    with mock.patch("research_platform.core.cli.shutil.which", return_value="/bin/bash"), mock.patch(
+        "research_platform.core.cli.subprocess.run", side_effect=stage
+    ):
+        code, output = _run_cli(
+            _preprocess_args(run_id, execute=True), workspace_root=workspace_root, artifact_root=artifact_root
+        )
+    run = artifact_root / "runs" / run_id
+    assert (code == 0) == (mutation == "none"), output
+    assert (run / "outputs").exists() == (mutation == "none")
+    assert not tuple(run.glob(".outputs.*.staging"))
 
 
 @pytest.mark.parametrize("mutation_point", ("after_contract", "after_seal"))

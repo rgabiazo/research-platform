@@ -204,50 +204,27 @@ def _write_mock_tabular_scientific_outputs(execution_kwargs: object) -> Path:
             raise AssertionError("mocked tabular source must contain a header")
         source_columns = list(source_reader.fieldnames)
         source_rows = [dict(row) for row in source_reader]
-    row_count = len(source_rows)
-    train_rows = list(range(max(1, row_count - 1)))
-    test_rows = list(range(max(1, row_count - 1), row_count))
+    from research_platform.analysis.prep import apply_standardization_plan, fit_standardization_plan
+    from research_platform.analysis.splits import create_split_manifest
 
-    write_json(
-        "split.json",
-        {
-            "kind": "tabular_split",
-            "table_path": source_reference,
-            "target_column": target,
-            "row_count": row_count,
-            "seed": manifest["settings"]["preprocessing"]["split_seed"],
-            "test_fraction": manifest["settings"]["preprocessing"]["test_fraction"],
-            "split_strategy": "stratified_binary",
-            "train_rows": train_rows,
-            "test_rows": test_rows,
-        },
+    settings = manifest["settings"]["preprocessing"]
+    split = create_split_manifest(
+        rows=source_rows, target_column=target, table_path=source_reference,
+        seed=settings["split_seed"], test_fraction=settings["test_fraction"],
     )
-    write_json(
-        "prep.json",
-        {
-            "kind": "standardize_numeric",
-            "table_path": source_reference,
-            "target_column": target,
-            "feature_columns": features,
-            "statistics": {
-                feature: {"mean": float(index + 1), "std": 1.0}
-                for index, feature in enumerate(features)
-            },
-        },
+    plan = fit_standardization_plan(
+        rows=source_rows, target_column=target, table_path=source_reference,
+        feature_columns=features, split_manifest=split,
     )
-    columns = [*source_columns, "split_set"]
-    membership = {index: "train" for index in train_rows} | {index: "test" for index in test_rows}
-    feature_rows = [
-        [*(row[column] for column in source_columns), membership[index]]
-        for index, row in enumerate(source_rows)
-    ]
-    (output_root / "features.tsv").write_text(
-        "\t".join(columns)
-        + "\n"
-        + "".join("\t".join(row) + "\n" for row in feature_rows),
-        encoding="utf-8",
-        newline="\n",
+    columns, prepared = apply_standardization_plan(
+        rows=source_rows, fieldnames=source_columns, plan=plan, split_manifest=split,
     )
+    write_json("split.json", split)
+    write_json("prep.json", plan)
+    with (output_root / "features.tsv").open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t")
+        writer.writeheader()
+        writer.writerows(prepared)
     if workflow == {"action": "train", "target": "model"}:
         write_json(
             "model.json",
@@ -817,7 +794,10 @@ class CoreCliTests(unittest.TestCase):
         )
         (feature_root / "toy_features.tsv").write_text(
             "record_id\tfeature_a\tbinary_target\n"
-            "record-001\t1\t0\n",
+            "record-001\t1\t0\n"
+            "record-002\t2\t1\n"
+            "record-003\t3\t0\n"
+            "record-004\t4\t1\n",
             encoding="utf-8",
         )
         (workspace_root / "ops" / "sync" / "rsync" / "exclude.txt").write_text("", encoding="utf-8")

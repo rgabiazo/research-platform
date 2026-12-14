@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from copy import deepcopy
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -14054,27 +14055,6 @@ def _transaction_json_bytes(data: bytes, *, label: str) -> dict[str, Any]:
     return value
 
 
-def _transaction_tsv_rows(
-    staging: TabularOwnedStaging,
-    relative_path: str,
-    *,
-    expected_sha256: str | None = None,
-) -> tuple[list[str], list[dict[str, str]]]:
-    data = read_tabular_transaction_file(staging.path, relative_path)
-    if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
-        raise TabularOutputTransactionError(
-            f"Tabular output {relative_path!r} changed during cross-contract validation."
-        )
-    try:
-        reader = csv.DictReader(data.decode("utf-8").splitlines(), delimiter="\t")
-        if reader.fieldnames is None:
-            raise ValueError("missing header")
-        rows = [dict(row) for row in reader]
-    except (UnicodeDecodeError, csv.Error, ValueError) as exc:
-        raise TabularOutputTransactionError(f"Tabular output {relative_path!r} is not a valid TSV.") from exc
-    return list(reader.fieldnames), rows
-
-
 def _is_finite_json_number(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
 
@@ -14220,10 +14200,11 @@ def _validate_tabular_scientific_contract(
     manifest: dict[str, Any],
     specs: tuple[TabularOutputSpec, ...],
 ) -> tuple[TabularOutputRecord, ...]:
-    """Validate cross-file scientific provenance without recomputing statistics."""
+    """Verify scientific outputs and reproduce split-aware preprocessing before publication."""
 
     validated_records = validate_tabular_staged_outputs(staging, specs)
     digests = {record.relative_path: record.sha256 for record in validated_records}
+    preparation: dict[str, bytes] = {}
     for spec in specs:
         data = read_tabular_transaction_file(staging.path, spec.relative_path)
         if hashlib.sha256(data).hexdigest() != digests[spec.relative_path]:
@@ -14234,6 +14215,9 @@ def _validate_tabular_scientific_contract(
             raise TabularOutputTransactionError(
                 f"Tabular output {spec.relative_path!r} contains a temporary staging reference."
             )
+        if spec.relative_path in {"split.json", "prep.json", "features.tsv"}:
+            preparation[spec.relative_path] = data
+        del data
 
     workflow = manifest.get("workflow")
     if workflow == {"action": "analysis", "target": "tabular"}:
@@ -14323,12 +14307,11 @@ def _validate_tabular_scientific_contract(
             label="Evaluation source features",
         )
         try:
-            source_reader = csv.DictReader(
-                source_features_bytes.decode("utf-8").splitlines(),
-                delimiter="\t",
-            )
-            source_feature_rows = [dict(row) for row in source_reader]
-        except (UnicodeDecodeError, csv.Error) as exc:
+            stream = io.StringIO(source_features_bytes.decode("utf-8"), newline="")
+            source_reader = csv.reader(stream, delimiter="\t", strict=True)
+            names = next(source_reader)
+            source_feature_rows = [dict(zip(names, row, strict=True)) for row in source_reader]
+        except (StopIteration, ValueError, csv.Error) as exc:
             raise TabularOutputTransactionError("Evaluation source features are malformed.") from exc
         if any(
             not isinstance(prediction, dict)
@@ -14352,100 +14335,33 @@ def _validate_tabular_scientific_contract(
             expected=validated_records,
         )
 
-    split = _transaction_json(staging, "split.json", expected_sha256=digests["split.json"])
-    prep = _transaction_json(staging, "prep.json", expected_sha256=digests["prep.json"])
-    columns, feature_rows = _transaction_tsv_rows(
-        staging,
-        "features.tsv",
-        expected_sha256=digests["features.tsv"],
-    )
     source_reference = manifest.get("dataset", {}).get("feature_table")
     if not isinstance(source_reference, str) or not source_reference:
         raise TabularOutputTransactionError("The tabular source-table reference is incomplete.")
     source_path = _resolve_reference_path(context["workspace_root"], source_reference)
     source_bytes = _stable_regular_file_bytes(source_path, label="Tabular input table")
+    expected_source = manifest.get("source_digests", {}).get("input_table_sha256")
+    if expected_source is not None and hashlib.sha256(source_bytes).hexdigest() != expected_source:
+        raise TabularOutputTransactionError("The reviewed tabular input changed during cross-contract validation.")
     try:
-        source_reader = csv.reader(
-            source_bytes.decode("utf-8").splitlines(),
-            delimiter="," if source_path.suffix.casefold() == ".csv" else "\t",
+        from research_platform.analysis.prep import validate_tabular_preparation
+    except ImportError as exc:
+        raise TabularOutputTransactionError("Install research-analysis to verify tabular preparation.") from exc
+    settings = manifest.get("settings", {}).get("preprocessing", {})
+    try:
+        validate_tabular_preparation(
+            source_bytes=source_bytes,
+            table_path=source_reference,
+            split_bytes=preparation["split.json"],
+            plan_bytes=preparation["prep.json"],
+            features_bytes=preparation["features.tsv"],
+            target_column=target,
+            feature_columns=features,
+            seed=settings.get("split_seed"),
+            test_fraction=settings.get("test_fraction"),
         )
-        source_columns = next(source_reader)
-        source_rows = [dict(zip(source_columns, row, strict=True)) for row in source_reader]
-    except (UnicodeDecodeError, csv.Error, StopIteration, ValueError) as exc:
-        raise TabularOutputTransactionError("The reviewed tabular input has no valid header.") from exc
-    expected_feature_columns = list(source_columns)
-    if "split_set" not in expected_feature_columns:
-        expected_feature_columns.append("split_set")
-    train_rows = split.get("train_rows")
-    test_rows = split.get("test_rows")
-    row_count = split.get("row_count")
-    preprocessing_settings = manifest.get("settings", {}).get("preprocessing", {})
-    if (
-        split.get("kind") != "tabular_split"
-        or split.get("table_path") != source_reference
-        or split.get("target_column") != target
-        or split.get("seed") != preprocessing_settings.get("split_seed")
-        or split.get("test_fraction") != preprocessing_settings.get("test_fraction")
-        or split.get("split_strategy") != "stratified_binary"
-        or isinstance(row_count, bool)
-        or not isinstance(row_count, int)
-        or row_count < 1
-        or not isinstance(train_rows, list)
-        or not isinstance(test_rows, list)
-        or any(isinstance(value, bool) or not isinstance(value, int) for value in train_rows + test_rows)
-        or set(train_rows) & set(test_rows)
-        or sorted(train_rows + test_rows) != list(range(row_count))
-    ):
-        raise TabularOutputTransactionError("Split output conflicts with its target or row-identity contract.")
-    if (
-        prep.get("kind") != "standardize_numeric"
-        or prep.get("table_path") != source_reference
-        or prep.get("target_column") != target
-        or prep.get("feature_columns") != features
-        or not isinstance(prep.get("statistics"), dict)
-        or set(prep["statistics"]) != set(features)
-        or len(prep["statistics"]) != len(features)
-        or any(
-            not isinstance(prep["statistics"].get(column), dict)
-            or set(prep["statistics"][column]) != {"mean", "std"}
-            or not _is_finite_json_number(prep["statistics"][column].get("mean"))
-            or not _is_finite_json_number(prep["statistics"][column].get("std"))
-            or float(prep["statistics"][column]["std"]) <= 0.0
-            for column in features
-        )
-    ):
-        raise TabularOutputTransactionError("Preprocessing output conflicts with the reviewed predictor contract.")
-    if (
-        len(feature_rows) != row_count
-        or len(source_rows) != row_count
-        or columns != expected_feature_columns
-        or target not in columns
-        or "split_set" not in columns
-    ):
-        raise TabularOutputTransactionError("Prepared feature output conflicts with the split row contract.")
-    if any(column not in columns for column in features):
-        raise TabularOutputTransactionError("Prepared feature output is missing a reviewed predictor.")
-    if any(
-        any(
-            not value.strip()
-            or not math.isfinite(float(value))
-            for column in features
-            for value in [row.get(column, "")]
-        )
-        for row in feature_rows
-    ):
-        raise TabularOutputTransactionError(
-            "Prepared feature output contains a blank, nonnumeric, or nonfinite reviewed predictor."
-        )
-    expected_membership = {index: "train" for index in train_rows} | {index: "test" for index in test_rows}
-    if any(row.get("split_set") != expected_membership[index] for index, row in enumerate(feature_rows)):
-        raise TabularOutputTransactionError("Prepared feature rows conflict with split membership.")
-    preserved_columns = [column for column in source_columns if column not in features]
-    if any(
-        any(feature_rows[index].get(column) != source_rows[index].get(column) for column in preserved_columns)
-        for index in range(row_count)
-    ):
-        raise TabularOutputTransactionError("Prepared feature output changed a row identity or non-predictor value.")
+    except ValueError as exc:
+        raise TabularOutputTransactionError(f"Tabular preparation verification failed. {exc}") from exc
 
     if workflow == {"action": "train", "target": "model"}:
         model = _transaction_json(

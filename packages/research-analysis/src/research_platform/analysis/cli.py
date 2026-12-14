@@ -9,9 +9,9 @@ from typing import Any, Callable, TypeVar
 from research_platform.ml.evaluate import evaluate_logistic_regression, evaluate_regression_model
 from research_platform.ml.train import fit_logistic_regression, fit_regression_model
 
-from ._tabular import infer_numeric_feature_columns, numeric_value, read_json, read_rows, write_json, write_rows
-from .prep import _fit_validated_plan, _model_inputs, apply_standardization_plan
-from .splits import create_split_manifest, load_split_manifest, write_split_manifest
+from ._tabular import finite_float, infer_numeric_feature_columns, numeric_value, read_json, read_rows, write_json, write_rows
+from .prep import _model_inputs, apply_standardization_plan, fit_standardization_plan
+from .splits import create_split_manifest, write_split_manifest
 from .statistics import anova_report, correlation_report, linear_model_report, mixed_effects_report, summary_table_report
 
 
@@ -52,8 +52,8 @@ def _build_parser() -> argparse.ArgumentParser:
     prep_fit.add_argument("--split", required=True, help="Split manifest path.")
     prep_fit.add_argument("--expected-table-sha256", help="Optional expected SHA-256 of the exact table bytes.")
     prep_fit.add_argument("--expected-split-sha256", help="Optional expected SHA-256 of the exact split bytes.")
-    prep_fit.add_argument("--target-column", required=True, help="Target column excluded from feature inference.")
-    prep_fit.add_argument("--feature-columns", nargs="+", help="Optional explicit feature columns.")
+    prep_fit.add_argument("--target-column", required=True, help="Target column in the split.")
+    prep_fit.add_argument("--feature-columns", nargs="+", help="Required ordered predictor columns.")
     prep_fit.add_argument("--output", required=True, help="Output preprocessing plan path.")
     prep_fit.set_defaults(handler=_run_prep_fit)
 
@@ -79,7 +79,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional metadata-only table reference; the input is still read from --table.",
     )
     model_train.add_argument("--target-column", required=True, help="Binary target column.")
-    model_train.add_argument("--feature-columns", nargs="+", help="Optional explicit feature columns.")
+    model_train.add_argument("--feature-columns", nargs="+", help="Ordered predictors. Required without --plan.")
     model_train.add_argument("--kind", default="logistic_regression", help="Only logistic_regression is supported.")
     model_train.add_argument("--learning-rate", type=float, default=0.2)
     model_train.add_argument("--iterations", type=int, default=350)
@@ -110,7 +110,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional metadata-only table reference; the input is still read from --table.",
     )
     regression_train.add_argument("--target-column", required=True, help="Continuous target column.")
-    regression_train.add_argument("--feature-columns", nargs="+", help="Optional explicit feature columns.")
+    regression_train.add_argument("--feature-columns", nargs="+", help="Ordered predictors. Required without --plan.")
     regression_train.add_argument(
         "--kind",
         default="elastic_net_regression",
@@ -237,6 +237,8 @@ def _training_inputs(
         if not isinstance(planned, list) or not planned or (requested is not None and requested != planned):
             raise ValueError("Training predictors and their order must match the preprocessing plan.")
         requested = planned
+    if requested is None:
+        raise ValueError("Supply ordered --feature-columns for training on the original table.")
     columns = infer_numeric_feature_columns(
         rows=rows,
         fieldnames=fieldnames,
@@ -258,17 +260,15 @@ def _evaluation_inputs(args: argparse.Namespace) -> tuple[list[dict[str, str]], 
 
 def _run_prep_fit(args: argparse.Namespace) -> int:
     try:
-        fieldnames, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
-        split = load_split_manifest(
-            args.split, expected_sha256=args.expected_split_sha256, rows=rows, target_column=args.target_column
-        )
-        columns = infer_numeric_feature_columns(
+        _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
+        split = read_json(args.split, expected_sha256=args.expected_split_sha256)
+        plan = fit_standardization_plan(
             rows=rows,
-            fieldnames=fieldnames,
             feature_columns=args.feature_columns,
             target_column=args.target_column,
+            split_manifest=split,
+            table_path=args.table,
         )
-        plan = _fit_validated_plan(rows, columns, split, args.table)
         write_json(args.output, plan)
         print(json.dumps({"written": args.output, "feature_count": len(plan["feature_columns"])}, indent=2))
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
@@ -536,7 +536,7 @@ def _typed_numeric_split_rows(
             {column: numeric_value(row[column], column=column, row_number=index + 1) for column in feature_columns}
         )
         try:
-            targets.append(target_parser(float(row[target_column])))
+            targets.append(target_parser(finite_float(row[target_column])))
         except (TypeError, ValueError, OverflowError):
             raise ValueError(f"Target must be numeric at row {index + 1}.") from None
     return numeric_rows, targets

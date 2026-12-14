@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Iterable
+from itertools import chain
 from typing import Any
 
 
@@ -21,12 +23,14 @@ def validate_header(names: list[str]) -> None:
         raise ValueError("The table contains duplicate column names.")
 
 
-def table_sha256(rows: list[dict[str, str]], *, prepared: bool = False) -> str:
+def table_sha256(rows: Iterable[dict[str, str]], *, prepared: bool = False) -> str:
     """Hash a header and ordered rows as newline-terminated UTF-8 JSON arrays."""
 
-    if not rows or not isinstance(rows[0], dict):
+    remaining = iter(rows)
+    first = next(remaining, None)
+    if not isinstance(first, dict):
         raise ValueError("A source table requires at least one named row.")
-    names = list(rows[0])
+    names = list(first)
     validate_header(names)
     if prepared and names[-1] != "split_set":
         raise ValueError("Prepared tables require a final split_set column. Regenerate the features.")
@@ -34,7 +38,7 @@ def table_sha256(rows: list[dict[str, str]], *, prepared: bool = False) -> str:
         raise ValueError("Use the original table without split_set or supply --plan when training on prepared data.")
     digest = hashlib.sha256(b"research-platform:tabular-table:v1\n")
     digest.update(_CANONICAL.encode(names).encode("utf-8") + b"\n")
-    for number, row in enumerate(rows, 1):
+    for number, row in enumerate(chain((first,), remaining), 1):
         if not isinstance(row, dict) or list(row) != names:
             raise ValueError(f"Source table column names or order differ at row {number}.")
         values = list(row.values())
@@ -46,13 +50,25 @@ def table_sha256(rows: list[dict[str, str]], *, prepared: bool = False) -> str:
     return digest.hexdigest()
 
 
-def split_sha256(manifest: dict[str, Any]) -> str:
-    fields = {k: v for k, v in manifest.items() if k not in ("table_path", "split_sha256")}
-    digest = hashlib.sha256(b"research-platform:tabular-split:v1\n")
+def _document_sha256(manifest: dict[str, Any], *, domain: bytes, digest_key: str) -> str:
+    fields = {k: v for k, v in manifest.items() if k not in ("table_path", digest_key)}
+    digest = hashlib.sha256(domain)
     for chunk in _CANONICAL.iterencode(fields):
         digest.update(chunk.encode("utf-8"))
     digest.update(b"\n")
     return digest.hexdigest()
+
+
+def split_sha256(manifest: dict[str, Any]) -> str:
+    return _document_sha256(manifest, domain=b"research-platform:tabular-split:v1\n", digest_key="split_sha256")
+
+
+def plan_sha256(plan: dict[str, Any]) -> str:
+    return _document_sha256(plan, domain=b"research-platform:tabular-plan:v1\n", digest_key="plan_sha256")
+
+
+def valid_digest(value: object) -> bool:
+    return isinstance(value, str) and _DIGEST.fullmatch(value) is not None
 
 
 def validate_binding(manifest: dict[str, Any], *, allow_legacy: bool) -> None:
@@ -72,7 +88,7 @@ def validate_binding(manifest: dict[str, Any], *, allow_legacy: bool) -> None:
     if manifest.keys() != required or not isinstance(manifest["table_path"], str):
         raise ValueError("Missing or unexpected split fields. Recreate the split.")
     for name in ("table_sha256", "split_sha256"):
-        if not isinstance(manifest[name], str) or not _DIGEST.fullmatch(manifest[name]):
+        if not valid_digest(manifest[name]):
             raise ValueError(f"Invalid split {name}. Recreate the split.")
     if split_sha256(manifest) != manifest["split_sha256"]:
         raise ValueError("Split contents do not match split_sha256. Recreate the split.")

@@ -212,6 +212,12 @@ itself. No committed scientific file or manifest may contain the transient
 staging path. Training records the portable final `outputs/features.tsv`
 reference in model provenance even though fitting reads the owned staged file.
 
+Before publishing local preprocessing or training outputs, `rp` reproduces
+the binary split from the reviewed table, seed and test fraction. It refits
+the preprocessing plan using training rows and checks the staged feature
+table against the expected transformed values, unchanged cells and labels.
+This check does not refit the model or recalculate evaluation metrics.
+
 The batch and selected input-table bytes are checked against the reviewed
 digests before computation, after staged validation, and immediately before
 promotion. A changed source fails without publication. Ordinary producer,
@@ -391,8 +397,12 @@ training or test labels.
 
 Pass the same `--plan` when training on prepared features. Omit it only
 when training directly on the original table used to create the split.
-Training checks the plan references, predictor order and split labels.
-It cannot verify that the plan produced the transformed values.
+Supply an ordered `--feature-columns` list for `prep fit` and raw training.
+For prepared training, omit the list to use the plan's predictors or
+repeat them in the same order. The fit uses only training rows for means
+and standard deviations. It also computes a digest of the expected output
+for every row, so changed test values or labels invalidate prepared training.
+Refit older plans that lack plan and prepared-table digests.
 Evaluation requires the exact training table and split. Retrain older
 models that lack input digests.
 
@@ -478,11 +488,6 @@ python -m research_platform.analysis.cli regression evaluate \
   --model artifacts/tabular-example/regression-model.json \
   --output artifacts/tabular-example/regression-evaluation.json
 ```
-
-When `--feature-columns` is omitted, the package CLI infers numeric
-predictors for raw inputs and uses the plan's ordered predictors for
-prepared training inputs. Public `rp` runs require the reviewed YAML
-list above.
 
 Stage separation is enforced at the `rp` layer:
 
