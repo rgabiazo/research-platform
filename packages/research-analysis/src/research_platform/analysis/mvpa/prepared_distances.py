@@ -226,6 +226,10 @@ def compute_mvpa_distances_from_prepared_groups(
     thresholds = _validated_threshold_sweeps(threshold_sweeps)
     resolved_noise_policy = _validated_noise_nonpositive_policy(noise_nonpositive_policy)
     resolved_min_retained_features = _validated_min_retained_features(min_retained_features)
+    if engine_name == ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1:
+        resolved_min_retained_features = _manual_min_valid_voxels(
+            resolved_noise_policy, min_retained_features=resolved_min_retained_features,
+        )
     resolved_warn_dropped_fraction = _validated_warn_dropped_feature_fraction(warn_dropped_feature_fraction)
     group_rows = tuple(groups)
 
@@ -488,24 +492,38 @@ def _compute_manual_diagonal_group_distances(
 
     for pair_key in sorted(candidate_pair_keys, key=lambda key: _pair_sort_key(key, selected_condition_order)):
         left, right = _ordered_pair_values(pair_key, selected_condition_order)
-        manual_runs, run_qc_rows = _manual_runs_from_prepared_rows(
-            group,
-            rows=rows,
-            condition_id_a=left,
-            condition_id_b=right,
-            noise_nonpositive_policy=noise_nonpositive_policy,
-        )
-        qc_rows.extend(run_qc_rows)
-        result = compute_manual_diagonal_crossnobis_v1(
-            manual_runs,
-            min_events=min_events,
-            min_valid_voxels=_manual_min_valid_voxels(
-                noise_nonpositive_policy,
-                min_retained_features=min_retained_features,
-            ),
-            noise_nonpositive_policy=noise_nonpositive_policy,
-            warn_dropped_feature_fraction=warn_dropped_feature_fraction,
-        )
+        try:
+            manual_runs, run_qc_rows = _manual_runs_from_prepared_rows(
+                group,
+                rows=rows,
+                condition_id_a=left,
+                condition_id_b=right,
+                noise_nonpositive_policy=noise_nonpositive_policy,
+            )
+            qc_rows.extend(run_qc_rows)
+            result = compute_manual_diagonal_crossnobis_v1(
+                manual_runs,
+                min_events=min_events,
+                min_valid_voxels=min_retained_features,
+                noise_nonpositive_policy=noise_nonpositive_policy,
+                warn_dropped_feature_fraction=warn_dropped_feature_fraction,
+            )
+        except (ValueError, OverflowError) as exc:
+            qc_rows.append(
+                _qc_row(
+                    level="group",
+                    status="failed",
+                    code="distance_computation_failed",
+                    message=f"Group {group.group_id} condition pair {left}/{right} failed: {exc}",
+                    group_id=group.group_id,
+                    group_key=group.group_key,
+                    condition_id_a=left,
+                    condition_id_b=right,
+                    condition_pair_id=condition_pair_ids.get(pair_key),
+                    cv_unit=group.cv_unit,
+                )
+            )
+            continue
         if result.n_valid_runs < minimum_cv_units and result.status == "ok":
             result_status = "insufficient_valid_runs"
         else:
@@ -1776,8 +1794,8 @@ def _validated_warn_dropped_feature_fraction(value: float) -> float:
 
 def _manual_min_valid_voxels(noise_nonpositive_policy: str, *, min_retained_features: int) -> int:
     if noise_nonpositive_policy == NOISE_NONPOSITIVE_POLICY_DROP_FEATURES:
-        return min_retained_features
-    return 1
+        return max(2, min_retained_features)
+    return 2
 
 
 def _propagated_preparation_qc_rows(

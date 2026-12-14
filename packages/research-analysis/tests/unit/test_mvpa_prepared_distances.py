@@ -424,6 +424,26 @@ def test_manual_diagonal_engine_uses_run_pair_dot_per_valid_voxel() -> None:
     assert distance.distance == pytest.approx(1.0)
     assert distance.feature_count == 2
     assert distance.context["run_pair_details"][0]["dot_product"] == pytest.approx(2.0)
+    assert distance.context["min_retained_features"] == 2
+
+
+def test_manual_diagonal_range_failure_is_pair_qc() -> None:
+    rows = [
+        _diagonal_row(condition, run, vector, index=i, noise_values=[1, 1])
+        for i, (condition, run, vector) in enumerate([
+            ("a", "u", [1e-190, 0]), ("b", "u", [0, 0]),
+            ("a", "v", [1e-190, 0]), ("b", "v", [0, 0]),
+        ])
+    ]
+    result = compute_mvpa_distances_from_prepared_groups(
+        [_group(rows, voxel_index_hash="hash-a")],
+        engine_name=ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1,
+        noise_normalization_method=NOISE_NORMALIZATION_DIAGONAL,
+    )
+    assert not result.distances
+    failure = next(row for row in result.qc_rows if row.code == "distance_computation_failed")
+    assert (failure.condition_id_a, failure.condition_id_b) == ("a", "b")
+    assert "rescale" in failure.message.lower()
 
 
 def _four_condition_manual_group(
@@ -460,7 +480,7 @@ def _four_condition_manual_group(
                 _diagonal_row(
                     condition_id,
                     run_label,
-                    vector,
+                    [*vector, *([0.0] * (len(noise_values) - 2))],
                     index=index,
                     noise_values=noise_values,
                     noise_usable=noise_usable,
@@ -549,10 +569,10 @@ def test_manual_diagonal_all_pairs_drop_features_policy_filters_nonpositive_nois
     result = compute_mvpa_distances_from_prepared_groups(
         [
             _four_condition_manual_group(
-                noise_values_run1=(1.0, 0.0),
+                noise_values_run1=(1.0, 0.0, 1.0),
                 noise_usable_run1=False,
-                noise_values_run2=(1.0, 4.0),
-                noise_values_run3=(1.0, 4.0),
+                noise_values_run2=(1.0, 4.0, 1.0),
+                noise_values_run3=(1.0, 4.0, 1.0),
             )
         ],
         engine_name=ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1,
@@ -563,11 +583,27 @@ def test_manual_diagonal_all_pairs_drop_features_policy_filters_nonpositive_nois
 
     assert result.errors == ()
     assert len(result.distances) == 6
-    assert all(row.context["retained_feature_count"] >= 1 for row in result.distances)
+    assert all(row.context["retained_feature_count"] == 2 for row in result.distances)
+    assert _provenance(result)["min_retained_features"] == 2
     assert any(
         row.code == "manual_diagonal_noise_feature_filter_warning" and row.status == "warning"
         for row in result.qc_rows
     )
+
+
+def test_manual_diagonal_cannot_center_a_single_remaining_feature() -> None:
+    result = compute_mvpa_distances_from_prepared_groups(
+        [_four_condition_manual_group(noise_values_run1=(1, 0), noise_usable_run1=False)],
+        engine_name=ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1,
+        noise_normalization_method=NOISE_NORMALIZATION_DIAGONAL,
+        noise_nonpositive_policy="drop_features",
+        min_retained_features=1,
+    )
+    assert not result.distances
+    failed = [row for row in result.qc_rows if row.code == "insufficient_valid_voxels"]
+    assert len(failed) == 6
+    assert all(row.context["retained_feature_count"] == 1 for row in failed)
+    assert all(row.context["min_valid_voxels"] == 2 for row in failed)
 
 
 def test_manual_sensitivity_threshold_exclusion_can_warn_when_distance_is_computed() -> None:

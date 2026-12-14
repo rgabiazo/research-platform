@@ -17,7 +17,8 @@ from typing import Any
 
 from research_platform.utils.text import optional_text as _optional_text
 
-from .._signflip import integer_weights, sign_flip
+from .._numeric import integer_weights
+from .._signflip import sign_flip
 from ._inference import (
     STUDENT_METHOD,
     check_reported_student,

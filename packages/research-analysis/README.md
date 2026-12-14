@@ -134,6 +134,15 @@ boolean flags and finite real features or numeric text. Conversion rejects
 overflow and nonzero values rounded to zero. Manual inputs can also use
 explicit NaN or infinity for the estimator's feature mask.
 
+Direct manual estimation excludes configured and event-ineligible runs
+before pooling noise. By default a finite negative variance fails, while
+a zero in one run is allowed if the pooled variance is positive. A nonfinite
+value or a zero pooled variance removes that feature across all eligible
+runs. Select `noise_nonpositive_policy="drop_features"` to remove a feature
+for any nonpositive variance. Centering requires at least two retained
+features, even when `min_valid_voxels=1`. Prepared strict mode requires
+positive finite variances in each eligible run.
+
 ## Descriptive MVPA distance summaries
 
 In `research_platform.analysis.mvpa`, `distance_summary_rows_from_estimates`

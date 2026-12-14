@@ -2,24 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from fractions import Fraction
 import math
 import sys
+
+from .._numeric import integer_weights
 
 
 Vector = Sequence[float | Fraction]
 _RANGE_ERROR = "Distance is outside the finite float range. Rescale the features or variances."
 
 
-def _aligned(values: Vector) -> tuple[list[int], int]:
-    """Put observations on one exact scale before subtracting large, close values."""
-    ratios = [value.as_integer_ratio() for value in values]
-    scale = math.lcm(*(denominator for _, denominator in ratios))
-    return [n * (scale // d) for n, d in ratios], scale
-
-
-def _ratio(numerator: int, denominator: int) -> float:
+def distance_ratio(numerator: int, denominator: int) -> float:
     try:
         result = numerator / denominator
     except OverflowError as exc:
@@ -34,7 +29,7 @@ def mean_vector(vectors: Sequence[Vector]) -> Vector:
         return vectors[0]
     result = []
     for column in zip(*vectors, strict=True):
-        weights, scale = _aligned(column)
+        weights, scale = integer_weights(column)
         result.append(Fraction(sum(weights), scale * len(vectors)))
     return tuple(result)
 
@@ -48,7 +43,7 @@ def crossnobis(
     count = len(left)
     contributions = []
     for index, column in enumerate(zip(*left, *right, strict=True)):
-        weights, scale = _aligned(column)
+        weights, scale = integer_weights(column)
         # Two times the sum over earlier units equals the ordered off-diagonal sum.
         prior = products = 0
         for i in range(count):
@@ -64,7 +59,7 @@ def crossnobis(
 
     if variances is None:
         common = math.lcm(*(d for _, d in contributions))
-        return _ratio(sum(n * (common // d) for n, d in contributions), common)
+        return distance_ratio(sum(n * (common // d) for n, d in contributions), common)
     return _diagonal_sum(contributions)
 
 
@@ -79,7 +74,7 @@ def _diagonal_sum(contributions: Sequence[tuple[int, int]]) -> float:
         lower += quotient
         error += bool(remainder)
     if not error:
-        return _ratio(lower, scale)
+        return distance_ratio(lower, scale)
 
     upper = lower + error
     try:
@@ -93,17 +88,23 @@ def _diagonal_sum(contributions: Sequence[tuple[int, int]]) -> float:
         pass
 
     # Resolve rounding boundaries and possible exact zero by pairwise addition.
-    terms = [Fraction(n, d) for n, d in contributions if n]
+    total = pairwise_sum(Fraction(n, d) for n, d in contributions if n)
+    return distance_ratio(total.numerator, total.denominator)
+
+
+def pairwise_sum(values: Iterable[Fraction]) -> Fraction:
+    """Combine terms of comparable size as exact denominators grow."""
+    terms = list(values)
     while len(terms) > 1:
         terms = [sum(terms[i:i + 2]) for i in range(0, len(terms), 2)]
-    return _ratio(terms[0].numerator, terms[0].denominator)
+    return terms[0] if terms else Fraction()
 
 
 def euclidean(left: Vector, right: Vector) -> float:
     differences = []
     for column in zip(left, right, strict=True):
-        (a, b), scale = _aligned(column)
-        differences.append(_ratio(a - b, scale))
+        (a, b), scale = integer_weights(column)
+        differences.append(distance_ratio(a - b, scale))
     distance = math.hypot(*differences)
     if not math.isfinite(distance):
         raise ValueError(_RANGE_ERROR)
@@ -111,7 +112,7 @@ def euclidean(left: Vector, right: Vector) -> float:
 
 
 def _centered(vector: Vector) -> list[int]:
-    weights, _ = _aligned(vector)
+    weights, _ = integer_weights(vector)
     total = sum(weights)
     return [len(weights) * value - total for value in weights]
 
@@ -128,4 +129,4 @@ def correlation(left: Vector, right: Vector) -> float:
         return 1 + magnitude
     # (1 - r²) / (1 + r) preserves near-perfect positive correlations.
     n, d = (1 + magnitude).as_integer_ratio()
-    return _ratio((norm_squared - dot * dot) * d, norm_squared * n)
+    return distance_ratio((norm_squared - dot * dot) * d, norm_squared * n)

@@ -14,7 +14,8 @@ import random
 from statistics import NormalDist
 from typing import Any
 
-from ._signflip import integer_weights, sign_flip_weights
+from ._numeric import integer_weights
+from ._signflip import sign_flip_weights
 
 DEFAULT_CONFIDENCE_LEVEL = 0.95
 DEFAULT_EXACT_SIGN_FLIP_MAX_N = 20

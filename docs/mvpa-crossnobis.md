@@ -314,10 +314,28 @@ balanced units. Its adapter multiplies the external channel average by
 feature count to recover the feature sum. A missing or failing dependency
 produces an error without switching engines.
 
-The separate `manual_diagonal_crossnobis_v1` estimator pools variance across
-valid runs, normalizes and then centers each run's difference across retained
-features. It divides each run-pair dot product by the retained feature count.
+The separate `manual_diagonal_crossnobis_v1` estimator applies exclusions
+and event thresholds before averaging variances across eligible runs.
+It divides each run's condition difference by the square root of the pooled
+variance per feature, then subtracts the spatial mean. Each unordered run
+pair contributes its dot product divided by the retained feature count.
 Keep these estimates separate when summarizing results.
+
+Centering needs at least two retained features. A single feature would
+always yield zero, so the estimator reports `insufficient_valid_voxels`.
+The direct API honors higher `min_valid_voxels` settings. Prepared strict
+mode requires positive finite noise and uses a two-feature minimum.
+With explicit `drop_features`, a nonpositive or nonfinite variance in any
+eligible run removes that feature for every run pair. Prepared filtering
+requires at least `max(2, min_retained_features)` features (default five).
+Check the effective minimum and dropped counts in the result and QC.
+
+The manual estimator keeps the pooled variance exact for the supplied
+binary64 inputs. It increases precision when rounding could change a
+distance. In rare cases cancellation across different noise scales can
+leave the sign or rounding unresolved. Direct computation raises an error
+and prepared computation reports failed pair QC. Review the contrasts and
+variance scales before interpreting these pairs.
 
 ## Readiness and compute-before-write
 

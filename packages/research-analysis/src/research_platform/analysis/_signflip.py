@@ -4,8 +4,9 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from math import lcm
 import random
+
+from ._numeric import integer_weights
 
 
 @dataclass(frozen=True)
@@ -14,13 +15,6 @@ class SignFlipResult:
     method: str
     draws: int
     exceedances: int
-
-
-def integer_weights(values: Sequence[float | Fraction]) -> tuple[list[int], int]:
-    """Scale observations to a common denominator without changing order."""
-    ratios = [(value if isinstance(value, Fraction) else float(value)).as_integer_ratio() for value in values]
-    denominator = lcm(*{d for _, d in ratios})
-    return [n * (denominator // d) for n, d in ratios], denominator
 
 
 def _signed_sums(weights: Sequence[int]) -> list[int]:
