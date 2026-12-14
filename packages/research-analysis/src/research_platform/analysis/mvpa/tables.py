@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-import math
 from typing import Any, Sequence
 
-from .contracts import PatternDataset, PatternObservation
+from .contracts import PatternDataset, PatternObservation, _non_empty_label, _real_number, _unique_labels
 
 
 PATTERN_ID_COLUMN = "pattern_id"
@@ -36,8 +35,13 @@ def pattern_dataset_from_rows(
     feature_columns: Sequence[str],
     context_columns: Sequence[str] | None = None,
 ) -> PatternDataset:
-    features = _validated_columns(feature_columns, label="feature_columns")
-    context = _validated_columns(context_columns or (), label="context_columns")
+    features = _unique_labels(feature_columns, field_name="feature_columns")
+    for column in REQUIRED_PATTERN_COLUMNS:
+        if column in features:
+            raise ValueError(f"feature_columns cannot include the identity column {column!r}.")
+    context = () if context_columns is None else _unique_labels(
+        context_columns, field_name="context_columns", allow_empty=True
+    )
 
     observations: list[PatternObservation] = []
     for row_number, row in enumerate(rows, start=1):
@@ -63,24 +67,6 @@ def pattern_dataset_from_rows(
     return PatternDataset(observations=observations, feature_names=features)
 
 
-def _validated_columns(columns: Sequence[str], *, label: str) -> tuple[str, ...]:
-    validated = tuple(str(column).strip() for column in columns)
-    if label == "feature_columns" and not validated:
-        raise ValueError("feature_columns must contain at least one column.")
-    empty = [column for column in validated if not column]
-    if empty:
-        raise ValueError(f"{label} must not contain empty column names.")
-    seen: set[str] = set()
-    duplicates: list[str] = []
-    for column in validated:
-        if column in seen and column not in duplicates:
-            duplicates.append(column)
-        seen.add(column)
-    if duplicates:
-        raise ValueError(f"{label} must be unique: {', '.join(duplicates)}.")
-    return validated
-
-
 def _require_columns(row: Mapping[str, Any], columns: Sequence[str], *, row_number: int) -> None:
     missing = [column for column in columns if column not in row]
     if missing:
@@ -89,22 +75,11 @@ def _require_columns(row: Mapping[str, Any], columns: Sequence[str], *, row_numb
 
 
 def _non_empty_cell(value: object, *, column: str, row_number: int) -> str:
-    label = str(value).strip()
-    if not label:
-        raise ValueError(f"Column {column!r} must be non-empty at row {row_number}.")
-    return label
+    return _non_empty_label(value, field_name=f"Column {column!r} at row {row_number}")
 
 
 def _finite_feature_value(value: object, *, column: str, row_number: int) -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"Feature column {column!r} must be numeric and finite at row {row_number}.")
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Feature column {column!r} must be numeric and finite at row {row_number}.") from exc
-    if not math.isfinite(numeric):
-        raise ValueError(f"Feature column {column!r} must be numeric and finite at row {row_number}.")
-    return numeric
+    return _real_number(value, message=f"Feature column {column!r} must be numeric and finite at row {row_number}.")
 
 
 __all__ = [

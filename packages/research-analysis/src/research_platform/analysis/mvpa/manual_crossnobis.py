@@ -7,6 +7,8 @@ import math
 from pathlib import Path
 from typing import Any
 
+from .contracts import _count, _float_tuple, _non_empty_label, _ordered_tuple, _real_number
+
 
 ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1 = "manual_diagonal_crossnobis_v1"
 NOISE_NONPOSITIVE_POLICY_STRICT = "strict"
@@ -41,11 +43,15 @@ class ManualCrossnobisRun:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "run_id", _non_empty_label(self.run_id, field_name="run_id"))
-        object.__setattr__(self, "condition_a", _float_tuple(self.condition_a, field_name="condition_a"))
-        object.__setattr__(self, "condition_b", _float_tuple(self.condition_b, field_name="condition_b"))
-        object.__setattr__(self, "sigma_squared", _float_tuple(self.sigma_squared, field_name="sigma_squared"))
-        _validate_optional_count(self.event_count_a, field_name="event_count_a")
-        _validate_optional_count(self.event_count_b, field_name="event_count_b")
+        for name in ("condition_a", "condition_b", "sigma_squared"):
+            values = _float_tuple(getattr(self, name), field_name=name, allow_nonfinite=True)
+            object.__setattr__(self, name, values)
+        for name in ("event_count_a", "event_count_b"):
+            count = getattr(self, name)
+            if count is not None:
+                object.__setattr__(self, name, _count(count, field_name=name))
+        if not isinstance(self.excluded, bool):
+            raise ValueError("excluded must be a boolean.")
 
 
 @dataclass(frozen=True)
@@ -145,11 +151,17 @@ def compute_manual_diagonal_crossnobis_v1(
     dot products divided by the number of retained voxels.
     """
 
-    run_rows = tuple(runs)
+    run_rows = _ordered_tuple(runs, field_name="runs")
+    run_ids: set[str] = set()
+    for run in run_rows:
+        if not isinstance(run, ManualCrossnobisRun):
+            raise ValueError("runs must contain ManualCrossnobisRun values.")
+        if run.run_id in run_ids:
+            raise ValueError(f"run_id must be unique across all runs: {run.run_id!r}.")
+        run_ids.add(run.run_id)
     if min_events is not None:
-        _validate_optional_count(min_events, field_name="min_events")
-    if min_valid_voxels < 1:
-        raise ValueError("min_valid_voxels must be at least 1.")
+        min_events = _count(min_events, field_name="min_events")
+    min_valid_voxels = _count(min_valid_voxels, field_name="min_valid_voxels", minimum=1)
     resolved_noise_policy = _normalize_noise_nonpositive_policy(noise_nonpositive_policy)
     warn_fraction = _validated_warn_dropped_feature_fraction(warn_dropped_feature_fraction)
 
@@ -543,49 +555,11 @@ def _normalize_noise_nonpositive_policy(policy: str) -> str:
 
 
 def _validated_warn_dropped_feature_fraction(value: float) -> float:
-    if isinstance(value, bool):
-        raise ValueError("warn_dropped_feature_fraction must be between 0 and 1.")
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("warn_dropped_feature_fraction must be between 0 and 1.") from exc
-    if not math.isfinite(numeric) or numeric < 0.0 or numeric > 1.0:
-        raise ValueError("warn_dropped_feature_fraction must be between 0 and 1.")
+    message = "warn_dropped_feature_fraction must be between 0 and 1."
+    numeric = _real_number(value, message=message)
+    if not 0.0 <= numeric <= 1.0:
+        raise ValueError(message)
     return numeric
-
-
-def _non_empty_label(value: object, *, field_name: str) -> str:
-    label = str(value).strip()
-    if not label:
-        raise ValueError(f"{field_name} must be a non-empty value.")
-    return label
-
-
-def _float_tuple(values: Sequence[float], *, field_name: str) -> tuple[float, ...]:
-    if isinstance(values, (str, bytes)):
-        raise ValueError(f"{field_name} must contain numeric values.")
-    try:
-        raw_values = tuple(values)
-    except TypeError as exc:
-        raise ValueError(f"{field_name} must contain numeric values.") from exc
-    result: list[float] = []
-    for value in raw_values:
-        if isinstance(value, bool):
-            raise ValueError(f"{field_name} must contain numeric values.")
-        try:
-            result.append(float(value))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{field_name} must contain numeric values.") from exc
-    if not result:
-        raise ValueError(f"{field_name} must contain at least one value.")
-    return tuple(result)
-
-
-def _validate_optional_count(value: int | None, *, field_name: str) -> None:
-    if value is None:
-        return
-    if isinstance(value, bool) or int(value) != value or value < 0:
-        raise ValueError(f"{field_name} must be a non-negative integer when provided.")
 
 
 def _json_safe_dataclass(value: Any) -> dict[str, Any]:

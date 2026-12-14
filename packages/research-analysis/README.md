@@ -96,6 +96,31 @@ prepared vectors and local crossnobis. It is not evidence for real-data
 analysis, image extraction, HPC execution, publication rendering, or a
 supported RDM-export workflow.
 
+## Direct MVPA distance inputs
+
+In `PatternDataset` and `pattern_dataset_from_rows`, give each observation
+a unique `pattern_id` across all conditions and folds. Repeated measurements
+of one condition in the same `cv_unit` keep that unit and get distinct
+pattern IDs. The native engine averages them within that cell. Remove
+accidental copies before assigning IDs.
+
+Use nonblank text without surrounding whitespace for labels and feature
+names. Convert numeric IDs to consistent text upstream. Choose one spelling
+per independent unit since `"1"` and `"01"` are distinct. For manual diagonal
+crossnobis, supply one `ManualCrossnobisRun` per run with a unique `run_id`,
+including excluded runs. Verify independence from the study design.
+
+When overriding `DistanceRequest` defaults, pass `CrossValidationSpec` and
+`NoiseNormalization` objects. By default each CV unit needs all conditions.
+Use `CrossValidationSpec(require_balanced_units=False)` to let native
+crossnobis use only complete units for each condition pair.
+
+Pass feature names and condition order as sequences. Keep `pattern_id`,
+`condition_id` and `cv_unit` out of `feature_columns`. Supply integer counts,
+boolean flags and finite real features or numeric text. Conversion rejects
+overflow and nonzero values rounded to zero. Manual inputs can also use
+explicit NaN or infinity for the estimator's feature mask.
+
 ## Descriptive MVPA distance summaries
 
 In `research_platform.analysis.mvpa`, `distance_summary_rows_from_estimates`

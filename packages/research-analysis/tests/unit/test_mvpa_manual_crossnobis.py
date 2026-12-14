@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from decimal import Decimal
+
 import pytest
 
 from research_platform.analysis.mvpa import (
@@ -33,6 +35,73 @@ def _run(
 
 def test_manual_estimator_name_is_explicit() -> None:
     assert ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1 == "manual_diagonal_crossnobis_v1"
+
+
+def test_opposing_runs_have_negative_distance_and_cannot_share_an_id() -> None:
+    first = _run("1", [2, 0])
+    result = compute_manual_diagonal_crossnobis_v1([first, _run("2", [0, 2])])
+    assert result.valid_runs == ("1", "2")
+    assert result.n_valid_runs == 2
+    assert result.crossnobis == -1.0
+    with pytest.raises(ValueError, match="run_id"):
+        compute_manual_diagonal_crossnobis_v1([first, _run("1", [0, 2])])
+
+
+@pytest.mark.parametrize("duplicate", [_run("1", [1], excluded=True), _run("1", [1, 0], events_a=None)])
+def test_duplicate_runs_fail_before_width_checks_or_exclusions(duplicate) -> None:
+    with pytest.raises(ValueError, match="run_id"):
+        compute_manual_diagonal_crossnobis_v1([_run("1", [1, 0]), duplicate])
+
+
+@pytest.mark.parametrize("value", [None, True, 1, " ", "1 "])
+def test_manual_run_id_requires_trimmed_text(value) -> None:
+    with pytest.raises(ValueError, match="run_id"):
+        _run(value, [1])
+
+
+@pytest.mark.parametrize("value", [True, 1.0, -1, "1", float("nan")])
+def test_manual_counts_require_integers(value) -> None:
+    with pytest.raises(ValueError, match="event_count_a"):
+        _run("1", [1], events_a=value)
+    with pytest.raises(ValueError, match="min_events"):
+        compute_manual_diagonal_crossnobis_v1([], min_events=value)
+    with pytest.raises(ValueError, match="min_valid_voxels"):
+        compute_manual_diagonal_crossnobis_v1([], min_valid_voxels=value)
+
+
+def test_manual_exclusion_and_minimum_voxel_count_are_explicit() -> None:
+    with pytest.raises(ValueError, match="excluded"):
+        _run("1", [1], excluded="false")
+    with pytest.raises(ValueError, match="min_valid_voxels"):
+        compute_manual_diagonal_crossnobis_v1([], min_valid_voxels=0)
+
+
+@pytest.mark.parametrize("value", ["1e-700", Decimal("-1e-700"), "1e700", Decimal("1e700"), 10**500])
+def test_out_of_range_values_are_not_zeroed_or_masked(value) -> None:
+    with pytest.raises(ValueError, match="condition_a"):
+        _run("1", [value])
+    with pytest.raises(ValueError, match="sigma_squared"):
+        _run("1", [1], sigma=[value])
+
+
+def test_numpy_scalar_types_cannot_bypass_manual_input_checks() -> None:
+    np = pytest.importorskip("numpy")
+    for value in (np.bool_(True), np.complex128(1j), np.timedelta64(2, "ns"), np.datetime64(1, "ns")):
+        with pytest.raises(ValueError, match="condition_a"):
+            _run("1", [value])
+        with pytest.raises(ValueError, match="event_count_b"):
+            _run("1", [1], events_b=value)
+
+
+def test_manual_missing_event_metadata_and_nonfinite_mask() -> None:
+    runs = [
+        _run("1", ["2", 0, "nan", 1], sigma=[1, 1, 1, float("inf")], events_a=None),
+        _run("2", [0, 2, 3, 4]),
+    ]
+    assert compute_manual_diagonal_crossnobis_v1(runs).invalid_runs == ("1",)
+    result = compute_manual_diagonal_crossnobis_v1(runs, min_events=None)
+    assert result.crossnobis == -1.0
+    assert result.dropped_noise_feature_count == result.dropped_nonfinite_feature_count == 1
 
 
 def test_two_run_case_equals_single_run_pair_dot_divided_by_voxels() -> None:
