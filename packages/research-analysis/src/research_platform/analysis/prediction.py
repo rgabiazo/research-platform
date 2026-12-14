@@ -159,19 +159,27 @@ def _continuous_target(value: str, column: str, number: int) -> float:
 
 def _numeric_rows(
     rows: list[dict[str, str]], labels: Iterator[str], columns: list[str], target: str,
-    *, partition: str, parse: Callable[[str, str, int], _Target],
+    *, partition: str, parse: Callable[[str, str, int], _Target], validate_other: bool = True,
 ) -> tuple[list[dict[str, float]], list[_Target]]:
-    """Check every cell used for prediction, retaining only the requested partition."""
+    """Read the selected partition, leaving final test cells unparsed during cross-validation."""
 
     features = []
     targets = []
     for number, (row, label) in enumerate(zip(rows, labels, strict=True), 1):
+        if not validate_other and label != partition:
+            continue
         value = parse(row[target], target, number)
         predictors = {name: numeric_value(row[name], column=name, row_number=number) for name in columns}
         if label == partition:
             features.append(predictors)
             targets.append(value)
     return features, targets
+
+
+def _logistic_options(settings: TrainingSettings) -> TrainingSettings:
+    if settings.keys() - {"learning_rate", "iterations"}:
+        raise ValueError("Logistic regression accepts only learning_rate and iterations.")
+    return {"learning_rate": settings.get("learning_rate", 0.2), "iterations": settings.get("iterations", 350)}
 
 
 def fit_partition_model(
@@ -199,14 +207,12 @@ def fit_partition_model(
         feature_columns = plan["feature_columns"]
     columns = _predictors(fieldnames, target_column, feature_columns, split_manifest["unit_column"])
     if kind == "logistic_regression":
-        if settings.keys() - {"learning_rate", "iterations"}:
-            raise ValueError("Logistic regression accepts only learning_rate and iterations.")
+        options = _logistic_options(settings)
         mapping = _training_labels(rows, split_manifest["train_rows"], target_column, positive_label)
         features, classes = _numeric_rows(rows, labels, columns, target_column, partition="train", parse=mapping.encode)
         model = fit_logistic_regression(
             feature_rows=features, targets=classes, feature_columns=columns, target_column=target_column,
-            table_path=table_path, learning_rate=settings.get("learning_rate", 0.2),
-            iterations=settings.get("iterations", 350),
+            table_path=table_path, **options,
         )
         model.update(positive_label=mapping.positive, negative_label=mapping.negative)
     else:

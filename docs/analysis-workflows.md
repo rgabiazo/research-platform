@@ -26,7 +26,7 @@ bundles or cohorts, or configuration-owned `analysis tabular` runs.
 The analysis package also provides a minimal continuous-target regression path:
 
 - split strategies: `random`, `stratified_binary`, `stratified_binned`
-- regression commands: `regression train`, `regression evaluate`
+- regression commands: `regression cross-validate`, `regression train`, `regression evaluate`
 - initial regression model kinds: `elastic_net_regression`, optional `xgboost_regression`
 
 The workspace CLI orchestrates these commands:
@@ -477,6 +477,41 @@ and new downstream outputs. Recreate splits predating schema version 2,
 refit their plans, regenerate prepared tables and retrain. Later CLI steps
 read the target from the split. If you supply it again, it must match.
 
+#### Cross-validation within the training set
+
+After creating a split, optionally run `model cross-validate` or
+`regression cross-validate` on the original table. Prespecify predictors,
+the estimator and its settings, the fold count and any standardization.
+Keep the final test set aside until the analysis is fixed. The commands
+check the full table against the split and use only training rows for
+fold assignment, fitting and scoring.
+
+Supply `--folds` of at least 2 and at most the number of training units.
+Each independent unit stays together and enters validation once. Logistic
+validation requires each class in at least that many training units.
+For noncanonical labels supply the same `--positive-label` at validation
+and training. Regression shuffles whole training units even when the
+outer split used rank bins.
+
+Supply each predictor once in the desired order. For names beginning
+with a dash, repeat the option using `--feature-columns=-x --feature-columns=z`.
+Predictors stay in their original units by default. With `--standardize`,
+each fold learns the mean and scale only from the rows outside that
+validation fold in the training set. Never supply prepared features or
+a fitted plan. They may already incorporate the validation rows.
+
+The report lists one out-of-fold prediction per training row in table
+order. The original `row_number` starts at zero and the validation `fold`
+starts at one. The pooled `metrics` score these training predictions.
+Each row has equal weight, so larger groups contribute more. Fold scores
+describe the individual fits. Cross-validation supplies neither an
+uncertainty interval nor automatic model selection.
+
+For final test scores, refit any preprocessing on the whole training set,
+train with the same settings and evaluate once on the reserved test set.
+
+#### Fitting and evaluating the final model
+
 Use `prep apply` with the matching `--split` to generate labeled features.
 Omit `--split` to transform a compatible new table without assigning it
 training or test labels.
@@ -557,6 +592,13 @@ python -m research_platform.analysis.cli split create \
   --objective new_groups --unit-column level_id \
   --output artifacts/tabular-example/split.json
 
+python -m research_platform.analysis.cli model cross-validate \
+  --table artifacts/tabular-example/input.tsv \
+  --split artifacts/tabular-example/split.json \
+  --feature-columns feature_a feature_b feature_c measure_x measure_y feature_d \
+  --folds 3 --standardize \
+  --output artifacts/tabular-example/cross-validation.json
+
 python -m research_platform.analysis.cli prep fit \
   --table artifacts/tabular-example/input.tsv \
   --split artifacts/tabular-example/split.json \
@@ -591,6 +633,13 @@ python -m research_platform.analysis.cli split create \
   --objective new_groups --unit-column level_id \
   --strategy random \
   --output artifacts/tabular-example/regression-split.json
+
+python -m research_platform.analysis.cli regression cross-validate \
+  --table artifacts/tabular-example/input.tsv \
+  --split artifacts/tabular-example/regression-split.json \
+  --feature-columns feature_a feature_b feature_c measure_x measure_y feature_d \
+  --folds 3 --standardize \
+  --output artifacts/tabular-example/regression-cross-validation.json
 
 python -m research_platform.analysis.cli prep fit \
   --table artifacts/tabular-example/input.tsv \

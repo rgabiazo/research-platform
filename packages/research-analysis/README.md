@@ -279,6 +279,34 @@ For local logistic evaluation, `validate_tabular_evaluation` scores the
 saved model again from the verified input bytes and compares every
 report field, including JSON types, before publication.
 
+### Cross-validation within the training set
+
+Use `research_platform.analysis.cross_validation.cross_validate_partition_model`
+with the original text `rows`, version 2 `split_manifest`, `target_column`,
+`table_path`, estimator `kind`, ordered `feature_columns`, integer `folds`
+and the estimator's training options. Choose the positive label just as
+for fitting. Supply `standardize=True` to fit a fresh population
+standardizer for each training complement. Raw predictors are the default.
+Use the [package commands](../../docs/analysis-workflows.md#cross-validation-within-the-training-set)
+for the corresponding CLI workflow.
+
+Only the split's training rows enter the folds. Unit IDs are sorted before
+shuffling. The fold seed is `random.Random(f"folds:{seed}").getrandbits(53)`
+using the outer split seed. Regression assigns shuffled units cyclically,
+including for a binned outer split. Classification places mixed units
+between the two shuffled single-class blocks before cycling. Every
+validation fold and its complement must contain both classes. An infeasible
+fold count fails without retrying.
+
+Each entry in `predictions` names the original zero-based `row_number` and
+one-based validation `fold`. Read `metrics` for scores pooled over rows.
+The `folds` list records training and validation row and unit counts,
+scores and any fitted standardization statistics. For a singleton or
+constant validation target, R² is null with a reason. The report includes
+the actual estimator settings, both seeds and the table and split digests.
+It contains no fitted models or intervals. Prespecify the analysis, then
+refit on the entire training set before using the final test set once.
+
 ### MVPA inputs and outputs
 
 MVPA inputs are already prepared numeric pattern vectors with explicit

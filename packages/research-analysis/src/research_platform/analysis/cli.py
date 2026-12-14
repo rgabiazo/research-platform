@@ -5,6 +5,7 @@ import json
 import sys
 
 from ._tabular import finite_float, read_json, read_rows, write_json, write_rows
+from .cross_validation import cross_validate_partition_model
 from .prediction import EvaluationSettings, TrainingSettings, evaluate_partition_model, fit_partition_model
 from .prep import apply_standardization_plan, fit_standardization_plan
 from .splits import create_split_manifest, write_split_manifest
@@ -19,7 +20,63 @@ class _Once(argparse.Action):
         if self.dest in supplied:
             raise argparse.ArgumentError(self, "supply this option only once")
         supplied.add(self.dest)
-        setattr(namespace, self.dest, values)
+        setattr(namespace, self.dest, self.const if self.nargs == 0 else values)
+
+
+def _add_fit_arguments(parser: argparse.ArgumentParser, *, binary: bool, validation: bool) -> None:
+    action = _Once if validation else "store"
+    parser.add_argument(
+        "--table", required=True, action=action,
+        help="Original split source table." if validation else "Original or prepared feature table path.",
+    )
+    parser.add_argument("--split", required=True, action=action, help="Split manifest path.")
+    parser.add_argument("--expected-table-sha256", action=action, help="Expected SHA-256 of the exact table bytes.")
+    parser.add_argument("--expected-split-sha256", action=action, help="Expected SHA-256 of the exact split bytes.")
+    parser.add_argument("--target-column", action=action, help="If supplied, must match the split target.")
+    parser.add_argument("--output", required=True, action=action, help="New report path." if validation else "New model path.")
+    parser.add_argument(
+        "--feature-columns", nargs="+", action="extend", required=validation,
+        help="Ordered predictors. Repeat for names starting with '-'." if validation
+        else "Ordered predictors. Required without --plan.",
+    )
+    if validation:
+        parser.add_argument("--folds", type=int, action=_Once, required=True, help="Number of training folds.")
+        parser.add_argument(
+            "--standardize", nargs=0, action=_Once, const=True, default=False,
+            help="Fit standardization separately on each training complement.",
+        )
+        parser.set_defaults(handler=_run_cross_validate)
+    else:
+        parser.add_argument("--table-reference", help="Optional metadata-only reference. Input is read from --table.")
+        parser.add_argument("--plan", help="Required for prepared tables. Omit for the original split source.")
+        parser.add_argument("--expected-plan-sha256", help="Expected SHA-256 of the exact plan bytes.")
+        parser.set_defaults(handler=_run_model_train)
+
+    def setting(flag: str, value_type, help_text: str) -> None:
+        parser.add_argument(flag, type=value_type, action=action, default=argparse.SUPPRESS, help=help_text)
+
+    if binary:
+        parser.add_argument(
+            "--positive-label", action=_Once if validation else "append", metavar="LABEL",
+            help="Exact target text encoded as 1. Required unless the two classes are 0 and 1.",
+        )
+        parser.add_argument("--kind", action=action, default="logistic_regression", help="Only logistic_regression is supported.")
+        setting("--learning-rate", finite_float, "Logistic learning rate.")
+        setting("--iterations", int, "Logistic update count.")
+    else:
+        parser.add_argument(
+            "--kind", action=action, default="elastic_net_regression",
+            choices=["elastic_net_regression", "xgboost_regression"], help="Regression model kind.",
+        )
+        setting("--alpha", finite_float, "ElasticNet alpha penalty.")
+        setting("--l1-ratio", finite_float, "ElasticNet L1/L2 mixing.")
+        setting("--max-iter", int, "ElasticNet max iterations.")
+        setting("--random-state", int, "Model random seed.")
+        setting("--learning-rate", finite_float, "XGBoost learning rate.")
+        setting("--n-estimators", int, "XGBoost tree count.")
+        setting("--max-depth", int, "XGBoost max tree depth.")
+        setting("--subsample", finite_float, "XGBoost row subsample ratio.")
+        setting("--colsample-bytree", finite_float, "XGBoost feature subsample ratio per tree.")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -84,24 +141,9 @@ def _build_parser() -> argparse.ArgumentParser:
     model = subparsers.add_parser("model", help="Model operations.")
     model_subparsers = model.add_subparsers(dest="model_command", required=True)
     model_train = model_subparsers.add_parser("train", help="Train a logistic regression model.")
-    model_train.add_argument("--table", required=True, help="Original or prepared feature table path.")
-    model_train.add_argument("--split", required=True, help="Split manifest path.")
-    model_train.add_argument("--expected-table-sha256", help="Optional expected SHA-256 of the exact table bytes.")
-    model_train.add_argument("--expected-split-sha256", help="Optional expected SHA-256 of the exact split bytes.")
-    model_train.add_argument(
-        "--table-reference",
-        help="Optional metadata-only table reference; the input is still read from --table.",
-    )
-    model_train.add_argument("--target-column", help="Binary target column.")
-    model_train.add_argument(
-        "--positive-label", action="append", metavar="LABEL",
-        help="Exact target text encoded as 1. Required unless the two classes are 0 and 1.",
-    )
-    model_train.add_argument("--kind", default="logistic_regression", help="Only logistic_regression is supported.")
-    model_train.add_argument("--learning-rate", type=finite_float, default=argparse.SUPPRESS)
-    model_train.add_argument("--iterations", type=int, default=argparse.SUPPRESS)
-    model_train.add_argument("--output", required=True, help="Output model manifest path.")
-    model_train.set_defaults(handler=_run_model_train)
+    model_cv = model_subparsers.add_parser("cross-validate", help="Validate logistic regression within training units.")
+    _add_fit_arguments(model_train, binary=True, validation=False)
+    _add_fit_arguments(model_cv, binary=True, validation=True)
 
     model_evaluate = model_subparsers.add_parser("evaluate", help="Evaluate a logistic regression model.")
     model_evaluate.add_argument("--table", required=True, help="Exact feature table used for training.")
@@ -118,44 +160,9 @@ def _build_parser() -> argparse.ArgumentParser:
     regression_subparsers = regression.add_subparsers(dest="regression_command", required=True)
 
     regression_train = regression_subparsers.add_parser("train", help="Train a regression model.")
-    regression_train.add_argument("--table", required=True, help="Original or prepared feature table path.")
-    regression_train.add_argument("--split", required=True, help="Split manifest path.")
-    regression_train.add_argument("--expected-table-sha256", help="Optional expected SHA-256 of the exact table bytes.")
-    regression_train.add_argument("--expected-split-sha256", help="Optional expected SHA-256 of the exact split bytes.")
-    regression_train.add_argument(
-        "--table-reference",
-        help="Optional metadata-only table reference; the input is still read from --table.",
-    )
-    regression_train.add_argument("--target-column", help="Continuous target column.")
-    regression_train.add_argument(
-        "--kind",
-        default="elastic_net_regression",
-        choices=["elastic_net_regression", "xgboost_regression"],
-        help="Regression model kind.",
-    )
-    regression_train.add_argument("--alpha", type=finite_float, default=argparse.SUPPRESS, help="ElasticNet alpha penalty.")
-    regression_train.add_argument("--l1-ratio", type=finite_float, default=argparse.SUPPRESS, help="ElasticNet L1/L2 mixing.")
-    regression_train.add_argument("--max-iter", type=int, default=argparse.SUPPRESS, help="ElasticNet max iterations.")
-    regression_train.add_argument("--random-state", type=int, default=argparse.SUPPRESS, help="Model random seed.")
-    regression_train.add_argument("--learning-rate", type=finite_float, default=argparse.SUPPRESS, help="XGBoost learning rate.")
-    regression_train.add_argument("--n-estimators", type=int, default=argparse.SUPPRESS, help="XGBoost tree count.")
-    regression_train.add_argument("--max-depth", type=int, default=argparse.SUPPRESS, help="XGBoost max tree depth.")
-    regression_train.add_argument("--subsample", type=finite_float, default=argparse.SUPPRESS, help="XGBoost row subsample ratio.")
-    regression_train.add_argument(
-        "--colsample-bytree",
-        type=finite_float,
-        default=argparse.SUPPRESS,
-        help="XGBoost feature subsample ratio per tree.",
-    )
-    regression_train.add_argument("--output", required=True, help="Output regression model manifest path.")
-    regression_train.set_defaults(handler=_run_model_train)
-
-    for training in (model_train, regression_train):
-        training.add_argument(
-            "--feature-columns", nargs="+", action="extend", help="Ordered predictors. Required without --plan.",
-        )
-        training.add_argument("--plan", help="Required for prepared tables. Omit for the original split source.")
-        training.add_argument("--expected-plan-sha256", help="Optional expected SHA-256 of the exact plan bytes.")
+    regression_cv = regression_subparsers.add_parser("cross-validate", help="Validate regression within training units.")
+    _add_fit_arguments(regression_train, binary=False, validation=False)
+    _add_fit_arguments(regression_cv, binary=False, validation=True)
 
     regression_evaluate = regression_subparsers.add_parser("evaluate", help="Evaluate a regression model.")
     regression_evaluate.add_argument("--table", required=True, help="Exact feature table used for training.")
@@ -281,6 +288,26 @@ def _run_prep_apply(args: argparse.Namespace) -> int:
         )
         write_rows(args.output, fieldnames=output_fields, rows=output_rows)
         print(json.dumps({"written": args.output, "row_count": len(output_rows)}, indent=2))
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _run_cross_validate(args: argparse.Namespace) -> int:
+    try:
+        if args.command == "model" and args.kind != "logistic_regression":
+            raise ValueError("Use logistic_regression for binary classification.")
+        _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
+        split = read_json(args.split, expected_sha256=args.expected_split_sha256)
+        report = cross_validate_partition_model(
+            rows=rows, split_manifest=split, target_column=_target(args, split), table_path=args.table,
+            kind=args.kind, feature_columns=args.feature_columns, folds=args.folds, standardize=args.standardize,
+            positive_label=getattr(args, "positive_label", None),
+            **{name: value for name, value in vars(args).items() if name in TrainingSettings.__optional_keys__},
+        )
+        write_json(args.output, report)
+        print(json.dumps({"written": args.output, "fold_count": report["fold_count"], "metrics": report["metrics"]}, indent=2))
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
