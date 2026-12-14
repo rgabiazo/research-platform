@@ -23,6 +23,7 @@ from ._participants import (
     configured_entities,
     count,
     entity_value,
+    finite_number,
     participant_id,
     read_table,
     validate_selection,
@@ -430,7 +431,9 @@ def _source_row(
         errors.append("condition_pair_id must be non-empty or condition_id_a/condition_id_b must be available.")
     elif "contrast_id" in row and row["contrast_id"] != contrast_id:
         errors.append("contrast_id disagrees with the source condition pair.")
-    crossnobis = _finite_number(row.get("distance"), "distance", errors)
+    crossnobis = finite_number(row.get("distance"))
+    if crossnobis is None:
+        errors.append("distance must be finite numeric. Check or rescale the distances.")
     if errors:
         return {}, errors
     return (
@@ -649,17 +652,6 @@ def _required_text(value: Any, label: str, errors: list[str]) -> str:
         errors.append(f"{label} must be non-empty.")
         return ""
     return text
-
-
-def _finite_number(value: Any, label: str, errors: list[str]) -> float:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        errors.append(f"{label} must be finite numeric.")
-        return math.nan
-    if not math.isfinite(number):
-        errors.append(f"{label} must be finite numeric.")
-    return number
 
 
 def _text_sequence(value: Any) -> tuple[str, ...]:

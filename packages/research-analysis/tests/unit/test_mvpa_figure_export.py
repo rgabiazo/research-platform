@@ -3,11 +3,13 @@ from __future__ import annotations
 import csv
 import json
 import math
+import sys
 from pathlib import Path
 
 import pytest
 
 from research_platform.analysis.mvpa.figure_export import (
+    _annotation_text,
     plan_or_execute_mvpa_figure_export,
     validate_mvpa_figure_export_document,
 )
@@ -600,3 +602,75 @@ def test_figure_rejects_mixed_source_context(tmp_path: Path, field: str) -> None
         _config(figures=[_category_figure()]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
     )
     assert not result["valid"] and result["errors"]
+
+
+def test_figure_annotation_uses_actual_level_and_marks_constant_cells(tmp_path: Path) -> None:
+    rows = _rows_for_strip()
+    for row in rows:
+        if row["roi_label"] == "RoiB":
+            row["crossnobis"] = 1.0
+    _write_table(tmp_path, rows)
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[_strip_figure(ci_level=0.9)]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert result["valid"], result["errors"]
+    variable, constant = result["figures"][0]["summary_rows"]
+    assert "90% CI" in _annotation_text(variable)
+    assert variable["ci_high"] == pytest.approx(2 + 2.91998558 / math.sqrt(3))
+    assert constant["ci_method"] == "not_available"
+    assert constant["ci_low"] == constant["ci_high"] == ""
+    assert "unavailable" in _annotation_text(constant)
+
+
+@pytest.mark.parametrize("level", [1, 0, 1e-40, False, None, "bad", math.nan, math.inf])
+def test_figure_rejects_invalid_intervals(level: object) -> None:
+    errors = validate_mvpa_figure_export_document(_config(figures=[_strip_figure(ci_level=level)]))
+    assert any("ci_level" in error for error in errors)
+
+
+def test_figure_requires_scipy_for_student_interval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_table(tmp_path, _rows_for_strip())
+    monkeypatch.setitem(sys.modules, "scipy", None)
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[_strip_figure(ci_level=0.9)]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and any("SciPy" in error for error in result["errors"])
+
+
+def test_annotation_preserves_narrow_intervals() -> None:
+    text = _annotation_text({
+        "mean": 1.0, "ci_low": 0.9999999, "ci_high": 1.0000001, "ci_level": 0.95,
+        "ci_method": "student_t_two_sided",
+    })
+    assert "[1, 1]" not in text
+
+
+def test_annotation_mean_stays_inside_narrow_interval() -> None:
+    text = _annotation_text({
+        "mean": 1.234401, "ci_low": 1.234399, "ci_high": 1.234403, "ci_level": 0.95,
+        "ci_method": "student_t_two_sided",
+    })
+    assert "M=1.234401" in text
+
+
+def test_figure_rejects_colliding_outputs(tmp_path: Path) -> None:
+    _write_table(tmp_path, _rows_for_strip())
+    config = _config(figures=[_strip_figure(), _strip_figure(figure_id="another")])
+    result = plan_or_execute_mvpa_figure_export(config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path})
+    assert not result["valid"] and result["errors"]
+
+
+def test_figure_rejects_underflowed_group_mean(tmp_path: Path) -> None:
+    rows = _rows_for_strip()
+    for row, value in zip(rows, [1.0, -1.0, 5e-324]):
+        row["crossnobis"] = value
+    _write_table(tmp_path, rows)
+    result = plan_or_execute_mvpa_figure_export(_config(), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path})
+    assert not result["valid"] and "rescale" in str(result["errors"]).lower()
+
+
+@pytest.mark.parametrize("options", [
+    {"statistics": {}}, {"fdr_by": ["N"]}, {"display_labels": {"RoiA": " "}}, {"output_basename": r"nested\plot"}, {"output_formats": ["svg", ".SVG"]},
+])
+def test_figure_rejects_ignored_settings_or_bad_labels(options: dict) -> None:
+    assert validate_mvpa_figure_export_document(_config(figures=[_strip_figure(**options)]))

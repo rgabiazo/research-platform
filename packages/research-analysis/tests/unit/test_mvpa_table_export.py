@@ -729,3 +729,15 @@ def test_table_preserves_prepared_grouping_and_pair_evidence(tmp_path: Path) -> 
         assert (row["direction"], row["model"], row["pattern_source_name"], row["roi_source_name"]) == (
             "AP", "beta", "signals", "atlas",
         )
+
+
+def test_table_refuses_underflowed_distance(tmp_path: Path) -> None:
+    config = _config()["mvpa_table_export"]
+    config["sources"] = config["sources"][:1]
+    config["expected"] = {}
+    _write_source(tmp_path, "encoding_main", [{"subject_id": "1", "distance": "1e-999"}, {"subject_id": "2"}])
+    result = plan_or_execute_mvpa_table_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert not result["valid"] and "distance" in str(result["errors"])
+    assert not any(Path(output["path"]).exists() for output in result["outputs"].values())

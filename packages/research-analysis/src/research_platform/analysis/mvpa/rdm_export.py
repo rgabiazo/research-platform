@@ -8,13 +8,13 @@ import json
 import math
 import os
 from pathlib import Path
-import statistics
 import tempfile
 from typing import Any
 
 from research_platform.utils.hashing import file_sha256 as _sha256
 from research_platform.utils.text import optional_text as _optional_text
 
+from ._inference import reject_inference_settings, student_summary, validate_interval
 from ._participants import (
     CONTEXT,
     ENDPOINTS,
@@ -27,7 +27,7 @@ from ._participants import (
     read_table,
     validate_selection,
 )
-from ._path_safety import configured_path_is_unsafe, published_value_contains_local_path_reference
+from ._path_safety import configured_path_is_unsafe, published_value_contains_local_path_reference, safe_stem, validate_targets
 
 
 SUPPORTED_RDM_KINDS = ("rdm_heatmap",)
@@ -46,6 +46,8 @@ LONG_COLUMNS = (
     "n",
     "sd",
     "sem",
+    "ci_level",
+    "ci_method",
     "ci_low",
     "ci_high",
     "source_contrast_id",
@@ -73,6 +75,7 @@ def validate_mvpa_rdm_export_document(document: Mapping[str, Any] | Any) -> list
     payload = _payload(document)
     errors: list[str] = []
     validate_selection(payload, "mvpa_rdm_export", errors, filters_allowed=False)
+    reject_inference_settings(payload, "mvpa_rdm_export", errors)
     rdm_set = _optional_text(payload.get("name") or payload.get("id") or payload.get("rdm_set"))
     if rdm_set is None:
         errors.append("mvpa_rdm_export.name must be defined.")
@@ -190,16 +193,12 @@ def plan_or_execute_mvpa_rdm_export(
             targets = rdm_targets[_rdm_id(rdm)]
             rdm_results.append(_empty_rdm_result(rdm, targets=targets))
 
-    if execute and not errors:
-        existing = [
-            f"{rdm_result['rdm_id']}:{name}"
-            for rdm_result in rdm_results
-            if rdm_result["status"] != "disabled"
-            for name, target in rdm_result["outputs"].items()
-            if Path(target["path"]).exists()
-        ]
-        if existing:
-            errors.append(f"MVPA RDM export refuses to overwrite existing output(s): {', '.join(sorted(existing))}.")
+    if not errors:
+        validate_targets(
+            (target for result in rdm_results if result.get("status") != "disabled"
+             for target in result["outputs"].values()),
+            output_root, errors, execute=execute,
+        )
 
     if execute and not errors:
         try:
@@ -283,9 +282,11 @@ def _validate_rdm_mapping(rdm: Mapping[str, Any], *, index: int, seen_ids: set[s
     output_basename = _optional_text(rdm.get("output_basename"))
     if output_basename is None:
         errors.append(f"mvpa_rdm_export.rdms[{index}].output_basename must be defined.")
-    elif configured_path_is_unsafe(output_basename) or "/" in output_basename:
+    elif not safe_stem(rdm.get("output_basename")):
         errors.append(f"mvpa_rdm_export.rdms[{index}].output_basename must be a filename stem.")
     formats = _output_formats(rdm)
+    if len(set(formats)) != len(formats):
+        errors.append("rdm.output_formats must contain distinct formats.")
     unknown_formats = sorted(set(formats).difference(SUPPORTED_OUTPUT_FORMATS))
     if unknown_formats:
         errors.append(
@@ -298,6 +299,8 @@ def _validate_rdm_mapping(rdm: Mapping[str, Any], *, index: int, seen_ids: set[s
         errors.append(f"mvpa_rdm_export.rdms[{index}].conditions must define at least two conditions.")
     condition_ids: list[str] = []
     for condition_index, condition in enumerate(conditions, start=1):
+        if "label" in condition and not _optional_text(condition["label"]):
+            errors.append(f"RDM {rdm_id} requires nonempty condition labels.")
         condition_id = _optional_text(condition.get("condition_id") or condition.get("id"))
         if condition_id is None:
             errors.append(f"mvpa_rdm_export.rdms[{index}].conditions[{condition_index}].condition_id must be defined.")
@@ -366,9 +369,16 @@ def _validate_rdm_mapping(rdm: Mapping[str, Any], *, index: int, seen_ids: set[s
             if not across or not _safe_column(across) or across == "contrast_id":
                 errors.append(f"mvpa_rdm_export.rdms[{index}].aggregate_within_participant.across must be a safe column name.")
 
+    if not isinstance(rdm.get("group_summary", {}), Mapping):
+        errors.append(f"RDM {rdm_id} group_summary must be a mapping.")
     group_summary = _mapping(rdm.get("group_summary"))
+    reject_inference_settings(rdm, f"RDM {rdm_id}", errors)
+    reject_inference_settings(aggregate, "aggregate_within_participant", errors)
+    if "statistics" in group_summary or "fdr_by" in group_summary:
+        errors.append(f"RDM {rdm_id} group_summary does not support statistics or fdr_by.")
+    validate_interval(group_summary, f"RDM {rdm_id} group_summary", errors)
     validate_selection(group_summary, "group_summary", errors, filters_allowed=False)
-    method = _optional_text(group_summary.get("method")) or "mean"
+    method = group_summary.get("method", "mean")
     if method != "mean":
         errors.append(f"mvpa_rdm_export.rdms[{index}].group_summary.method must be mean.")
     return errors
@@ -504,7 +514,10 @@ def _output_root(
         relative_path = DEFAULT_OUTPUT_RELATIVE_PATH.format(rdm_set=rdm_set)
     else:
         relative_path = _render_template(relative_template, rdm_set=rdm_set)
-    return (root / relative_path).resolve(), relative_path, errors
+    destination = (root / relative_path).resolve()
+    if not destination.is_relative_to(root):
+        errors.append("The output directory resolves outside root_ref.")
+    return destination, relative_path, errors
 
 
 def _rdm_targets(
@@ -695,7 +708,7 @@ def _long_summary_rows(
     errors: list[str],
 ) -> list[dict[str, Any]]:
     rdm_id = _rdm_id(rdm)
-    ci_level = float(_number_or_default(_mapping(rdm.get("group_summary")).get("ci_level"), 0.95))
+    ci_level = _mapping(rdm.get("group_summary")).get("ci_level", 0.95)
     rows_by_pair: OrderedDict[tuple[str, str], list[Mapping[str, Any]]] = OrderedDict()
     for pair_key in _ordered_pair_keys(conditions):
         if pair_key in pair_records:
@@ -713,10 +726,11 @@ def _long_summary_rows(
             continue
         values = [float(row["crossnobis"]) for row in rows]
         pair = pair_records[pair_key]
-        sd = _sample_sd(values)
-        sem = sd / math.sqrt(len(values)) if values else math.nan
-        mean = statistics.mean(values)
-        margin = _t_critical(ci_level, len(values) - 1) * sem if len(values) > 1 else math.nan
+        try:
+            summary = student_summary(values, ci_level)
+        except (ValueError, ArithmeticError, RuntimeError) as exc:
+            errors.append(f"RDM {rdm_id} pair {pair_key} cannot compute a Student t interval. {exc}")
+            continue
         summaries.append(
             {
                 "rdm_id": rdm_id,
@@ -727,12 +741,9 @@ def _long_summary_rows(
                 **{column: rows[0].get(column, "") for column in (*CONTEXT, "pooled_across", "pooled_levels")},
                 "within_participant_aggregation": "mean" if rows[0]["pooled_across"] else "none",
                 "aggregation_across": "participant",
-                "group_mean_crossnobis": mean,
+                "group_mean_crossnobis": summary.pop("mean"),
                 "n": len(values),
-                "sd": sd,
-                "sem": sem,
-                "ci_low": mean - margin,
-                "ci_high": mean + margin,
+                **summary,
                 "source_contrast_id": pair["source_contrast_id"],
             }
         )
@@ -986,7 +997,7 @@ def _rdm_manifest(
     output_hashes = {
         key: _sha256(Path(value["path"]))
         for key, value in rdm_result["outputs"].items()
-        if Path(value["path"]).is_file()
+        if executed and Path(value["path"]).is_file()
     }
     conditions = _condition_records(_mapping(rdm_result.get("config")))
     return {
@@ -1163,58 +1174,6 @@ def _matrix_float(value: Any) -> float:
     except (TypeError, ValueError):
         return math.nan
     return number if math.isfinite(number) else math.nan
-
-
-def _sample_sd(values: Sequence[float]) -> float:
-    if len(values) < 2:
-        return math.nan
-    mean = statistics.mean(values)
-    return math.sqrt(sum((value - mean) ** 2 for value in values) / (len(values) - 1))
-
-
-def _t_critical(ci_level: float, df: int) -> float:
-    if df <= 0:
-        return math.nan
-    try:
-        from scipy import stats
-
-        return float(stats.t.ppf((1.0 + ci_level) / 2.0, df))
-    except Exception:
-        table_95 = {
-            1: 12.7062047364,
-            2: 4.3026527299,
-            3: 3.1824463053,
-            4: 2.7764451052,
-            5: 2.5705818366,
-            6: 2.4469118511,
-            7: 2.3646242510,
-            8: 2.3060041350,
-            9: 2.2621571627,
-            10: 2.2281388519,
-            11: 2.2009851601,
-            12: 2.1788128297,
-            13: 2.1603686565,
-            14: 2.1447866879,
-            15: 2.1314495456,
-            16: 2.1199052992,
-            17: 2.1098155778,
-            18: 2.1009220402,
-            19: 2.0930240544,
-            20: 2.0859634473,
-            21: 2.0796138447,
-            22: 2.0738730679,
-            23: 2.0686576104,
-            24: 2.0638985616,
-            25: 2.0595385528,
-            26: 2.0555294386,
-            27: 2.0518305165,
-            28: 2.0484071418,
-            29: 2.0452296421,
-            30: 2.0422724563,
-        }
-        if math.isclose(ci_level, 0.95) and df in table_95:
-            return table_95[df]
-        return 1.9599639845
 
 
 def _optional_number(value: Any) -> float | None:

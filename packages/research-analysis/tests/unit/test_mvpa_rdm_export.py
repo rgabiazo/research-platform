@@ -650,3 +650,42 @@ def test_rdm_matches_supplied_endpoint_evidence(tmp_path: Path, left: str, right
         _config(), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
     )
     assert result["valid"] is valid, result["errors"]
+
+
+def test_rdm_records_actual_student_level_and_method(tmp_path: Path) -> None:
+    _write_table(tmp_path, _rows_for_two_condition())
+    config = _config(rdms=[_two_condition_rdm(group_summary={"ci_level": 0.90})])
+    result = plan_or_execute_mvpa_rdm_export(config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path})
+    assert result["valid"], result["errors"]
+    row = result["rdms"][0]["long_rows"][0]
+    assert row["ci_high"] == pytest.approx(4 + 2 * 6.313751515)
+    assert row["ci_level"] == 0.9
+    assert row["ci_method"] == "student_t_two_sided"
+
+
+@pytest.mark.parametrize("settings", [{"ci_level": 95}, {"ci_method": "normal"}, "median"])
+def test_rdm_rejects_invalid_intervals(settings: object) -> None:
+    assert validate_mvpa_rdm_export_document(_config(rdms=[_two_condition_rdm(group_summary=settings)]))
+
+
+def test_rdm_rejects_colliding_outputs(tmp_path: Path) -> None:
+    _write_table(tmp_path, _rows_for_two_condition())
+    config = _config(rdms=[_two_condition_rdm(), _two_condition_rdm(rdm_id="another")])
+    result = plan_or_execute_mvpa_rdm_export(config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path})
+    assert not result["valid"] and result["errors"]
+
+
+def test_rdm_rejects_underflowed_participant_mean(tmp_path: Path) -> None:
+    rows = _rows_for_two_condition()
+    for row in rows:
+        row["crossnobis"] = 5e-324 if row["roi_label"] == "RoiA" else 0.0
+    _write_table(tmp_path, rows)
+    result = plan_or_execute_mvpa_rdm_export(_config(), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path})
+    assert not result["valid"] and "rescale" in str(result["errors"]).lower()
+
+
+@pytest.mark.parametrize("options", [
+    {"statistics": {}}, {"group_summary": {"fdr_by": ["N"]}}, {"output_basename": r"nested\plot"}, {"output_formats": ["svg", ".SVG"]},
+])
+def test_rdm_rejects_ignored_settings_or_bad_stems(options: dict) -> None:
+    assert validate_mvpa_rdm_export_document(_config(rdms=[_two_condition_rdm(**options)]))

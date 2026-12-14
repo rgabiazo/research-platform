@@ -109,6 +109,16 @@ finite value per participant in each cell, with at least two participants.
 For complete, equally weighted means over repeated levels, see the
 [participant configuration and migration guidance](../../docs/mvpa-crossnobis.md#participant-values-in-experimental-exports).
 
+Review the [intervals and tests](../../docs/mvpa-crossnobis.md#intervals-and-tests-in-experimental-exports)
+before comparing exports. Nonconstant samples require SciPy for Student
+intervals during planning. Publication tables and plots use 95% intervals,
+and imported RDM intervals retain their reported levels when available.
+Regenerate seeded analyses and adjusted values together. Monte Carlo
+sign flips include the observed assignment in the p-value correction.
+Retain the printed precision of reported Student intervals. Publication
+checks their consistency with the mean, sample size, level and dispersion
+when provided. Choose distinct figure identifiers and output filenames.
+
 ## Publishing adjusted association rows
 
 Give each hypothesis a stable text identifier before running

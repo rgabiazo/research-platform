@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from bisect import bisect_left, bisect_right
 from decimal import Decimal, InvalidOperation
 import csv
 import io
-import itertools
 import json
 import math
 from pathlib import Path
@@ -17,6 +15,16 @@ from typing import Any
 
 from research_platform.utils.text import optional_text as _optional_text
 
+from .._signflip import integer_weights, sign_flip
+from ._inference import (
+    STUDENT_METHOD,
+    check_reported_student,
+    error_lengths,
+    format_mean_interval,
+    reject_inference_settings,
+    student_summary,
+    validate_interval,
+)
 from ._participants import (
     CONTEXT,
     COUNTS,
@@ -31,15 +39,22 @@ from ._participants import (
     configured_entities,
     count,
     filter_rows,
+    finite_number as _float,
     participant_values,
     read_table,
     validate_selection,
 )
-from ._path_safety import configured_path_is_unsafe, published_text_contains_local_path_reference
+from ._path_safety import configured_path_is_unsafe, published_text_contains_local_path_reference, safe_stem, validate_targets
 
 
 DEFAULT_OUTPUT_RELATIVE_PATH = ".research-platform/mvpa/reports/{publication_set}/publication"
 OUTPUT_FORMATS = ("png", "pdf", "svg")
+INFERENCE_COLUMNS = (
+    "ci_level", "ci_method", "variance_status", "wilcoxon_method",
+    "signflip_method", "signflip_seed", "signflip_draws", "signflip_exceedances",
+    "bootstrap_method", "bootstrap_draws", "bootstrap_seed",
+    "fdr_by", "fdr_family_size",
+)
 ROI_STATS_COLUMNS = (
     "analysis_variant",
     "family_id",
@@ -85,9 +100,7 @@ ROI_STATS_COLUMNS = (
     "mean_cv_unit_count",
     "mean_observation_count",
     "fdr_family",
-    "signflip_method",
-    "ci_method",
-    "bootstrap_method",
+    *INFERENCE_COLUMNS,
     "source_table_relpath",
     *MEASUREMENT_CONTEXT,
 )
@@ -135,9 +148,7 @@ PHASE_STATS_COLUMNS = (
     "mean_observation_count",
     "mean_valid_cv_units",
     "fdr_family",
-    "signflip_method",
-    "ci_method",
-    "bootstrap_method",
+    *INFERENCE_COLUMNS,
     "source_table_relpath",
     *MEASUREMENT_CONTEXT,
     "roi_labels",
@@ -170,6 +181,9 @@ RDM_STATS_COLUMNS = (
     "condition_b_label",
     "source_contrast_id",
     "count_source",
+    "ci_source",
+    "ci_level",
+    "ci_method",
     "N",
     "mean_crossnobis",
     "ci_low",
@@ -241,6 +255,8 @@ MANUSCRIPT_PHASE_STATS_COLUMNS = (
     "p_wilcoxon",
     "q_FDR",
     "dz",
+    *INFERENCE_COLUMNS,
+    "fdr_family",
     "x_position",
     *MEASUREMENT_CONTEXT,
     "roi_labels",
@@ -264,9 +280,57 @@ MANUSCRIPT_ROI_STATS_COLUMNS = (
     "p_wilcoxon",
     "q_FDR",
     "dz",
+    *INFERENCE_COLUMNS,
+    "fdr_family",
     "y_position",
     *MEASUREMENT_CONTEXT,
 )
+
+
+def _validate_statistics(payload: Mapping[str, Any], errors: list[str]) -> None:
+    stats = payload.get("statistics", {})
+    if not isinstance(stats, Mapping):
+        errors.append("statistics must be a mapping.")
+        return
+    if set(stats) - {"signflip_seed", "bootstrap", "ci_level", "ci_method"}:
+        errors.append("statistics accepts signflip_seed, bootstrap, ci_level and ci_method. Set fdr_by on each table.")
+    validate_interval(stats, "statistics", errors, fixed=True)
+    if type(stats.get("signflip_seed", 12345)) is not int:
+        errors.append("statistics.signflip_seed must be an integer.")
+    bootstrap = stats.get("bootstrap", {})
+    if not isinstance(bootstrap, Mapping):
+        errors.append("statistics.bootstrap must be a mapping.")
+        return
+    if set(bootstrap) - {"enabled", "draws", "seed", "method", "ci_level"}:
+        errors.append("statistics.bootstrap accepts enabled, draws, seed, method and ci_level.")
+    if not isinstance(bootstrap.get("enabled", False), bool):
+        errors.append("statistics.bootstrap.enabled must be true or false.")
+    draws = bootstrap.get("draws", 1000)
+    if type(draws) is not int or draws < 2:
+        errors.append("statistics.bootstrap.draws must be an integer of at least 2.")
+    if type(bootstrap.get("seed", 12345)) is not int:
+        errors.append("statistics.bootstrap.seed must be an integer.")
+    if bootstrap.get("method", "percentile") != "percentile" or bootstrap.get("ci_level", 0.95) != 0.95:
+        errors.append("statistics.bootstrap supports only method percentile with ci_level 0.95.")
+
+
+def _validate_fdr(config: Mapping[str, Any], table: str, errors: list[str]) -> None:
+    columns = _sequence(config.get("fdr_by"))
+    allowed = ["analysis_variant", "family_id", "phase_id", "contrast_id"]
+    allowed.extend(["roi_label"] if table == "roi_group_inference" else ["roi_set_id", "roi_family"])
+    if (not columns or any(column not in allowed for column in columns)
+            or len(set(columns)) != len(columns)):
+        errors.append(f"{table}.fdr_by requires a nonempty list of distinct identifiers from {', '.join(allowed)}.")
+
+
+def _validate_plot_settings(figure: Mapping[str, Any], errors: list[str]) -> None:
+    reject_inference_settings(figure, "publication figure", errors)
+    for key in ("output_basename", "output_desc"):
+        if key in figure and not safe_stem(figure[key]):
+            errors.append(f"Publication {key} must be a safe filename stem.")
+    labels = figure.get("display_labels", {})
+    if not isinstance(labels, Mapping) or any(not _optional_text(value) for value in labels.values()):
+        errors.append("Publication display_labels must map categories to nonempty labels.")
 
 
 def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any) -> list[str]:
@@ -275,6 +339,10 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
     payload = _payload(document)
     errors: list[str] = []
     validate_selection(payload, "mvpa_publication_export", errors, filters_allowed=False)
+    validate_interval(payload, "mvpa_publication_export", errors, fixed=True)
+    _validate_statistics(payload, errors)
+    if "fdr_by" in payload:
+        errors.append("Set fdr_by on each publication inference table.")
     publication_set = _optional_text(payload.get("name") or payload.get("id") or payload.get("publication_set"))
     if publication_set is None:
         errors.append("mvpa_publication_export.name must be defined.")
@@ -299,25 +367,50 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
         root_ref = _optional_text(outputs.get("root_ref"))
         if root_ref is not None and not _safe_label(root_ref):
             errors.append("mvpa_publication_export.outputs.root_ref must be a safe label.")
+    for name, labels in _mapping(payload.get("labels")).items():
+        if isinstance(labels, Mapping) and any(not _optional_text(value) for value in labels.values()):
+            errors.append(f"Publication {name} requires nonempty display labels.")
     tables = _mapping(payload.get("tables"))
+    reject_inference_settings(tables, "tables", errors)
     for table in ("roi_group_inference", "phase_pooled_group_inference", "rdm_group_summary"):
         config = tables.get(table, {})
         if not isinstance(config, Mapping):
             errors.append(f"{table} must be a mapping.")
             continue
         validate_selection(config, table, errors, filters_allowed=table != "rdm_group_summary")
+        if table != "rdm_group_summary":
+            if "statistics" in config:
+                errors.append(f"Set statistics at publication level, outside {table}.")
+            validate_interval(config, table, errors, fixed=True)
+            if "fdr_by" in config:
+                _validate_fdr(config, table, errors)
+        else:
+            reject_inference_settings(config, table, errors)
         for group in _sequence(config.get("groups")):
             if isinstance(group, Mapping):
                 validate_selection(group, f"{table}.groups", errors, filters_allowed=False)
+                reject_inference_settings(group, f"{table}.groups", errors)
         for source in _sequence(config.get("sources")):
             if isinstance(source, Mapping):
                 validate_selection(source, f"{table}.sources", errors, filters_allowed=False)
+                if "statistics" in source or "fdr_by" in source:
+                    errors.append(f"{table}.sources does not support statistics or fdr_by.")
     figures = _mapping(payload.get("figures"))
+    reject_inference_settings(figures, "figures", errors)
     for figure in _sequence(figures.get("items")):
         if isinstance(figure, Mapping):
             validate_selection(figure, "publication figure", errors)
+            _validate_plot_settings(figure, errors)
     for key in ("manuscript_primary_main", "manuscript_primary_figures"):
-        validate_selection(_mapping(figures.get(key)), key, errors)
+        manuscript = _mapping(figures.get(key))
+        validate_selection(manuscript, key, errors)
+        _validate_plot_settings(manuscript, errors)
+        _validate_plot_settings(_mapping(manuscript.get("figure_defaults")), errors)
+        formats = _text_sequence(manuscript.get("output_formats")) or OUTPUT_FORMATS
+        if len(set(formats)) != len(formats) or not set(formats).issubset(OUTPUT_FORMATS):
+            errors.append(f"{key}.output_formats requires distinct png, pdf or svg formats.")
+        for figure in _mapping(manuscript.get("figures")).values():
+            _validate_plot_settings(_mapping(figure), errors)
     return errors
 
 
@@ -362,6 +455,8 @@ def plan_or_execute_mvpa_publication_export(
     if not errors:
         subject_rows = _attach_audit_metadata(subject_rows, audit_rows, entities, errors)
     prefix = _entity_prefix(**entities)
+    if not safe_stem(prefix):
+        errors.append("Use safe filename labels in publication entities.")
     stats_config = _mapping(payload.get("statistics"))
     table_config = _mapping(payload.get("tables"))
     figure_config = _mapping(payload.get("figures"))
@@ -438,18 +533,26 @@ def plan_or_execute_mvpa_publication_export(
         *(manuscript_result["companion_outputs"].values() if manuscript_result.get("enabled", True) else []),
         *(output for figure in manuscript_result["figures"] for output in figure["outputs"].values() if manuscript_result.get("enabled", True)),
     ]
-    if execute and not errors:
-        existing = [record["relative_path"] for record in output_records if Path(record["path"]).exists()]
-        if existing:
-            errors.append(f"MVPA publication export refuses to overwrite existing output(s): {', '.join(sorted(existing))}.")
+    plots = [*figure_results, *manuscript_result["figures"]]
+    identifiers = [_optional_text(figure["figure_id"]) for figure in plots]
+    if None in identifiers or len(set(identifiers)) != len(identifiers):
+        errors.append("Use distinct, nonempty figure_id values for publication figures.")
+    if not errors:
+        validate_targets(output_records, output_root, errors, execute=execute)
+    plt = None
+    if execute and plots and not errors:
+        try:
+            plt = _load_matplotlib_pyplot()
+        except ImportError as exc:
+            errors.append(str(exc))
     if execute and not errors:
         for family in (roi_result, phase_result):
             if family["enabled"]:
                 _write_family_outputs(family)
         if rdm_result["enabled"]:
             _write_rdm_outputs(rdm_result)
-        _write_figures(figure_results)
-        manuscript_result = _write_manuscript_primary_outputs(manuscript_result)
+        _write_figures(figure_results, plt)
+        manuscript_result = _write_manuscript_primary_outputs(manuscript_result, plt)
         errors.extend(manuscript_result["errors"])
         warnings.extend(manuscript_result["warnings"])
     valid = not errors
@@ -513,7 +616,11 @@ def _roi_group_inference(
         if not participants:
             continue
         subject_values.extend(participants)
-        stat = _group_stats([row["crossnobis"] for row in participants], stats_config)
+        try:
+            stat = _group_stats([row["crossnobis"] for row in participants], stats_config)
+        except (ValueError, ArithmeticError, RuntimeError) as exc:
+            result["errors"].append(f"Cannot compute participant statistics for {key}. {exc}")
+            return result
         stat.update(
             {
                 **{column: participants[0].get(column, "") for column in MEASUREMENT_CONTEXT},
@@ -540,7 +647,9 @@ def _roi_group_inference(
             }
         )
         stats_rows.append(stat)
-    _apply_fdr(stats_rows, _text_sequence(config.get("fdr_by")) or ("analysis_variant", "phase_id"))
+    if result["errors"]:
+        return result
+    _apply_fdr(stats_rows, config.get("fdr_by", ("analysis_variant", "phase_id")))
     result["stats_rows"] = _ordered_rows(stats_rows, ROI_STATS_COLUMNS)
     result["subject_rows"] = subject_values
     result["table_rows"] = _compact_table_rows(result["stats_rows"], labels=labels, config=_mapping(config.get("compact_table")))
@@ -591,6 +700,11 @@ def _phase_pooled_group_inference(
             errors.append("Provide a unique phase_id and roi_set_id combination for each group.")
             continue
         seen.add((phase_id, roi_set_id))
+        if "roi_family" in config.get("fdr_by", ()):
+            family = group.get("roi_family")
+            if not isinstance(family, str) or not family.strip() or family != family.strip():
+                errors.append(f"Group {roi_set_id} needs an explicit, trimmed roi_family for fdr_by.")
+                continue
         if any(definition.get("method", "mean") != "mean"
                or definition.get("across", "roi_label") != "roi_label"
                or definition.get("within_participant_aggregation", "mean_across_rois") != "mean_across_rois"
@@ -641,7 +755,11 @@ def _phase_pooled_group_inference(
     stats_rows: list[dict[str, Any]] = []
     for key, group_rows in sorted(_group_rows(subject_values, ("analysis_variant", "family_id", "phase_id", "contrast_id", "roi_set_id", "roi_family")).items()):
         analysis_variant, family_id, phase_id, contrast_id, roi_set_id, roi_family = key
-        stat = _group_stats([row["crossnobis"] for row in group_rows], stats_config)
+        try:
+            stat = _group_stats([row["crossnobis"] for row in group_rows], stats_config)
+        except (ValueError, ArithmeticError, RuntimeError) as exc:
+            result["errors"].append(f"Cannot compute participant statistics for {key}. {exc}")
+            return result
         stat.update(
             {
                 **{column: group_rows[0].get(column, "") for column in (*MEASUREMENT_CONTEXT, "roi_labels")},
@@ -667,7 +785,7 @@ def _phase_pooled_group_inference(
             }
         )
         stats_rows.append(stat)
-    _apply_fdr(stats_rows, _text_sequence(config.get("fdr_by")) or ("analysis_variant", "roi_set_id"))
+    _apply_fdr(stats_rows, config.get("fdr_by", ("analysis_variant", "roi_set_id")))
     result["stats_rows"] = _ordered_rows(stats_rows, PHASE_STATS_COLUMNS)
     result["subject_rows"] = _ordered_rows(subject_values, PHASE_SUBJECT_COLUMNS)
     result["table_rows"] = _compact_table_rows(result["stats_rows"], labels=labels, config=_mapping(config.get("compact_table")))
@@ -684,6 +802,53 @@ def _phase_pooled_group_inference(
         },
     )
     return result
+
+
+def _reported_interval(row: Mapping[str, str], source: Mapping[str, Any], n: int) -> dict[str, Any]:
+    levels = set()
+    methods = set()
+    for record in (row, source):
+        level = record.get("ci_level", "")
+        if level not in ("", "unknown"):
+            number = _float(level)
+            if number is None or not 0 < number < 1:
+                raise ValueError("ci_level must be a fraction strictly between 0 and 1.")
+            levels.add(number)
+        method = record.get("ci_method", "")
+        if method == "t_95_two_sided":
+            levels.add(0.95)
+            method = STUDENT_METHOD
+        if method not in ("", "unknown"):
+            if method not in (STUDENT_METHOD, "percentile", "not_available"):
+                raise ValueError("Use student_t_two_sided, percentile, not_available or unknown for ci_method.")
+            methods.add(method)
+    if len(levels) > 1 or len(methods) > 1:
+        raise ValueError("Reconcile conflicting ci_level or ci_method declarations.")
+    method = next(iter(methods), "unknown")
+    for key in ("sd", "sem"):
+        if row.get(key):
+            value = _float(row[key])
+            if value is None or value < 0:
+                raise ValueError(f"{key} must be finite and nonnegative.")
+    low, high = row.get("ci_low", ""), row.get("ci_high", "")
+    if low or high:
+        lower, upper = _float(low), _float(high)
+        if lower is None or upper is None or lower >= upper:
+            raise ValueError("Supply finite paired bounds with ci_low < ci_high, or omit both.")
+        if method == "not_available":
+            raise ValueError("ci_method not_available conflicts with reported bounds.")
+        if method == STUDENT_METHOD:
+            if not lower < float(row["group_mean_crossnobis"]) < upper:
+                raise ValueError("Student t bounds must contain the reported mean.")
+            if any(_float(row.get(key)) == 0 for key in ("sd", "sem")):
+                raise ValueError("Student t bounds require positive dispersion.")
+            check_reported_student(row, n, next(iter(levels), None))
+    elif method not in ("not_available", "unknown"):
+        raise ValueError("Provide both bounds for a reported interval method.")
+    return {
+        "ci_source": "reported", "ci_level": next(iter(levels), "unknown"), "ci_method": method,
+        "ci_low": low, "ci_high": high,
+    }
 
 
 def _rdm_group_summary(
@@ -729,7 +894,7 @@ def _rdm_group_summary(
         check_entities(source_rows, reported, "RDM group summary", errors)
         for row in source_rows:
             n, mean = count(row.get("n")), _float(row.get("group_mean_crossnobis"))
-            if n is None or n < 2 or mean is None or not math.isfinite(mean):
+            if n is None or n < 2 or mean is None:
                 errors.append(f"RDM group summary requires n >= 2 and a finite group mean: {relpath}.")
                 continue
             name = row.get("rdm_id") or rdm_id
@@ -739,6 +904,11 @@ def _rdm_group_summary(
                 errors.append(f"Supply one row per matching RDM and distinct condition pair: {relpath}.")
                 continue
             pairs.add(pair)
+            try:
+                interval = _reported_interval(row, source, n)
+            except (ValueError, ArithmeticError, RuntimeError) as exc:
+                errors.append(f"RDM summary {relpath} {pair} has invalid uncertainty. {exc}")
+                continue
             declared = source.get("within_participant_aggregation")
             method = row.get("within_participant_aggregation")
             if (method and declared and method != declared) or (row.get("pooled_across") and declared == "none"):
@@ -759,8 +929,7 @@ def _rdm_group_summary(
                     "count_source": "reported",
                     "N": n,
                     "mean_crossnobis": row.get("group_mean_crossnobis", ""),
-                    "ci_low": row.get("ci_low", ""),
-                    "ci_high": row.get("ci_high", ""),
+                    **interval,
                     "SD": row.get("sd", ""),
                     "SEM": row.get("sem", ""),
                 }
@@ -770,6 +939,7 @@ def _rdm_group_summary(
     result["manifest"] = {
         "table_family": "RDMGroupSummary",
         "count_source": "reported",
+        "ci_source": "reported",
         "description": "RDM/condition-pair group summary output. This is not ROI-level group inference and not phase-pooled group inference.",
         "row_count": len(rows),
         "warnings": warnings,
@@ -780,134 +950,79 @@ def _rdm_group_summary(
     return result
 
 
-def _group_stats(values: Sequence[float], stats_config: Mapping[str, Any]) -> dict[str, Any]:
-    clean = [float(value) for value in values if math.isfinite(float(value))]
-    n = len(clean)
-    if n == 0:
-        return _empty_stats()
-    mean = statistics.mean(clean)
-    sd = _sample_sd(clean)
-    variance = sd * sd if math.isfinite(sd) else ""
-    sem = sd / math.sqrt(n) if n > 0 and math.isfinite(sd) else ""
-    t_stat = mean / sem if sem not in ("", 0) else ""
-    df = n - 1 if n else ""
-    p_two = ""
-    p_one = ""
-    ci_low = ""
-    ci_high = ""
-    p_wilcoxon = ""
-    try:
-        from scipy import stats
+def _wilcoxon(values: Sequence[float]) -> tuple[float | str, str]:
+    if any(values):
+        try:
+            from scipy import stats
 
-        if n > 1 and sem not in ("", 0):
-            p_two = float(stats.ttest_1samp(clean, 0.0, alternative="two-sided").pvalue)
-            p_one = float(stats.ttest_1samp(clean, 0.0, alternative="greater").pvalue)
-            critical = float(stats.t.ppf(0.975, df))
-            ci_low = mean - critical * float(sem)
-            ci_high = mean + critical * float(sem)
-        if n > 0 and any(value != 0 for value in clean):
-            p_wilcoxon = float(stats.wilcoxon(clean, alternative="two-sided", zero_method="wilcox").pvalue)
-    except Exception:
-        if n > 1 and sem not in ("", 0):
-            normal_critical = 1.959963984540054
-            ci_low = mean - normal_critical * float(sem)
-            ci_high = mean + normal_critical * float(sem)
-    q1, median, q3 = _quartiles(clean)
-    bootstrap_low, bootstrap_high, bootstrap_method = _bootstrap_ci(clean, stats_config)
-    p_signflip, signflip_method = _signflip_p_two(clean, seed=int(stats_config.get("signflip_seed", 12345)))
+            result = stats.wilcoxon(values, alternative="two-sided", zero_method="wilcox", method="auto")
+            p = float(result.pvalue)
+            if 0 < p <= 1:
+                return p, "scipy_auto_wilcox_two_sided"
+        except (ImportError, ValueError, ArithmeticError, RuntimeError, TypeError):
+            pass
+    return "", "not_available"
+
+
+def _group_stats(values: Sequence[float], stats_config: Mapping[str, Any]) -> dict[str, Any]:
+    ordered = sorted(values)
+    n = len(ordered)
+    summary = student_summary(ordered, 0.95, test_zero=True)
+    sd = summary.pop("sd")
+    variance = sd * sd
+    in_range = sd == 0 or 0 < variance < math.inf
+    p_wilcoxon, wilcoxon_method = _wilcoxon(ordered)
+    q1, median, q3 = (_percentile(ordered, q) for q in (0.25, 0.5, 0.75))
+    if not math.isfinite(q3 - q1):
+        raise ValueError("Cannot represent the interquartile range. Rescale the distances.")
+    seed = stats_config.get("signflip_seed", 12345)
+    test = sign_flip(ordered, seed=seed)
     return {
         "N": n,
-        "mean_crossnobis": mean,
+        "mean_crossnobis": summary.pop("mean"),
         "SD": sd,
-        "variance": variance,
-        "SEM": sem,
-        "ci_low": ci_low,
-        "ci_high": ci_high,
+        "variance": variance if in_range else "",
+        "variance_status": "available" if in_range else "out_of_range",
+        "SEM": summary.pop("sem"),
+        "df": n - 1,
+        **summary,
         "median": median,
         "q1": q1,
         "q3": q3,
-        "iqr": q3 - q1 if q1 != "" and q3 != "" else "",
-        "min": min(clean),
-        "max": max(clean),
-        "percent_positive": 100.0 * sum(1 for value in clean if value > 0) / n,
-        "t": t_stat,
-        "df": df,
-        "p_two": p_two,
-        "p_one_greater": p_one,
-        "p_signflip": p_signflip,
+        "iqr": q3 - q1,
+        "min": ordered[0],
+        "max": ordered[-1],
+        "percent_positive": 100.0 * sum(value > 0 for value in ordered) / n,
+        "p_signflip": test.p_value,
+        "signflip_method": test.method,
+        "signflip_seed": seed,
+        "signflip_draws": test.draws,
+        "signflip_exceedances": test.exceedances,
         "p_wilcoxon": p_wilcoxon,
-        "q_FDR": "",
-        "dz": mean / sd if sd not in ("", 0) else "",
-        "bootstrap_ci_low": bootstrap_low,
-        "bootstrap_ci_high": bootstrap_high,
-        "fdr_family": "",
-        "signflip_method": signflip_method,
-        "ci_method": "t_95_two_sided" if ci_low != "" else "not_available",
-        "bootstrap_method": bootstrap_method,
+        "wilcoxon_method": wilcoxon_method,
+        **_bootstrap_ci(ordered, _mapping(stats_config.get("bootstrap"))),
     }
 
 
-def _signflip_p_two(values: Sequence[float], *, seed: int) -> tuple[float | str, str]:
-    clean = [float(value) for value in values if math.isfinite(float(value))]
-    n = len(clean)
-    if n == 0:
-        return "", "not_available"
-    integer_weights = _common_denominator_integer_weights(clean)
-    observed = abs(sum(integer_weights))
-    if n <= 28:
-        if observed == 0:
-            return 1.0, "exact_meet_in_middle"
-        left_count = n // 2
-        left = _signed_sums(integer_weights[:left_count])
-        right = sorted(_signed_sums(integer_weights[left_count:]))
-        count = 0
-        for left_sum in left:
-            count += len(right) - bisect_left(right, observed - left_sum)
-            count += bisect_right(right, -observed - left_sum)
-        assignment_count = 2**n
-        if not 0 <= count <= assignment_count:
-            raise RuntimeError("exact sign-flip count is outside the permutation space")
-        return count / float(assignment_count), "exact_meet_in_middle"
-    rng = random.Random(seed)
-    draws = 100000
-    count = 0
-    for _ in range(draws):
-        total = sum(weight if rng.random() < 0.5 else -weight for weight in integer_weights)
-        if abs(total) >= observed:
-            count += 1
-    return count / draws, f"monte_carlo_{draws}"
-
-
-def _common_denominator_integer_weights(values: Sequence[float]) -> list[int]:
-    ratios = [float(value).as_integer_ratio() for value in values]
-    # Every finite float is a binary rational, so the largest denominator is
-    # a common power-of-two denominator for the represented values.
-    common_denominator = max(denominator for _, denominator in ratios)
-    return [
-        numerator * (common_denominator // denominator)
-        for numerator, denominator in ratios
-    ]
-
-
-def _signed_sums(values: Sequence[int]) -> list[int]:
-    sums = [0]
-    for value in values:
-        sums = [existing + value for existing in sums] + [existing - value for existing in sums]
-    return sums
+def _signflip_p_two(values: Sequence[float], *, seed: int) -> tuple[float, str]:
+    test = sign_flip(values, seed=seed)
+    return test.p_value, test.method
 
 
 def _apply_fdr(rows: list[dict[str, Any]], family_columns: Sequence[str]) -> None:
     grouped: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     for row in rows:
-        key = tuple(str(row.get(column, "")) for column in family_columns)
+        key = tuple(row[column] for column in family_columns)
         grouped.setdefault(key, []).append(row)
     for key, group_rows in grouped.items():
-        p_values = [_float(row.get("p_signflip")) for row in group_rows]
-        valid_pairs = [(index, value) for index, value in enumerate(p_values) if value is not None and math.isfinite(value)]
-        q_values = _bh_fdr([value for _, value in valid_pairs])
-        for (index, _), q_value in zip(valid_pairs, q_values, strict=False):
-            group_rows[index]["q_FDR"] = q_value
-            group_rows[index]["fdr_family"] = "|".join(key)
+        probabilities = [row["p_signflip"] for row in group_rows]
+        if not all(0 < value <= 1 for value in probabilities):
+            raise ValueError("FDR requires a valid sign-flip probability for every cell.")
+        for row, q in zip(group_rows, _bh_fdr(probabilities), strict=True):
+            row["q_FDR"] = q
+            row["fdr_by"] = json.dumps(list(family_columns))
+            row["fdr_family"] = json.dumps(key)
+            row["fdr_family_size"] = len(group_rows)
 
 
 def _bh_fdr(p_values: Sequence[float]) -> list[float]:
@@ -1171,7 +1286,7 @@ def _manuscript_figure_outputs(output_root: Path, output_relroot: str, basename:
     return outputs
 
 
-def _write_manuscript_primary_outputs(result: Mapping[str, Any]) -> dict[str, Any]:
+def _write_manuscript_primary_outputs(result: Mapping[str, Any], plt: Any) -> dict[str, Any]:
     if not result.get("enabled", True):
         return dict(result)
     updated = dict(result)
@@ -1180,10 +1295,6 @@ def _write_manuscript_primary_outputs(result: Mapping[str, Any]) -> dict[str, An
     _write_tsv_atomic(Path(_mapping(companion_outputs.get("phase_stats")).get("path", "")), updated.get("phase_stats_rows", []))
     _write_tsv_atomic(Path(_mapping(companion_outputs.get("roi_subject_values")).get("path", "")), updated.get("roi_subject_rows", []))
     _write_tsv_atomic(Path(_mapping(companion_outputs.get("roi_stats")).get("path", "")), updated.get("roi_stats_rows", []))
-    try:
-        plt = _load_matplotlib_pyplot()
-    except ImportError as exc:
-        raise RuntimeError(str(exc)) from exc
     written_figures = []
     write_errors: list[str] = []
     for figure in updated.get("figures", []):
@@ -1390,11 +1501,9 @@ def _draw_manuscript_phase_violin_dot(ax: Any, plot_rows: Sequence[Mapping[str, 
     for row in summary_rows:
         position = _float(row.get("x_position"))
         mean = _float(row.get("mean_crossnobis"))
-        low = _float(row.get("ci_low"))
-        high = _float(row.get("ci_high"))
         if position is None or mean is None:
             continue
-        yerr = [[mean - low if low is not None else 0.0], [high - mean if high is not None else 0.0]]
+        yerr = error_lengths(row, mean)
         ax.errorbar([position], [mean], yerr=yerr, fmt="D", color=str(config.get("mean_color", "#111111")), ecolor=str(config.get("mean_color", "#111111")), capsize=4, markersize=6)
     ax.axhline(0.0, linestyle="--", color="0.4", linewidth=1)
     ax.set_xticks(positions)
@@ -1404,24 +1513,26 @@ def _draw_manuscript_phase_violin_dot(ax: Any, plot_rows: Sequence[Mapping[str, 
     _set_numeric_ylim(ax, [*(_float(row.get("plot_value") or row.get("crossnobis")) for row in plot_rows), *(_float(row.get("ci_low")) for row in summary_rows), *(_float(row.get("ci_high")) for row in summary_rows)])
 
 
+def _draw_forest_points(
+    ax: Any, rows: Sequence[Mapping[str, Any]], positions: Sequence[float], *, color: str, capsize: int,
+) -> None:
+    for row, position in zip(rows, positions, strict=True):
+        mean = row["mean_crossnobis"]
+        ax.errorbar([mean], [position], xerr=error_lengths(row, mean), fmt="D", color=color,
+                    ecolor=color, capsize=capsize, markersize=6)
+
+
 def _draw_manuscript_roi_forest(ax: Any, summary_rows: Sequence[Mapping[str, Any]], config: Mapping[str, Any]) -> None:
     ordered = sorted(summary_rows, key=lambda row: _float(row.get("y_position")) or 0.0)
     y_positions = [_float(row.get("y_position")) or 0.0 for row in ordered]
     labels = [str(row.get("roi_display_label") or row.get("roi_label") or "") for row in ordered]
-    means = [_float(row.get("mean_crossnobis")) or 0.0 for row in ordered]
-    lows = [_float(row.get("ci_low")) for row in ordered]
-    highs = [_float(row.get("ci_high")) for row in ordered]
-    xerr = [
-        [mean - low if low is not None else 0.0 for mean, low in zip(means, lows, strict=False)],
-        [high - mean if high is not None else 0.0 for mean, high in zip(means, highs, strict=False)],
-    ]
-    ax.errorbar(means, y_positions, xerr=xerr, fmt="D", color=str(config.get("mean_color", "#1f4e79")), ecolor=str(config.get("mean_color", "#1f4e79")), capsize=4, markersize=6)
+    _draw_forest_points(ax, ordered, y_positions, color=str(config.get("mean_color", "#1f4e79")), capsize=4)
     ax.axvline(0.0, linestyle="--", color="0.4", linewidth=1)
     ax.set_yticks(y_positions)
     ax.set_yticklabels(labels)
     ax.set_xlabel(str(config.get("xlabel") or "Mean crossnobis distance"))
     ax.set_ylabel(str(config.get("ylabel") or ""))
-    _set_numeric_xlim(ax, [*means, *(value for value in lows if value is not None), *(value for value in highs if value is not None)])
+    _set_numeric_xlim(ax, [_float(row[key]) for row in ordered for key in ("mean_crossnobis", "ci_low", "ci_high")])
     ax.invert_yaxis()
 
 
@@ -1434,29 +1545,15 @@ def _draw_manuscript_roi_dot_ci(ax: Any, plot_rows: Sequence[Mapping[str, Any]],
         y_position = _float(row.get("jittered_y_position") or row.get("y_position"))
         if value is not None and y_position is not None:
             ax.scatter([value], [y_position], s=float(config.get("dot_size", 14)), alpha=float(config.get("dot_alpha", 0.62)), color=str(config.get("dot_color", "#2f6f4e")), linewidths=0)
-    means: list[float] = []
-    lows: list[float] = []
-    highs: list[float] = []
-    for row in ordered_stats:
-        y_position = _float(row.get("y_position"))
-        mean = _float(row.get("mean_crossnobis"))
-        low = _float(row.get("ci_low"))
-        high = _float(row.get("ci_high"))
-        if y_position is None or mean is None:
-            continue
-        means.append(mean)
-        if low is not None:
-            lows.append(low)
-        if high is not None:
-            highs.append(high)
-        xerr = [[mean - low if low is not None else 0.0], [high - mean if high is not None else 0.0]]
-        ax.errorbar([mean], [y_position], xerr=xerr, fmt="D", color=str(config.get("mean_color", "#111111")), ecolor=str(config.get("mean_color", "#111111")), capsize=4, markersize=6)
+    _draw_forest_points(ax, ordered_stats, y_positions, color=str(config.get("mean_color", "#111111")), capsize=4)
     ax.axvline(0.0, linestyle="--", color="0.4", linewidth=1)
     ax.set_yticks(y_positions)
     ax.set_yticklabels(labels)
     ax.set_xlabel(str(config.get("xlabel") or "Crossnobis distance"))
     ax.set_ylabel(str(config.get("ylabel") or ""))
-    _set_numeric_xlim(ax, [*(_float(row.get("plot_value") or row.get("crossnobis")) for row in plot_rows), *means, *lows, *highs])
+    values = [_float(row.get("plot_value") or row.get("crossnobis")) for row in plot_rows]
+    values.extend(_float(row[key]) for row in ordered_stats for key in ("mean_crossnobis", "ci_low", "ci_high"))
+    _set_numeric_xlim(ax, values)
     ax.invert_yaxis()
 
 
@@ -1627,13 +1724,7 @@ def _prepare_figures(
     return results
 
 
-def _write_figures(figure_results: Sequence[Mapping[str, Any]]) -> None:
-    if not figure_results:
-        return
-    try:
-        plt = _load_matplotlib_pyplot()
-    except ImportError as exc:
-        raise RuntimeError(str(exc)) from exc
+def _write_figures(figure_results: Sequence[Mapping[str, Any]], plt: Any) -> None:
     for figure in figure_results:
         outputs = figure["outputs"]
         _write_tsv_atomic(Path(outputs["plot_data_tsv"]["path"]), figure.get("plot_rows", []))
@@ -1658,19 +1749,13 @@ def _render_publication_figure(plt: Any, figure: Mapping[str, Any]) -> None:
     if kind == "roi_group_forest":
         labels = [row["cell_label"] for row in plot_rows]
         y_positions = list(range(len(labels)))
-        means = [_float(row.get("mean_crossnobis")) or 0.0 for row in plot_rows]
-        lows = [_float(row.get("ci_low")) for row in plot_rows]
-        highs = [_float(row.get("ci_high")) for row in plot_rows]
-        xerr = [
-            [mean - low if low is not None else 0.0 for mean, low in zip(means, lows, strict=False)],
-            [high - mean if high is not None else 0.0 for mean, high in zip(means, highs, strict=False)],
-        ]
-        ax.errorbar(means, y_positions, xerr=xerr, fmt="D", color="#1f4e79", ecolor="#1f4e79", capsize=3)
+        _draw_forest_points(ax, plot_rows, y_positions, color="#1f4e79", capsize=3)
         ax.set_yticks(y_positions)
         ax.set_yticklabels(labels)
         ax.axvline(0.0, linestyle="--", color="0.4", linewidth=1)
         ax.set_xlabel(ylabel)
     else:
+        summaries = {row["cell_label"]: row for row in figure["summary_rows"]}
         category_key = "cell_label"
         categories = sorted({str(row.get(category_key, "")) for row in plot_rows if row.get(category_key)})
         by_category = {category: [_float(row.get("crossnobis")) for row in plot_rows if str(row.get(category_key, "")) == category] for category in categories}
@@ -1682,11 +1767,9 @@ def _render_publication_figure(plt: Any, figure: Mapping[str, Any]) -> None:
             values = [value for value in by_category[category] if value is not None]
             xs = [position + rng.uniform(-0.08, 0.08) for _ in values]
             ax.scatter(xs, values, s=16, alpha=0.75, color="#2f6f4e")
-            if values:
-                mean = statistics.mean(values)
-                sd = _sample_sd(values)
-                sem = sd / math.sqrt(len(values)) if len(values) > 1 else 0.0
-                ax.errorbar([position], [mean], yerr=[[1.96 * sem], [1.96 * sem]], fmt="D", color="#111111", capsize=4)
+            summary = summaries[category]
+            mean = summary["mean_crossnobis"]
+            ax.errorbar([position], [mean], yerr=error_lengths(summary, mean), fmt="D", color="#111111", capsize=4)
         ax.set_xticks(positions)
         ax.set_xticklabels(categories, rotation=float(config.get("tick_rotation", 25)), ha="right")
         ax.axhline(0.0, linestyle="--", color="0.4", linewidth=1)
@@ -1718,6 +1801,7 @@ def _compact_table_rows(rows: Sequence[Mapping[str, Any]], *, labels: Mapping[st
     columns = _text_sequence(config.get("columns")) or DEFAULT_COMPACT_COLUMNS
     output: list[dict[str, Any]] = []
     for row in rows:
+        mean, interval = _formatted_mean_interval(row, full_precision=full_precision)
         label = row.get("roi_display_label") or row.get("roi_set_display_label") or row.get("roi_label") or row.get("roi_set_id") or ""
         values = {
             "Functional ROIs": label,
@@ -1726,34 +1810,37 @@ def _compact_table_rows(rows: Sequence[Mapping[str, Any]], *, labels: Mapping[st
             "Analysis": _display_label(labels, "analysis_variant_display_labels", str(row.get("analysis_variant", ""))),
             "Contrast": row.get("contrast_display_label") or row.get("contrast_id", ""),
             "N": row.get("N", ""),
-            "Mean Distance": _format_number(row.get("mean_crossnobis"), full_precision=full_precision),
-            "95% CI": _format_ci(row.get("ci_low"), row.get("ci_high"), full_precision=full_precision),
+            "Mean Distance": mean,
+            "95% CI": interval,
             "Effect Size": _format_number(row.get("dz"), full_precision=full_precision),
-            "Permutation": _format_p(row.get("p_signflip"), full_precision=full_precision),
-            "qFDR": _format_p(row.get("q_FDR"), full_precision=full_precision),
+            "Permutation": _format_number(row.get("p_signflip"), full_precision=full_precision),
+            "qFDR": _format_number(row.get("q_FDR"), full_precision=full_precision),
             "SD": _format_number(row.get("SD"), full_precision=full_precision),
-            "p_signflip": _format_p(row.get("p_signflip"), full_precision=full_precision),
-            "q_FDR": _format_p(row.get("q_FDR"), full_precision=full_precision),
+            "p_signflip": _format_number(row.get("p_signflip"), full_precision=full_precision),
+            "q_FDR": _format_number(row.get("q_FDR"), full_precision=full_precision),
             "dz": _format_number(row.get("dz"), full_precision=full_precision),
-            "Crossnobis M [95% CI]": f"{_format_number(row.get('mean_crossnobis'), full_precision=full_precision)} {_format_ci(row.get('ci_low'), row.get('ci_high'), full_precision=full_precision)}",
+            "Crossnobis M [95% CI]": f"{mean} {interval}".rstrip(),
         }
         output.append({column: values.get(column, row.get(column, "")) for column in columns})
     return output
 
 
 def _rdm_compact_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        {
+    output = []
+    for row in rows:
+        mean, interval = _formatted_mean_interval(row)
+        output.append({
             "RDM": row.get("rdm_id", ""),
             "Condition A": row.get("condition_a_label", ""),
             "Condition B": row.get("condition_b_label", ""),
             "N": row.get("N", ""),
             "Count source": row["count_source"],
-            "Mean Distance": _format_number(row.get("mean_crossnobis")),
-            "95% CI": _format_ci(row.get("ci_low"), row.get("ci_high")),
-        }
-        for row in rows
-    ]
+            "Mean Distance": mean,
+            "Reported CI": interval,
+            "CI level": row["ci_level"],
+            "CI method": row["ci_method"],
+        })
+    return output
 
 
 def _empty_family_result(desc: str, output_root: Path, output_relroot: str, prefix: str) -> dict[str, Any]:
@@ -1979,8 +2066,8 @@ def _attach_audit_metadata(
             if not matched:
                 errors.append("Subject and audit crossnobis disagree. Regenerate both tables.")
         value = _float(row.get("crossnobis"))
-        if value is None or not math.isfinite(value):
-            errors.append("Every subject crossnobis must be finite numeric. Check the source distances.")
+        if value is None:
+            errors.append("Every subject crossnobis must be finite numeric. Check or rescale the source distances.")
     check_condition_pairs(subject_rows, errors)
     return subject_rows
 
@@ -1997,24 +2084,6 @@ def _ordered_rows(rows: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> 
     return [{column: row.get(column, "") for column in columns} for row in rows]
 
 
-def _empty_stats() -> dict[str, Any]:
-    return {key: "" for key in ("N", "mean_crossnobis", "SD", "variance", "SEM", "ci_low", "ci_high", "median", "q1", "q3", "iqr", "min", "max", "percent_positive", "t", "df", "p_two", "p_one_greater", "p_signflip", "p_wilcoxon", "q_FDR", "dz", "bootstrap_ci_low", "bootstrap_ci_high", "fdr_family", "signflip_method", "ci_method", "bootstrap_method")}
-
-
-def _sample_sd(values: Sequence[float]) -> float:
-    if len(values) < 2:
-        return 0.0
-    mean = statistics.mean(values)
-    return math.sqrt(sum((value - mean) ** 2 for value in values) / (len(values) - 1))
-
-
-def _quartiles(values: Sequence[float]) -> tuple[float | str, float | str, float | str]:
-    if not values:
-        return "", "", ""
-    ordered = sorted(values)
-    return _percentile(ordered, 0.25), _percentile(ordered, 0.5), _percentile(ordered, 0.75)
-
-
 def _percentile(ordered: Sequence[float], q: float) -> float:
     if len(ordered) == 1:
         return ordered[0]
@@ -2026,18 +2095,26 @@ def _percentile(ordered: Sequence[float], q: float) -> float:
     return ordered[low] * (high - position) + ordered[high] * (position - low)
 
 
-def _bootstrap_ci(values: Sequence[float], stats_config: Mapping[str, Any]) -> tuple[float | str, float | str, str]:
-    bootstrap = _mapping(stats_config.get("bootstrap"))
-    if not bool(bootstrap.get("enabled", False)) or not values:
-        return "", "", "disabled"
-    draws = int(bootstrap.get("draws", 1000))
-    rng = random.Random(int(bootstrap.get("seed", 12345)))
-    means = []
-    for _ in range(draws):
-        sample = [values[rng.randrange(len(values))] for _ in values]
-        means.append(sum(sample) / len(sample))
-    means.sort()
-    return _percentile(means, 0.025), _percentile(means, 0.975), f"percentile_{draws}"
+def _bootstrap_ci(ordered: Sequence[float], config: Mapping[str, Any]) -> dict[str, Any]:
+    if not config.get("enabled", False):
+        return {"bootstrap_method": "disabled"}
+    draws = config.get("draws", 1000)
+    seed = config.get("seed", 12345)
+    result = {
+        "bootstrap_method": "not_available", "bootstrap_draws": 0, "bootstrap_seed": seed,
+        "bootstrap_ci_low": "", "bootstrap_ci_high": "",
+    }
+    if ordered[0] == ordered[-1]:
+        return result
+    rng = random.Random(seed)
+    weights, denominator = integer_weights(ordered)
+    divisor = len(weights) * denominator
+    means = sorted(sum(rng.choice(weights) for _ in weights) / divisor for _ in range(draws))
+    low, high = _percentile(means, 0.025), _percentile(means, 0.975)
+    result["bootstrap_draws"] = draws
+    if low < high:
+        result.update(bootstrap_method="percentile_95_sorted_v1", bootstrap_ci_low=low, bootstrap_ci_high=high)
+    return result
 
 
 def _min_number(rows: Sequence[Mapping[str, Any]], key: str) -> float | str:
@@ -2055,34 +2132,24 @@ def _max_number(rows: Sequence[Mapping[str, Any]], key: str) -> float | str:
 def _mean_number(rows: Sequence[Mapping[str, Any]], key: str) -> float | str:
     values = [_float(row.get(key)) for row in rows]
     values = [value for value in values if value is not None]
-    return sum(values) / len(values) if values else ""
-
-
-def _float(value: Any) -> float | None:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+    return statistics.mean(values) if values else ""
 
 
 def _format_number(value: Any, *, full_precision: bool = False) -> str:
     numeric = _float(value)
-    if numeric is None or not math.isfinite(numeric):
+    if numeric is None:
         return ""
-    return f"{numeric:.17g}" if full_precision else f"{numeric:.3f}"
+    if full_precision:
+        return f"{numeric:.17g}"
+    return f"{numeric:.3g}" if 0 < abs(numeric) < 0.001 else f"{numeric:.3f}"
 
 
-def _format_p(value: Any, *, full_precision: bool = False) -> str:
-    numeric = _float(value)
-    if numeric is None or not math.isfinite(numeric):
-        return ""
-    return f"{numeric:.17g}" if full_precision else f"{numeric:.3f}"
-
-
-def _format_ci(low: Any, high: Any, *, full_precision: bool = False) -> str:
-    low_text = _format_number(low, full_precision=full_precision)
-    high_text = _format_number(high, full_precision=full_precision)
-    return f"[{low_text}, {high_text}]" if low_text and high_text else ""
+def _formatted_mean_interval(row: Mapping[str, Any], *, full_precision: bool = False) -> tuple[str, str]:
+    mean = _float(row.get("mean_crossnobis"))
+    low, high = _float(row.get("ci_low")), _float(row.get("ci_high"))
+    if mean is None or low is None or high is None:
+        return _format_number(mean, full_precision=full_precision), ""
+    return format_mean_interval(mean, low, high, ".17g" if full_precision else ".3f")
 
 
 def _display_label(labels: Mapping[str, Any], section: str, value: str) -> str:

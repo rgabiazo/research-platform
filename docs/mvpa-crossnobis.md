@@ -539,6 +539,112 @@ It cannot establish participant membership from those estimates alone.
 Use neutral output labels for pooled visits, tasks or runs. For example,
 omit the session label when publishing an RDM averaged across sessions.
 
+## Intervals and tests in experimental exports
+
+For each cell, figures and RDMs estimate the arithmetic mean across
+independent participants. Set `ci_level` on each figure or under each
+RDM's `group_summary`. Use a numeric fraction strictly between zero and
+one, such as `0.90`. The default is `0.95`. Publication ROI and phase
+tables and their error bars always use `0.95`.
+
+The two-sided Student interval uses the sample SD divided by the square root
+of the participant count and `n - 1` degrees of freedom. This is exact for
+independent, identically distributed normal observations. Check the
+distribution, especially with small groups. A nonconstant sample requires
+SciPy even for planning. If the interval cannot be computed, inspect the
+environment, level and scale before retrying. Constant samples have no
+estimated interval, t test or standardized effect. Their means appear
+without error bars. Check `ci_method` for `student_t_two_sided` or
+`not_available`. A blank variance
+with `variance_status` set to `out_of_range` means the squared SD cannot
+be represented even though the SD itself can. Rescale source distances
+when an input or nonzero mean rounds to zero or the standard error is
+too small for reliable inference. Compact tables and annotations retain
+extra digits when rounding would collapse an interval or displace its mean.
+
+Publication imports RDM bounds as `ci_source: reported`. The compact
+column is now `Reported CI`. Supply both finite, increasing bounds or
+leave both blank. The row and its source declaration must agree on any
+known `ci_level` and `ci_method`. Missing metadata remains `unknown`.
+Supported reported methods are `student_t_two_sided`, its legacy 95%
+label `t_95_two_sided`, and `percentile`. Use `not_available` for absent
+bounds. Regenerate older RDM summaries to recover missing metadata.
+For a reported Student interval, the two bounds must be compatible with
+a symmetric interval about the mean. If both are present, SEM must match
+SD divided by the square root of the count. A known level and either
+dispersion measure let the importer check the margin using SciPy.
+The reported Student count must be at most `2^53` so counts and degrees
+of freedom can be represented exactly in double precision.
+The checks allow half a unit in the last printed place of each estimate
+and a small floating-point allowance. Preserve significant digits and
+trailing zeros, including in scientific notation. Coarsely rounded values
+may fit multiple levels. These checks cannot recover missing information
+or verify the original sample.
+
+### Publication statistics
+
+Choose families and filters before inspecting results. For example, use
+these settings with the participant configuration above.
+
+```yaml
+statistics:
+  ci_level: 0.95
+  ci_method: student_t_two_sided
+  signflip_seed: 12345
+  bootstrap: {enabled: true, draws: 1000, seed: 12345, method: percentile}
+```
+
+- `p_two` and `p_one_greater` test a zero mean using Student's t.
+  `dz` divides the mean by the sample SD. The supplementary two-sided
+  Wilcoxon signed-rank test assumes symmetry about zero under the null.
+  SciPy chooses the calculation with `method="auto"` and drops zeros
+  with `zero_method="wilcox"`. Ties, zeros and SciPy version can affect
+  the calculation. An unavailable test leaves `p_wilcoxon` blank.
+- `p_signflip` tests a zero center assuming the joint null distribution
+  is invariant under independent sign reversals. It compares absolute sums
+  including ties using exact binary values. Through 28 participants
+  the method counts all sign assignments, including repeats due to zeros.
+  Larger groups use 100,000 independent assignments with replacement.
+  With `b` exceedances among `B` draws the Monte Carlo p-value is
+  `(b + 1) / (B + 1)`. Inspect the method, seed, draws and exceedances
+  in the statistics rows. The default seed is 12345.
+- Optional bootstrap intervals are disabled by default. When enabled,
+  resample participants with replacement within each cell and take the
+  linearly interpolated 2.5th and 97.5th percentiles of the means.
+  Use integer seeds and at least two draws (default 1000). Increase draws
+  to check stability. Constant samples and collapsed quantiles yield no
+  bootstrap interval. Small samples can give poor percentile coverage.
+- `q_FDR` uses Benjamini–Hochberg adjustment of every sign-flip p-value in
+  each selected family. Its usual FDR guarantee assumes independence or
+  suitable positive dependence. Cells can share participants and use the
+  same random draws when seeds and sample sizes match. Check these
+  assumptions for your design. ROI and phase tables are adjusted separately
+  before figure filtering. Absent cells cannot be counted, so compare
+  `fdr_family_size` with the planned tests. The default `fdr_by` lists are
+  `[analysis_variant, phase_id]` for ROI and `[analysis_variant, roi_set_id]`
+  for phase. Set a nonempty list of distinct identifiers on each table.
+  Both allow `analysis_variant`, `family_id`, `phase_id` and `contrast_id`.
+  ROI also allows `roi_label`. Phase also allows `roi_set_id` and
+  `roi_family`, which requires explicit membership on every group.
+  `fdr_by` and `fdr_family` in the output are JSON lists of keys and values.
+
+Keep `statistics` at the publication level. Place `fdr_by` on each
+inference table. Give each figure a distinct identifier and each figure or
+RDM output a unique `output_basename`, including repeated plots of one
+kind. Use letters, numbers, underscores, dots or hyphens in filename
+stems. Start with a letter, number or underscore. Avoid trailing dots
+and names that differ only in case or Unicode normalization.
+Use nonempty display labels. Plans reject conflicting destinations.
+Execution checks for Matplotlib before writing publication tables if
+figures are requested. A later rendering failure can leave partial files.
+
+Regenerate publication tables and figures together. Older error bars
+could use a normal approximation. Seeded bootstrap and Monte Carlo
+results can change because both now use sorted participant values.
+`monte_carlo_block8_plus_one_v1` samples a uniform bit mask per block of
+up to eight sorted signed weights. This preserves assignment multiplicity
+and gives positive sampled p-values. Recompute adjusted values with them.
+
 ## Layer boundaries
 
 - `packages/research-analysis` owns reusable pattern preparation, distance,

@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import csv
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import json
 import math
 from pathlib import Path
 import re
-import statistics
 from typing import Any
 
 from research_platform.utils.text import optional_text
 
+from ._inference import checked_mean
 from .manual_crossnobis import ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1
 
 
@@ -27,6 +27,17 @@ METHODS = ("metric", "engine_name", "normalization_method")
 MEASUREMENT_CONTEXT = (*ENTITIES, *METHODS, *SOURCE_COLUMNS, "roi_sources")
 CONTEXT = (*MEASUREMENT_CONTEXT, "analysis_variant", "family_id", "phase_id", "contrast_id", "roi_label")
 POOL_COLUMNS = ("pooled_across", "pooled_levels", "pooled_row_count", "pooled_roi_count")
+
+
+def finite_number(value: Any) -> float | None:
+    """Reject nonfinite values and nonzero input text that rounds to zero."""
+    try:
+        number = float(value)
+        if number == 0 and isinstance(value, str) and Decimal(value) != 0:
+            return None
+    except (TypeError, ValueError, OverflowError, InvalidOperation):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def count(value: Any) -> int | None:
@@ -167,7 +178,7 @@ def _check_counts(row: dict[str, str], label: str, errors: list[str], *, reporte
         if column in context and count(context[column]) != number:
             errors.append(f"{label} {column} disagrees with context. Regenerate the distance rows.")
         minimum = COUNT_MINIMUMS[column]
-        if number is None or number < minimum:
+        if number is None or number < minimum or finite_number(number) is None:
             errors.append(f"{label} {column} must be an integer of at least {minimum}.")
         else:
             row[column] = str(number)
@@ -384,12 +395,9 @@ def participant_values(
             unit = f"participant and {across} level" if across else "participant"
             errors.append(f"{label} has duplicate rows. Keep one row per {unit}.")
             return []
-        try:
-            number = float(row[value])
-        except (TypeError, ValueError, KeyError):
-            number = math.nan
-        if not math.isfinite(number):
-            errors.append(f"{label} {value} must be finite numeric.")
+        number = finite_number(row.get(value))
+        if number is None:
+            errors.append(f"{label} {value} must be finite numeric. Check or rescale the distances.")
             return []
         values[level] = number
 
@@ -402,9 +410,10 @@ def participant_values(
         return []
     output: list[dict[str, Any]] = []
     for participant, values in by_person.items():
-        mean = statistics.mean(values.values())
-        if not math.isfinite(mean):
-            errors.append(f"{label} within-participant mean must be finite.")
+        try:
+            mean = checked_mean(list(values.values()))
+        except ValueError as exc:
+            errors.append(f"{label} within-participant aggregation failed. {exc}")
             return []
         output.append({
             **context,

@@ -1,0 +1,85 @@
+"""Sign flips of the sum, with exact comparisons for represented float inputs."""
+
+from bisect import bisect_left, bisect_right
+from collections.abc import Sequence
+from dataclasses import dataclass
+import random
+
+
+@dataclass(frozen=True)
+class SignFlipResult:
+    p_value: float
+    method: str
+    draws: int
+    exceedances: int
+
+
+def integer_weights(values: Sequence[float]) -> tuple[list[int], int]:
+    """Scale finite binary floats to a common denominator without changing order."""
+    ratios = [float(value).as_integer_ratio() for value in values]
+    denominator = max(d for _, d in ratios)
+    return [n * (denominator // d) for n, d in ratios], denominator
+
+
+def _signed_sums(weights: Sequence[int]) -> list[int]:
+    # Index bit i negates weight i. Keep repeated totals, including those due to zeros.
+    sums = [0]
+    for weight in weights:
+        sums = [total + weight for total in sums] + [total - weight for total in sums]
+    return sums
+
+
+def _exact_count(weights: Sequence[int], observed: int, alternative: str) -> int:
+    if alternative == "two_sided" and observed == 0:
+        return 1 << len(weights)
+    middle = len(weights) // 2
+    right = sorted(_signed_sums(weights[middle:]))
+    count = 0
+    for left in _signed_sums(weights[:middle]):
+        if alternative != "less":
+            count += len(right) - bisect_left(right, observed - left)
+        if alternative != "greater":
+            limit = -observed if alternative == "two_sided" else observed
+            count += bisect_right(right, limit - left)
+    return count
+
+
+def sign_flip(
+    values: Sequence[float],
+    *,
+    seed: int,
+    alternative: str = "two_sided",
+    exact_max_n: int = 28,
+    iterations: int = 100_000,
+) -> SignFlipResult:
+    if type(exact_max_n) is not int or not 0 <= exact_max_n <= 28:
+        raise ValueError("exact_max_n must be an integer from 0 to 28.")
+    if type(iterations) is not int or iterations < 1 or type(seed) is not int:
+        raise ValueError("Use a positive integer iteration count and an integer seed.")
+    if not values or alternative not in ("greater", "less", "two_sided"):
+        raise ValueError("Supply observations and a greater, less or two_sided alternative.")
+    weights, _ = integer_weights(values)
+    observed = sum(weights)
+    if alternative == "two_sided":
+        observed = abs(observed)
+    if len(weights) <= exact_max_n:
+        count = _exact_count(weights, observed, alternative)
+        draws = 1 << len(weights)
+        return SignFlipResult(count / draws, "exact_meet_in_middle", draws, count)
+
+    # Canonical order makes seeded draws reproducible under input reordering.
+    weights.sort()
+    blocks = []
+    for start in range(0, len(weights), 8):
+        block = weights[start:start + 8]
+        blocks.append((_signed_sums(block), len(block)))
+    bits = random.Random(seed).getrandbits
+    count = 0
+    for _ in range(iterations):
+        total = sum(sums[bits(size)] for sums, size in blocks)
+        if alternative == "two_sided":
+            total = abs(total)
+        count += total <= observed if alternative == "less" else total >= observed
+    return SignFlipResult(
+        (count + 1) / (iterations + 1), "monte_carlo_block8_plus_one_v1", iterations, count,
+    )

@@ -1,16 +1,26 @@
 from __future__ import annotations
 
 import csv
+from decimal import FloatOperation, ROUND_DOWN, localcontext
 from fractions import Fraction
 import itertools
 import json
 import math
 from pathlib import Path
+import random
 import re
+from unittest.mock import MagicMock
 
 import pytest
 
+from research_platform.analysis._signflip import integer_weights, sign_flip
 from research_platform.analysis.mvpa.publication_export import (
+    _apply_fdr,
+    _compact_table_rows,
+    _formatted_mean_interval,
+    _group_stats,
+    _rdm_compact_rows,
+    _render_publication_figure,
     _signflip_p_two,
     _write_json_atomic,
     _write_text_atomic,
@@ -74,10 +84,114 @@ def test_exact_signflip_all_same_sign_counts_observed_and_inverse() -> None:
     assert probability == 2 / (2 ** len(values))
 
 
+@pytest.mark.parametrize("alternative", ["greater", "less", "two_sided"])
+def test_sign_flip_tails_include_ties_and_zeros(alternative: str) -> None:
+    values = [-0.5, 0.0, 1.0, -1.0]
+    weights, denominator = integer_weights(values)
+    assert weights == [-1, 0, 2, -2] and denominator == 2
+    observed = sum(values)
+
+    def extreme(total: float) -> bool:
+        if alternative == "two_sided":
+            return abs(total) >= abs(observed)
+        return total >= observed if alternative == "greater" else total <= observed
+
+    assignments = itertools.product((-1, 1), repeat=len(values))
+    expected = sum(extreme(sum(x * sign for x, sign in zip(values, signs))) for signs in assignments)
+    exact = sign_flip(values, seed=9, alternative=alternative)
+    assert exact.exceedances == expected
+    assert exact.p_value == expected / 16
+
+    rng = random.Random(9)
+    sampled = sign_flip(values, seed=9, alternative=alternative, exact_max_n=0, iterations=100)
+    masks = (rng.getrandbits(4) for _ in range(100))
+    count = sum(extreme(sum(-x if mask >> i & 1 else x for i, x in enumerate(sorted(values)))) for mask in masks)
+    assert sampled.p_value == (count + 1) / 101
+
+
+@pytest.mark.parametrize("invalid", [{"exact_max_n": 29}, {"iterations": 0}, {"seed": 1.1}])
+def test_sign_flip_rejects_invalid_limits(invalid: dict) -> None:
+    with pytest.raises(ValueError):
+        sign_flip([1.0], **{"seed": 7, **invalid})
+
+
 def test_monte_carlo_signflip_has_stable_exact_comparison() -> None:
     values = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7] * 4 + [0.8]
 
-    assert _signflip_p_two(values, seed=29) == (0.36209, "monte_carlo_100000")
+    # Read one bit per participant directly, including the short final block.
+    weights = [int(Fraction(x) * 2**55) for x in sorted(values)]
+    observed = abs(sum(weights))
+    rng = random.Random(29)
+    count = 0
+    for _ in range(100_000):
+        total = 0
+        for i, weight in enumerate(weights):
+            if i % 8 == 0:
+                mask = rng.getrandbits(min(8, len(weights) - i))
+            total += -weight if mask & (1 << (i % 8)) else weight
+        count += abs(total) >= observed
+
+    for data in (values, values[::-1]):
+        row = _group_stats(data, {"signflip_seed": 29})
+        assert row["p_signflip"] == (count + 1) / 100_001
+        assert row["signflip_method"] == "monte_carlo_block8_plus_one_v1"
+        assert row["signflip_draws"] == 100_000
+        assert row["signflip_exceedances"] == count
+        assert row["signflip_seed"] == 29
+
+
+def test_positive_probabilities_survive_compact_tables() -> None:
+    exact = _group_stats([1.0] * 28, {})
+    sampled = _group_stats([1.0] * 29, {})
+    assert exact["p_signflip"] == 2 / 2**28
+    assert sampled["p_signflip"] == 1 / 100_001
+    assert sampled["signflip_exceedances"] == 0
+    rows = [exact, sampled]
+    for row in rows:
+        row["phase_id"] = "encoding"
+    _apply_fdr(rows, ["phase_id"])
+    assert exact["q_FDR"] == 2 * exact["p_signflip"]
+    assert sampled["q_FDR"] == sampled["p_signflip"]
+    for row in _compact_table_rows(rows, labels={}, config={}):
+        assert float(row["Permutation"]) > 0
+        assert float(row["qFDR"]) > 0
+
+
+def test_wilcoxon_failure_does_not_change_student_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scipy import stats
+
+    monkeypatch.setattr(stats, "wilcoxon", MagicMock(side_effect=ValueError("unavailable")))
+    row = _group_stats([0.1, 0.2, 0.3], {})
+    assert row["ci_low"] == pytest.approx(0.2 - 4.3026527299 * 0.1 / math.sqrt(3))
+    assert row["ci_high"] == pytest.approx(0.2 + 4.3026527299 * 0.1 / math.sqrt(3))
+    assert row["p_wilcoxon"] == ""
+    assert row["wilcoxon_method"] == "not_available"
+    assert row["p_one_greater"] == pytest.approx(0.0370899501)
+
+
+@pytest.mark.parametrize("scale", [1e-175, 1e158])
+def test_student_inference_when_variance_is_unrepresentable(scale: float) -> None:
+    row = _group_stats([scale, 2 * scale, 3 * scale], {})
+    assert row["SD"] / scale == pytest.approx(1)
+    assert row["variance"] == "" and row["variance_status"] == "out_of_range"
+    assert row["ci_high"] / scale == pytest.approx(2 + 4.3026527299 / math.sqrt(3))
+    assert row["p_two"] == pytest.approx(0.0741799002)
+
+
+def test_participant_bootstrap_is_seeded_and_order_invariant() -> None:
+    config = {"bootstrap": {"enabled": True, "draws": 31, "seed": 9}}
+    values = [-2.0, 1.0, 3.0, 10.0]
+    rng = random.Random(9)
+    means = sorted(sum(rng.choice(values) for _ in values) / 4 for _ in range(31))
+    for data in (values, values[::-1]):
+        row = _group_stats(data, config)
+        assert row["bootstrap_ci_low"] == pytest.approx(0.25 * means[0] + 0.75 * means[1])
+        assert row["bootstrap_ci_high"] == pytest.approx(0.75 * means[-2] + 0.25 * means[-1])
+        assert row["bootstrap_seed"] == 9
+    constant = _group_stats([0.0, 0.0], config)
+    assert constant["ci_method"] == constant["bootstrap_method"] == "not_available"
+    assert constant["ci_low"] == constant["bootstrap_ci_low"] == ""
+    assert constant["p_signflip"] == 1
 
 
 def _config() -> dict[str, object]:
@@ -454,6 +568,13 @@ def test_execute_writes_roi_and_phase_pooled_inference_tables(tmp_path: Path) ->
     assert math.isclose(float(roi_a["mean_crossnobis"]), 0.2)
     assert math.isclose(float(roi_a["SD"]), 0.1)
     assert roi_a["p_signflip"] == "0.25"
+    assert roi_a["signflip_draws"] == "8" and roi_a["signflip_exceedances"] == "2"
+    assert roi_a["ci_level"] == "0.95" and roi_a["ci_method"] == "student_t_two_sided"
+    assert json.loads(roi_a["fdr_by"]) == ["analysis_variant", "phase_id"]
+    assert json.loads(roi_a["fdr_family"]) == ["main", "encoding"]
+    assert roi_a["fdr_family_size"] == "2"
+    assert json.loads(encoding_main["fdr_by"]) == ["analysis_variant", "roi_family"]
+    assert encoding_main["fdr_family_size"] == "2"
     assert encoding_sub1["crossnobis"] == "0.2"
     assert encoding_sub1["roi_count"] == "2"
     assert math.isclose(float(encoding_main["mean_crossnobis"]), 0.3)
@@ -490,7 +611,11 @@ def test_publication_outputs_rdm_group_summary_without_plotting(tmp_path: Path) 
     assert result["valid"] is True
     stats = _read_tsv(Path(result["table_families"]["RDMGroupSummary"]["outputs"]["stats_tsv"]["path"]))
     assert stats[0]["within_participant_aggregation"] == stats[0]["aggregation_across"] == "unknown"
-    assert stats[0]["count_source"] == "reported"
+    assert stats[0]["count_source"] == stats[0]["ci_source"] == "reported"
+    assert stats[0]["ci_method"] == stats[0]["ci_level"] == "unknown"
+    compact = _read_tsv(Path(result["table_families"]["RDMGroupSummary"]["outputs"]["table_tsv"]["path"]))
+    assert "95% CI" not in compact[0]
+    assert compact[0]["Reported CI"] == "[0.010, 0.490]"
     assert "not ROI-level group inference" in rdm_manifest["description"]
     assert "not phase-pooled group inference" in rdm_manifest["description"]
     assert not (output_root / "figures").exists()
@@ -542,7 +667,12 @@ def test_generated_text_outputs_exclude_absolute_local_paths(tmp_path: Path) -> 
         assert re.search(r"(^|[=\s\"])/[^\s\"]+", text) is None
 
 
-def test_local_file_uri_is_rejected_before_publication_destination_creation(tmp_path: Path) -> None:
+def test_local_file_uri_is_rejected_before_publication_destination_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from research_platform.analysis.mvpa import publication_export
+
+    monkeypatch.setattr(publication_export, "_load_matplotlib_pyplot", object)
     artifact_root = tmp_path / "artifacts"
     _write_sources(artifact_root)
     config = _config()
@@ -824,7 +954,8 @@ def test_publication_violin_keeps_variants_separate(tmp_path: Path, monkeypatch:
 
     _write_sources(tmp_path)
     plots = []
-    monkeypatch.setattr(publication_export, "_write_figures", plots.extend)
+    monkeypatch.setattr(publication_export, "_load_matplotlib_pyplot", MagicMock())
+    monkeypatch.setattr(publication_export, "_write_figures", lambda figures, plt: plots.extend(figures))
     result = plan_or_execute_mvpa_publication_export(
         _config(), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
     )
@@ -1077,3 +1208,316 @@ def test_legacy_audit_does_not_erase_subject_source_evidence(tmp_path: Path) -> 
     row = _read_tsv(Path(outputs["stats_tsv"]["path"]))[0]
     assert row["model"] == "modelA"
     assert row["direction"] == ""
+
+
+@pytest.mark.parametrize("setting", [
+    {"ci_level": 0.9}, {"ci_method": "normal"}, {"signflip_seed": 3.5},
+    {"confidence_level": 0.9}, {"bootstrap": {"enabled": True, "ci_method": "bca"}},
+    {"signflip_draws": 0}, {"fdr_by": ["p_two"]},
+    {"bootstrap": {"enabled": "false"}}, {"bootstrap": {"enabled": True, "draws": 0}},
+    {"bootstrap": {"enabled": True, "draws": 1}}, {"bootstrap": {"enabled": True, "draws": 5.3}},
+    {"bootstrap": {"enabled": True, "seed": 1.1}}, {"bootstrap": {"enabled": True, "method": "bca"}},
+])
+def test_invalid_statistics_refused_before_writes(tmp_path: Path, setting: dict) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    config["statistics"] = setting
+    _write_sources(tmp_path)
+    for execute in (False, True):
+        result = plan_or_execute_mvpa_publication_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+        )
+        assert not result["valid"] and any("statistics" in error for error in result["errors"])
+        assert not (tmp_path / config["outputs"]["path"]).exists()
+
+
+@pytest.mark.parametrize("columns", [[], "phase_id", ["phase_id", "phase_id"], ["missing"], ["p_signflip"], ["N"]])
+def test_invalid_fdr_family_refused_before_writes(tmp_path: Path, columns: object) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    config["tables"]["roi_group_inference"]["fdr_by"] = columns
+    _write_sources(tmp_path)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert not result["valid"] and any("fdr_by" in error for error in result["errors"])
+    assert not (tmp_path / config["outputs"]["path"]).exists()
+
+
+@pytest.mark.parametrize("fields", [
+    {"ci_low": ""}, {"ci_high": "inf"}, {"ci_low": "0.55"}, {"ci_level": "90"},
+    {"ci_level": "0.9", "ci_method": "t_95_two_sided"}, {"ci_method": "not_available"},
+    {"sd": "NaN"}, {"sem": "-1"},
+    {"ci_method": "student_t_two_sided", "sd": "0"},
+    {"ci_method": "student_t_two_sided", "ci_low": "0.4"},
+])
+def test_reported_rdm_rejects_unusable_uncertainty(tmp_path: Path, fields: dict) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    path = tmp_path / config["tables"]["rdm_group_summary"]["sources"][0]["path"]
+    _write_tsv(path, [{**_read_tsv(path)[0], **fields}])
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert not result["valid"] and result["errors"]
+    assert not (tmp_path / config["outputs"]["path"]).exists()
+
+
+def test_violin_error_bars_use_published_intervals() -> None:
+    plot = MagicMock()
+    axis = MagicMock()
+    plot.subplots.return_value = MagicMock(), axis
+    figure = {
+        "kind": "roi_group_violin_dot", "config": {"violin": False},
+        "outputs": {f"figure_{fmt}": {"path": ""} for fmt in ("png", "pdf", "svg")},
+        "plot_rows": [{"cell_label": key, "crossnobis": value} for key, value in
+                      [("a", 1), ("a", 3), ("b", 2), ("b", 2)]],
+        "summary_rows": [
+            {"cell_label": "a", "mean_crossnobis": 2, "ci_low": -10.7, "ci_high": 14.7},
+            {"cell_label": "b", "mean_crossnobis": 2, "ci_low": "", "ci_high": ""},
+        ],
+    }
+    _render_publication_figure(plot, figure)
+    variable, constant = axis.errorbar.call_args_list
+    assert variable.kwargs["yerr"] == [[12.7], [12.7]]
+    assert constant.kwargs["yerr"] is None
+
+
+@pytest.mark.parametrize("level", [0.9, 0.95])
+def test_reported_rdm_reconciles_declared_interval(tmp_path: Path, level: float) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    source = config["tables"]["rdm_group_summary"]["sources"][0]
+    source.update(ci_level=level, ci_method="student_t_two_sided")
+    path = tmp_path / source["path"]
+    _write_tsv(path, [{**_read_tsv(path)[0], "ci_level": "0.90", "ci_low": "0.08", "ci_high": "0.42"}])
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    if level == 0.95:
+        assert not result["valid"] and any("ci_level" in error for error in result["errors"])
+        assert not (tmp_path / config["outputs"]["path"]).exists()
+    else:
+        assert result["valid"], result["errors"]
+        outputs = result["table_families"]["RDMGroupSummary"]["outputs"]
+        row = _read_tsv(Path(outputs["table_tsv"]["path"]))[0]
+        assert "95% CI" not in row
+        assert row["CI level"] == "0.9" and row["CI method"] == "student_t_two_sided"
+
+
+def test_invalid_t_bounds_block_publication_before_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scipy import stats
+
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    monkeypatch.setattr(stats.t, "isf", lambda *args: math.inf)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert not result["valid"] and any("Student t" in error for error in result["errors"])
+    assert not (tmp_path / config["outputs"]["path"]).exists()
+
+
+def test_explicit_roi_family_requires_declared_membership(tmp_path: Path) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    phase = config["tables"]["phase_pooled_group_inference"]
+    del phase["groups"][0]["roi_family"]
+    _write_sources(tmp_path)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert not result["valid"] and any("roi_family" in error for error in result["errors"])
+    assert not (tmp_path / config["outputs"]["path"]).exists()
+
+
+@pytest.mark.parametrize("low,high", [(1e-25, 2e-25), (1.01, 1.01000000001), (-1e-10, 2e-10)])
+def test_compact_interval_preserves_distinct_bounds(low: float, high: float) -> None:
+    _, interval = _formatted_mean_interval({"mean_crossnobis": (low + high) / 2, "ci_low": low, "ci_high": high})
+    bounds = interval.strip("[]").split(", ")
+    assert float(bounds[0]) < float(bounds[1])
+
+
+@pytest.mark.parametrize("values", [
+    ["1e-999", "1e-999"], ["0", "5e-324", "1e-323"], ["-1e308", "1e308"] * 10,
+])
+def test_unrepresentable_statistics_refused_before_writes(tmp_path: Path, values: list[str]) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    config["tables"]["phase_pooled_group_inference"]["enabled"] = False
+    _write_sources(tmp_path)
+    for table in ("subject_level_table", "audit_table"):
+        path = tmp_path / config["inputs"][table]["path"]
+        template = _read_tsv(path)[0]
+        rows = []
+        for index, value in enumerate(values):
+            row = {**template, "participant_id": f"sub-{index}"}
+            if table == "audit_table":
+                row["subject_id"] = row["participant_id"]
+            else:
+                row["crossnobis"] = value
+            rows.append(row)
+        _write_tsv(path, rows)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert not result["valid"] and result["errors"]
+    assert not (tmp_path / config["outputs"]["path"]).exists()
+
+
+@pytest.mark.parametrize("changes", [
+    {}, {"sd": "", "sem": "0.057735"}, {"sd": "0.100", "sem": ""},
+    {"ci_low": "0.08", "ci_high": "0.42", "sd": "0.1100"},
+    {"ci_low": "0.11", "ci_high": "0.42", "sd": "", "sem": ""},
+    {"group_mean_crossnobis": "2.50e-80", "ci_low": "1e-81", "ci_high": "4.9e-80",
+     "sem": "5.7735e-81", "sd": "1e-80"},
+])
+def test_reported_student_interval_must_match_precision(tmp_path: Path, changes: dict) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    source = config["tables"]["rdm_group_summary"]["sources"][0]
+    path = tmp_path / source["path"]
+    row = {**_read_tsv(path)[0], "ci_method": "student_t_two_sided", "ci_level": "0.90", **changes}
+    _write_tsv(path, [row])
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert not result["valid"] and any("Student" in error for error in result["errors"])
+    assert not (tmp_path / config["outputs"]["path"]).exists()
+
+
+@pytest.mark.parametrize("location", ["group", "figure"])
+@pytest.mark.parametrize("setting", [{"ci_level": 0.90}, {"ci_method": "normal"}, {"statistics": {}}, {"fdr_by": ["N"]}])
+def test_publication_rejects_ignored_inference_settings(location: str, setting: dict) -> None:
+    config = _config()["mvpa_publication_export"]
+    target = config["figures"]["items"][0] if location == "figure" else config["tables"]["phase_pooled_group_inference"]["groups"][0]
+    target.update(setting)
+    assert validate_mvpa_publication_export_document(config)
+
+
+def test_compact_means_stay_inside_narrow_intervals() -> None:
+    row = _group_stats([1.234400, 1.234401, 1.234402], {})
+    compact = _compact_table_rows(
+        [row], labels={}, config={"columns": ["Mean Distance", "95% CI", "Crossnobis M [95% CI]"]},
+    )[0]
+    assert compact["Crossnobis M [95% CI]"] == f"{compact['Mean Distance']} {compact['95% CI']}"
+    reported = _rdm_compact_rows([{**row, "count_source": "reported"}])[0]
+    for formatted in (compact, reported):
+        assert row["ci_low"] < float(formatted["Mean Distance"]) < row["ci_high"]
+
+
+@pytest.mark.parametrize("basename", ["nested/plot", r"nested\plot", "../plot", " ", "file:plot"])
+def test_publication_requires_safe_stems(basename: str) -> None:
+    config = _config()["mvpa_publication_export"]
+    config["figures"]["items"][0]["output_basename"] = basename
+    assert validate_mvpa_publication_export_document(config)
+
+
+@pytest.mark.parametrize("problem", ["collision", "portable_collision", "blank_label", "duplicate_id"])
+def test_publication_rejects_ambiguous_figures(tmp_path: Path, problem: str) -> None:
+    config = _config()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    first = config["figures"]["items"][1]
+    del first["output_basename"]
+    second = {**first, "figure_id": "alternate", "filters": {"roi_label": "RoiB"}}
+    if problem == "portable_collision":
+        first["output_basename"], second["output_basename"] = "café", "CAFE\u0301"
+    if problem == "duplicate_id":
+        second.update(output_basename="other", figure_id=first["figure_id"])
+    if problem == "blank_label":
+        second.update(output_basename="other", display_labels={"RoiB": " "})
+    config["figures"]["items"] = [first, second]
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and result["errors"]
+
+
+def test_missing_matplotlib_stops_before_publication_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from research_platform.analysis.mvpa import publication_export
+
+    config = _config()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    loader = MagicMock(side_effect=ImportError("matplotlib unavailable"))
+    monkeypatch.setattr(publication_export, "_load_matplotlib_pyplot", loader)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert not result["valid"] and "matplotlib" in str(result["errors"])
+    assert not (tmp_path / config["outputs"]["path"]).exists()
+    config["figures"]["items"] = []
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"]
+    loader.assert_called_once()
+
+
+def test_roi_refuses_nested_statistics() -> None:
+    config = _config()["mvpa_publication_export"]
+    config["tables"]["roi_group_inference"]["statistics"] = {"ci_level": 0.90}
+    assert validate_mvpa_publication_export_document(config)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-120, 1e120])
+def test_reported_student_accepts_full_precision_fields(tmp_path: Path, scale: float) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    path = tmp_path / config["tables"]["rdm_group_summary"]["sources"][0]["path"]
+    row = _read_tsv(path)[0]
+    stats = _group_stats([scale, 2 * scale, 3 * scale], {})
+    row.update(group_mean_crossnobis=stats["mean_crossnobis"], sd=stats["SD"], sem=stats["SEM"])
+    row.update({key: stats[key] for key in ("ci_level", "ci_method", "ci_low", "ci_high")})
+    _write_tsv(path, [row])
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert result["valid"], result["errors"]
+
+
+@pytest.mark.parametrize("precision,trap", [(3, False), (6, True)])
+@pytest.mark.parametrize("low,high,valid", [
+    ("0.08141455391529509", "0.41858544608470494", True),
+    ("0.08", "0.42", True),
+    ("0.01", "0.49", False),
+])
+def test_reported_student_is_independent_of_decimal_context(
+    tmp_path: Path, precision: int, trap: bool, low: str, high: str, valid: bool,
+) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    path = tmp_path / config["tables"]["rdm_group_summary"]["sources"][0]["path"]
+    row = _read_tsv(path)[0]
+    row.update(ci_level="0.90", ci_method="student_t_two_sided", ci_low=low, ci_high=high, sem=0.1 / math.sqrt(3))
+    _write_tsv(path, [row])
+    with localcontext() as caller:
+        caller.prec = precision
+        caller.rounding = ROUND_DOWN
+        caller.traps[FloatOperation] = trap
+        caller.clear_flags()
+        before = repr(caller)
+        result = plan_or_execute_mvpa_publication_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+        )
+        assert result["valid"] is valid, result["errors"]
+        assert repr(caller) == before
+
+
+@pytest.mark.parametrize("n", [2**53, 2**53 + 1, 10**20])
+def test_reported_student_count_range_checked_before_writes(tmp_path: Path, n: int) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    path = tmp_path / config["tables"]["rdm_group_summary"]["sources"][0]["path"]
+    row = _read_tsv(path)[0]
+    row.update(n=n, group_mean_crossnobis="0", ci_level="0.95", ci_method="student_t_two_sided",
+               ci_low="-1", ci_high="1", sd="", sem="0.5")
+    _write_tsv(path, [row])
+    for execute in (False, True):
+        result = plan_or_execute_mvpa_publication_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+        )
+        if n > 2**53:
+            assert not result["valid"] and not result["executed"]
+            assert any(path.name in error and "n must" in error for error in result["errors"])
+            assert not (tmp_path / config["outputs"]["path"]).exists()
+        else:
+            assert result["valid"], result["errors"]
+            if execute:
+                output = result["table_families"]["RDMGroupSummary"]["outputs"]["stats_tsv"]
+                assert _read_tsv(Path(output["path"]))[0]["N"] == str(n)
