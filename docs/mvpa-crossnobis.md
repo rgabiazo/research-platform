@@ -305,7 +305,9 @@ observations within each condition and unit. For a condition pair let
 feature `f`. For each pair of distinct units `u, v`, sum
 `d[u, f] * d[v, f] / variance[f]` over features. Average those sums with
 equal weight over all unordered unit pairs. Identity uses variance one.
-Diagonal normalization uses one positive finite variance per feature.
+With diagonal normalization, the native engine averages positive finite
+variance estimates for each feature. It keeps the cell and variance means
+exact for the supplied binary64 values when computing the distance.
 Negative distances are valid. The engine adds no centering.
 
 Crossnobis needs at least two units with both conditions and must meet the
@@ -316,8 +318,9 @@ in each estimate's context before comparing pairs with different coverage.
 The materialized CLI workflow requires balanced coverage.
 
 Explicitly selecting `rsatoolbox` requires the optional dependencies and
-balanced units. Its adapter multiplies the external channel average by
-feature count to recover the feature sum. A missing or failing dependency
+balanced units. Its adapter passes cell and variance means as floating-point
+values and multiplies the external channel average by feature count to
+recover the feature sum. A missing or failing dependency
 produces an error without switching engines.
 
 The separate `manual_diagonal_crossnobis_v1` estimator applies exclusions
@@ -336,12 +339,12 @@ eligible run removes that feature for every run pair. Prepared filtering
 requires at least `max(2, min_retained_features)` features (default five).
 Check the effective minimum and dropped counts in the result and QC.
 
-The manual estimator keeps the pooled variance exact for the supplied
-binary64 inputs. It increases precision when rounding could change a
-distance. In rare cases cancellation across different noise scales can
-leave the sign or rounding unresolved. Direct computation raises an error
-and prepared computation reports failed pair QC. Review the contrasts and
-variance scales before interpreting these pairs.
+The manual estimator keeps the condition means and pooled variance exact
+for the supplied binary64 inputs. It increases precision when rounding
+could change a distance. In rare cases cancellation across different
+noise scales can leave the sign or rounding unresolved. Direct computation
+raises an error and prepared computation reports failed pair QC. Review the
+contrasts and variance scales before interpreting these pairs.
 
 ## Readiness and compute-before-write
 

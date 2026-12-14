@@ -8,6 +8,7 @@ import math
 import sys
 
 from .._numeric import integer_weights
+from .contracts import _float_tuple
 
 
 Vector = Sequence[float | Fraction]
@@ -34,10 +35,22 @@ def mean_vector(vectors: Sequence[Vector]) -> Vector:
     return tuple(result)
 
 
+class _PreparedMean(tuple[float | Fraction, ...]):
+    """Immutable cell or variance mean of validated binary64 inputs."""
+
+    __slots__ = ()
+
+    def __new__(cls, vectors: Sequence[Sequence[float]]) -> _PreparedMean:
+        if not vectors:
+            raise ValueError("A prepared mean requires at least one vector.")
+        rows = tuple(_float_tuple(vector, field_name="prepared vector") for vector in vectors)
+        return super().__new__(cls, mean_vector(rows))
+
+
 def crossnobis(
     left: Sequence[Vector],
     right: Sequence[Vector],
-    variances: Sequence[float] | None,
+    variances: Vector | None,
 ) -> float:
     """Average ordered cross-unit products for each feature, then sum features."""
     count = len(left)

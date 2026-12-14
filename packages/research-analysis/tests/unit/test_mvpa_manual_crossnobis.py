@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from fractions import Fraction
 import math
 
 import pytest
@@ -77,7 +78,9 @@ def test_manual_exclusion_and_minimum_voxel_count_are_explicit() -> None:
         compute_manual_diagonal_crossnobis_v1([], min_valid_voxels=0)
 
 
-@pytest.mark.parametrize("value", ["1e-700", Decimal("-1e-700"), "1e700", Decimal("1e700"), 10**500])
+@pytest.mark.parametrize(
+    "value", ["1e-700", Decimal("-1e-700"), Fraction(1, 2**1075), "1e700", Decimal("1e700"), 10**500],
+)
 def test_out_of_range_values_are_not_zeroed_or_masked(value) -> None:
     with pytest.raises(ValueError, match="condition_a"):
         _run("1", [value])

@@ -10,7 +10,7 @@ import sys
 from typing import Any
 
 from .._numeric import integer_weights
-from ._distance import distance_ratio, pairwise_sum
+from ._distance import _PreparedMean, distance_ratio, pairwise_sum
 from .contracts import _count, _float_tuple, _non_empty_label, _ordered_tuple, _real_number
 
 
@@ -48,8 +48,10 @@ class ManualCrossnobisRun:
     def __post_init__(self) -> None:
         object.__setattr__(self, "run_id", _non_empty_label(self.run_id, field_name="run_id"))
         for name in ("condition_a", "condition_b", "sigma_squared"):
-            values = _float_tuple(getattr(self, name), field_name=name, allow_nonfinite=True)
-            object.__setattr__(self, name, values)
+            raw = getattr(self, name)
+            if name != "sigma_squared" and isinstance(raw, _PreparedMean):
+                continue
+            object.__setattr__(self, name, _float_tuple(raw, field_name=name, allow_nonfinite=True))
         for name in ("event_count_a", "event_count_b"):
             count = getattr(self, name)
             if count is not None:

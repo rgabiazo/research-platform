@@ -6,7 +6,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from itertools import combinations
 
-from ._distance import Vector, mean_vector
+from ._distance import Vector, _PreparedMean, mean_vector
 from .contracts import (
     DistanceEstimate,
     DistanceRequest,
@@ -36,7 +36,7 @@ class Patterns:
     cells: dict[str, dict[str, Vector]]
     counts: dict[tuple[str, str], int]
     feature_count: int
-    variances: tuple[float, ...] | None
+    variances: Vector | None
     request: DistanceRequest
 
     def pairs(self) -> Iterator[Pair]:
@@ -75,14 +75,16 @@ class Patterns:
         )
 
 
-def _diagonal_variances(values: Sequence[float] | None, width: int) -> tuple[float, ...]:
+def _diagonal_variances(values: Sequence[float] | None, width: int) -> Vector:
     if values is None:
         raise ValueError("diagonal_variances are required for diagonal crossnobis normalization.")
     raw = _ordered_tuple(values, field_name="diagonal_variances")
     if len(raw) != width:
         raise ValueError(f"diagonal_variances length must match feature count ({len(raw)} != {width}).")
     message = "diagonal_variances must contain positive finite numeric values."
-    variances = tuple(_real_number(value, message=message) for value in raw)
+    variances = raw if isinstance(values, _PreparedMean) else tuple(
+        _real_number(value, message=message) for value in raw
+    )
     if any(value <= 0 for value in variances):
         raise ValueError(message)
     return variances

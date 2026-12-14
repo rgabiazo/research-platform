@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from fractions import Fraction
 import math
 
 import pytest
@@ -365,6 +366,8 @@ def test_diagonal_crossnobis() -> None:
     [
         (None, "required"),
         ([1.0], "length"),
+        ([True, 1.0], "positive finite"),
+        ([Fraction(1, 2**1075), 1.0], "positive finite"),
         ([0.0, 1.0], "positive finite"),
         ([-1.0, 1.0], "positive finite"),
         ([math.nan, 1.0], "positive finite"),

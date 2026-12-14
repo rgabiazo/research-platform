@@ -7,6 +7,7 @@ import math
 import re
 from typing import Any
 
+from ._distance import _PreparedMean
 from .contracts import (
     CrossValidationSpec,
     DistanceEstimate,
@@ -249,7 +250,7 @@ def compute_mvpa_distances_from_prepared_groups(
     )
     qc_rows.extend(identity_qc)
     for group in sorted(valid_groups, key=_group_sort_key):
-        diagonal_variances: tuple[float, ...] | None = None
+        diagonal_variances: _PreparedMean | None = None
         if (
             noise_normalization_method == NOISE_NORMALIZATION_DIAGONAL
             and engine_name != ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1
@@ -389,7 +390,7 @@ def _compute_group_distances(
     group: PreparedMvpaPatternGroup,
     *,
     engine_name: str,
-    diagonal_variances: Sequence[float] | None,
+    diagonal_variances: _PreparedMean | None,
     metric: str,
     noise_normalization_method: str,
     minimum_cv_units: int,
@@ -725,8 +726,8 @@ def _manual_runs_from_prepared_rows(
         manual_runs.append(
             ManualCrossnobisRun(
                 run_id=cv_label,
-                condition_a=_mean_prepared_vectors(tuple(row.feature_values for row in rows_a)),
-                condition_b=_mean_prepared_vectors(tuple(row.feature_values for row in rows_b)),
+                condition_a=_PreparedMean([row.feature_values for row in rows_a]),
+                condition_b=_PreparedMean([row.feature_values for row in rows_b]),
                 sigma_squared=noise_values,
                 event_count_a=_minimum_present_event_count(rows_a),
                 event_count_b=_minimum_present_event_count(rows_b),
@@ -914,7 +915,7 @@ def _diagonal_variances_from_prepared_group(
     engine_name: str,
     normalization_method: str,
     noise_aggregation: str,
-) -> tuple[tuple[float, ...] | None, tuple[PreparedMvpaDistanceQcRow, ...]]:
+) -> tuple[_PreparedMean | None, tuple[PreparedMvpaDistanceQcRow, ...]]:
     rows = tuple(group.rows)
     base_context = _diagonal_noise_context(
         metric=metric,
@@ -1011,7 +1012,7 @@ def _diagonal_variances_from_prepared_group(
     if qc_rows:
         return None, tuple(qc_rows)
 
-    return _mean_diagonal_variances(row_variances, feature_count=group.feature_count), ()
+    return _PreparedMean(row_variances), ()
 
 
 def _validated_diagonal_noise_values(
@@ -1209,31 +1210,6 @@ def _row_has_diagonal_noise_metadata(row: PreparedMvpaPatternRow) -> bool:
         or row.noise_feature_count is not None
         or row.noise_voxel_index_hash is not None
     )
-
-
-def _mean_diagonal_variances(
-    row_variances: Sequence[Sequence[float]],
-    *,
-    feature_count: int,
-) -> tuple[float, ...]:
-    if not row_variances:
-        raise ValueError("At least one prepared row is required to aggregate diagonal noise variances.")
-    sums = [0.0] * feature_count
-    for values in row_variances:
-        for index, value in enumerate(values):
-            sums[index] += value
-    return tuple(value / len(row_variances) for value in sums)
-
-
-def _mean_prepared_vectors(vectors: Sequence[Sequence[float]]) -> tuple[float, ...]:
-    if not vectors:
-        raise ValueError("At least one prepared vector is required.")
-    feature_count = len(vectors[0])
-    sums = [0.0] * feature_count
-    for vector in vectors:
-        for index, value in enumerate(vector):
-            sums[index] += float(value)
-    return tuple(value / len(vectors) for value in sums)
 
 
 def _diagonal_noise_row_qc(
@@ -1685,14 +1661,15 @@ def _validated_noise_aggregation(noise_aggregation: str) -> str:
 def _distance_engine(
     *,
     engine_name: str,
-    diagonal_variances: Sequence[float] | None,
+    diagonal_variances: _PreparedMean | None,
 ) -> Any:
     if engine_name == NativeReferenceDistanceEngine.name:
         return NativeReferenceDistanceEngine(diagonal_variances=diagonal_variances)
     if engine_name == _RSATOOLBOX_ENGINE_NAME:
         from .rsatoolbox_adapter import RsatoolboxDistanceEngine
 
-        return RsatoolboxDistanceEngine(diagonal_variances=diagonal_variances)
+        variances = None if diagonal_variances is None else tuple(map(float, diagonal_variances))
+        return RsatoolboxDistanceEngine(diagonal_variances=variances)
     raise ValueError(f"Unsupported prepared-distance engine_name {engine_name!r}.")
 
 

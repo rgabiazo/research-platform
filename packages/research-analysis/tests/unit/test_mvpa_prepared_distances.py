@@ -379,6 +379,7 @@ def test_rsatoolbox_diagonal_receives_mean_prepared_noise_variances(
 
     assert result.errors == ()
     assert calls == [(2.0, 4.0)]
+    assert all(isinstance(value, float) for value in calls[0])
     assert result.distances[0].normalization_method == NOISE_NORMALIZATION_DIAGONAL
     provenance = _provenance(result)
     assert provenance["diagonal_noise_groups_succeeded"] == 1
@@ -427,6 +428,63 @@ def test_manual_diagonal_engine_uses_run_pair_dot_per_valid_voxel() -> None:
     assert distance.feature_count == 2
     assert distance.context["run_pair_details"][0]["dot_product"] == pytest.approx(2.0)
     assert distance.context["min_retained_features"] == 2
+
+
+@pytest.mark.parametrize(
+    "repeats,baseline,second_delta,expected",
+    [
+        ([1, math.ulp(1.0) / 8, -1], 0, 1, math.ulp(1.0) / 96),
+        ([1, math.nextafter(1, math.inf)], 1, 1, math.ulp(1.0) / 8),
+        ([1e308, 1e308], 0, 1, 2.5e307),
+        ([math.ulp(0.0), 0], 0, 8, math.ulp(0.0)),
+    ],
+)
+def test_manual_diagonal_keeps_exact_cell_means_until_centering(repeats, baseline, second_delta, expected) -> None:
+    # For two features with unit noise, centering [d, 0] gives [d/2, -d/2].
+    for order in (repeats, repeats[::-1]):
+        cells = [
+            *(("z", "u", value) for value in order),
+            ("b", "u", baseline), ("z", "v", second_delta), ("b", "v", 0),
+        ]
+        rows = [
+            _diagonal_row(condition, run, [str(value), 0], index=i, noise_values=[1, 1])
+            for i, (condition, run, value) in enumerate(cells)
+        ]
+        result = compute_mvpa_distances_from_prepared_groups(
+            [_group(rows, voxel_index_hash="hash-a")],
+            engine_name=ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1,
+            noise_normalization_method=NOISE_NORMALIZATION_DIAGONAL,
+        )
+        assert result.errors == ()
+        distance, = result.distances
+        assert distance.distance == expected
+        assert distance.context["run_pair_details"][0]["dot_product"] == 2 * expected
+        json.dumps(result.to_dict(), allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    "scale,other_variance,expected",
+    [
+        (math.ulp(0.0), 2 * math.ulp(0.0), 2 / 3),
+        (1e308, 1e308, 1.0),
+    ],
+)
+def test_native_diagonal_keeps_exact_variance_mean_until_division(scale, other_variance, expected) -> None:
+    rows = [
+        _diagonal_row(condition, run, [value, 0], index=i, noise_values=[variance, 1])
+        for i, (condition, run, value, variance) in enumerate([
+            ("z", "u", scale, scale), ("b", "u", 0, scale),
+            ("z", "v", 1, other_variance), ("b", "v", 0, other_variance),
+        ])
+    ]
+    result = compute_mvpa_distances_from_prepared_groups(
+        [_group(rows, voxel_index_hash="hash-a")],
+        noise_normalization_method=NOISE_NORMALIZATION_DIAGONAL,
+    )
+
+    assert result.errors == ()
+    assert result.distances[0].distance == expected
+    json.dumps(result.to_dict(), allow_nan=False)
 
 
 def test_manual_diagonal_range_failure_is_pair_qc() -> None:

@@ -172,6 +172,11 @@ of `condition_ids` controls pair order. Supplied voxel orders, index hashes
 and producer centering declarations must agree within a group. A scope of
 `none` means no centering.
 
+The native and manual estimators retain exact means of the binary64
+observations within each condition and CV unit. They also retain exact
+variance means. The optional `rsatoolbox` adapter passes these means as
+floating-point values.
+
 Check `errors` from preparation and distance computation before using
 results. Invalid rows or groups can leave other results available. Group
 checks cover every supplied row even when requesting a subset of pairs.
