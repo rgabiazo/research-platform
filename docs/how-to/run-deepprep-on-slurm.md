@@ -152,6 +152,9 @@ rp batch discover bids \
 ```
 
 Review `project/$PROJECT/manifests/batches/$BATCH.tsv` before continuing.
+Discovery can fill the starter header and reuse an identical table. For a
+different selection, set `BATCH` to a fresh name and use it throughout sync,
+verification and submission.
 
 ## Sync and verify
 

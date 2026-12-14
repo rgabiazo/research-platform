@@ -116,7 +116,7 @@ from .hpc_projects import (
     default_notebook_launch_path,
     notebook_launch_target,
 )
-from . import manifests
+from . import bids_batches, manifests
 from .manifests import filter_manifest_rows, normalize_filter_values
 from .paths import dataset_path, ensure_dir, pipeline_path, project_path, run_path, to_workspace_relative, workspace_paths
 from .publish_back import build_publish_back_plan, build_publish_back_scaffold
@@ -241,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
     except (WorkspaceRootNotFoundError, ProjectOverlayNotFoundError) as exc:
         raise SystemExit(str(exc)) from exc
     except (
+        bids_batches.BatchError,
         ConfigurationParseError,
         RunLifecycleError,
         TabularOutputTransactionError,
@@ -1553,11 +1554,18 @@ def _handle_batch_list(args: argparse.Namespace) -> int:
 def _handle_batch_show(args: argparse.Namespace) -> int:
     bundle, _ = _load_bundle(_resolve_project_name(args.project))
     project_root_path = Path(bundle["project_root"])
-    batch_name = args.batch or _default_project_batch_name(bundle)
+    is_bids = project_slice(bundle) == "bids"
+    batch_name = args.batch
+    if batch_name is None or (not is_bids and not batch_name):
+        batch_name = _default_project_batch_name(bundle)
     if batch_name is None:
         raise SystemExit(json.dumps({"error": "No default batch is configured for this project."}, indent=2))
-    batch_path = project_root_path / "manifests" / "batches" / f"{batch_name}.tsv"
-    rows = _read_tsv(batch_path) if batch_path.exists() else []
+    if is_bids:
+        batch_path = bids_batches.batch_path(project_root_path, batch_name)
+        rows = bids_batches.read_rows(batch_path)
+    else:
+        batch_path = project_root_path / "manifests" / "batches" / f"{batch_name}.tsv"
+        rows = _read_tsv(batch_path) if batch_path.exists() else []
     print(
         json.dumps(
             {
@@ -1595,9 +1603,9 @@ def _handle_batch_discover_bids(args: argparse.Namespace) -> int:
     if not rows:
         raise SystemExit(json.dumps({"error": "No matching BIDS rows were discovered."}, indent=2))
 
-    batch_name = args.batch or context["preprocessing"]["default_batch"]
-    batch_path = context["project_root"] / "manifests" / "batches" / f"{batch_name}.tsv"
-    _write_batch_manifest(batch_path, rows)
+    batch_name = context["batch"]["name"]
+    batch_path = Path(context["batch"]["path"])
+    bids_batches.publish(batch_path, rows, discovery=True)
     print(
         json.dumps(
             {
@@ -1626,9 +1634,9 @@ def _handle_batch_discover_analysis_bids(args: argparse.Namespace) -> int:
 
     selectors = _resolve_analysis_selection(_bids_selector_values(args), context)
     rows = _discover_analysis_rows(context, selectors)
-    batch_name = args.batch or context["analysis_stage"]["default_batch"]
-    batch_path = context["project_root"] / "manifests" / "batches" / f"{batch_name}.tsv"
-    _write_batch_manifest(batch_path, rows)
+    batch_name = context["batch"]["name"]
+    batch_path = Path(context["batch"]["path"])
+    bids_batches.publish(batch_path, rows, discovery=True)
     _read_analysis_table(batch_path, expected_rows=rows)
     print(
         json.dumps(
@@ -5405,7 +5413,7 @@ def _hpc_batch_context(project_name: str, args: argparse.Namespace) -> dict[str,
         return build_project_hpc_context(
             project_name,
             workflow=getattr(args, "workflow", None) or "auto",
-            batch_name=_normalize_optional_cli_value(getattr(args, "batch", None)),
+            batch_name=getattr(args, "batch", None),
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
@@ -6288,7 +6296,10 @@ def _workspace_context() -> dict[str, Any]:
 def _load_bundle(project_name: str) -> tuple[dict[str, Any], Path]:
     resolved_root = workspace_root()
     apply_hpc_target_defaults(project_name=project_name, root=resolved_root)
-    return load_project_bundle(project_name, resolved_root), resolved_root
+    bundle = load_project_bundle(project_name, resolved_root)
+    if project_slice(bundle) == "bids":
+        bids_batches.validate_defaults(bundle)
+    return bundle, resolved_root
 
 
 def _build_analysis_bundle_project_context(project_name: str) -> dict[str, Any]:
@@ -10509,12 +10520,10 @@ def _build_hpc_data_verification_plan(
     ]
     layer_b_note = ""
     row_source = ""
-    resolved_batch_name = _normalize_optional_cli_value(batch_name) or _default_context_batch_name(project_context)
-    batch_path = (
-        project_context["project_root"] / "manifests" / "batches" / f"{resolved_batch_name}.tsv"
-        if resolved_batch_name
-        else None
-    )
+    resolved_batch_name = _default_context_batch_name(project_context) if batch_name is None else batch_name
+    batch_path = None
+    if resolved_batch_name is not None and project_context.get("slice") == "bids":
+        batch_path = bids_batches.batch_path(project_context["project_root"], resolved_batch_name)
 
     if project_context.get("slice") != "bids":
         layer_b_note = "skipped because this project is not using a BIDS tool adapter"
@@ -10638,7 +10647,7 @@ def _resolve_hpc_data_verification_rows(
             raise SystemExit(f"Analysis batch is missing or empty: {batch_path}. Discover the requested batch first.")
         return _discover_analysis_rows(project_context, effective), "adapter discovery", ""
 
-    batch_rows = _read_tsv(batch_path) if batch_path is not None and batch_path.exists() else []
+    batch_rows = bids_batches.read_rows(batch_path) if batch_path is not None else []
     if batch_rows:
         selected_rows = _filter_bids_rows(batch_rows, selectors)
         if selected_rows:
@@ -11039,6 +11048,7 @@ def _build_context(
     *,
     allow_missing_batch: bool = False,
     require_default_batch: bool = True,
+    expected_batch: manifests.ManifestTable | None = None,
 ) -> dict[str, Any]:
     bundle, resolved_root = _load_bundle(project_name)
     errors = validate_project_bundle(bundle, root=resolved_root, require_default_batch=require_default_batch)
@@ -11050,9 +11060,14 @@ def _build_context(
     preprocessing = bundle["preprocessing"]["preprocessing"]
     compute = bundle["compute"]["compute"]
     models = bundle.get("models", {}).get("models", {})
-    selected_batch = batch_name or preprocessing["default_batch"]
-    batch_path = Path(bundle["project_root"]) / "manifests" / "batches" / f"{selected_batch}.tsv"
-    rows = _read_tsv(batch_path) if batch_path.exists() else []
+    if project_slice(bundle) == "bids":
+        selected_batch = preprocessing["default_batch"] if batch_name is None else batch_name
+        batch_path = bids_batches.batch_path(Path(bundle["project_root"]), selected_batch)
+        rows = [] if allow_missing_batch else bids_batches.read_rows(batch_path, expected=expected_batch)
+    else:
+        selected_batch = batch_name or preprocessing["default_batch"]
+        batch_path = Path(bundle["project_root"]) / "manifests" / "batches" / f"{selected_batch}.tsv"
+        rows = _read_tsv(batch_path) if batch_path.exists() else []
     if not rows and not allow_missing_batch:
         raise SystemExit(json.dumps({"valid": False, "errors": [f"Batch manifest is empty: {batch_path}"]}, indent=2))
 
@@ -11150,8 +11165,8 @@ def _build_analysis_context(
     runtime_profile = _resolve_analysis_runtime_profile(compute, runtime_profile_name)
     merged_compute = _merge_analysis_runtime_profile_compute(compute, runtime_profile)
 
-    selected_batch = batch_name or str(stage_config["default_batch"])
-    batch_path = Path(bundle["project_root"]) / "manifests" / "batches" / f"{selected_batch}.tsv"
+    selected_batch = stage_config["default_batch"] if batch_name is None else batch_name
+    batch_path = bids_batches.batch_path(Path(bundle["project_root"]), selected_batch)
     table = None
     if not allow_missing_batch:
         table = _read_analysis_table(batch_path, expected_rows=expected_batch_rows)
@@ -11537,8 +11552,8 @@ def _scaffold_bids_preprocess_project(args: argparse.Namespace) -> dict[str, Any
         write_yaml(project_root_path / "config" / "compute.yaml", compute_config),
         write_yaml(project_root_path / "config" / "preprocessing.yaml", preprocessing_config),
     ]
-    batch_path = project_root_path / "manifests" / "batches" / f"{defaults['default_batch']}.tsv"
-    _write_batch_manifest(batch_path, [])
+    batch_path = bids_batches.batch_path(project_root_path, defaults["default_batch"])
+    bids_batches.publish(batch_path, [])
     created_files.append(batch_path)
     return {
         "project_name": project_name,
@@ -11677,8 +11692,8 @@ def _scaffold_bids_analysis_project(args: argparse.Namespace) -> dict[str, Any]:
         write_yaml(project_root_path / "config" / "analysis" / "models" / f"{defaults['model_ref']}.yaml", {"model": defaults["model"]}),
     ]
     grouping_dir = ensure_dir(project_root_path / "config" / "analysis" / "groupings")
-    batch_path = project_root_path / "manifests" / "batches" / f"{defaults['default_batch']}.tsv"
-    _write_batch_manifest(batch_path, [])
+    batch_path = bids_batches.batch_path(project_root_path, defaults["default_batch"])
+    bids_batches.publish(batch_path, [])
     created_files.extend([grouping_dir / ".gitkeep", batch_path])
     (grouping_dir / ".gitkeep").write_text("", encoding="utf-8")
     return {
@@ -11918,6 +11933,7 @@ def _inspect_shared_planned_run(
 def _submit_bids_run(args: argparse.Namespace) -> int:
     project_name = _resolve_project_name(args.project)
     discovery_report: dict[str, Any] | None = None
+    expected_batch = None
     if getattr(args, "discover", False):
         discovery_context = _build_context(
             project_name,
@@ -11925,8 +11941,8 @@ def _submit_bids_run(args: argparse.Namespace) -> int:
             allow_missing_batch=True,
             require_default_batch=False,
         )
-        discovery_report = _discover_bids_batch_for_submit(args, context=discovery_context)
-    context = _build_context(project_name, batch_name=args.batch)
+        discovery_report, expected_batch = _discover_bids_batch_for_submit(args, context=discovery_context)
+    context = _build_context(project_name, batch_name=args.batch, expected_batch=expected_batch)
     run_id = args.run_id if args.run_id is not None else _default_run_id("submit", "preprocess", "bids")
     submit_args = argparse.Namespace(**vars(args))
     submit_args.run_id = run_id
@@ -12681,8 +12697,8 @@ def _context_with_filtered_bids_batch(
 def _render_filtered_bids_batch(
     context: dict[str, Any], run_root_path: Path, selected_rows: list[dict[str, str]], filters: dict[str, object]
 ) -> dict[str, Any]:
-    filtered_batch_path = ensure_dir(run_root_path / "inputs") / f"{context['batch']['name']}-filtered.tsv"
-    _write_batch_manifest(
+    filtered_batch_path = bids_batches.batch_path(run_root_path, context["batch"]["name"], filtered=True)
+    bids_batches.publish(
         filtered_batch_path,
         selected_rows,
         columns=context["batch"].get("columns", ()),
@@ -15466,13 +15482,11 @@ def _read_analysis_table(
     path: Path, *, expected_rows: list[dict[str, str]] | None = None
 ) -> manifests.ManifestTable:
     try:
-        table = manifests.read_manifest_table(
-            path, strict_rows=True, required_columns=_BIDS_BATCH_COLUMNS, required_values=("subject_id",)
-        )
+        table = bids_batches.read_table(path, strict=True)
     except (ValueError, OSError) as exc:
         raise SystemExit(f"Invalid analysis batch {path}: {exc}") from exc
     if expected_rows is not None:
-        columns = tuple(dict.fromkeys((*_BIDS_BATCH_COLUMNS, *expected_rows[0])))
+        columns = tuple(dict.fromkeys((*bids_batches.COLUMNS, *expected_rows[0])))
         if table.columns != columns or list(table.rows) != expected_rows:
             raise SystemExit(f"Analysis batch changed while planning: {path}. Review the rows and replan.")
     return table
@@ -15523,7 +15537,9 @@ def _bids_selector_values(args: argparse.Namespace) -> dict[str, object]:
     }
 
 
-def _discover_bids_batch_for_submit(args: argparse.Namespace, *, context: dict[str, Any]) -> dict[str, Any]:
+def _discover_bids_batch_for_submit(
+    args: argparse.Namespace, *, context: dict[str, Any]
+) -> tuple[dict[str, Any], manifests.ManifestTable]:
     rows = context["tool_adapter"].discover_batch_rows(
         derivative_root=str(context["input_derivative_root"]),
         selectors=_resolve_bids_selection(args, context),
@@ -15534,12 +15550,12 @@ def _discover_bids_batch_for_submit(args: argparse.Namespace, *, context: dict[s
 
     batch_name = context["batch"]["name"]
     batch_path = Path(context["batch"]["path"])
-    _write_batch_manifest(batch_path, rows)
+    expected_batch = bids_batches.publish(batch_path, rows, discovery=True)
     return {
         "batch_name": batch_name,
         "batch_path": to_workspace_relative(batch_path, context["workspace_root"]),
         "row_count": len(rows),
-    }
+    }, expected_batch
 
 
 def _discover_analysis_bids_batch_for_submit(
@@ -15549,7 +15565,7 @@ def _discover_analysis_bids_batch_for_submit(
     rows = _discover_analysis_rows(context, selectors)
     batch_name = context["batch"]["name"]
     batch_path = Path(context["batch"]["path"])
-    _write_batch_manifest(batch_path, rows)
+    bids_batches.publish(batch_path, rows, discovery=True)
     return {
         "batch_name": batch_name,
         "batch_path": to_workspace_relative(batch_path, context["workspace_root"]),
@@ -15768,25 +15784,6 @@ def _render_analysis_bids_submit_summary(
         ]
     )
     return lines
-
-
-_BIDS_BATCH_COLUMNS = ("subject_id", "session_id", "task_id", "run_id")
-
-
-def _write_batch_manifest(
-    path: Path,
-    rows: list[dict[str, str]],
-    *,
-    columns: tuple[str, ...] | list[str] = (),
-) -> None:
-    from .manifests import write_manifest_table
-
-    write_manifest_table(
-        path,
-        rows,
-        columns=columns,
-        preferred_columns=_BIDS_BATCH_COLUMNS,
-    )
 
 
 def _first_nonempty(*values: Any) -> str | None:

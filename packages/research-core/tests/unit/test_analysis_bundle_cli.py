@@ -18,7 +18,8 @@ HPC_PACKAGE_ROOT = WORKSPACE_ROOT / "packages" / "research-hpc"
 sys.path.insert(0, str(CORE_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(HPC_PACKAGE_ROOT / "src"))
 
-from research_platform.core.cli import _build_parser, _read_tsv, _write_batch_manifest, main
+from research_platform.core import bids_batches
+from research_platform.core.cli import _build_parser, _read_tsv, main
 from research_platform.core.config import load_yaml, write_yaml
 
 
@@ -294,9 +295,9 @@ class AnalysisBundleCliTests(unittest.TestCase):
 
     def test_bids_batch_writer_preserves_deterministic_metadata_columns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            path = Path(tmp_dir) / "batches" / "discovered.tsv"
+            path = bids_batches.batch_path(Path(tmp_dir), "discovered")
 
-            _write_batch_manifest(
+            bids_batches.publish(
                 path,
                 [
                     {

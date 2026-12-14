@@ -7,6 +7,7 @@ import os
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from . import bids_batches
 from .config import (
     apply_hpc_target_defaults,
     build_data_root_spec,
@@ -59,6 +60,8 @@ def build_workspace_hpc_context(project_name: str | None = None) -> dict[str, An
 
 def _batch_workflow(bundle: dict[str, Any], requested: str, batch: str | None) -> str | None:
     """Resolve a BIDS workflow by declaration, without inferring it from file contents."""
+    if batch is not None:
+        bids_batches.validate_name(batch)
     preprocessing = bundle.get("preprocessing", {}).get("preprocessing", {})
     analysis = bundle.get("analysis", {}).get("analysis", {})
     defaults = {}
@@ -66,7 +69,7 @@ def _batch_workflow(bundle: dict[str, Any], requested: str, batch: str | None) -
         batch_name = preprocessing.get("default_batch")
         if batch_name is not None and (not isinstance(batch_name, str) or not batch_name.strip()):
             raise ValueError("Set preprocessing.default_batch to a batch name in config/preprocessing.yaml.")
-        defaults["preprocess"] = batch_name
+        defaults["preprocess"] = bids_batches.validate_name(batch_name) if batch_name is not None else None
         if requested == "preprocess" and batch in (None, defaults["preprocess"]):
             return "preprocess"
     if analysis:
@@ -79,7 +82,7 @@ def _batch_workflow(bundle: dict[str, Any], requested: str, batch: str | None) -
         batch_name = stage.get("default_batch") if isinstance(stage, dict) else None
         if not isinstance(batch_name, str) or not batch_name.strip():
             raise ValueError(f"Define analysis.stages.{name}.default_batch in config/analysis.yaml.")
-        defaults["analysis"] = batch_name
+        defaults["analysis"] = bids_batches.validate_name(batch_name)
 
     matches = [name for name, default in defaults.items() if batch and batch == default]
     if requested != "auto":

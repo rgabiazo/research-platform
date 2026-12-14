@@ -34,6 +34,22 @@ def read_manifest_table(
 
     file_path = Path(path)
     raw = file_path.read_bytes()
+    return parse_manifest_table(
+        raw, file_path=file_path, strict_rows=strict_rows,
+        required_columns=required_columns, required_values=required_values,
+    )
+
+
+def parse_manifest_table(
+    raw: bytes,
+    *,
+    file_path: Path,
+    strict_rows: bool = False,
+    required_columns: Sequence[str] = (),
+    required_values: Sequence[str] = (),
+) -> ManifestTable:
+    """Parse bytes from an already opened manifest and retain their digest."""
+
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -85,6 +101,21 @@ def write_manifest_table(
     first-seen order. No row values are silently discarded.
     """
 
+    data = render_manifest_table(rows, columns=columns, preferred_columns=preferred_columns)
+    file_path = Path(path)
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    file_path.write_bytes(data)
+    return file_path
+
+
+def render_manifest_table(
+    rows: Sequence[Row],
+    *,
+    columns: Sequence[str] = (),
+    preferred_columns: Sequence[str] = (),
+) -> bytes:
+    """Serialize manifest rows for a caller that owns publication."""
+
     fieldnames = _manifest_output_columns(
         rows,
         columns=columns,
@@ -108,10 +139,7 @@ def write_manifest_table(
             }
         )
 
-    file_path = Path(path)
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    file_path.write_bytes(buffer.getvalue().encode("utf-8"))
-    return file_path
+    return buffer.getvalue().encode("utf-8")
 
 
 def normalize_filter_values(values: object) -> tuple[str, ...]:
@@ -274,7 +302,9 @@ __all__ = [
     "normalize_filter_values",
     "normalize_manifest_identity",
     "normalized_manifest_filters",
+    "parse_manifest_table",
     "read_manifest_table",
+    "render_manifest_table",
     "unknown_manifest_filter_columns",
     "write_manifest_table",
 ]

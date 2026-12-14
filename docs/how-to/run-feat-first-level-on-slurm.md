@@ -119,7 +119,9 @@ rp batch discover analysis bids \
   --task-id "$TASK"
 ```
 
-Review the selected manifest before planning or syncing data. Discovery
+Review the selected manifest before planning or syncing data. Discovery can
+fill the starter header and reuse an identical table. If the rows or columns
+differ, choose a fresh `BATCH` and use it for all subsequent steps. Discovery
 checks BOLD images. Use the local preflight below to check timing files
 and confounds for the selected runs. Command-line selectors override
 first-level stage defaults and then dataset defaults for each field. Use

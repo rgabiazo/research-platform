@@ -681,6 +681,9 @@ class AnalysisCliTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
         self.enterContext(mock.patch("subprocess.run", side_effect=AssertionError("unexpected subprocess")))
+        self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError("unexpected subprocess")))
+        self.enterContext(mock.patch("research_platform.core.cli.execute_stage_plan", side_effect=AssertionError))
+        self.enterContext(mock.patch("research_platform.core.cli.execute_submit_plan", side_effect=AssertionError))
         self.enterContext(mock.patch("shutil.which", return_value=None))
         verify = self.enterContext(mock.patch("research_platform.core.cli.verify_remote_paths"))
         verify.side_effect = lambda **kwargs: {
@@ -892,6 +895,49 @@ class AnalysisCliTests(unittest.TestCase):
         verify.assert_not_called()
         actions.assert_not_called()
 
+    def test_analysis_batch_publication_preserves_names_through_run_manifest(self):
+        root, cli, _, batch, _ = self._scope_fixture()
+        for index, name in enumerate(("0007", "étude 01+02")):
+            run = f"labels-{index}"
+            cli("batch", "discover", "analysis", "bids", "--batch", name)
+            cli("run", "plan", "analysis", "bids", "--batch", name, "--run-id", run)
+            saved = load_yaml(root / "artifacts/runs" / run / "run-manifest.yaml")["batch"]
+            self.assertEqual(saved["name"], name)
+            self.assertEqual(root / saved["source_path"], batch.with_name(f"{name}.tsv"))
+            self.assertEqual(root / saved["path"], root / "artifacts/runs" / run / "inputs" / f"{name}-filtered.tsv")
+        for name in ("${BATCH}", "left${BATCH:-other}", "{}", "left\u2028right", "left\u2029right"):
+            with self.subTest(name=name), self.assertRaisesRegex(SystemExit, "batch"):
+                cli("batch", "discover", "analysis", "bids", "--batch", name)
+            self.assertFalse(batch.with_name(f"{name}.tsv").exists())
+
+    def test_analysis_batch_publication_rejects_conflicts_before_planning(self):
+        root, cli, _, batch, config = self._scope_fixture()
+        curated = batch.read_bytes()
+        for command in (
+            ("batch", "discover", "analysis", "bids"),
+            ("run", "submit", "analysis", "bids", "--discover", "--run-id", "conflict"),
+        ):
+            with self.subTest(command=command), self.assertRaisesRegex(SystemExit, "--batch"):
+                cli(*command)
+            self.assertEqual(batch.read_bytes(), curated)
+        self.assertFalse((root / "artifacts/runs/conflict/run-manifest.yaml").exists())
+
+        outside = root / "outside"
+        outside.with_suffix(".tsv").write_bytes(curated)
+        sentinel = root / "outside-filtered.tsv"
+        sentinel.write_text("preserve")
+        for configured in (False, True):
+            args = [] if configured else ["--batch", str(outside)]
+            if configured:
+                document = load_yaml(config)
+                document["analysis"]["stages"]["first_level"]["default_batch"] = str(outside)
+                write_yaml(config, document)
+            run_id = f"outside-{configured}"
+            with self.subTest(configured=configured), self.assertRaisesRegex(SystemExit, "batch"):
+                cli("run", "plan", "analysis", "bids", "--run-id", run_id, *args)
+            self.assertEqual(sentinel.read_text(), "preserve")
+            self.assertFalse((root / "artifacts/runs" / run_id / "run-manifest.yaml").exists())
+
     def test_effective_scope_discovery_plan_slurm_and_verify(self):
         root, cli, verify, batch, config = self._scope_fixture()
         for mode in ("plan", "slurm"):
@@ -912,8 +958,10 @@ class AnalysisCliTests(unittest.TestCase):
         self.assertTrue(all("task-study_run-02" in name for name in images))
         self.assertEqual(cli("batch", "discover", "analysis", "bids", "--batch", "selected")[0], 0)
         self.assertEqual(batch.with_name("selected.tsv").read_text().count("task-study\trun-02"), 3)
-        self.assertEqual(cli("run", "submit", "analysis", "bids", "--discover", "--run-id", "submit")[0], 0)
-        self.assertEqual(batch.read_text().count("task-study\trun-02"), 3)
+        curated = batch.read_bytes()
+        self.assertEqual(cli("run", "submit", "analysis", "bids", "--discover", "--batch", "selected", "--run-id", "submit")[0], 0)
+        self.assertEqual(batch.with_name("selected.tsv").read_text().count("task-study\trun-02"), 3)
+        self.assertEqual(batch.read_bytes(), curated)
 
     def test_effective_scope_saved_plan_rechecks_batch_before_fsf_generation(self):
         from research_platform.neuro.fsl.feat.runtime import build_runtime_plan
@@ -965,8 +1013,8 @@ class AnalysisCliTests(unittest.TestCase):
         subjects = ("--subject-id", "007", "009")
         cli("batch", "discover", "analysis", "bids", "--batch", "pair", *subjects)
         self.assertEqual(batch.with_name("pair.tsv").read_text().count("task-study\trun-02"), 2)
-        cli("run", "submit", "analysis", "bids", "--discover", *subjects, "--run-id", "pair")
-        self.assertEqual(batch.read_text().count("task-study\trun-02"), 2)
+        cli("run", "submit", "analysis", "bids", "--discover", "--batch", "pair", *subjects, "--run-id", "pair")
+        self.assertEqual(batch.with_name("pair.tsv").read_text().count("task-study\trun-02"), 2)
         with self.assertRaises(SystemExit):
             cli("batch", "discover", "analysis", "bids", "--subject-id", "010")
         verify.assert_not_called()
@@ -997,13 +1045,16 @@ class AnalysisCliTests(unittest.TestCase):
         document = load_yaml(config)
         document["analysis"]["stages"]["first_level"].pop("run_id")
         write_yaml(config, document)
-        write = Path.write_bytes
+        link = os.link
         for operation in ("discover", "submit"):
             for change in ("truncate", "replace", "reorder", "columns"):
                 name = f"{operation}-{change}"
 
-                def alter(path, data):
-                    if path == batch.with_name(f"{name}.tsv"):
+                def alter(source, target, **kwargs):
+                    link(source, target, **kwargs)
+                    path = batch.with_name(f"{name}.tsv")
+                    if target == path.name:
+                        data = path.read_bytes()
                         lines = data.splitlines(keepends=True)
                         self.assertEqual(len(lines), 7)
                         if change == "truncate":
@@ -1014,9 +1065,9 @@ class AnalysisCliTests(unittest.TestCase):
                             data = b"".join(b"\t".join(reversed(line.rstrip(b"\n").split(b"\t"))) + b"\n" for line in lines)
                         else:
                             data = b"".join([lines[0], *reversed(lines[1:])])
-                    return write(path, data)
+                        path.write_bytes(data)
 
-                with self.subTest(name=name), mock.patch.object(Path, "write_bytes", alter), self.assertRaisesRegex(
+                with self.subTest(name=name), mock.patch.object(os, "link", alter), self.assertRaisesRegex(
                     SystemExit, "changed"
                 ):
                     if operation == "discover":
@@ -1027,14 +1078,15 @@ class AnalysisCliTests(unittest.TestCase):
 
     def test_effective_scope_rejects_changed_filtered_bytes_before_binding(self):
         root, cli, _, _, _ = self._scope_fixture()
-        write = Path.write_bytes
+        link = os.link
 
-        def substitute(path, data):
-            if path.name.endswith("-filtered.tsv"):
-                data = data.replace(b"sub-007", b"sub-010")
-            return write(path, data)
+        def substitute(source, target, **kwargs):
+            link(source, target, **kwargs)
+            if target.endswith("-filtered.tsv"):
+                path = root / "artifacts/runs/swap/inputs" / target
+                path.write_bytes(path.read_bytes().replace(b"sub-007", b"sub-010"))
 
-        with mock.patch.object(Path, "write_bytes", substitute), self.assertRaisesRegex(SystemExit, "changed"):
+        with mock.patch.object(os, "link", substitute), self.assertRaisesRegex(SystemExit, "changed"):
             cli("run", "plan", "analysis", "bids", "--run-id", "swap")
         self.assertFalse((root / "artifacts/runs/swap/run-manifest.yaml").exists())
 

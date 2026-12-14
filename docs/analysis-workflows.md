@@ -869,8 +869,9 @@ plus signs and zero padding. Every row needs a subject. A blank session,
 task or run cell can select several distinct runs when that field has no
 active selector. Avoid duplicate or overlapping rows.
 
-For older batches, correct misspelled headers or rediscover the batch and
-review the rows before replanning. Use explicit empty cells only for
+For older batches, correct misspelled headers or rediscover with a fresh
+`--batch` name. Review the rows before replanning and use the same name
+for planning and submission. Use explicit empty cells only for
 intentional broad selections. Rediscover with explicit labels before
 filtering on a blank field. Runtime planning requires a BOLD match for
 every selected row.
@@ -1059,6 +1060,11 @@ For BIDS rows, shorthand labels such as `001` are matched the same way as full l
 `sub-001`. The filtered batch is written under the run directory, and the run manifest records the
 source batch, source row count, filtered row count, and normalized filters. This keeps the original
 project batch unchanged.
+
+Discovery, including `rp run submit analysis bids --discover`, writes to the
+project batch before planning. It can fill the untouched four-column starter
+header or reuse the same columns and ordered rows. Choose a fresh `--batch`
+to change the selection and a fresh `--run-id` for the new plan.
 
 With no active selectors, the plan uses the original project TSV. In either
 case `batch.source_sha256` covers the bytes of the TSV named by `batch.path`.

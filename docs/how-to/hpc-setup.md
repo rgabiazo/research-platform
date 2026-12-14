@@ -97,9 +97,12 @@ rp --help
 
 Operational notes:
 
-- `rp run plan ...` only writes the run manifest and status.
+- `rp run plan ...` writes the run manifest and status. BIDS selectors can also produce a filtered TSV under the run's `inputs/` directory. Use a fresh `--run-id` for a different selection.
 - `WORKSPACE.yaml` can provide scaffold-time HPC runtime presets for `compute.slurm.modules` and `compute.slurm.pre_activate_commands`, but the scaffolded project `config/compute.yaml` remains the runtime source of truth after project creation.
 - `rp batch discover bids` delegates deterministic row discovery to the configured adapter and writes TSV rows with `subject_id`, `session_id`, `task_id`, and `run_id`.
+- For BIDS preprocessing and analysis, use a batch name without the `.tsv` suffix or directory components. Discovery, including `rp run submit ... --discover`, can create a TSV or fill the exact four-column starter header from project initialization. It leaves matching columns and ordered rows untouched. Choose a fresh `--batch` for different rows, a changed header or a malformed file. Keep the batch directory and file free of links.
+- BIDS batches require POSIX directory descriptors. Creating a new TSV also requires hard links within the directory. A temporary `.pending` file coordinates writers using the same batch name. Avoid external edits or directory moves during discovery. These checks cannot lock other editors or guarantee network filesystem behavior.
+- If a batch is busy, wait for the writer to finish. If a `.pending` file remains after an interruption, leave it in place and use a fresh `--batch` for discovery, planning and submission. If someone moved the directory during discovery, check the original directory for a completed TSV before retrying.
 - BIDS plans record adapter-selected row selectors in `selection`. Derivative-backed preprocessors discover derivative rows; raw-BIDS preprocessors discover rows from `participants.tsv` and `sub-*` folders.
 - `rp run local ...` writes the same contract and can execute only when `--execute` is supplied.
 - `rp run slurm ...` writes the run manifest and renders `submit.sbatch` but does not submit.

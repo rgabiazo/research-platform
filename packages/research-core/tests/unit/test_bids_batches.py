@@ -1,0 +1,192 @@
+"""Synthetic BIDS batch publication on the local filesystem."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+
+from research_platform.core import bids_batches as batches
+
+
+HEADER = b"subject_id\tsession_id\ttask_id\trun_id\n"
+ROWS = [{"subject_id": "sub-001", "label": "  keep  "}, {"subject_id": "sub-002", "label": "second"}]
+
+
+class BidsBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.path = batches.batch_path(self.root, "group A+1")
+        self.path.parent.mkdir(parents=True)
+
+    def test_names_are_literal_stems(self):
+        self.assertEqual(self.path, self.root / "manifests/batches/group A+1.tsv")
+        for name in (None, 1, "", ".", "..", " ", " x", "x ", "/abs", "../x", "a/b", "a\\b", "a\tb", "a\x7fb"):
+            with self.subTest(name=name), self.assertRaises(batches.BatchError):
+                batches.batch_path(self.root, name)
+
+    def test_discovery_fills_only_exact_initializer_and_reuses_ordered_literal_rows(self):
+        batches.publish(self.path, [])
+        self.assertEqual(self.path.read_bytes(), HEADER)
+        batches.publish(self.path, ROWS, discovery=True)
+        self.assertEqual(batches.read_rows(self.path)[0]["label"], "  keep  ")
+        for newline in (b"\n", b"\r\n"):
+            content = self.path.read_bytes().replace(b"\n", newline)
+            self.path.write_bytes(content)
+            original = self.path.stat()
+            batches.publish(self.path, ROWS, discovery=True)
+            self.assertEqual(self.path.stat().st_ino, original.st_ino)
+            self.assertEqual(self.path.stat().st_mtime_ns, original.st_mtime_ns)
+            self.assertEqual(self.path.read_bytes(), content)
+        for different in (ROWS[::-1], ROWS[:1], [ROWS[0] | {"label": "keep"}, ROWS[1]]):
+            with self.subTest(different=different), self.assertRaisesRegex(batches.BatchError, "--batch"):
+                batches.publish(self.path, different, discovery=True)
+            self.assertEqual(self.path.read_bytes(), content)
+        fresh = batches.batch_path(self.root, "new")
+        batches.publish(fresh, ROWS[:1], discovery=True)
+        self.assertEqual(self.path.read_bytes(), content)
+        self.assertEqual(len(batches.read_rows(fresh)), 1)
+
+    def test_malformed_or_custom_files_are_never_replaced(self):
+        for data in (b"", b"\xff", b"subject_id\n", HEADER + b"sub-001\n", HEADER.rstrip(), HEADER + b"\n"):
+            self.path.write_bytes(data)
+            with self.subTest(data=data), self.assertRaisesRegex(batches.BatchError, "--batch"):
+                batches.publish(self.path, ROWS, discovery=True)
+            self.assertEqual(self.path.read_bytes(), data)
+
+    def test_linked_or_nonregular_destinations_and_linked_parents_are_rejected(self):
+        sentinel = self.root / "sentinel"
+        sentinel.write_bytes(HEADER)
+        for kind in ("symlink", "hardlink", "directory", "broken"):
+            path = batches.batch_path(self.root, kind)
+            if kind == "hardlink":
+                path.hardlink_to(sentinel)
+            elif kind == "directory":
+                path.mkdir()
+            else:
+                path.symlink_to(sentinel if kind == "symlink" else self.root / "missing")
+            with self.subTest(kind=kind), self.assertRaises(batches.BatchError):
+                batches.publish(path, ROWS, discovery=True)
+            self.assertEqual(sentinel.read_bytes(), HEADER)
+        self.assertFalse((self.root / "missing").exists())
+        for parent in ("manifests", "manifests/batches", "inputs"):
+            project = self.root / ("project-" + parent.replace("/", "-"))
+            outside = self.root / "outside"
+            outside.mkdir(exist_ok=True)
+            alias = project / parent
+            alias.parent.mkdir(parents=True)
+            alias.symlink_to(outside, target_is_directory=True)
+            path = batches.batch_path(project, "data", filtered=parent == "inputs")
+            with self.subTest(parent=parent), self.assertRaises(batches.BatchError):
+                batches.publish(path, ROWS)
+            self.assertFalse(list(outside.iterdir()))
+
+    def test_filtered_batch_conflicts_require_a_fresh_run(self):
+        path = batches.batch_path(self.root, "data", filtered=True)
+        path.parent.mkdir()
+        path.write_bytes(HEADER)
+        with self.assertRaisesRegex(batches.BatchError, "--run-id"):
+            batches.publish(path, ROWS)
+        self.assertEqual(path.read_bytes(), HEADER)
+
+    def test_intervening_edit_to_initializer_prevents_replacement(self):
+        self.path.write_bytes(HEADER)
+        read = batches._read_file
+        edited = False
+
+        def edit(directory, name):
+            nonlocal edited
+            result = read(directory, name)
+            if name == self.path.name and not edited:
+                self.path.write_bytes(b"manual")
+                edited = True
+            return result
+
+        with mock.patch.object(batches, "_read_file", edit), self.assertRaisesRegex(batches.BatchError, "changed"):
+            batches.publish(self.path, ROWS, discovery=True)
+        self.assertEqual(self.path.read_bytes(), b"manual")
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_reloaded_preprocessing_batch_must_match_discovery(self):
+        expected = batches.publish(self.path, ROWS, discovery=True)
+        self.path.write_bytes(self.path.read_bytes().replace(b"  keep  ", b"keep"))
+        with self.assertRaisesRegex(batches.BatchError, "changed"):
+            batches.read_rows(self.path, expected=expected)
+
+    def test_competing_publication_and_stale_scratch_preserve_the_owner(self):
+        link = os.link
+
+        def compete(*args, **kwargs):
+            with self.assertRaisesRegex(batches.BatchError, "busy"):
+                batches.publish(self.path, ROWS[::-1], discovery=True)
+            link(*args, **kwargs)
+
+        with mock.patch.object(os, "link", compete):
+            batches.publish(self.path, ROWS, discovery=True)
+        self.assertEqual(batches.read_rows(self.path)[0]["subject_id"], "sub-001")
+        scratch = self.path.with_name(f".{self.path.name}.pending")
+        scratch.write_bytes(b"pending")
+        with self.assertRaisesRegex(batches.BatchError, "busy"):
+            batches.publish(self.path, ROWS, discovery=True)
+        self.assertEqual(scratch.read_bytes(), b"pending")
+
+    def test_parent_move_during_creation_fails_even_if_replacement_contains_identical_rows(self):
+        link = os.link
+        moved = self.root / "moved"
+
+        def move(source, target, **kwargs):
+            self.path.parent.rename(moved)
+            self.path.parent.mkdir()
+            link(source, target, **kwargs)
+            self.path.write_bytes((moved / target).read_bytes())
+
+        with mock.patch.object(os, "link", move), self.assertRaises(batches.BatchError):
+            batches.publish(self.path, ROWS, discovery=True)
+        self.assertEqual(self.path.read_bytes(), (moved / self.path.name).read_bytes())
+
+    def test_reused_batch_must_still_have_the_same_file_identity(self):
+        batches.publish(self.path, ROWS, discovery=True)
+        verify = batches._verify_table
+
+        def swap(*args):
+            self.path.rename(self.root / "original")
+            self.path.write_bytes((self.root / "original").read_bytes())
+            return verify(*args)
+
+        with mock.patch.object(batches, "_verify_table", swap), self.assertRaises(batches.BatchError):
+            batches.publish(self.path, ROWS, discovery=True)
+
+    def test_scratch_replaced_by_foreign_link_survives_refusal_and_retry(self):
+        sentinel = self.root / "sentinel"
+        sentinel.write_bytes(b"preserve")
+        scratch = self.path.with_name(f".{self.path.name}.pending")
+        link = os.link
+
+        def substitute(*args, **kwargs):
+            scratch.rename(self.root / "original")
+            scratch.symlink_to(sentinel)
+            link(*args, **kwargs)
+
+        with mock.patch.object(os, "link", substitute), self.assertRaises(batches.BatchError):
+            batches.publish(self.path, ROWS, discovery=True)
+        with self.assertRaisesRegex(batches.BatchError, "busy"):
+            batches.publish(self.path, ROWS, discovery=True)
+        self.assertEqual(scratch.readlink(), sentinel)
+        self.assertEqual(sentinel.read_bytes(), b"preserve")
+
+    def test_creation_never_replaces_an_intervening_file(self):
+        link = os.link
+
+        def intervene(*args, **kwargs):
+            self.path.write_bytes(b"manual")
+            link(*args, **kwargs)
+
+        with mock.patch.object(os, "link", intervene), self.assertRaises(batches.BatchError):
+            batches.publish(self.path, ROWS, discovery=True)
+        self.assertEqual(self.path.read_bytes(), b"manual")
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])

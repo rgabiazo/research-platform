@@ -1052,6 +1052,31 @@ class CoreCliTests(unittest.TestCase):
             ],
         )
 
+    def test_preprocessing_batch_publication_rejects_linked_and_unsafe_destinations(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        project = self._write_bids_discovery_workspace(root)
+        batches = project / "manifests/batches"
+        outside = root / "outside.tsv"
+        original = b"subject_id\tsession_id\ttask_id\trun_id\n"
+        outside.write_bytes(original)
+        (batches / "alias.tsv").symlink_to(outside)
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        for target in ("subprocess.run", "subprocess.Popen", "research_platform.core.cli.execute_stage_plan",
+                       "research_platform.core.cli.execute_submit_plan"):
+            self.enterContext(mock.patch(target, side_effect=AssertionError))
+        for command in (
+            ["batch", "discover", "bids"],
+            ["run", "submit", "preprocess", "bids", "--discover", "--run-id", "conflict"],
+        ):
+            for name in ("alias", str(root / "outside"), "../outside", ""):
+                with self.subTest(command=command, name=name), self.assertRaisesRegex(SystemExit, "batch"):
+                    self._run_cli_for_workspace(
+                        [*command, "--batch", name], workspace_root=root, artifact_root=root / "artifacts"
+                    )
+                self.assertEqual(outside.read_bytes(), original)
+        self.assertFalse((project / "manifests/outside.tsv").exists())
+        self.assertFalse((root / "artifacts/runs/conflict/run-manifest.yaml").exists())
+
     def test_batch_discover_bids_bootstraps_missing_default_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir)
