@@ -399,10 +399,15 @@ Pass the same `--plan` when training on prepared features. Omit it only
 when training directly on the original table used to create the split.
 Supply an ordered `--feature-columns` list for `prep fit` and raw training.
 For prepared training, omit the list to use the plan's predictors or
-repeat them in the same order. The fit uses only training rows for means
-and standard deviations. It also computes a digest of the expected output
-for every row, so changed test values or labels invalidate prepared training.
-Refit older plans that lack plan and prepared-table digests.
+repeat them in the same order.
+
+The fit uses the exact mean of each predictor's parsed training values
+and the population standard deviation. A constant training predictor
+uses a scale of one. If the spread is too small or a score falls outside
+the supported range, check the units and rescale the input before fitting.
+The plan records a digest of the expected output for every row, so
+changed test values or labels invalidate prepared training. Refit plans
+that lack exact centers, scales or digests and regenerate the features.
 Evaluation requires the exact training table and split. Retrain older
 models that lack input digests.
 
@@ -438,7 +443,6 @@ python -m research_platform.analysis.cli model train \
   --plan artifacts/tabular-example/prep.json \
   --split artifacts/tabular-example/split.json \
   --target-column binary_target \
-  --feature-columns feature_a feature_b feature_c measure_x measure_y feature_d \
   --output artifacts/tabular-example/model.json
 
 python -m research_platform.analysis.cli model evaluate \
@@ -477,7 +481,6 @@ python -m research_platform.analysis.cli regression train \
   --plan artifacts/tabular-example/regression-prep.json \
   --split artifacts/tabular-example/regression-split.json \
   --target-column continuous_target \
-  --feature-columns feature_a feature_b feature_c measure_x measure_y feature_d \
   --kind elastic_net_regression \
   --output artifacts/tabular-example/regression-model.json
 

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import sys
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -36,17 +39,130 @@ def test_plan_copies_columns_and_projects_all_rows_from_training_statistics() ->
     columns.clear()
     assert plan["feature_columns"] == ["x"]
     assert split["train_rows"] == [1, 2]
-    assert plan["statistics"] == {"x": {"mean": 2.5, "std": 0.5}}
+    assert plan["statistics"] == {"x": {
+        "mean": 2.5, "center_numerator": "5", "center_denominator": "2", "std": 0.5, "scale": 0.5,
+    }}
     names, prepared = apply_standardization_plan(
         rows=rows, fieldnames=list(rows[0]), plan=plan, split_manifest=split
     )
-    assert [row["x"] for row in prepared] == ["-3", "-1", "1", "3"]
+    assert [row["x"] for row in prepared] == ["-3.0", "-1.0", "1.0", "3.0"]
     records = [names, *(list(row.values()) for row in prepared)]
     lines = "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for r in records)
     assert plan["prepared_table_sha256"] == hashlib.sha256(b"research-platform:tabular-table:v1\n" + lines.encode()).hexdigest()
     fields = {k: v for k, v in plan.items() if k not in ("plan_sha256", "table_path")}
     payload = json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
     assert plan["plan_sha256"] == hashlib.sha256(b"research-platform:tabular-plan:v1\n" + payload + b"\n").hexdigest()
+
+
+def _numeric_case(training: list[float], held_out: float) -> tuple[list[dict[str, str]], dict[str, Any]]:
+    rows = [{"x": "0", "target": "0"} for _ in range(len(training) + 1)]
+
+    def split() -> dict[str, Any]:
+        return create_split_manifest(
+            rows=rows, target_column="target", table_path="table.tsv", seed=23,
+            test_fraction=1 / len(rows), split_strategy="random",
+        )
+
+    assignment = split()
+    for index, value in zip(assignment["train_rows"], training, strict=True):
+        rows[index]["x"] = repr(value)
+    rows[assignment["test_rows"][0]]["x"] = repr(held_out)
+    return rows, split()
+
+
+@pytest.mark.parametrize(
+    "training,held_out,expected_std",
+    [
+        ([-1e308, 1e308], 1.0, 1e308),
+        ([1e15 + 0.5, 1e15 + 0.625], 1e15, 0.0625),
+        ([-1e-300, 1e-300], 3e-300, 1e-300),
+        ([0.1] * 3, 0.2, 0.0),
+        ([1e308, 1e308], 1e308, 0.0),
+        ([-1.0, 1.0], math.ulp(0.0), 1.0),
+        ([-2.0**-1020, 2.0**-1020, math.ulp(0.0), 0.0], 0.0, math.sqrt(0.5) * 2.0**-1020),
+        ([-2.0**-1020, 2.0**-1020, -math.ulp(0.0), 0.0], 0.0, math.sqrt(0.5) * 2.0**-1020),
+    ],
+)
+def test_standardization_rounds_once_from_the_exact_center(
+    training: list[float], held_out: float, expected_std: float
+) -> None:
+    rows, split = _numeric_case(training, held_out)
+    plan = fit_standardization_plan(
+        rows=rows, feature_columns=["x"], target_column="target", split_manifest=split, table_path="table.tsv"
+    )
+    stats = plan["statistics"]["x"]
+    center = sum(Fraction(value) for value in training) / len(training)
+    assert stats["center_numerator"] == str(center.numerator)
+    assert stats["center_denominator"] == str(center.denominator)
+    assert stats["mean"].hex() == float(center).hex()
+    assert stats["std"] == expected_std
+    assert stats["scale"] == (expected_std or 1.0)
+    _, prepared = apply_standardization_plan(
+        rows=rows, fieldnames=["x", "target"], plan=json.loads(json.dumps(plan)), split_manifest=split,
+    )
+    for source, output in zip(rows, prepared, strict=True):
+        exact = (Fraction(float(source["x"])) - center) / Fraction(stats["scale"])
+        assert output["x"] == repr(float(exact))
+
+
+@pytest.mark.parametrize(
+    "training,held_out",
+    [
+        ([0.0, math.ulp(0.0)], 0.0),
+        ([-1e-310, 1e-310], 0.0),
+        ([0.0, -1.7e308, 1.7e308, math.ulp(0.0)], 0.0),
+        ([-sys.float_info.min, sys.float_info.min], 1e308),
+    ],
+)
+def test_unrepresentable_scale_or_score_fails_closed(training: list[float], held_out: float) -> None:
+    rows, split = _numeric_case(training, held_out)
+    with pytest.raises(ValueError, match="(?i)rescale"):
+        fit_standardization_plan(
+            rows=rows, feature_columns=["x"], target_column="target", split_manifest=split, table_path="table.tsv"
+        )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"center_numerator": "05"}, {"center_numerator": "+5"}, {"center_numerator": "-0"},
+        {"center_numerator": "5e0"}, {"center_numerator": "5" * 8000}, {"center_denominator": "2" * 8000},
+        {"center_denominator": "0"}, {"center_denominator": "-2"}, {"center_numerator": 5},
+        {"center_numerator": "10", "center_denominator": "4"}, {"scale": True},
+        {"mean": True}, {"std": False}, {"std": -0.0, "scale": 1.0},
+        {"mean": 2.4}, {"scale": 0.1}, {"std": -1.0}, {"std": 1e-310, "scale": 1e-310},
+    ],
+)
+def test_inconsistent_statistics_rejected_even_with_updated_digest(change: dict[str, Any]) -> None:
+    _, plan = _fit(_source(), ["x"])
+    plan["statistics"]["x"].update(change)
+    plan["plan_sha256"] = plan_sha256(plan)
+    with pytest.raises(ValueError, match="(?i)refit"):
+        apply_standardization_plan(rows=[{"x": "1"}], fieldnames=["x"], plan=plan)
+
+
+@pytest.mark.parametrize("held_out", [math.ulp(0.0), 2 * math.ulp(0.0), 3.0])
+def test_cli_roundtrips_scores_and_reports_unrepresentable_rows(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], held_out: float
+) -> None:
+    rows, split = _numeric_case([-2.0, 2.0], held_out)
+    table = _tabular.write_rows(tmp_path / "table.tsv", fieldnames=["x", "target"], rows=rows)
+    manifest = _tabular.write_json(tmp_path / "split.json", split)
+    plan = tmp_path / "plan.json"
+    shared = ["--table", str(table), "--split", str(manifest)]
+    result = main([
+        "prep", "fit", *shared, "--target-column", "target", "--feature-columns", "x", "--output", str(plan),
+    ])
+    index = split["test_rows"][0]
+    if held_out == math.ulp(0.0):
+        assert result == 1 and not plan.exists()
+        error = capsys.readouterr().err.lower()
+        assert f"row {index + 1}" in error and "rescale" in error
+    else:
+        assert result == 0
+        output = tmp_path / "prepared.tsv"
+        assert main(["prep", "apply", *shared, "--plan", str(plan), "--output", str(output)]) == 0
+        assert _tabular.read_rows(output)[1][index]["x"] == repr(held_out / 2)
 
 
 @pytest.mark.parametrize("columns", [None, [], "x", ["x", "x"], ["unknown"], ["target"], ["split_set"], [True]])

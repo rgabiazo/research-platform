@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import math
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from ._identity import SCHEMA_VERSION, plan_sha256, table_sha256, valid_digest, validate_header
-from ._tabular import _json_from_bytes, _rows_from_bytes, format_float, numeric_value, resolve_feature_columns
+from ._standardization import Standardizer, compile_column, fit_column
+from ._tabular import _json_from_bytes, _rows_from_bytes, numeric_value, resolve_feature_columns
 from .splits import _validate_split, create_split_manifest
 
 
@@ -21,21 +21,13 @@ def fit_standardization_plan(
     labels = _validate_split(split_manifest, rows=rows, target_column=target_column)
     fieldnames = list(rows[0])
     columns = _predictors(fieldnames, target_column, feature_columns)
-    statistics: dict[str, dict[str, float]] = {}
+    statistics = {}
     for column in columns:
         values = [
             numeric_value(rows[index][column], column=column, row_number=index + 1)
             for index in split_manifest["train_rows"]
         ]
-        try:
-            mean = sum(values) / len(values)
-            variance = sum((value - mean) ** 2 for value in values) / len(values)
-            std = math.sqrt(variance) or 1.0
-        except OverflowError:
-            raise ValueError(f"Training statistics for {column!r} exceed floating-point range.") from None
-        if not math.isfinite(mean) or not math.isfinite(std):
-            raise ValueError(f"Training statistics for {column!r} must be finite.")
-        statistics[column] = {"mean": mean, "std": std}
+        statistics[column] = fit_column(values, column)
 
     plan = {
         "kind": "standardize_numeric",
@@ -47,7 +39,8 @@ def fit_standardization_plan(
         "feature_columns": columns,
         "statistics": statistics,
     }
-    projected = _project_rows(rows, fieldnames, statistics, labels)
+    transforms = [compile_column(name, stats) for name, stats in statistics.items()]
+    projected = _project_rows(rows, fieldnames, transforms, labels)
     plan["prepared_table_sha256"] = table_sha256(projected, prepared=True)
     plan["plan_sha256"] = plan_sha256(plan)
     return plan
@@ -59,7 +52,9 @@ def _predictors(fieldnames: list[str], target: str, columns: Any) -> list[str]:
     return resolve_feature_columns(fieldnames, target_column=target, feature_columns=columns)
 
 
-def _check_plan(plan: dict[str, Any], fieldnames: list[str], split: dict[str, Any] | None) -> None:
+def _check_plan(
+    plan: dict[str, Any], fieldnames: list[str], split: dict[str, Any] | None
+) -> list[Standardizer]:
     required = {
         "kind", "schema_version", "table_path", "target_column", "feature_columns", "statistics",
         "table_sha256", "split_sha256", "prepared_table_sha256", "plan_sha256",
@@ -82,15 +77,10 @@ def _check_plan(plan: dict[str, Any], fieldnames: list[str], split: dict[str, An
     statistics = plan["statistics"]
     if not isinstance(statistics, dict) or set(statistics) != set(columns):
         raise ValueError("Preprocessing statistics must match the planned predictors.")
-    for column, stats in statistics.items():
-        if (
-            not isinstance(stats, dict) or set(stats) != {"mean", "std"}
-            or any(type(v) is not float or not math.isfinite(v) for v in stats.values())
-            or stats["std"] <= 0
-        ):
-            raise ValueError(f"Expected finite mean and positive standard deviation for {column!r}. Refit the plan.")
+    transforms = [compile_column(column, statistics[column]) for column in columns]
     if plan_sha256(plan) != plan["plan_sha256"]:
         raise ValueError("Preprocessing plan contents differ from plan_sha256. Refit the plan.")
+    return transforms
 
 
 def _model_inputs(
@@ -139,8 +129,8 @@ def apply_standardization_plan(
             raise ValueError("A preprocessing plan used with a split must declare its target_column.")
         labels = _validate_split(split_manifest, rows=rows, target_column=plan["target_column"])
         output_fields.append("split_set")
-    _check_plan(plan, fieldnames, split_manifest)
-    output_rows = list(_project_rows(rows, fieldnames, plan["statistics"], labels))
+    transforms = _check_plan(plan, fieldnames, split_manifest)
+    output_rows = list(_project_rows(rows, fieldnames, transforms, labels))
     if split_manifest is not None and table_sha256(output_rows, prepared=True) != plan["prepared_table_sha256"]:
         raise ValueError("Prepared values differ from the preprocessing plan. Refit the plan.")
     return output_fields, output_rows
@@ -149,7 +139,7 @@ def apply_standardization_plan(
 def _project_rows(
     rows: list[dict[str, str]],
     fieldnames: list[str],
-    statistics: dict[str, dict[str, float]],
+    transforms: list[Standardizer],
     labels: Iterator[str] | None,
 ) -> Iterator[dict[str, str]]:
     for row_number, row in enumerate(rows):
@@ -158,12 +148,10 @@ def _project_rows(
         if labels is None and not all(isinstance(value, str) for value in row.values()):
             raise ValueError(f"Input row {row_number + 1} must contain only text cells.")
         transformed = dict(row)
-        for column, stats in statistics.items():
+        for transform in transforms:
+            column = transform.column
             value = numeric_value(row[column], column=column, row_number=row_number + 1)
-            scaled = (value - stats["mean"]) / stats["std"]
-            if not math.isfinite(scaled):
-                raise ValueError(f"Nonfinite standardized value for {column!r} at row {row_number + 1}.")
-            transformed[column] = format_float(scaled)
+            transformed[column] = repr(transform.score(value, row_number + 1))
         if labels is not None:
             transformed["split_set"] = next(labels)
         yield transformed

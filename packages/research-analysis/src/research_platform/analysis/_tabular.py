@@ -284,11 +284,6 @@ def infer_numeric_feature_columns(
     return numeric_columns
 
 
-def format_float(value: float) -> str:
-    rendered = f"{value:.10f}".rstrip("0").rstrip(".")
-    return rendered if rendered not in {"", "-0"} else "0"
-
-
 def numeric_value(value: str | None, *, column: str, row_number: int) -> float:
     try:
         if value is not None:

@@ -154,10 +154,24 @@ SHA-256 checks the exact bytes before parsing. These checks detect changes
 but cannot authenticate a manifest or guarantee independent observations.
 
 Supply ordered `--feature-columns` to `prep fit` and to training commands
-using original tables. Refit older plans without the new digests. When
-applying a plan with a split, the source, split and prepared values must
-match. Without a split, application checks the plan and accepts compatible
-new rows without assigning labels.
+using original tables. When applying a plan with a split, the source,
+split and prepared values must match. Without a split, application checks
+the plan and accepts compatible new rows without assigning labels.
+
+Each predictor's exact training mean is computed from finite binary64
+values and stored as a reduced fraction. `center_numerator` and
+`center_denominator` are decimal strings. The denominator is positive.
+`mean` is rounded for display and can round to zero. `std` is the
+population standard deviation (divisor *n*). `scale` equals `std`,
+except that constant training values have `std` zero and `scale` one.
+
+Projection subtracts the exact center and divides by the stored scale,
+rounding the score once to binary64. Reading the decimal output recovers
+that score exactly. A nonconstant training predictor needs a standard
+deviation of at least `sys.float_info.min` (about 2.23 × 10⁻³⁰⁸).
+Rescale and refit if a score overflows or a nonzero score rounds to zero.
+Representable subnormal scores are preserved. Refit older plans missing
+these statistics or digests, regenerate features and retrain.
 
 For `model train` and `regression train`, omit `--plan` for the exact
 original table. Supply `--plan` for prepared tables with a final
