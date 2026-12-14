@@ -137,6 +137,13 @@ runtime `distances.tsv` is an RDM-ready pairwise-distance table, not an exported
 RDM. It is stored at `analysis/prepared-distances/distances.tsv`. RDM, figure,
 report, derivative, and publication exports remain separate advanced surfaces.
 
+When adapting the example, check the
+[comparison and threshold settings](../../docs/mvpa-crossnobis.md#configuring-comparisons-and-thresholds).
+The materialized CLI checks full usable coverage and scalar event thresholds
+before optional row filtering. The selected engine determines the required
+condition coverage afterward. Planning checks scalar metadata and hashes the
+source bytes. Execution verifies the digest before decoding selected vectors.
+
 The fixture contains two invented subjects, two runs, two conditions, and two
 ROIs represented by 16 prepared-vector rows. This verifies bounded software
 behaviour and exact-unit handling, not image-backed extraction or real-data

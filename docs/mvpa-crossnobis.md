@@ -290,6 +290,54 @@ analyses, users must generate and independently review their own ROI-final
 vectors and metadata. See the [producer reference](materialized-pattern-table-v1.md)
 and [ADR-0017](decisions/ADR-0017-materialized-mvpa-pattern-tables.md).
 
+## Configuring comparisons and thresholds
+
+Use one spelling per setting in `mvpa_set`. If you supply aliases or repeat
+a setting in two supported locations, the declarations must agree. Write
+IDs without surrounding whitespace. For example, `left` and `condition_a`
+must identify the same condition. Give each unordered pair once. Keep
+pair and sweep IDs unique within their respective lists, including
+generated IDs such as `a__b` and `threshold-1`. Choose either explicit
+pairs or `mode: all_pairs`. In that mode, `conditions` selects an ordered
+subset and `id_template` names the generated pairs.
+
+For FEAT, an explicit `ev_title` or `fsl_ev_title` takes precedence over
+aliases. Without a title, FEAT tries the ordered `aliases` list
+(also spelled `condition_aliases`), followed by any single `alias`.
+Use `selector` or `pattern_selector` for a condition's selector mapping.
+The event-file identifier (`event_id`, `event_name` or `ev_name`) must
+agree across the condition and its selector. It can differ from the EV title.
+
+For all configured condition pairs and uncentered vectors, include
+these settings under `mvpa_set`.
+
+```yaml
+condition_pairs:
+  mode: all_pairs
+mean_centering:
+  enabled: false
+  scope: none
+```
+
+Use YAML booleans for `enabled`. Set `enabled: true` with `scope: roi`
+for within-ROI centering. Prepared vectors must already match the declaration.
+Set the CV unit at `distance.cross_validation.unit` (default `run`) and
+any grouping columns at `distance.cross_validation.grouping_columns`.
+
+For materialized inputs, distinguish the two checks below. Supply each
+minimum as a nonnegative integer or a string of decimal digits.
+
+- Before execution, `event_thresholds.min_events_per_condition_per_run`
+  requires a known event count at or above the minimum on every usable
+  selected row. `min_runs_per_condition` checks distinct runs for each
+  subject, session, task, source, ROI and condition.
+- During analysis, optional `threshold_sweeps` entries apply together.
+  Each entry accepts an optional `id` and requires `min_events`,
+  `min_observations` or both. Their aliases are `name`,
+  `min_events_per_condition` and `min_observations_per_condition`.
+  A `min_events` rule excludes rows with missing or lower counts before
+  computing condition means. Even a zero minimum requires a known count.
+
 ## Distance conventions
 
 For [Python row preparation](../packages/research-analysis/README.md#preparing-mvpa-rows-in-python),
@@ -314,14 +362,16 @@ pool. The engine keeps cell and variance means exact for the supplied
 binary64 values when computing the distance.
 Negative distances are valid. The engine adds no centering.
 
-Crossnobis needs at least two units with both conditions and must meet the
-configured minimum. Native crossnobis defaults to balanced coverage.
-The [Python API](../packages/research-analysis/README.md#preparing-mvpa-rows-in-python)
-also permits pairwise matching. The materialized CLI workflow requires
-balanced coverage.
+The materialized CLI requires complete usable coverage of every selected
+unit, condition and ROI before filtering. After filtering, each pair needs
+at least two independent CV units with both conditions. Native crossnobis
+and `rsatoolbox` require all selected conditions in each remaining selected
+unit. Manual diagonal crossnobis matches units separately for each pair
+and requires `distance.noise_normalization.method` set to `diagonal`.
+Only the [Python API](../packages/research-analysis/README.md#preparing-mvpa-rows-in-python)
+accepts `minimum_cv_units` and `require_balanced_condition_cv`.
 
-Apply `min_events` to each row before forming condition means. Check
-`min_observations` for each condition using only rows in units with both
+Check `min_observations` for each condition using only rows in units with both
 conditions. Repeated rows count separately. In the distance context,
 compare `cv_labels` and `observation_counts` across pairs. For native
 diagonal estimates, `noise_pool_observation_count` gives the pool size.
@@ -400,8 +450,8 @@ true. It then:
 4. prepares all pattern groups;
 5. computes every requested distance;
 6. computes all summaries; and
-7. requires nonempty groups, adequate independent CV partitions, balanced
-   requested-condition coverage, usable distance rows, and summary rows.
+7. requires nonempty groups, independent CV partitions with the coverage
+   required by each engine, usable distance rows, and summary rows.
 
 Only after every requested group succeeds does output staging begin. A fatal
 failure in one group prevents all groups from being committed. The lifecycle

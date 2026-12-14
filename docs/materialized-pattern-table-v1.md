@@ -54,6 +54,12 @@ not collide with derived runtime fields, values must not be JSON containers or
 local-path references, and a column also present in the authoritative exact
 unit must match it exactly.
 
+Each TSV field must fit the active Python `csv.field_size_limit()`, usually
+131,072 characters. This includes each serialized JSON vector, even on
+unselected rows. Check TSV quoting and measure the full JSON text, including
+separators. If a vector exceeds the limit even with compact JSON, this reader
+cannot accept it at that limit. Preserve the full vector and its precision.
+
 Every row, including an unselected row, must have the fixed schema version,
 all required scalar cells, all configured unit-key cells, a globally unique
 `pattern_id`, portable values, canonical booleans and a positive
@@ -296,10 +302,15 @@ external tools, compute distances, or write files.
 
 Loading accepts the private exact plan and its expected digest, re-reads and
 rehashes the table, rejects header or byte drift, then decodes and validates
-only the selected vectors. Loading is all-or-nothing: one invalid selected row
-returns no analysis rows. It preserves unusable rows in QC rather than silently
-repairing them. Runtime execution then requires complete usable condition/ROI
-coverage and configured event thresholds.
+only the selected vectors. The loader converts JSON numbers to binary64 and
+rejects overflow and any nonzero value that rounds to zero. A feature may
+be zero or a representable subnormal. Diagonal variances must remain positive.
+One invalid selected row prevents the loader from returning any analysis rows.
+
+The CLI requires complete usable unit, condition and ROI coverage and passing
+`event_thresholds` before any optional `threshold_sweeps` filter rows.
+See [distance conventions](mvpa-crossnobis.md#distance-conventions) for
+the coverage each engine requires after filtering.
 
 ## Local execution and output interpretation
 

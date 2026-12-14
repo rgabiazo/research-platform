@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 import math
 import re
 
@@ -414,13 +414,38 @@ def validate_mvpa_set_document(
     ``design.fsf``, resolve ROI masks, extract images, or run commands.
     """
 
-    if not isinstance(document, Mapping):
-        return ["MVPA set document must contain a mapping."]
+    errors: list[str] = []
+    _resolve_mvpa_set_document(document, adapter_registry, errors)
+    return errors
+
+
+def parse_mvpa_set_document(
+    document: Mapping[str, Any],
+    *,
+    adapter_registry: PatternSourceAdapterRegistry | None = None,
+) -> MvpaSetConfig:
+    """Parse a validated MVPA set document into frozen config contracts."""
 
     errors: list[str] = []
+    config = _resolve_mvpa_set_document(document, adapter_registry, errors)
+    if config is None:
+        raise ValueError("; ".join(errors))
+    return config
+
+
+def _resolve_mvpa_set_document(
+    document: Any,
+    adapter_registry: PatternSourceAdapterRegistry | None,
+    errors: list[str],
+) -> MvpaSetConfig | None:
+    if not isinstance(document, Mapping):
+        errors.append("MVPA set document must contain a mapping.")
+        return None
     mvpa_set = _payload_mapping(document, errors=errors)
     if not mvpa_set:
-        return errors
+        if not errors:
+            errors.append("mvpa_set must contain a nonempty mapping.")
+        return None
 
     name = _optional_text(mvpa_set.get("name"))
     if name is None:
@@ -434,7 +459,7 @@ def validate_mvpa_set_document(
     _validate_unit_selection(mvpa_set, errors)
     _validate_selector(mvpa_set, errors)
     _validate_entities(_entities_payload(mvpa_set), errors)
-    _validate_conditions(mvpa_set, errors)
+    conditions = _resolve_conditions(mvpa_set, errors)
     registry = _resolved_pattern_source_adapter_registry(adapter_registry)
     _validate_pattern_sources(
         mvpa_set,
@@ -447,35 +472,22 @@ def validate_mvpa_set_document(
         adapter_registry=registry,
     )
     _validate_roi_sources(mvpa_set, errors)
-    _validate_event_thresholds(mvpa_set, errors)
-    _validate_condition_pairs(mvpa_set, errors)
-    _validate_threshold_sweeps(mvpa_set, errors)
+    event_thresholds = _resolve_event_thresholds(mvpa_set, errors)
+    condition_pairs = _resolve_condition_pairs(mvpa_set, tuple(row.id for row in conditions), errors)
+    threshold_sweeps = _resolve_threshold_sweeps(mvpa_set, errors)
     _validate_exclusions(mvpa_set, errors)
-    _validate_mean_centering(mvpa_set, errors)
-    _validate_distance(mvpa_set, errors)
+    mean_centering = _resolve_mean_centering(mvpa_set, errors)
+    distance = _resolve_distance(mvpa_set, errors)
     _validate_outputs(mvpa_set, errors)
     _validate_runtime(mvpa_set, errors)
     _validate_publication(mvpa_set, errors)
     _validate_missing_input_policy(mvpa_set, errors)
     _validate_provenance(mvpa_set, errors)
-    return errors
-
-
-def parse_mvpa_set_document(
-    document: Mapping[str, Any],
-    *,
-    adapter_registry: PatternSourceAdapterRegistry | None = None,
-) -> MvpaSetConfig:
-    """Parse a validated MVPA set document into frozen config contracts."""
-
-    errors = validate_mvpa_set_document(document, adapter_registry=adapter_registry)
     if errors:
-        raise ValueError("; ".join(errors))
+        return None
 
-    mvpa_set = _payload_mapping(document)
     selector = _parse_selector(mvpa_set)
     entities = _parse_entities(mvpa_set)
-    conditions = tuple(_parse_condition(condition) for condition in _condition_mappings(mvpa_set))
     pattern_sources = tuple(_parse_pattern_source(source) for source in _pattern_source_mappings(mvpa_set))
     roi_sources = tuple(_parse_roi_source(source) for source in _roi_source_mappings(mvpa_set))
     return MvpaSetConfig(
@@ -486,15 +498,12 @@ def parse_mvpa_set_document(
         conditions=conditions,
         pattern_sources=pattern_sources,
         roi_sources=roi_sources,
-        event_thresholds=_parse_event_thresholds(mvpa_set),
-        condition_pairs=tuple(_parse_condition_pair(pair) for pair in _condition_pair_mappings(mvpa_set)),
-        threshold_sweeps=tuple(
-            _parse_threshold_sweep(sweep, index=index)
-            for index, sweep in enumerate(_threshold_sweep_mappings(mvpa_set), start=1)
-        ),
+        event_thresholds=event_thresholds,
+        condition_pairs=condition_pairs,
+        threshold_sweeps=threshold_sweeps,
         exclusions=tuple(_parse_exclusion(rule, source_config_field=source) for rule, source in _exclusion_mapping_rows(mvpa_set)),
-        mean_centering=_parse_mean_centering(mvpa_set),
-        distance=_parse_distance(mvpa_set),
+        mean_centering=mean_centering,
+        distance=distance,
         outputs=_parse_outputs(mvpa_set),
         runtime=_parse_runtime(mvpa_set),
         publication=_parse_publication(mvpa_set),
@@ -707,50 +716,99 @@ def _entity_aliases() -> Mapping[str, tuple[str, ...]]:
     }
 
 
-def _validate_conditions(mvpa_set: Mapping[str, Any], errors: list[str]) -> None:
-    conditions = _condition_mappings(mvpa_set, errors=errors)
-    ids: list[str] = []
+_T = TypeVar("_T")
+
+
+def _agreed(values: Sequence[_T], label: str, errors: list[str], default: _T) -> _T:
+    """Compare normalized declarations, including any aliases."""
+    if not values:
+        return default
+    if any(value != values[0] for value in values[1:]):
+        errors.append(f"{label} has conflicting declarations.")
+    return values[0]
+
+
+def _text_alias(
+    row: Mapping[str, Any], keys: tuple[str, ...], label: str, errors: list[str], *, identifier: bool = False
+) -> str | None:
+    values = []
+    for key in keys:
+        if key in row:
+            value = row[key]
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f"{label}.{key} must be a nonempty string.")
+            elif identifier and value != value.strip():
+                errors.append(f"{label}.{key} must have no surrounding whitespace.")
+            else:
+                values.append(value.strip())
+    return _agreed(values, f"{label}.{keys[0]}", errors, None)
+
+
+def _resolve_conditions(mvpa_set: Mapping[str, Any], errors: list[str]) -> tuple[ConditionDefinition, ...]:
+    conditions = _mapping_list(mvpa_set.get("conditions"), "mvpa_set.conditions", errors, require_non_empty=True)
+    resolved: list[ConditionDefinition] = []
     aliases: list[str] = []
     for index, condition in enumerate(conditions):
         label = f"mvpa_set.conditions[{index}]"
-        condition_id = _optional_text(condition.get("id") or condition.get("condition_id") or condition.get("name"))
+        keys = ("id", "condition_id") if "id" in condition or "condition_id" in condition else ("name",)
+        condition_id = _text_alias(condition, keys, label, errors, identifier=True)
+        condition_aliases = _condition_aliases(condition, label, errors)
+        aliases.extend(condition_aliases)
+        _text_alias(condition, ("ev_title", "fsl_ev_title"), label, errors)
+        selector = _condition_selector(condition, label, errors)
         if condition_id is None:
             errors.append(f"{label}.id must be defined.")
         else:
-            ids.append(condition_id)
             _validate_safe_identifier(condition_id, f"{label}.id", errors)
-        for alias_index, alias in enumerate(_condition_aliases(condition)):
-            if alias:
-                aliases.append(alias)
-            else:
-                errors.append(f"{label}.aliases[{alias_index}] must be a non-empty value.")
+            resolved.append(ConditionDefinition(condition_id, condition_aliases, selector, fields=dict(condition)))
         _validate_no_hard_coded_pe_cope_fields(condition, label, errors)
-    for duplicate in _duplicates(ids):
+    for duplicate in _duplicates([row.id for row in resolved]):
         errors.append(f"mvpa_set.conditions contains duplicate condition id: {duplicate}.")
     for duplicate in _duplicates(aliases):
         errors.append(f"mvpa_set.conditions contains duplicate condition alias: {duplicate}.")
+    return tuple(resolved)
 
 
-def _parse_condition(condition: Mapping[str, Any]) -> ConditionDefinition:
-    selector = condition.get("selector", condition.get("pattern_selector", {}))
-    return ConditionDefinition(
-        id=str(condition.get("id") or condition.get("condition_id") or condition.get("name")).strip(),
-        aliases=tuple(_condition_aliases(condition)),
-        selector=dict(selector) if isinstance(selector, Mapping) else {},
-        fields=dict(condition),
-    )
+def _condition_aliases(condition: Mapping[str, Any], label: str, errors: list[str]) -> tuple[str, ...]:
+    declarations = []
+    for key in ("aliases", "condition_aliases"):
+        if key in condition:
+            raw = condition[key]
+            if isinstance(raw, (list, tuple)) and not raw:
+                declarations.append(())
+            else:
+                declarations.append(_label_sequence(raw, f"{label}.{key}", errors))
+    aliases = _agreed(declarations, f"{label}.aliases", errors, ())
+    extra = _text_alias(condition, ("alias",), label, errors)
+    return aliases if extra is None else (*aliases, extra)
 
 
-def _condition_mappings(mvpa_set: Mapping[str, Any], *, errors: list[str] | None = None) -> list[Mapping[str, Any]]:
-    return _mapping_list(mvpa_set.get("conditions"), "mvpa_set.conditions", errors, require_non_empty=True)
+def _same_selector(left: Any, right: Any) -> bool:
+    """Compare selectors without equating booleans to numeric labels."""
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        return left.keys() == right.keys() and all(_same_selector(left[key], right[key]) for key in left)
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(_same_selector(a, b) for a, b in zip(left, right))
+    return type(left) is type(right) and left == right
 
 
-def _condition_aliases(condition: Mapping[str, Any]) -> tuple[str, ...]:
-    aliases = _string_sequence(condition.get("aliases", condition.get("condition_aliases")))
-    alias = _optional_text(condition.get("alias"))
-    if alias is not None:
-        aliases = (*aliases, alias)
-    return tuple(aliases)
+def _condition_selector(condition: Mapping[str, Any], label: str, errors: list[str]) -> dict[str, Any]:
+    selectors = []
+    for key in ("selector", "pattern_selector"):
+        if key in condition:
+            if not isinstance(condition[key], Mapping):
+                errors.append(f"{label}.{key} must be a mapping.")
+            else:
+                selectors.append(condition[key])
+    if len(selectors) == 2 and not _same_selector(*selectors):
+        errors.append(f"{label}.selector conflicts with pattern_selector.")
+    selector = dict(selectors[0]) if selectors else {}
+    event_keys = ("event_id", "event_name", "ev_name")
+    event = _text_alias(condition, event_keys, label, errors)
+    selected = _text_alias(selector, event_keys, f"{label}.selector", errors)
+    if event is not None and selected is not None and event != selected:
+        errors.append(f"{label} and its selector must specify the same event_id.")
+    return selector
 
 
 def _validate_no_hard_coded_pe_cope_fields(payload: Any, label: str, errors: list[str]) -> None:
@@ -1035,216 +1093,231 @@ def _source_path_value(source: Mapping[str, Any]) -> str | None:
     )
 
 
-def _validate_event_thresholds(mvpa_set: Mapping[str, Any], errors: list[str]) -> None:
-    thresholds = _event_threshold_payload(mvpa_set)
-    if thresholds is None:
-        return
-    for key in ("min_events_per_condition_per_run", "min_runs_per_condition"):
-        if key in thresholds:
-            _validate_non_negative_int(thresholds[key], f"mvpa_set.event_thresholds.{key}", errors)
+def _count_alias(
+    row: Mapping[str, Any], keys: tuple[str, ...], label: str, errors: list[str]
+) -> int | None:
+    values = []
+    for key in keys:
+        if key in row:
+            value = _optional_strict_int(row[key])
+            if value is None or value < 0:
+                errors.append(f"{label}.{key} must be a non-negative integer.")
+            else:
+                values.append(value)
+    return _agreed(values, f"{label}.{keys[0]}", errors, None)
 
 
-def _parse_event_thresholds(mvpa_set: Mapping[str, Any]) -> EventThresholdConfig | None:
-    thresholds = _event_threshold_payload(mvpa_set)
-    if thresholds is None:
+_SWEEP_MINIMA = {"min_events", "min_observations", "min_events_per_condition", "min_observations_per_condition"}
+
+
+def _resolve_event_thresholds(mvpa_set: Mapping[str, Any], errors: list[str]) -> EventThresholdConfig | None:
+    events = mvpa_set.get("events")
+    declarations = []
+    if "event_thresholds" in mvpa_set:
+        declarations.append(mvpa_set["event_thresholds"])
+    if isinstance(events, Mapping) and "thresholds" in events:
+        declarations.append(events["thresholds"])
+
+    label = "mvpa_set.event_thresholds"
+    normalized = []
+    for row in declarations:
+        if not isinstance(row, Mapping):
+            errors.append(f"{label} must contain a mapping.")
+            continue
+        if _SWEEP_MINIMA.intersection(row):
+            errors.append(f"{label} cannot contain sweep minima. Use mvpa_set.threshold_sweeps.")
+        fields = dict(row)
+        for key in ("min_events_per_condition_per_run", "min_runs_per_condition"):
+            if key in row:
+                fields[key] = _count_alias(row, (key,), label, errors)
+        normalized.append(fields)
+    fields = _agreed(normalized, label, errors, None)
+    if fields is None:
         return None
     return EventThresholdConfig(
-        min_events_per_condition_per_run=_optional_int(thresholds.get("min_events_per_condition_per_run")),
-        min_runs_per_condition=_optional_int(thresholds.get("min_runs_per_condition")),
-        fields=dict(thresholds),
+        min_events_per_condition_per_run=fields.get("min_events_per_condition_per_run"),
+        min_runs_per_condition=fields.get("min_runs_per_condition"),
+        fields=fields,
     )
 
 
-def _event_threshold_payload(mvpa_set: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    if isinstance(mvpa_set.get("event_thresholds"), Mapping):
-        return mvpa_set["event_thresholds"]  # type: ignore[index]
-    events = mvpa_set.get("events")
-    if isinstance(events, Mapping) and isinstance(events.get("thresholds"), Mapping):
-        return events["thresholds"]  # type: ignore[index]
-    return None
+def _resolve_condition_pairs(
+    mvpa_set: Mapping[str, Any], configured: tuple[str, ...], errors: list[str]
+) -> tuple[ConditionPairConfig, ...]:
+    distance = mvpa_set.get("distance")
+    declarations = []
+    for source in (mvpa_set, distance):
+        if isinstance(source, Mapping) and "condition_pairs" in source:
+            rows = _condition_pair_mappings(source["condition_pairs"], configured, errors)
+            declarations.append(_resolve_pair_rows(rows, set(configured), errors))
+    if len(declarations) == 2:
+        first, second = declarations
+        if len(first) != len(second) or any(
+            (a.id, a.condition_id_a, a.condition_id_b) != (b.id, b.condition_id_a, b.condition_id_b)
+            for a, b in zip(first, second)
+        ):
+            errors.append("mvpa_set.condition_pairs conflicts with mvpa_set.distance.condition_pairs.")
+    return declarations[0] if declarations else ()
 
 
-def _validate_condition_pairs(mvpa_set: Mapping[str, Any], errors: list[str]) -> None:
-    pairs = _condition_pair_mappings(mvpa_set, errors=errors)
-    condition_ids = set(_configured_condition_ids(mvpa_set))
-    seen_pairs: list[frozenset[str]] = []
-    seen_pair_ids: list[str] = []
-    for index, pair in enumerate(pairs):
+def _resolve_pair_rows(
+    rows: Sequence[Mapping[str, Any]], condition_ids: set[str], errors: list[str]
+) -> tuple[ConditionPairConfig, ...]:
+    pairs = []
+    seen_pairs: set[frozenset[str]] = set()
+    seen_ids: set[str] = set()
+    for index, pair in enumerate(rows):
         label = f"mvpa_set.condition_pairs[{index}]"
-        left = _optional_text(pair.get("left") or pair.get("condition_id_a") or pair.get("condition_a"))
-        right = _optional_text(pair.get("right") or pair.get("condition_id_b") or pair.get("condition_b"))
-        if left is None:
-            errors.append(f"{label}.left must be defined.")
-        else:
-            _validate_selector_label(left, f"{label}.left", errors)
-            if condition_ids and left not in condition_ids:
-                errors.append(f"{label}.left references unknown condition id: {left}.")
-        if right is None:
-            errors.append(f"{label}.right must be defined.")
-        else:
-            _validate_selector_label(right, f"{label}.right", errors)
-            if condition_ids and right not in condition_ids:
-                errors.append(f"{label}.right references unknown condition id: {right}.")
-        if left is not None and right is not None:
-            if left == right:
-                errors.append(f"{label} must contain two distinct condition ids.")
-            pair_key = frozenset((left, right))
-            if pair_key in seen_pairs:
-                errors.append(f"mvpa_set.condition_pairs contains duplicate unordered pair: {left}/{right}.")
-            seen_pairs.append(pair_key)
-        pair_id = _optional_text(pair.get("id") or pair.get("name"))
-        if pair_id is not None:
-            _validate_safe_identifier(pair_id, f"{label}.id", errors)
-            seen_pair_ids.append(pair_id)
-    for duplicate in _duplicates(seen_pair_ids):
-        errors.append(f"mvpa_set.condition_pairs contains duplicate pair id: {duplicate}.")
-
-
-def _parse_condition_pair(pair: Mapping[str, Any]) -> ConditionPairConfig:
-    left = str(pair.get("left") or pair.get("condition_id_a") or pair.get("condition_a")).strip()
-    right = str(pair.get("right") or pair.get("condition_id_b") or pair.get("condition_b")).strip()
-    return ConditionPairConfig(
-        id=_optional_text(pair.get("id") or pair.get("name")) or _generated_pair_id(left, right),
-        condition_id_a=left,
-        condition_id_b=right,
-        fields=dict(pair),
-    )
+        left = _text_alias(pair, ("left", "condition_id_a", "condition_a"), label, errors, identifier=True)
+        right = _text_alias(pair, ("right", "condition_id_b", "condition_b"), label, errors, identifier=True)
+        if left is None or right is None:
+            errors.append(f"{label} must define both left and right condition ids.")
+            continue
+        for side, value in (("left", left), ("right", right)):
+            _validate_selector_label(value, f"{label}.{side}", errors)
+            if value not in condition_ids:
+                errors.append(f"{label}.{side} references unknown condition id: {value}.")
+        if left == right:
+            errors.append(f"{label} must contain two distinct condition ids.")
+        pair_key = frozenset((left, right))
+        if pair_key in seen_pairs:
+            errors.append(f"mvpa_set.condition_pairs contains duplicate unordered pair: {left}/{right}.")
+        seen_pairs.add(pair_key)
+        pair_id = _text_alias(pair, ("id", "name"), label, errors, identifier=True) or _generated_pair_id(left, right)
+        _validate_safe_identifier(pair_id, f"{label}.id", errors)
+        if pair_id in seen_ids:
+            errors.append(f"mvpa_set.condition_pairs contains duplicate pair id: {pair_id}.")
+        seen_ids.add(pair_id)
+        pairs.append(ConditionPairConfig(pair_id, left, right, fields=dict(pair)))
+    return tuple(pairs)
 
 
 def _condition_pair_mappings(
-    mvpa_set: Mapping[str, Any],
-    *,
-    errors: list[str] | None = None,
+    raw: Any, configured: tuple[str, ...], errors: list[str]
 ) -> list[Mapping[str, Any]]:
-    distance = mvpa_set.get("distance")
-    raw = mvpa_set.get("condition_pairs")
-    if raw is None and isinstance(distance, Mapping):
-        raw = distance.get("condition_pairs")
-    if isinstance(raw, Mapping):
-        if _optional_text(raw.get("mode")) is not None:
-            return _condition_pair_mappings_from_mode(mvpa_set, raw, errors=errors)
-        rows: list[Mapping[str, Any]] = []
-        for pair_id, value in raw.items():
-            if isinstance(value, Mapping):
-                row = dict(value)
-                row.setdefault("id", pair_id)
-                rows.append(row)
-            elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-                values = tuple(value)
-                if len(values) == 2:
-                    rows.append({"id": pair_id, "left": values[0], "right": values[1]})
-                elif errors is not None:
-                    errors.append(f"mvpa_set.condition_pairs.{pair_id} must contain exactly two condition ids.")
-            elif errors is not None:
-                errors.append(f"mvpa_set.condition_pairs.{pair_id} must contain a mapping or two-condition sequence.")
-        return rows
-    return _mapping_list(raw, "mvpa_set.condition_pairs", errors, require_non_empty=False)
-
-
-def _condition_pair_mappings_from_mode(
-    mvpa_set: Mapping[str, Any],
-    raw: Mapping[str, Any],
-    *,
-    errors: list[str] | None,
-) -> list[Mapping[str, Any]]:
-    mode = _optional_text(raw.get("mode"))
-    if mode != CONDITION_PAIR_MODE_ALL_PAIRS:
-        if errors is not None:
-            errors.append(f"mvpa_set.condition_pairs.mode must be {CONDITION_PAIR_MODE_ALL_PAIRS!r}.")
-        return []
-    configured_conditions = _configured_condition_ids(mvpa_set)
-    selected_conditions = _string_sequence(raw.get("conditions", raw.get("condition_ids"))) or configured_conditions
-    if len(selected_conditions) < 2:
-        if errors is not None:
-            errors.append("mvpa_set.condition_pairs.conditions must define at least two conditions for all_pairs mode.")
-        return []
-    for duplicate in _duplicates(selected_conditions):
-        if errors is not None:
-            errors.append(f"mvpa_set.condition_pairs.conditions contains duplicate condition id: {duplicate}.")
-    known_conditions = set(configured_conditions)
-    for condition_id in selected_conditions:
-        if not _SAFE_SELECTOR_VALUE.fullmatch(condition_id):
-            if errors is not None:
-                errors.append(f"mvpa_set.condition_pairs.conditions contains unsafe condition id: {condition_id}.")
-        elif known_conditions and condition_id not in known_conditions and errors is not None:
-            errors.append(f"mvpa_set.condition_pairs.conditions references unknown condition id: {condition_id}.")
-    id_template = _optional_text(raw.get("id_template") or raw.get("pair_id_template")) or "{condition_a}_minus_{condition_b}"
-    rows: list[Mapping[str, Any]] = []
-    for left_index, left in enumerate(selected_conditions):
-        for right in selected_conditions[left_index + 1 :]:
-            rows.append(
-                {
-                    "id": _render_condition_pair_id(id_template, left=left, right=right),
-                    "left": left,
-                    "right": right,
-                    "mode": CONDITION_PAIR_MODE_ALL_PAIRS,
-                }
-            )
+    label = "mvpa_set.condition_pairs"
+    if not isinstance(raw, Mapping):
+        return _mapping_list(raw, label, errors, require_non_empty=True)
+    if "mode" in raw:
+        return _condition_pair_mappings_from_mode(raw, configured, errors)
+    if not raw:
+        errors.append(f"{label} must define at least one pair.")
+    rows = []
+    for pair_id, value in raw.items():
+        if not isinstance(pair_id, str) or not pair_id.strip():
+            errors.append(f"{label} keys must be nonempty pair ids.")
+            continue
+        if isinstance(value, Mapping):
+            row = dict(value)
+            if "id" in row and row["id"] != pair_id:
+                errors.append(f"{label} mapping key and pair id must agree.")
+            row.setdefault("id", pair_id)
+            rows.append(row)
+        elif isinstance(value, (list, tuple)) and len(value) == 2:
+            rows.append({"id": pair_id, "left": value[0], "right": value[1]})
+        else:
+            errors.append(f"{label} entries must contain a mapping or two condition ids.")
     return rows
 
 
-def _configured_condition_ids(mvpa_set: Mapping[str, Any]) -> tuple[str, ...]:
-    ids: list[str] = []
-    for condition in _condition_mappings(mvpa_set):
-        condition_id = _optional_text(condition.get("id") or condition.get("condition_id") or condition.get("name"))
-        if condition_id is not None:
-            ids.append(condition_id)
-    return tuple(ids)
+def _label_sequence(
+    raw: Any, label: str, errors: list[str], *, identifiers: bool = False
+) -> tuple[str, ...]:
+    if isinstance(raw, str):
+        raw = (raw,)
+    if not isinstance(raw, (list, tuple)) or not raw or any(
+        not isinstance(value, str) or not value.strip() for value in raw
+    ):
+        errors.append(f"{label} must define one or more nonempty strings.")
+        return ()
+    return tuple(raw) if identifiers else tuple(value.strip() for value in raw)
 
 
-def _render_condition_pair_id(template: str, *, left: str, right: str) -> str:
-    return (
-        template.replace("{condition_a}", left)
-        .replace("{condition_b}", right)
-        .replace("{left}", left)
-        .replace("{right}", right)
-    )
-
-
-def _validate_threshold_sweeps(mvpa_set: Mapping[str, Any], errors: list[str]) -> None:
-    for index, row in enumerate(_threshold_sweep_mappings(mvpa_set, errors=errors)):
-        label = f"mvpa_set.threshold_sweeps[{index}]"
-        threshold_id = _optional_text(row.get("id") or row.get("name"))
-        if threshold_id is not None:
-            _validate_safe_identifier(threshold_id, f"{label}.id", errors)
-        min_events = _optional_strict_int(row.get("min_events", row.get("min_events_per_condition")))
-        min_observations = _optional_strict_int(
-            row.get("min_observations", row.get("min_observations_per_condition"))
-        )
-        if min_events is None and min_observations is None:
-            errors.append(f"{label} must define min_events or min_observations.")
-        if ("min_events" in row or "min_events_per_condition" in row) and min_events is None:
-            errors.append(f"{label}.min_events must be an integer.")
-        elif min_events is not None and min_events < 0:
-            errors.append(f"{label}.min_events must be non-negative.")
-        if ("min_observations" in row or "min_observations_per_condition" in row) and min_observations is None:
-            errors.append(f"{label}.min_observations must be an integer.")
-        elif min_observations is not None and min_observations < 0:
-            errors.append(f"{label}.min_observations must be non-negative.")
-
-
-def _parse_threshold_sweep(row: Mapping[str, Any], *, index: int) -> ThresholdSweepConfig:
-    return ThresholdSweepConfig(
-        id=_optional_text(row.get("id") or row.get("name")) or f"threshold-{index}",
-        min_events=_optional_strict_int(row.get("min_events", row.get("min_events_per_condition"))),
-        min_observations=_optional_strict_int(
-            row.get("min_observations", row.get("min_observations_per_condition"))
-        ),
-        fields=dict(row),
-    )
-
-
-def _threshold_sweep_mappings(
-    mvpa_set: Mapping[str, Any],
-    *,
-    errors: list[str] | None = None,
+def _condition_pair_mappings_from_mode(
+    raw: Mapping[str, Any], configured: tuple[str, ...], errors: list[str]
 ) -> list[Mapping[str, Any]]:
-    raw = mvpa_set.get("threshold_sweeps")
-    if raw is None:
-        thresholds = mvpa_set.get("thresholds")
-        if isinstance(thresholds, Mapping):
-            raw = thresholds.get("sweeps")
-    return _mapping_list(raw, "mvpa_set.threshold_sweeps", errors, require_non_empty=False)
+    label = "mvpa_set.condition_pairs"
+    if _text_alias(raw, ("mode",), label, errors) != CONDITION_PAIR_MODE_ALL_PAIRS:
+        errors.append(f"{label}.mode must be {CONDITION_PAIR_MODE_ALL_PAIRS!r}.")
+        return []
+    before = len(errors)
+    if set(raw).difference({"mode", "conditions", "condition_ids", "id_template", "pair_id_template", "notes"}):
+        errors.append(f"{label} in all_pairs mode accepts only a condition list, an ID template and notes.")
+    selections = [
+        _label_sequence(raw[key], f"{label}.{key}", errors, identifiers=True)
+        for key in ("conditions", "condition_ids") if key in raw
+    ]
+    selected = _agreed(selections, f"{label}.conditions", errors, configured)
+    if len(selected) < 2:
+        errors.append(f"{label}.conditions must define at least two conditions for all_pairs mode.")
+    for duplicate in _duplicates(selected):
+        errors.append(f"{label}.conditions contains duplicate condition id: {duplicate}.")
+    known = set(configured)
+    for condition_id in selected:
+        if not _SAFE_SELECTOR_VALUE.fullmatch(condition_id):
+            errors.append(f"{label}.conditions contains unsafe condition id: {condition_id}.")
+        elif condition_id not in known:
+            errors.append(f"{label}.conditions references unknown condition id: {condition_id}.")
+    templates = []
+    for key in ("id_template", "pair_id_template"):
+        template = _text_alias(raw, (key,), label, errors)
+        if template is not None:
+            templates.append(template.replace("{condition_a}", "{left}").replace("{condition_b}", "{right}"))
+    template = _agreed(templates, f"{label}.id_template", errors, "{left}_minus_{right}")
+    if len(errors) > before:
+        return []
+    return [
+        {
+            "id": template.replace("{left}", left).replace("{right}", right),
+            "left": left,
+            "right": right,
+            "mode": CONDITION_PAIR_MODE_ALL_PAIRS,
+        }
+        for index, left in enumerate(selected)
+        for right in selected[index + 1:]
+    ]
+
+
+def _resolve_threshold_sweeps(
+    mvpa_set: Mapping[str, Any], errors: list[str]
+) -> tuple[ThresholdSweepConfig, ...]:
+    thresholds = mvpa_set.get("thresholds")
+    declarations = []
+    if "threshold_sweeps" in mvpa_set:
+        declarations.append(_resolve_sweep_rows(mvpa_set["threshold_sweeps"], errors))
+    if isinstance(thresholds, Mapping) and "sweeps" in thresholds:
+        declarations.append(_resolve_sweep_rows(thresholds["sweeps"], errors))
+    if len(declarations) == 2:
+        first, second = declarations
+        if len(first) != len(second) or any(
+            (a.id, a.min_events, a.min_observations) != (b.id, b.min_events, b.min_observations)
+            for a, b in zip(first, second)
+        ):
+            errors.append("mvpa_set.threshold_sweeps conflicts with mvpa_set.thresholds.sweeps.")
+    return declarations[0] if declarations else ()
+
+
+def _resolve_sweep_rows(raw: Any, errors: list[str]) -> tuple[ThresholdSweepConfig, ...]:
+    if not isinstance(raw, list):
+        errors.append("mvpa_set.threshold_sweeps must contain a list.")
+        return ()
+    sweeps = []
+    seen: set[str] = set()
+    for index, row in enumerate(_mapping_list(raw, "mvpa_set.threshold_sweeps", errors, require_non_empty=False)):
+        label = f"mvpa_set.threshold_sweeps[{index}]"
+        if set(row).difference(_SWEEP_MINIMA, {"id", "name"}):
+            errors.append(f"{label} contains unsupported fields. Use id, min_events or min_observations.")
+        sweep_id = _text_alias(row, ("id", "name"), label, errors, identifier=True) or f"threshold-{index + 1}"
+        _validate_safe_identifier(sweep_id, f"{label}.id", errors)
+        if sweep_id in seen:
+            errors.append(f"{label} contains duplicate threshold id: {sweep_id}.")
+        seen.add(sweep_id)
+        events = _count_alias(row, ("min_events", "min_events_per_condition"), label, errors)
+        observations = _count_alias(row, ("min_observations", "min_observations_per_condition"), label, errors)
+        if events is None and observations is None:
+            errors.append(f"{label} must define min_events or min_observations.")
+        sweeps.append(ThresholdSweepConfig(sweep_id, events, observations, fields=dict(row)))
+    return tuple(sweeps)
 
 
 def _validate_exclusions(mvpa_set: Mapping[str, Any], errors: list[str]) -> None:
@@ -1303,48 +1376,35 @@ def _exclusion_mapping_rows(mvpa_set: Mapping[str, Any]) -> list[tuple[Mapping[s
     return rows
 
 
-def _validate_mean_centering(mvpa_set: Mapping[str, Any], errors: list[str]) -> None:
-    payload = _mean_centering_payload(mvpa_set)
-    scope = _optional_text(payload.get("scope")) or "none"
-    if scope not in _ALLOWED_MEAN_CENTERING_SCOPES:
-        errors.append(
-            "mvpa_set.mean_centering.scope must be one of: "
-            f"{', '.join(sorted(_ALLOWED_MEAN_CENTERING_SCOPES))}."
-        )
-
-
-def _parse_mean_centering(mvpa_set: Mapping[str, Any]) -> MeanCenteringConfig:
-    payload = dict(_mean_centering_payload(mvpa_set))
-    enabled = bool(payload.get("enabled", False))
-    scope = _optional_text(payload.get("scope")) or ("roi" if enabled else "none")
-    if scope == "within_roi":
-        scope = "roi"
-    if not enabled:
-        scope = "none"
-    return MeanCenteringConfig(enabled=enabled, scope=scope, fields=payload)
-
-
-def _mean_centering_payload(mvpa_set: Mapping[str, Any]) -> Mapping[str, Any]:
-    raw = mvpa_set.get("within_roi_mean_centering")
-    if raw is not None:
-        if isinstance(raw, Mapping):
-            payload = dict(raw)
-            payload.setdefault("enabled", True)
-            payload.setdefault("scope", "roi")
-            return payload
-        return {"enabled": bool(raw), "scope": "roi" if bool(raw) else "none"}
-
-    raw = mvpa_set.get("mean_centering")
-    if isinstance(raw, Mapping):
-        payload = dict(raw)
-        if "within_roi" in payload and "enabled" not in payload:
-            payload["enabled"] = bool(payload["within_roi"])
-        if payload.get("enabled") and "scope" not in payload:
-            payload["scope"] = "roi"
-        return payload
-    if raw is None:
-        return {"enabled": False, "scope": "none"}
-    return {"enabled": bool(raw), "scope": "roi" if bool(raw) else "none"}
+def _resolve_mean_centering(mvpa_set: Mapping[str, Any], errors: list[str]) -> MeanCenteringConfig:
+    declarations = []
+    for key in ("within_roi_mean_centering", "mean_centering"):
+        if key not in mvpa_set:
+            continue
+        label = f"mvpa_set.{key}"
+        raw = mvpa_set[key]
+        payload = dict(raw) if isinstance(raw, Mapping) else {"enabled": raw}
+        if set(payload).difference({"enabled", "within_roi", "scope"}):
+            errors.append(f"{label} accepts only enabled, within_roi and scope.")
+        flags = []
+        for flag in ("enabled", "within_roi"):
+            if flag in payload:
+                if not isinstance(payload[flag], bool):
+                    errors.append(f"{label}.{flag} must be a boolean.")
+                else:
+                    flags.append(payload[flag])
+        enabled = _agreed(flags, label, errors, key == "within_roi_mean_centering")
+        scope = _text_alias(payload, ("scope",), label, errors)
+        expected = "roi" if enabled else "none"
+        if scope is not None and scope not in _ALLOWED_MEAN_CENTERING_SCOPES:
+            errors.append(f"{label}.scope must be none, roi or within_roi.")
+        elif scope is not None and ("roi" if scope == "within_roi" else scope) != expected:
+            errors.append(f"{label}.scope must agree with enabled (expected {expected}).")
+        payload.update(enabled=enabled, scope=expected)
+        declarations.append(MeanCenteringConfig(enabled=enabled, scope=expected, fields=payload))
+    if len(declarations) == 2 and declarations[0].enabled != declarations[1].enabled:
+        errors.append("mvpa_set.mean_centering conflicts with within_roi_mean_centering.")
+    return declarations[0] if declarations else MeanCenteringConfig(fields={"enabled": False, "scope": "none"})
 
 
 def _generated_pair_id(left: str, right: str) -> str:
@@ -1361,131 +1421,146 @@ def _validate_selector_label(value: str, label: str, errors: list[str]) -> None:
         errors.append(f"{label} must be a safe selector label or placeholder.")
 
 
-def _validate_distance(mvpa_set: Mapping[str, Any], errors: list[str]) -> None:
+def _resolve_distance(mvpa_set: Mapping[str, Any], errors: list[str]) -> DistanceConfig:
     distance = mvpa_set.get("distance")
-    if distance is None:
-        errors.append("mvpa_set.distance must contain a mapping.")
-        return
     if not isinstance(distance, Mapping):
         errors.append("mvpa_set.distance must contain a mapping.")
-        return
-    metrics = _distance_metrics(distance)
-    if not metrics:
-        errors.append("mvpa_set.distance.metrics must define at least one metric.")
-    for metric in metrics:
-        if metric not in ALLOWED_METRICS:
-            errors.append(f"mvpa_set.distance.metrics must contain only: {', '.join(sorted(ALLOWED_METRICS))}.")
-            break
-    engines = _distance_engines(distance)
-    if not engines:
-        errors.append("mvpa_set.distance.engine must define at least one engine.")
-    for engine in engines:
-        if engine not in ALLOWED_ENGINES:
-            errors.append(f"mvpa_set.distance.engine must be one of: {', '.join(sorted(ALLOWED_ENGINES))}.")
-            break
-    cv_unit = _distance_cv_unit(distance)
-    if cv_unit not in ALLOWED_CV_UNITS:
-        errors.append(f"mvpa_set.distance.cross_validation.unit must be one of: {', '.join(sorted(ALLOWED_CV_UNITS))}.")
-    grouping_columns = _distance_grouping_columns(mvpa_set, distance)
-    for index, column in enumerate(grouping_columns):
-        _validate_safe_identifier(column, f"mvpa_set.distance.grouping_columns[{index}]", errors)
-    _validate_noise_normalization(_noise_normalization_payload(mvpa_set, distance), errors)
-
-
-def _parse_distance(mvpa_set: Mapping[str, Any]) -> DistanceConfig:
-    distance = mvpa_set["distance"]
-    assert isinstance(distance, Mapping)
-    noise = _parse_noise_normalization(_noise_normalization_payload(mvpa_set, distance))
-    grouping_columns = _distance_grouping_columns(mvpa_set, distance)
+        return DistanceConfig()
+    metrics = _agreed(
+        [
+            _label_sequence(distance[key], f"mvpa_set.distance.{key}", errors)
+            for key in ("metrics", "metric") if key in distance
+        ],
+        "mvpa_set.distance.metrics", errors, (METRIC_CROSSNOBIS,),
+    )
+    if not set(metrics).issubset(ALLOWED_METRICS):
+        errors.append(f"mvpa_set.distance.metrics must contain only: {', '.join(sorted(ALLOWED_METRICS))}.")
+    engines = _agreed(
+        [
+            _engine_sequence(distance[key], f"mvpa_set.distance.{key}", errors)
+            for key in ("engine", "engines", "engine_name") if key in distance
+        ],
+        "mvpa_set.distance.engine", errors, (ENGINE_NATIVE_REFERENCE,),
+    )
+    if not set(engines).issubset(ALLOWED_ENGINES):
+        errors.append(f"mvpa_set.distance.engine must be one of: {', '.join(sorted(ALLOWED_ENGINES))}.")
+    cv_unit, grouping = _resolve_cross_validation(mvpa_set, distance, errors)
+    for key, values in (("metrics", metrics), ("engines", engines), ("grouping_columns", grouping)):
+        if len(set(values)) != len(values):
+            errors.append(f"mvpa_set.distance.{key} must not contain duplicates.")
+    noise = _resolve_noise_normalization(mvpa_set, distance, errors)
+    if ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1 in engines and noise.method != NOISE_NORMALIZATION_DIAGONAL:
+        errors.append("mvpa_set.distance.engine manual_diagonal_crossnobis_v1 requires diagonal noise normalization.")
     return DistanceConfig(
-        metrics=tuple(_distance_metrics(distance) or ("crossnobis",)),
-        engines=tuple(_distance_engines(distance) or ("native_reference",)),
-        cv_unit=_distance_cv_unit(distance),
-        grouping_columns=tuple(grouping_columns),
+        metrics=metrics,
+        engines=engines,
+        cv_unit=cv_unit,
+        grouping_columns=grouping,
         noise_normalization=noise,
         fields=dict(distance),
     )
 
 
-def _distance_metrics(distance: Mapping[str, Any]) -> tuple[str, ...]:
-    return tuple(_string_sequence(distance.get("metrics", distance.get("metric", "crossnobis"))))
-
-
-def _distance_engines(distance: Mapping[str, Any]) -> tuple[str, ...]:
-    raw = distance.get("engine", distance.get("engines", distance.get("engine_name", "native_reference")))
+def _engine_sequence(raw: Any, label: str, errors: list[str]) -> tuple[str, ...]:
     if isinstance(raw, Mapping):
-        values: list[str] = []
-        for key in ("preferred", "fallback", "name"):
-            text = _optional_text(raw.get(key))
-            if text is not None:
-                values.append(text)
-        return tuple(values)
-    return tuple(_string_sequence(raw))
+        raw = [raw[key] for key in ("preferred", "fallback", "name") if key in raw]
+    return _label_sequence(raw, label, errors)
 
 
-def _distance_cv_unit(distance: Mapping[str, Any]) -> str:
-    raw = distance.get("cv_unit")
-    cross_validation = distance.get("cross_validation", distance.get("cv"))
-    if raw is None and isinstance(cross_validation, Mapping):
-        raw = cross_validation.get("unit")
-    return _optional_text(raw) or "run"
+def _resolve_cross_validation(
+    mvpa_set: Mapping[str, Any], distance: Mapping[str, Any], errors: list[str]
+) -> tuple[str, tuple[str, ...]]:
+    label = "mvpa_set.distance"
+    for key in ("cv_unit", "cross_validation", "cv"):
+        if key in mvpa_set:
+            errors.append(f"mvpa_set.{key} must be configured under {label}.")
+    for key in ("unit", "group_by"):
+        if key in distance:
+            errors.append(f"{label}.{key} belongs under {label}.cross_validation.")
+
+    python_only = {"minimum_cv_units", "require_balanced_condition_cv"}
+    sources = [(label, distance)]
+    for key in ("cross_validation", "cv"):
+        if key not in distance:
+            continue
+        cv = distance[key]
+        if not isinstance(cv, Mapping):
+            errors.append(f"{label}.{key} must contain a mapping.")
+            continue
+        if set(cv).difference({"unit", "grouping_columns", "group_by"}, python_only):
+            errors.append(f"{label}.{key} accepts only unit, grouping_columns and group_by.")
+        sources.append((f"{label}.{key}", cv))
+
+    units = []
+    groups = []
+    for path, source in [*sources, ("mvpa_set", mvpa_set)]:
+        for key in sorted(python_only.intersection(source)):
+            errors.append(f"{path}.{key} is only supported by the Python distance API.")
+        if path != "mvpa_set":
+            unit = _text_alias(source, ("cv_unit",) if path == label else ("unit",), path, errors)
+            if unit is not None:
+                units.append(unit)
+        for key in ("grouping_columns", "group_by"):
+            if key in source:
+                groups.append(_label_sequence(source[key], f"{path}.{key}", errors))
+    cv_unit = _agreed(units, f"{label}.cross_validation.unit", errors, CV_UNIT_RUN)
+    if cv_unit not in ALLOWED_CV_UNITS:
+        errors.append(f"{label}.cross_validation.unit must be one of: {', '.join(sorted(ALLOWED_CV_UNITS))}.")
+    grouping = _agreed(groups, f"{label}.grouping_columns", errors, ())
+    for index, column in enumerate(grouping):
+        _validate_safe_identifier(column, f"{label}.grouping_columns[{index}]", errors)
+    return cv_unit, grouping
 
 
-def _distance_grouping_columns(mvpa_set: Mapping[str, Any], distance: Mapping[str, Any]) -> tuple[str, ...]:
-    raw = distance.get("grouping_columns")
-    cross_validation = distance.get("cross_validation", distance.get("cv"))
-    if raw is None and isinstance(cross_validation, Mapping):
-        raw = cross_validation.get("grouping_columns") or cross_validation.get("group_by")
-    if raw is None:
-        raw = mvpa_set.get("grouping_columns") or mvpa_set.get("group_by")
-    return tuple(_string_sequence(raw))
+def _resolve_noise_normalization(
+    mvpa_set: Mapping[str, Any], distance: Mapping[str, Any], errors: list[str]
+) -> NoiseNormalizationConfig:
+    declarations = []
+    for source in (distance, mvpa_set):
+        if "noise_normalization" in source:
+            raw = source["noise_normalization"]
+            payload = raw if isinstance(raw, Mapping) else {"method": raw}
+            declarations.append(_resolve_noise_fields(payload, errors))
+    if len(declarations) == 2:
+        first, second = declarations
+        for field_name in (
+            "method", "variance_source", "nonpositive_policy",
+            "min_retained_features", "warn_dropped_feature_fraction",
+        ):
+            if getattr(first, field_name) != getattr(second, field_name):
+                errors.append(
+                    f"mvpa_set.distance.noise_normalization.{field_name} conflicts with mvpa_set.noise_normalization."
+                )
+    return declarations[0] if declarations else NoiseNormalizationConfig()
 
 
-def _validate_noise_normalization(payload: Mapping[str, Any], errors: list[str]) -> None:
-    method = _optional_text(payload.get("method")) or "identity"
+def _resolve_noise_fields(payload: Mapping[str, Any], errors: list[str]) -> NoiseNormalizationConfig:
+    label = "mvpa_set.distance.noise_normalization"
+    method = _text_alias(payload, ("method",), label, errors) or NOISE_NORMALIZATION_IDENTITY
     if method not in ALLOWED_NOISE_NORMALIZATION_METHODS:
-        errors.append(
-            "mvpa_set.distance.noise_normalization.method must be one of: "
-            f"{', '.join(sorted(ALLOWED_NOISE_NORMALIZATION_METHODS))}."
-        )
-    policy = _optional_text(payload.get("nonpositive_policy") or payload.get("nonpositive"))
-    if policy is not None and policy not in ALLOWED_NOISE_NONPOSITIVE_POLICIES:
-        errors.append(
-            "mvpa_set.distance.noise_normalization.nonpositive_policy must be one of: "
-            f"{', '.join(sorted(ALLOWED_NOISE_NONPOSITIVE_POLICIES))}."
-        )
-    min_retained_features = payload.get("min_retained_features")
-    if min_retained_features is not None and _optional_positive_int(min_retained_features) is None:
-        errors.append("mvpa_set.distance.noise_normalization.min_retained_features must be an integer of at least 1.")
-    warn_fraction = payload.get("warn_dropped_feature_fraction")
-    if warn_fraction is not None and _optional_fraction(warn_fraction) is None:
-        errors.append("mvpa_set.distance.noise_normalization.warn_dropped_feature_fraction must be between 0 and 1.")
-
-
-def _parse_noise_normalization(payload: Mapping[str, Any]) -> NoiseNormalizationConfig:
+        errors.append(f"{label}.method must be one of: {', '.join(sorted(ALLOWED_NOISE_NORMALIZATION_METHODS))}.")
+    policies = []
+    for key in ("nonpositive_policy", "nonpositive"):
+        policy = _text_alias(payload, (key,), label, errors)
+        if policy is not None:
+            if policy not in ALLOWED_NOISE_NONPOSITIVE_POLICIES:
+                allowed = ", ".join(sorted(ALLOWED_NOISE_NONPOSITIVE_POLICIES))
+                errors.append(f"{label}.{key} must be one of: {allowed}.")
+            policies.append(_normalized_noise_nonpositive_policy(policy))
+    min_retained = _optional_positive_int(payload.get("min_retained_features", DEFAULT_MIN_RETAINED_FEATURES))
+    if min_retained is None:
+        errors.append(f"{label}.min_retained_features must be an integer of at least 1.")
+    fraction = _optional_fraction(payload.get("warn_dropped_feature_fraction", DEFAULT_WARN_DROPPED_FEATURE_FRACTION))
+    if fraction is None:
+        errors.append(f"{label}.warn_dropped_feature_fraction must be between 0 and 1.")
     return NoiseNormalizationConfig(
-        method=_optional_text(payload.get("method")) or "identity",
-        variance_source=_optional_text(payload.get("variance_source")),
-        nonpositive_policy=_normalized_noise_nonpositive_policy(
-            _optional_text(payload.get("nonpositive_policy") or payload.get("nonpositive"))
-            or DEFAULT_NOISE_NONPOSITIVE_POLICY
-        ),
-        min_retained_features=_optional_positive_int(payload.get("min_retained_features"))
-        or DEFAULT_MIN_RETAINED_FEATURES,
-        warn_dropped_feature_fraction=_optional_fraction(payload.get("warn_dropped_feature_fraction"))
-        if payload.get("warn_dropped_feature_fraction") is not None
-        else DEFAULT_WARN_DROPPED_FEATURE_FRACTION,
+        method=method,
+        variance_source=_text_alias(payload, ("variance_source",), label, errors),
+        nonpositive_policy=_agreed(policies, f"{label}.nonpositive_policy", errors, DEFAULT_NOISE_NONPOSITIVE_POLICY),
+        min_retained_features=min_retained or DEFAULT_MIN_RETAINED_FEATURES,
+        warn_dropped_feature_fraction=fraction if fraction is not None else DEFAULT_WARN_DROPPED_FEATURE_FRACTION,
         fields=dict(payload),
     )
-
-
-def _noise_normalization_payload(mvpa_set: Mapping[str, Any], distance: Mapping[str, Any]) -> Mapping[str, Any]:
-    raw = distance.get("noise_normalization", mvpa_set.get("noise_normalization"))
-    if isinstance(raw, Mapping):
-        return raw
-    if raw is not None:
-        return {"method": raw}
-    return {}
 
 
 def _validate_outputs(mvpa_set: Mapping[str, Any], errors: list[str]) -> None:
@@ -1773,14 +1848,6 @@ def _validate_no_personal_paths(payload: Any, label: str, errors: list[str]) -> 
                 break
 
 
-def _validate_non_negative_int(value: Any, label: str, errors: list[str]) -> None:
-    normalized = _optional_int(value)
-    if normalized is None:
-        errors.append(f"{label} must be an integer.")
-    elif normalized < 0:
-        errors.append(f"{label} must be greater than or equal to zero.")
-
-
 def _mapping_list(
     value: Any,
     label: str,
@@ -1832,15 +1899,6 @@ def _first_present(mapping: Mapping[str, Any], keys: Sequence[str]) -> Any:
     return None
 
 
-def _optional_int(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _optional_strict_int(value: Any) -> int | None:
     if value is None or isinstance(value, bool):
         return None
@@ -1849,7 +1907,10 @@ def _optional_strict_int(value: Any) -> int | None:
     if isinstance(value, str):
         text = value.strip()
         if re.fullmatch(r"-?\d+", text):
-            return int(text)
+            try:
+                return int(text)
+            except ValueError:
+                return None
     return None
 
 
@@ -1861,11 +1922,15 @@ def _optional_positive_int(value: Any) -> int | None:
 
 
 def _optional_fraction(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
+    if isinstance(value, str) and not value.isascii():
+        return None
+    if not isinstance(value, (int, float, str)) or isinstance(value, bool):
         return None
     try:
         resolved = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if resolved == 0.0 and isinstance(value, str) and re.search("[1-9]", value.lower().partition("e")[0]):
         return None
     if not math.isfinite(resolved) or resolved < 0.0 or resolved > 1.0:
         return None

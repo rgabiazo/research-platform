@@ -7,9 +7,12 @@ import sys
 import textwrap
 import unittest
 
+import pytest
+
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PACKAGE_ROOT / "src"))
 
+from research_platform.neuro.fsl.feat_design import map_conditions_to_pe_numbers, parse_fsl_design_ev_titles
 from research_platform.neuro.mvpa import (
     MvpaSetConfig,
     parse_mvpa_set_document,
@@ -92,6 +95,131 @@ def _errors_for(mutator: object) -> list[str]:
     document = copy.deepcopy(_valid_config())
     mutator(document["mvpa_set"])  # type: ignore[index,operator]
     return validate_mvpa_set_document(document)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"conditions": [{"id": "a", "condition_id": "b"}]},
+        {"conditions": [{"id": "a", "aliases": ["X", "Y"], "condition_aliases": ["Y", "X"]}]},
+        {"conditions": [{"id": "a", "aliases": [True]}]},
+        {"conditions": [{"id": "a", "alias": 1}]},
+        {"conditions": [{"id": "a", "ev_title": "X", "fsl_ev_title": "Y"}]},
+        {"conditions": [{"id": "a", "ev_title": False}]},
+        {"conditions": [{"id": "a", "fsl_ev_title": ""}]},
+        {"conditions": [{"id": "a", "selector": "X"}]},
+        {"conditions": [{"id": "a", "pattern_selector": []}]},
+        {"conditions": [{"id": "a", "selector": {"trial_type": "X"}, "pattern_selector": {"trial_type": "Y"}}]},
+        {"conditions": [{"id": "a", "selector": {"codes": [True]}, "pattern_selector": {"codes": [1]}}]},
+        {"conditions": [{"id": "a", "event_id": "X", "selector": {"event_name": "Y"}}]},
+        {"conditions": [{"id": "a", "selector": {"event_name": "X", "ev_name": "Y"}}]},
+        {"condition_pairs": {"mode": "all_pairs", "ab": ["a", "b"]}},
+        {"condition_pairs": {"mode": "all_pairs", "condition": ["a", "b"]}},
+        {"mean_centering": {"enable": True}},
+        {"within_roi_mean_centering": {"enable": False}},
+        {"cv_unit": "session"},
+        {"cross_validation": {"unit": "subject"}},
+        {"cv": {"unit": "subject"}},
+        {"minimum_cv_units": 4},
+        {"require_balanced_condition_cv": False},
+        {"distance": {"unit": "subject"}},
+        {"distance": {"group_by": ["condition_id"]}},
+        {"distance": {"cross_validation": {"cv_unit": "subject"}}},
+        {"distance": {"cv": {"group": ["run_id"]}}},
+        {"distance": {"noise_normalization": {"warn_dropped_feature_fraction": "\u0661e-500"}}},
+        {"conditions": [{"id": " a"}]},
+        {"conditions": [{"id": "a", "condition_id": "a "}]},
+        {"condition_pairs": [{"left": " a", "right": "b"}]},
+        {"condition_pairs": {" ab": ["a", "b"]}},
+        {"condition_pairs": {"ab": {"id": "ab ", "left": "a", "right": "b"}}},
+        {"condition_pairs": {"mode": "all_pairs", "conditions": ["a", " b"]}},
+        {"threshold_sweeps": [{"name": " main", "min_events": 0}]},
+        {"condition_pairs": [{"left": "a", "condition_a": "c", "right": "b"}]},
+        {"condition_pairs": [{"condition_id_a": "a", "right": "b", "condition_id_b": "c"}]},
+        {"condition_pairs": {"ab": {"id": "other", "left": "a", "right": "b"}}},
+        {"condition_pairs": [{"left": "a", "right": "b", "id": "ab", "name": "other"}]},
+        {"condition_pairs": [{"left": "a", "right": "b"}, {"left": "b", "right": "a"}]},
+        {"condition_pairs": [{"left": "a", "right": "b"}, {"id": "a__b", "left": "a", "right": "c"}]},
+        {"condition_pairs": {"ab": ["a", "b"]}, "distance": {"condition_pairs": {"ab": ["a", "c"]}}},
+        {"condition_pairs": {"mode": "all_pairs", "conditions": ["a", "b"], "condition_ids": ["b", "a"]}},
+        {"condition_pairs": {
+            "mode": "all_pairs", "id_template": "{left}_{right}", "pair_id_template": "{right}_{left}",
+        }},
+        {"condition_pairs": {"mode": "all_pairs", "conditions": []}},
+        {"condition_pairs": []},
+        {"threshold_sweeps": [{"min_events": 1, "min_events_per_condition": True}]},
+        {"threshold_sweeps": [{"min_observations": 2, "min_observations_per_condition": 3}]},
+        {"threshold_sweeps": [{"min_events": 2, "min_observation": 3}]},
+        {"threshold_sweeps": [{"id": " ", "min_events": 2}]},
+        {"threshold_sweeps": [{"id": "a", "name": "b", "min_events": 1}]},
+        {"threshold_sweeps": [{"min_events": 1}, {"name": "threshold-1", "min_events": 2}]},
+        {"threshold_sweeps": [], "thresholds": {"sweeps": [{"min_events": 1}]}},
+        {"events": {"thresholds": {"min_runs_per_condition": 4}}},
+        {"mean_centering": "false"},
+        {"mean_centering": {"enabled": 1}},
+        {"mean_centering": {"enabled": True, "within_roi": False}},
+        {"mean_centering": {"enabled": False, "scope": "within_roi"}},
+        {"mean_centering": {"scope": "roi"}},
+        {"mean_centering": True, "within_roi_mean_centering": False},
+        {"within_roi_mean_centering": {"enabled": "false"}},
+        {"distance": {"engine": "native_reference", "engines": ["rsatoolbox"]}},
+        {"distance": {"metrics": ["crossnobis"], "metric": "euclidean"}},
+        {"distance": {"metrics": ["crossnobis", "crossnobis"]}},
+        {"distance": {"engine": {"preferred": "native_reference", "fallback": "native_reference"}}},
+        {"distance": {"engine_name": "manual_diagonal_crossnobis_v1"}},
+        {"distance": {"cv_unit": "run", "cv": {"unit": "session"}}},
+        {"distance": {"grouping_columns": ["subject_id", "subject_id"]}},
+        {"distance": {"cross_validation": {"group_by": ["subject_id"]}}, "group_by": ["task_id"]},
+        {"distance": {"minimum_cv_units": 3}},
+        {"distance": {"cross_validation": {"require_balanced_condition_cv": False}}},
+        {"noise_normalization": "identity"},
+        {"distance": {"noise_normalization": {"nonpositive": "fail", "nonpositive_policy": "drop_features"}}},
+        {"distance": {"noise_normalization": {"warn_dropped_feature_fraction": "1e-500"}}},
+        {"distance": {"noise_normalization": {"warn_dropped_feature_fraction": 10**500}}},
+    ],
+)
+def test_invalid_scientific_settings_fail_validation_and_parsing(settings) -> None:
+    document = _valid_config()
+    payload = document["mvpa_set"]
+    payload["conditions"] = [{"id": name} for name in ("a", "b", "c")]
+    payload.update(settings)
+    assert validate_mvpa_set_document(document)
+    with pytest.raises(ValueError):
+        parse_mvpa_set_document(document)
+
+
+@pytest.mark.parametrize("key", ["min_events_per_condition_per_run", "min_runs_per_condition"])
+@pytest.mark.parametrize(
+    "value", [True, -1, 2.5, float("inf"), "9" * 5000],
+    ids=["bool", "negative", "fraction", "infinite", "oversized"],
+)
+def test_event_thresholds_require_nonnegative_integer_counts(key, value) -> None:
+    document = _valid_config()
+    document["mvpa_set"]["event_thresholds"][key] = value
+    assert any(key in error for error in validate_mvpa_set_document(document))
+    with pytest.raises(ValueError, match=key):
+        parse_mvpa_set_document(document)
+
+
+def test_condition_titles_take_precedence_over_ordered_aliases() -> None:
+    document = _valid_config()
+    document["mvpa_set"]["conditions"] = [
+        {
+            "id": "a", "ev_title": "Y", "fsl_ev_title": "Y",
+            "aliases": "X", "condition_aliases": ["X"], "alias": "Z",
+            "selector": {"event_id": "event_a"}, "pattern_selector": {"event_id": "event_a"},
+            "event_name": "event_a",
+        },
+        {"id": "b", "aliases": [], "condition_aliases": [], "alias": "W"},
+    ]
+    conditions = parse_mvpa_set_document(document).conditions
+    assert conditions[0].aliases == ("X", "Z")
+    assert conditions[0].selector == {"event_id": "event_a"}
+    assert conditions[1].aliases == ("W",)
+    design = parse_fsl_design_ev_titles('set fmri(evtitle1) "X"\nset fmri(evtitle2) "Y"\nset fmri(evtitle3) "W"\n')
+    result = map_conditions_to_pe_numbers(conditions, design)
+    assert result.valid
+    assert [(row.matched_by, row.pe_number) for row in result.mappings] == [("ev_title", 2), ("alias", 3)]
 
 
 class MvpaConfigValidationTests(unittest.TestCase):

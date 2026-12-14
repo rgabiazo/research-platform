@@ -27,6 +27,58 @@ class MvpaPlanTests(unittest.TestCase):
         self.assertTrue(plan.errors)
         self.assertEqual(plan.mvpa_set_name, "memory_mvpa")
 
+    def test_conflicting_scientific_settings_prevent_discovery(self) -> None:
+        document = _valid_config()
+        document["mvpa_set"].update({
+            "mean_centering": {"enabled": "false"},
+            "threshold_sweeps": [{"min_events": 2, "min_events_per_condition": 1}],
+        })
+        plan = plan_mvpa_discovery(document, enable_backend_discovery=False)
+        self.assertFalse(plan.schema_valid)
+        self.assertTrue(any("mean_centering" in error for error in plan.errors))
+        self.assertTrue(any("min_events" in error for error in plan.errors))
+        self.assertEqual(plan.distances, ())
+
+    def test_conflicting_feat_titles_prevent_planning(self) -> None:
+        document = _valid_config()
+        document["mvpa_set"]["conditions"] = [{"id": "a", "ev_title": "X", "fsl_ev_title": "Y"}]
+        plan = plan_mvpa_discovery(document, enable_backend_discovery=False)
+        self.assertFalse(plan.schema_valid)
+        self.assertTrue(any("ev_title" in error for error in plan.errors))
+        self.assertEqual(plan.pattern_sources, ())
+
+    def test_equivalent_declarations_resolve_to_one_plan(self) -> None:
+        document = _valid_config()
+        payload = document["mvpa_set"]
+        payload.update({
+            "conditions": [{"id": "a", "condition_id": "a"}, {"id": "b"}],
+            "condition_pairs": {"ab": {"name": "ab", "left": "a", "condition_a": "a", "right": "b"}},
+            "event_thresholds": {"min_events_per_condition_per_run": "2"},
+            "events": {"thresholds": {"min_events_per_condition_per_run": 2}},
+            "threshold_sweeps": [{"name": "more", "min_events": 3, "min_events_per_condition": "3"}],
+            "thresholds": {"sweeps": [{"id": "more", "min_events_per_condition": 3}]},
+            "mean_centering": {"enabled": True, "scope": "within_roi"},
+            "within_roi_mean_centering": True,
+            "group_by": ["subject_id"],
+            "distance": {
+                "condition_pairs": {"mode": "all_pairs", "conditions": ["a", "b"],
+                                    "condition_ids": ["a", "b"], "id_template": "{left}{right}",
+                                    "pair_id_template": "{condition_a}{condition_b}"},
+                "engine": {"preferred": "native_reference"}, "engines": ["native_reference"],
+                "metric": "crossnobis", "metrics": ["crossnobis"],
+                "cv_unit": "run", "cv": {"unit": "run", "grouping_columns": "subject_id"},
+                "noise_normalization": {"nonpositive": "fail", "nonpositive_policy": "strict"},
+            },
+        })
+        plan = plan_mvpa_discovery(document, enable_backend_discovery=False)
+        self.assertTrue(plan.schema_valid, plan.errors)
+        self.assertEqual([pair.id for pair in plan.condition_pairs], ["ab"])
+        self.assertEqual(plan.event_thresholds, {"min_events_per_condition_per_run": 2})
+        self.assertEqual([(row.id, row.min_events) for row in plan.threshold_sweeps], [("more", 3)])
+        self.assertEqual(plan.mean_centering, {"enabled": True, "scope": "roi"})
+        self.assertEqual(len(plan.distances), 1)
+        self.assertEqual(plan.distances[0].noise_nonpositive_policy, "strict")
+
     def test_plan_returns_valid_deferred_plan_for_valid_config(self) -> None:
         plan = plan_mvpa_discovery(_valid_config(), context={"caller": "unit_test"})
 

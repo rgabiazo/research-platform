@@ -927,7 +927,14 @@ def _stream_scalar_rows(
                     for column in _VECTOR_COLUMNS:
                         normalized[column] = "<present>" if normalized.get(column, "").strip() else ""
                 rows.append((data_row, normalized))
-    except (OSError, UnicodeError, csv.Error):
+    except csv.Error as exc:
+        if "field larger than field limit" in str(exc):
+            return (), [], None, [
+                f"Materialized table contains a TSV field longer than {csv.field_size_limit()} characters. "
+                "Check TSV quoting and the serialized length of each vector."
+            ]
+        return (), [], None, ["Materialized pattern table contains invalid TSV."]
+    except (OSError, UnicodeError):
         return (), [], None, ["Materialized pattern table could not be read as UTF-8 TSV."]
     return columns, rows, digest.hexdigest(), errors
 
@@ -1663,6 +1670,13 @@ def _loaded_group_consistency_errors(
     return tuple(errors)
 
 
+def _vector_float(token: str) -> float:
+    value = float(token)
+    if value == 0.0 and any(digit in "123456789" for digit in token.lower().partition("e")[0]):
+        raise ArithmeticError("Vector value underflows to zero.")
+    return value
+
+
 def _numeric_json_vector(
     value: str,
     *,
@@ -1672,8 +1686,11 @@ def _numeric_json_vector(
     errors: list[str],
 ) -> tuple[float, ...] | None:
     try:
-        decoded = json.loads(value)
-    except (TypeError, ValueError):
+        decoded = json.loads(value, parse_float=_vector_float, parse_int=float)
+    except ArithmeticError:
+        errors.append(f"Materialized table data row {data_row} {label} contains a value that underflows to zero.")
+        return None
+    except (TypeError, ValueError, RecursionError):
         errors.append(f"Materialized table data row {data_row} {label} must be a JSON numeric array.")
         return None
     if not isinstance(decoded, list) or not decoded:
@@ -1681,14 +1698,13 @@ def _numeric_json_vector(
         return None
     values: list[float] = []
     for item in decoded:
-        if isinstance(item, bool) or not isinstance(item, (int, float)):
+        if not isinstance(item, float):
             errors.append(f"Materialized table data row {data_row} {label} contains a non-numeric value.")
             return None
-        number = float(item)
-        if not math.isfinite(number) or (strictly_positive and number <= 0.0):
+        if not math.isfinite(item) or (strictly_positive and item <= 0.0):
             errors.append(f"Materialized table data row {data_row} {label} contains an invalid numeric value.")
             return None
-        values.append(number)
+        values.append(item)
     return tuple(values)
 
 
