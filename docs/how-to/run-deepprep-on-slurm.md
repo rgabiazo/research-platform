@@ -156,6 +156,13 @@ Discovery can fill the starter header and reuse an identical table. For a
 different selection, set `BATCH` to a fresh name and use it throughout sync,
 verification and submission.
 
+For manual batches, use `subject_id`, `session_id`, `task_id` and `run_id`
+with explicit empty cells for unused fields. Functional runs also accept
+exactly `subject_id` and `task_id`. A subject-only header requires
+`preprocessing.tool_options.anat_only: true`. Include all four headers
+when adding metadata. Replan after editing the TSV so the saved
+[batch digest](hpc-setup.md#review-a-bids-batch-before-planning) matches.
+
 ## Sync and verify
 
 Plan transfers first, then execute the reviewed plan:

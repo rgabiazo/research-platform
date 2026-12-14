@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from hashlib import sha256
 import importlib.util
 import io
 import json
@@ -170,6 +171,37 @@ class RuntimePlanTests(unittest.TestCase):
             marker_text = marker_path.read_text(encoding="utf-8")
 
         self.assertEqual(marker_text, "unit_id=sub-001\nsteps=3\n")
+
+    def test_standalone_aroma_batch_evidence_and_literal_metadata(self):
+        module_path = WORKSPACE_ROOT / "pipelines/preprocess-bids/scripts/run_fmripost_aroma.py"
+        spec = importlib.util.spec_from_file_location("standalone_aroma_reader", module_path)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, {"MOCK_ROW": "changed"}, clear=True))
+        self.enterContext(mock.patch("shutil.which", return_value=None))
+        batch = root / "batch.tsv"
+        batch.write_text("subject_id\tsession_id\ttask_id\trun_id\tlabel\nsub-001\t\t\t\t  ${MOCK_ROW}  \n")
+        saved = {"path": str(batch), "row_count": 1, "source_sha256": sha256(batch.read_bytes()).hexdigest()}
+        manifest = {
+            "batch": saved,
+            "execution": {"mode": "local", "output_dir": str(root), "work_dir": str(root)},
+            "outputs": {"runtime_plan": str(root / "plan.json"), "command_script": str(root / "commands.sh")},
+        }
+        self.enterContext(mock.patch.object(runner, "load_yaml", side_effect=lambda path: (
+            manifest if path.name == "manifest.yaml" else {"tool": {}}
+        )))
+        build = self.enterContext(mock.patch.object(runner, "_load_or_build_plan", return_value={"steps": [{}]}))
+        args = ["--run-manifest", str(root / "manifest.yaml"), "--plan-only"]
+        for changes in ({"row_count": 2}, {"source_sha256": "x" * 64}):
+            manifest["batch"] = saved | changes
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                runner.main(args)
+        manifest["batch"] = saved
+        self.assertEqual(runner.main(args), 0)
+        self.assertEqual(build.call_args.kwargs["batch_rows"][0]["label"], "  ${MOCK_ROW}  ")
+        build.assert_called_once()
+        self.run_mock.assert_not_called()
 
     def test_run_fmripost_aroma_script_executes_exactly_one_unit_by_id(self) -> None:
         module_path = WORKSPACE_ROOT / "pipelines" / "preprocess-bids" / "scripts" / "run_fmripost_aroma.py"

@@ -1562,17 +1562,22 @@ def _handle_batch_show(args: argparse.Namespace) -> int:
         raise SystemExit(json.dumps({"error": "No default batch is configured for this project."}, indent=2))
     if is_bids:
         batch_path = bids_batches.batch_path(project_root_path, batch_name)
-        rows = bids_batches.read_rows(batch_path)
+        table = bids_batches.read_optional_table(batch_path)
+        if table is None:
+            raise SystemExit(f"BIDS batch not found: {batch_path}. Check --batch or discover it first.")
+        rows = list(table.rows)
+        columns = list(table.columns)
     else:
         batch_path = project_root_path / "manifests" / "batches" / f"{batch_name}.tsv"
         rows = _read_tsv(batch_path) if batch_path.exists() else []
+        columns = list(rows[0].keys()) if rows else []
     print(
         json.dumps(
             {
                 "name": batch_name,
                 "path": str(batch_path),
                 "row_count": len(rows),
-                "columns": list(rows[0].keys()) if rows else [],
+                "columns": columns,
                 "rows": rows,
                 "selected_row": rows[0] if rows else {},
             },
@@ -10647,7 +10652,10 @@ def _resolve_hpc_data_verification_rows(
             raise SystemExit(f"Analysis batch is missing or empty: {batch_path}. Discover the requested batch first.")
         return _discover_analysis_rows(project_context, effective), "adapter discovery", ""
 
-    batch_rows = bids_batches.read_rows(batch_path) if batch_path is not None else []
+    table = _read_preprocessing_table(
+        batch_path, project_context["tool_adapter"], project_context["preprocessing"]
+    ) if batch_path is not None else None
+    batch_rows = list(table.rows) if table else []
     if batch_rows:
         selected_rows = _filter_bids_rows(batch_rows, selectors)
         if selected_rows:
@@ -11042,6 +11050,14 @@ def _double_quoted_remote_shell_value(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _read_preprocessing_table(
+    path: Path, adapter: Any, preprocessing: dict[str, Any], *, expected: manifests.ManifestTable | None = None
+) -> manifests.ManifestTable | None:
+    schema = getattr(adapter, "compact_batch_columns", None)
+    compact = schema(preprocessing.get("tool_options") or {}) if callable(schema) else None
+    return bids_batches.read_optional_table(path, expected=expected, compact=compact)
+
+
 def _build_context(
     project_name: str,
     batch_name: str | None = None,
@@ -11063,7 +11079,11 @@ def _build_context(
     if project_slice(bundle) == "bids":
         selected_batch = preprocessing["default_batch"] if batch_name is None else batch_name
         batch_path = bids_batches.batch_path(Path(bundle["project_root"]), selected_batch)
-        rows = [] if allow_missing_batch else bids_batches.read_rows(batch_path, expected=expected_batch)
+        adapter = load_bids_tool_adapter(preprocessing)
+        table = None if allow_missing_batch else _read_preprocessing_table(
+            batch_path, adapter, preprocessing, expected=expected_batch
+        )
+        rows = list(table.rows) if table else []
     else:
         selected_batch = batch_name or preprocessing["default_batch"]
         batch_path = Path(bundle["project_root"]) / "manifests" / "batches" / f"{selected_batch}.tsv"
@@ -11095,8 +11115,10 @@ def _build_context(
     }
 
     if context["slice"] == "bids":
-        context["tool_adapter"] = load_bids_tool_adapter(preprocessing)
-        requires_input_derivative = context["tool_adapter"].requires_input_derivative()
+        if table:
+            context["batch"]["source_sha256"] = table.source_sha256
+        context["tool_adapter"] = adapter
+        requires_input_derivative = adapter.requires_input_derivative()
         runtime_profile_name = str(preprocessing.get("runtime_profile") or preprocessing.get("tool") or "").strip()
         runtime_profile = _resolve_analysis_runtime_profile(compute, runtime_profile_name)
         context["runtime_profile_name"] = runtime_profile_name
@@ -12698,7 +12720,7 @@ def _render_filtered_bids_batch(
     context: dict[str, Any], run_root_path: Path, selected_rows: list[dict[str, str]], filters: dict[str, object]
 ) -> dict[str, Any]:
     filtered_batch_path = bids_batches.batch_path(run_root_path, context["batch"]["name"], filtered=True)
-    bids_batches.publish(
+    rendered = bids_batches.publish(
         filtered_batch_path,
         selected_rows,
         columns=context["batch"].get("columns", ()),
@@ -12706,21 +12728,17 @@ def _render_filtered_bids_batch(
 
     updated_context = dict(context)
     original_batch = context["batch"]
-    updated_batch = dict(original_batch)
-    updated_batch.update(
-        {
-            "source_path": original_batch["path"],
-            "source_row_count": original_batch["row_count"],
-            "path": str(filtered_batch_path),
-            "row_count": len(selected_rows),
-            "rows": selected_rows,
-            "selected_row": selected_rows[0] if selected_rows else {},
-            "filters": _normalized_bids_filter_manifest(filters),
-        }
-    )
-    if "source_sha256" in original_batch:
-        rendered = _read_analysis_table(filtered_batch_path, expected_rows=selected_rows)
-        updated_batch["source_sha256"] = rendered.source_sha256
+    updated_batch = original_batch | {
+        "source_path": original_batch["path"],
+        "source_row_count": original_batch["row_count"],
+        "path": str(filtered_batch_path),
+        "source_sha256": rendered.source_sha256,
+        "row_count": len(rendered.rows),
+        "columns": list(rendered.columns),
+        "rows": list(rendered.rows),
+        "selected_row": rendered.rows[0] if rendered.rows else {},
+        "filters": _normalized_bids_filter_manifest(filters),
+    }
     updated_context["batch"] = updated_batch
     return updated_context
 

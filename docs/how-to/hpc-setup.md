@@ -123,8 +123,8 @@ Operational notes:
 - Containerized FEAT units automatically identity-bind the workspace root, dataset root, derivative root, selected analysis external input roots, and run output root, so the normal HPC flow does not require hand-maintained bind lists or FEAT-specific path rewriting.
 - Non-interactive FEAT execution is headless by default in the FSL layer, so HPC runs do not try to open a browser while still producing normal FEAT reports.
 - Layer A still runs when unrelated project validation issues are present.
-- If the selected or default batch is missing or empty, adapter-backed Layer B can fall back to adapter discovery.
-- Layer B skips cleanly when adapter prerequisites such as a remote derivative root or resolvable local derivative inputs are missing.
+- A missing or empty default batch can trigger adapter discovery when you omit `--batch`. Explicit batches must exist and contain rows.
+- With no explicit workflow or batch, verification can report only root checks when adapter inputs are unavailable. Review the number of rows checked.
 - `rp hpc stage/pull/cancel` operate on a planned run and write local plan/status files under `artifacts/runs/<run_id>/hpc/`. Stage and pull require `--execute` for remote operations. Cancel has no `--execute` option: it records local `cancel-requested` state and may render a proposed `scancel` command, but it never runs `scancel` or confirms cancellation.
 - `rp hpc status --run-id <run_id>` reports only the local status recorded for that run and invokes no subprocess. It does not prove scheduler state.
 - `rp hpc status --run-id <run_id> --live` immediately loads the SSH profile, contacts the host, and runs one `squeue` query. It does not run `sacct`, reconcile terminal accounting, or prove output completeness. Empty `squeue` is reported as the deliberately ambiguous `not-found-or-completed`; inspect the scheduler payload's `checked` and `ok` values rather than treating a successful CLI invocation as job success.
@@ -164,6 +164,46 @@ and selected-only sync requires an explicit `--batch`. Add `--selected-only`
 to older sync commands that supplied only a batch. With no selection
 options, data sync uses all configured, enabled sync roots. Review the
 workflow, sources and destinations before authorizing a transfer.
+
+### Review a BIDS batch before planning
+
+Use a tab-separated file with `subject_id`, `session_id`, `task_id` and
+`run_id`. Order can vary. Each row needs a subject and a cell for every
+header. Keep tabs for intentionally blank fields, including trailing ones.
+Use literal labels with their original zero padding. Remove surrounding
+whitespace, environment references and control characters from labels.
+Include all four headers when adding metadata. Metadata such as `${GROUP}`
+remains literal.
+
+`rp batch show` displays the header and rows, including a starter header
+with zero rows. A missing BIDS file raises an error. In mixed projects
+the preprocessing default takes precedence. Pass `--batch` to inspect
+the FEAT batch. This inspection checks the table structure. Planning
+applies the workflow's column requirements.
+
+These are the only shorter headers accepted for preprocessing.
+
+| Workflow | Exact headers in either order |
+| --- | --- |
+| fMRIPost-AROMA | `subject_id`, `session_id` |
+| DeepPrep functional | `subject_id`, `task_id` |
+| DeepPrep with `anat_only: true` | `subject_id` |
+
+For older batches, correct any misspellings and add missing columns or
+rediscover with a new batch name. Review the rows before replanning.
+Filtered copies include all four headers, with blanks for omitted fields.
+
+The run manifest records `batch.row_count` and `batch.source_sha256` for
+the exact TSV at `batch.path`. DeepPrep, fMRIPost-AROMA and FEAT check these
+values when constructing runtime plans. Use regular TSV files without
+symbolic or extra hard links. Keep the project or run directory and its
+batch directories free of links. Avoid `..` in batch paths.
+
+Replan after any edit, including row reordering or changing line endings.
+Older manifests check only the evidence present. A count alone cannot
+detect substitutions or reordering. With neither count nor digest, the
+runtime cannot compare the batch to the original plan. Replan those runs
+to record both. The digest covers the TSV only.
 
 ### Beginner onboarding example
 

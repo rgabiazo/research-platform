@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import os
 from pathlib import Path
 import subprocess
@@ -18,7 +17,8 @@ for package_src in (CORE_SRC, NEURO_SRC, UTILS_SRC):
     if str(package_src) not in sys.path:
         sys.path.insert(0, str(package_src))
 
-from research_platform.core.config import load_yaml, resolve_env_value  # noqa: E402
+from research_platform.core.bids_batches import read_runtime_table  # noqa: E402
+from research_platform.core.config import load_yaml  # noqa: E402
 from research_platform.core.runtime_plan import (  # noqa: E402
     execute_runtime_plan_unit,
     load_runtime_plan,
@@ -32,6 +32,7 @@ from research_platform.neuro.fmripost_aroma import (  # noqa: E402
     DEFAULT_IMAGE_REPOSITORY,
     DEFAULT_IMAGE_TAG,
     DEFAULT_LOCAL_BACKEND,
+    FmripostAromaAdapter,
     build_batch_runtime_plan,
     execute_runtime_plan,
     write_command_script,
@@ -67,12 +68,15 @@ def main(argv: list[str] | None = None) -> int:
         work_dir_value=manifest["execution"]["work_dir"],
     )
     defaults = load_yaml(Path(__file__).resolve().parents[1] / "config" / "defaults.yaml")
-    batch_rows = _read_batch_rows(WORKSPACE_ROOT / manifest["batch"]["path"])
+    batch = manifest["batch"]
+    options = manifest.get("tool", {}).get("options") or {}
+    table = read_runtime_table(
+        WORKSPACE_ROOT / batch["path"], batch, compact=FmripostAromaAdapter.compact_batch_columns(options)
+    )
     mode = manifest["execution"]["mode"]
     output_dir = WORKSPACE_ROOT / manifest["execution"]["output_dir"]
     work_dir = WORKSPACE_ROOT / manifest["execution"]["work_dir"]
     outputs = manifest.get("outputs", {})
-    tool_block = manifest.get("tool", {})
 
     local_backend = os.environ.get("RP_FMRIPOST_AROMA_LOCAL_BACKEND", defaults["tool"].get("local_backend", DEFAULT_LOCAL_BACKEND))
     slurm_backend = os.environ.get("RP_FMRIPOST_AROMA_SLURM_BACKEND", defaults["tool"].get("slurm_backend", DEFAULT_HPC_BACKEND))
@@ -95,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
     plan_path = Path(args.plan_path).resolve() if args.plan_path else (WORKSPACE_ROOT / outputs["runtime_plan"]).resolve()
     plan = _load_or_build_plan(
         manifest=manifest,
-        batch_rows=batch_rows,
+        batch_rows=list(table.rows),
         backend=backend,
         image_repository=image_repository,
         image_tag=image_tag,
@@ -140,11 +144,6 @@ def main(argv: list[str] | None = None) -> int:
     if exit_code == 0:
         write_runtime_plan_marker(marker_path, step_count=len(plan["steps"]), unit_count=len(runtime_plan_unit_ids(plan)))
     return exit_code
-
-
-def _read_batch_rows(path: Path) -> list[dict[str, str]]:
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        return [{key: resolve_env_value(value) or "" for key, value in row.items()} for row in csv.DictReader(handle, delimiter="\t")]
 
 
 def _load_or_build_plan(

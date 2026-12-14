@@ -54,18 +54,23 @@ def batch_path(root: Path, name: str, *, filtered: bool = False) -> Path:
 
 
 @contextmanager
-def _directory(path: Path, *, create: bool) -> Iterator[int]:
+def _directory(path: Path, *, create: bool, allow_legacy: bool = False) -> Iterator[int]:
     # The project or run and every output directory below it must be real directories.
     if os.name != "posix" or not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
         raise BatchError("Safe BIDS batches require POSIX directory descriptors and no-follow file access.")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    parts = ("inputs",) if path.parent.name == "inputs" else ("manifests", "batches")
-    if len(path.parents) <= len(parts) or ".." in path.parts:
+    if ".." in path.parts or not path.name:
+        raise BatchError("Expected a BIDS batch path without '..'.")
+    if path.parent.name == "inputs":
+        parts = ("inputs",)
+    elif path.parent.parts[-2:] == ("manifests", "batches"):
+        parts = ("manifests", "batches")
+    elif allow_legacy and not create:
+        # Older manifests can point directly to a TSV under a real directory.
+        parts = ("batches",) if path.parent.name == "batches" else ()
+    else:
         raise BatchError("Expected a BIDS batch directory.")
-    root = path.parents[len(parts)]
-    if root.joinpath(*parts) != path.parent:
-        raise BatchError("Expected a BIDS batch directory.")
-    directory = os.open(root, flags)
+    directory = os.open(path.parents[len(parts)], flags)
     try:
         for part in parts:
             if create:
@@ -94,27 +99,69 @@ def _read_file(directory: int, name: str) -> tuple[os.stat_result, bytes]:
         return current, data
 
 
-def read_table(path: Path, *, strict: bool = False) -> manifests.ManifestTable:
-    with _directory(path, create=False) as directory:
+def _validate_table(table: manifests.ManifestTable, compact: Sequence[str] | None) -> None:
+    if compact is not None and not set(COLUMNS).issubset(table.columns) and set(table.columns) != set(compact):
+        alternative = f" or exactly {', '.join(compact)}" if compact else ""
+        raise BatchError(f"Use batch columns {', '.join(COLUMNS)}{alternative}. Regenerate the batch if needed.")
+    fields = [field for field in COLUMNS if field in table.columns]
+    for index, row in enumerate(table.rows, start=2):
+        for field in fields:
+            value = row[field]
+            if "$" in value or '"' in value or not value.isprintable() or value != value.strip():
+                raise BatchError(
+                    f"Use a literal {field} without outer whitespace, quotes, environment references "
+                    f"or control characters in batch row {index}."
+                )
+
+
+def read_table(
+    path: Path, *, strict: bool = False, compact: Sequence[str] | None = None, allow_legacy: bool = False
+) -> manifests.ManifestTable:
+    with _directory(path, create=False, allow_legacy=allow_legacy) as directory:
         _, raw = _read_file(directory, path.name)
-    return manifests.parse_manifest_table(
-        raw, file_path=path, strict_rows=strict,
-        required_columns=COLUMNS if strict else (), required_values=("subject_id",) if strict else (),
+    table = manifests.parse_manifest_table(
+        raw, file_path=path, strict_rows=True, required_values=("subject_id",),
     )
+    _validate_table(table, () if strict else compact)
+    return table
 
 
-def read_rows(path: Path, *, expected: manifests.ManifestTable | None = None) -> list[dict[str, str]]:
+def read_optional_table(
+    path: Path, *, expected: manifests.ManifestTable | None = None, compact: Sequence[str] | None = None
+) -> manifests.ManifestTable | None:
     try:
-        table = read_table(path, strict=expected is not None)
+        table = read_table(path, strict=expected is not None, compact=compact)
     except FileNotFoundError:
         if expected is not None:
             raise BatchError(f"BIDS batch disappeared while planning. Review {path}.")
-        return []
+        return None
     except (OSError, ValueError) as exc:
         raise BatchError(f"Invalid BIDS batch {path}. {exc}") from exc
     if expected is not None and (table.columns != expected.columns or table.rows != expected.rows):
         raise BatchError(f"BIDS batch changed while planning. Review {path}.")
-    return list(table.rows)
+    return table
+
+
+def read_rows(path: Path, *, expected: manifests.ManifestTable | None = None) -> list[dict[str, str]]:
+    table = read_optional_table(path, expected=expected)
+    return list(table.rows) if table else []
+
+
+def read_runtime_table(
+    path: Path, batch: Mapping, *, compact: Sequence[str] = ()
+) -> manifests.ManifestTable:
+    """Check a staged table against any evidence recorded by its planner."""
+    try:
+        table = read_table(path, compact=compact, allow_legacy=True)
+    except (OSError, ValueError) as exc:
+        raise BatchError(f"Cannot read BIDS batch {path}. Check the staged inputs and replan. {exc}") from exc
+    if "source_sha256" in batch and table.source_sha256 != batch["source_sha256"]:
+        raise BatchError(f"BIDS batch SHA-256 digest changed: {path}. Review the batch and replan.")
+    if not table.rows:
+        raise BatchError(f"BIDS batch is empty: {path}")
+    if "row_count" in batch and (type(batch["row_count"]) is not int or batch["row_count"] != len(table.rows)):
+        raise BatchError(f"BIDS batch row_count does not match {path}. Review the batch and replan.")
+    return table
 
 
 @contextmanager
@@ -167,6 +214,7 @@ def publish(
         expected = manifests.parse_manifest_table(
             data, file_path=path, strict_rows=True, required_values=("subject_id",),
         )
+        _validate_table(expected, ())
         if len(expected.rows) != len(rows) or any(
             actual != dict.fromkeys(expected.columns, "") | dict(row)
             for actual, row in zip(expected.rows, rows)

@@ -146,6 +146,20 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                     self.assertFalse(plan.parent.exists())
                 infer.assert_not_called()
 
+    def test_runtime_batch_alias_rejected_before_feat_planning(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        manifest, plan, script = _build_manifest(workspace_root=root, mode="local", runtime_profile={})
+        batch = root / manifest["batch"]["path"]
+        alias = batch.with_name("alias.tsv")
+        alias.symlink_to(batch)
+        manifest["batch"]["path"] = str(alias.relative_to(root))
+        with mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "batch"):
+                build_runtime_plan(
+                    manifest=manifest, workspace_root=str(root), plan_path=str(plan), command_script_path=str(script)
+                )
+        self.assertFalse(plan.parent.exists())
+
     def test_rendered_batch_digest_binds_order_and_contents(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir) / "workspace"
@@ -206,7 +220,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 self.assertFalse(plan.parent.exists())
                 linked_plan = root / "plan.json"
                 linked_plan.hardlink_to(batch)
-                with self.assertRaisesRegex(ValueError, "collision"):
+                with self.assertRaisesRegex(ValueError, "extra hard links"):
                     build_runtime_plan(
                         manifest=manifest, workspace_root=str(root),
                         plan_path=str(linked_plan), command_script_path=str(script)

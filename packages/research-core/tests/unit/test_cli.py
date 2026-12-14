@@ -1052,6 +1052,53 @@ class CoreCliTests(unittest.TestCase):
             ],
         )
 
+    def test_literal_preprocessing_batch_is_bound_to_the_saved_plan(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        project = self._write_bids_discovery_workspace(root)
+        batch = project / "manifests/batches/discovered_batch.tsv"
+        self.enterContext(mock.patch.dict(os.environ, {"MOCK_ROW": "changed"}, clear=True))
+        self.enterContext(mock.patch("shutil.which", return_value=None))
+        self.enterContext(mock.patch("subprocess.run", side_effect=AssertionError))
+        header = "subject_id\tsession_id\ttask_id\trun_id"
+        for name, text, filters in (
+            ("compact", "subject_id\tsession_id\nsub-001\tses-01\n", []),
+            ("padded", "session_id\tsubject_id\nses-01\tsub-001\n", ["--subject-id", "001"]),
+            ("literal", header + "\tnote\nsub-001\tses-01\t\t\t  ${MOCK_ROW}  \n", ["--subject-id", "001"]),
+        ):
+            with self.subTest(name=name):
+                batch.write_text(text)
+                code, _ = self._run_cli_for_workspace(
+                    ["run", "plan", "preprocess", "bids", "--run-id", name, *filters],
+                    workspace_root=root, artifact_root=root / "artifacts",
+                )
+                self.assertEqual(code, 0)
+                saved = load_yaml(root / "artifacts/runs" / name / "run-manifest.yaml")["batch"]
+                rendered = root / saved["path"]
+                if filters:
+                    self.assertEqual(rendered.read_text(), text if name == "literal" else header + "\nsub-001\tses-01\t\t\n")
+                self.assertEqual(saved["row_count"], 1)
+                self.assertEqual(saved["source_sha256"], hashlib.sha256(rendered.read_bytes()).hexdigest())
+
+    def test_preprocessing_schema_before_planning(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        project = self._write_bids_discovery_workspace(root)
+        batch = project / "manifests/batches/discovered_batch.tsv"
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("shutil.which", return_value=None))
+        self.enterContext(mock.patch("subprocess.run", side_effect=AssertionError))
+        for i, text in enumerate((
+            "subject_id\tsession_id\ttask_id\trnu_id\nsub-001\tses-01\t\t\n",
+            "subject_id\tsession_id\nsub-001\n",
+            "subject_id\tsession_id\nsub-001\t${SESSION}\n",
+        )):
+            batch.write_text(text)
+            with self.subTest(text=text), self.assertRaisesRegex(SystemExit, "batch|subject_id"):
+                self._run_cli_for_workspace(
+                    ["run", "plan", "preprocess", "bids", "--run-id", f"invalid-{i}"],
+                    workspace_root=root, artifact_root=root / "artifacts",
+                )
+            self.assertFalse((root / f"artifacts/runs/invalid-{i}/run-manifest.yaml").exists())
+
     def test_preprocessing_batch_publication_rejects_linked_and_unsafe_destinations(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         project = self._write_bids_discovery_workspace(root)

@@ -740,6 +740,67 @@ class AnalysisCliTests(unittest.TestCase):
         actions = self.enterContext(mock.patch("research_platform.core.cli._build_sync_plan_actions", return_value=[]))
         return root, cli, verify, batch, config, actions
 
+    def test_implicit_batch_show_identifies_missing_preprocessing_default(self):
+        _, cli, _, batch, _, _ = self._mixed_scope()
+        self.assertEqual(json.loads(cli("batch", "show")[1])["name"], "sessions")
+        batch.with_name("sessions.tsv").unlink()
+        with self.assertRaisesRegex(SystemExit, "sessions"):
+            cli("batch", "show")
+        self.assertEqual(json.loads(cli("batch", "show", "--batch", batch.stem)[1])["name"], batch.stem)
+
+    def test_bids_batch_header_and_explicit_missing_batch(self):
+        _, cli, _, batch, _ = self._scope_fixture()
+        batch.write_text("subject_id\tsession_id\ttask_id\trun_id\n")
+        payload = json.loads(cli("batch", "show", "--batch", batch.stem)[1])
+        self.assertEqual(payload["row_count"], 0)
+        self.assertEqual(payload["columns"], ["subject_id", "session_id", "task_id", "run_id"])
+        with self.assertRaisesRegex(SystemExit, "missing|not found"):
+            cli("batch", "show", "--batch", "missing")
+
+    def test_preprocessing_schema_validated_before_remote_checks(self):
+        _, cli, verify, batch, config, actions = self._mixed_scope()
+        sessions = batch.with_name("sessions.tsv")
+        sessions.write_text("subject_id\tsession_id\ttask_id\trnu_id\nsub-007\t\tstudy\t02\n")
+        for command in (("verify", "data"), ("sync", "data", "--selected-only")):
+            with self.subTest(command=command), self.assertRaisesRegex(SystemExit, "run_id"):
+                cli("hpc", *command, "--batch", "sessions")
+        preprocessing = config.with_name("preprocessing.yaml")
+        document = load_yaml(preprocessing)
+        document["preprocessing"].update(
+            tool="deepprep", tool_adapter="research_platform.neuro.deepprep.adapter:DeepPrepAdapter",
+        )
+        write_yaml(preprocessing, document)
+        sessions.write_text("subject_id\nsub-007\n")
+        with self.assertRaisesRegex(SystemExit, "task_id"):
+            cli("hpc", "verify", "data", "--batch", "sessions")
+        verify.assert_not_called()
+        actions.assert_not_called()
+
+    def test_preprocessing_schema_deepprep_mode_is_explicit(self):
+        _, cli, verify, batch, config, _ = self._mixed_scope()
+        preprocessing = config.with_name("preprocessing.yaml")
+        document = load_yaml(preprocessing)
+        document["preprocessing"].update(
+            tool="deepprep", tool_adapter="research_platform.neuro.deepprep.adapter:DeepPrepAdapter",
+        )
+        batch.with_name("sessions.tsv").write_text("subject_id\nsub-007\n")
+        expected_files = self.enterContext(mock.patch(
+            "research_platform.neuro.deepprep.adapter.DeepPrepAdapter.expected_remote_input_files",
+            return_value=["/remote/study/sub-007/anat/sub-007_T1w.nii.gz"],
+        ))
+        for options in ("invalid", {"anat_only": False}, {"anat_only": True, "bold_only": True}):
+            document["preprocessing"]["tool_options"] = options
+            write_yaml(preprocessing, document)
+            with self.subTest(options=options), self.assertRaises(SystemExit):
+                cli("hpc", "verify", "data", "--batch", "sessions")
+        verify.assert_not_called()
+        expected_files.assert_not_called()
+        document["preprocessing"]["tool_options"] = {"anat_only": True}
+        write_yaml(preprocessing, document)
+        self.assertEqual(cli("hpc", "verify", "data", "--batch", "sessions")[0], 0)
+        expected_files.assert_called_once()
+        verify.assert_called_once()
+
     def test_batch_workflow_verify_and_sync_select_matching_adapter(self):
         root, cli, verify, batch, _, actions = self._mixed_scope()
         for name, workflow, expected in ((None, "preprocess", 4), ("sessions", "preprocess", 4), (batch.stem, "analysis", 3)):
@@ -795,6 +856,7 @@ class AnalysisCliTests(unittest.TestCase):
             tool="deepprep", tool_adapter="research_platform.neuro.deepprep.adapter:DeepPrepAdapter",
         )
         write_yaml(preprocessing, document)
+        batch.with_name("sessions.tsv").write_text("subject_id\tsession_id\ttask_id\trun_id\nsub-007\t\t\t\n")
         raw = root / "study/sub-007/func/sub-007_task-study_run-02_bold.nii.gz"
         raw.parent.mkdir(parents=True)
         raw.touch()

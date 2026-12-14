@@ -11,7 +11,8 @@ from typing import Any, Mapping
 
 from research_platform.utils.text import optional_text as _optional_text
 
-from ....core.manifests import filter_manifest_rows, normalize_filter_values, read_manifest_table
+from ....core.bids_batches import read_runtime_table
+from ....core.manifests import filter_manifest_rows, normalize_filter_values
 from ....core.runtime_plan import execute_runtime_plan_steps
 from ..._bold import RUN_FIELDS
 from ...events.files import inspect_numeric_event_file
@@ -56,7 +57,7 @@ def build_runtime_plan(
     output_config = dict(stage_config.get("outputs", {}))
     output_desc = _resolve_output_desc(output_config.get("desc"))
 
-    batch_path = _resolve_manifest_path(workspace_root, manifest["batch"]["path"])
+    batch_path = Path(workspace_root) / manifest["batch"]["path"]
     batch_rows = _read_batch_rows(batch_path, manifest, stage_config)
     dataset_root = _resolve_manifest_path(workspace_root, manifest["dataset"]["root"])
     resolution_context = dict(analysis_block)
@@ -339,19 +340,8 @@ def _resolve_manifest_path(workspace_root: str | Path, value: Any) -> Path:
 def _read_batch_rows(
     path: Path, manifest: Mapping[str, Any], stage: Mapping[str, Any]
 ) -> list[dict[str, str]]:
-    try:
-        table = read_manifest_table(
-            path, strict_rows=True, required_columns=tuple(RUN_FIELDS.values()), required_values=("subject_id",)
-        )
-    except OSError as exc:
-        raise ValueError(f"Cannot read FEAT batch {path}. Check the staged inputs and replan.") from exc
     batch = manifest["batch"]
-    if "source_sha256" in batch and table.source_sha256 != batch["source_sha256"]:
-        raise ValueError(f"FEAT batch SHA-256 digest changed: {path}. Review the batch and replan.")
-    if not table.rows:
-        raise ValueError(f"FEAT batch is empty: {path}")
-    if "row_count" in batch and (type(batch["row_count"]) is not int or batch["row_count"] != len(table.rows)):
-        raise ValueError(f"FEAT batch row_count does not match {path}. Review the batch and replan.")
+    table = read_runtime_table(path, batch)
 
     selection = manifest.get("selection", {})
     filters = batch.get("filters", {})

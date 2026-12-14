@@ -8,6 +8,7 @@ import re
 import shlex
 from typing import Any, Mapping, Sequence
 
+from research_platform.core.bids_batches import read_runtime_table
 from research_platform.core.config import resolve_env_value
 
 from .selection import normalize_entity_label
@@ -48,6 +49,10 @@ def build_runtime_plan(
     command_script_path: str | Path,
 ) -> dict[str, Any]:
     workspace_root_path = Path(workspace_root).resolve()
+    options = manifest.get("tool", {}).get("options") or {}
+    batch_path = Path(workspace_root) / manifest["batch"]["path"]
+    batch = read_runtime_table(batch_path, manifest["batch"], compact=compact_batch_columns(options))
+    resolved_tool_options = _normalize_tool_options(options)
     output_root = _resolve_manifest_path(workspace_root_path, manifest["execution"]["output_dir"])
     work_root = _resolve_manifest_path(workspace_root_path, manifest["execution"]["work_dir"])
     plan_path_obj = Path(plan_path).resolve()
@@ -63,10 +68,8 @@ def build_runtime_plan(
 
     raw_bids_root = _resolve_manifest_path(workspace_root_path, manifest["dataset"]["root"])
     fs_license_file = _resolve_fs_license_file(manifest=manifest, workspace_root=workspace_root_path)
-    batch_rows = _read_batch_rows(_resolve_manifest_path(workspace_root_path, manifest["batch"]["path"]))
     runtime_resources = _resolve_runtime_resources(manifest.get("resources"))
     runtime_backend = _resolve_runtime_backend(manifest)
-    resolved_tool_options = _normalize_tool_options(manifest.get("tool", {}).get("options"))
     selection = _normalize_selection(manifest.get("selection", {}))
     output_config = dict(manifest.get("tool", {}).get("output", {})) if isinstance(manifest.get("tool", {}).get("output"), dict) else {}
     container_prep = _build_container_prep_step(
@@ -86,7 +89,7 @@ def build_runtime_plan(
         execution_pull_mode = "never"
 
     steps: list[dict[str, Any]] = []
-    for unit in _runtime_units_from_rows(batch_rows, selection=selection, tool_options=resolved_tool_options):
+    for unit in _runtime_units_from_rows(list(batch.rows), selection=selection, tool_options=resolved_tool_options):
         unit_id = _sanitize_label(_unit_dir_name(unit=unit, output_config=output_config))
         unit_output_root = output_data_root / unit_id
         unit_work_root = work_root / unit_id
@@ -200,11 +203,14 @@ def _resolve_manifest_path(workspace_root: Path, value: Any) -> Path:
     return (workspace_root / candidate).resolve()
 
 
-def _read_batch_rows(path: Path) -> list[dict[str, str]]:
-    import csv
-
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        return [{key: str(value or "").strip() for key, value in row.items()} for row in csv.DictReader(handle, delimiter="\t")]
+def compact_batch_columns(tool_options: Mapping[str, Any]) -> tuple[str, ...]:
+    if not isinstance(tool_options, Mapping):
+        raise ValueError("DeepPrep tool_options must be a mapping.")
+    if _coerce_bool(tool_options.get("anat_only")):
+        if _coerce_bool(tool_options.get("bold_only")):
+            raise ValueError("DeepPrep anat_only and bold_only cannot both be true.")
+        return ("subject_id",)
+    return ("subject_id", "task_id")
 
 
 def _resolve_fs_license_file(*, manifest: Mapping[str, Any], workspace_root: Path) -> Path:

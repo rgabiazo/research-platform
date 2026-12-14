@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from research_platform.core.bids_batches import read_runtime_table
 from research_platform.utils.text import optional_text as _optional_text
 
 from .command import (
@@ -35,6 +36,10 @@ _ALLOWED_RUNTIME_GROUPINGS = frozenset({"compatible", "row"})
 
 
 class FmripostAromaAdapter:
+    @staticmethod
+    def compact_batch_columns(tool_options: dict[str, Any]) -> tuple[str, ...]:
+        return ("subject_id", "session_id")
+
     def tool_name(self) -> str:
         return "fmripost_aroma"
 
@@ -200,18 +205,12 @@ class FmripostAromaAdapter:
         plan_path: str,
         command_script_path: str,
     ) -> dict[str, Any]:
-        import csv
         import os
 
-        from research_platform.core.config import resolve_env_value
-
         workspace_root_path = Path(workspace_root).resolve()
-        batch_path = _resolve_manifest_path(workspace_root_path, manifest["batch"]["path"])
-        with batch_path.open("r", encoding="utf-8", newline="") as handle:
-            batch_rows = [
-                {key: resolve_env_value(value) or "" for key, value in row.items()}
-                for row in csv.DictReader(handle, delimiter="\t")
-            ]
+        batch_path = Path(workspace_root) / manifest["batch"]["path"]
+        options = manifest.get("tool", {}).get("options") or {}
+        batch = read_runtime_table(batch_path, manifest["batch"], compact=self.compact_batch_columns(options))
 
         mode = str(manifest["execution"]["mode"])
         local_backend = os.environ.get("RP_FMRIPOST_AROMA_LOCAL_BACKEND", DEFAULT_LOCAL_BACKEND)
@@ -234,7 +233,7 @@ class FmripostAromaAdapter:
             raw_bids_root=_resolve_manifest_path(workspace_root_path, manifest["dataset"]["root"]),
             derivative_root=_resolve_manifest_path(workspace_root_path, manifest["dataset"]["derivative_root"]),
             derivative_name=str(manifest["dataset"]["derivative_name"]),
-            batch_rows=batch_rows,
+            batch_rows=list(batch.rows),
             output_root=_resolve_manifest_path(workspace_root_path, manifest["execution"]["output_dir"]),
             work_root=_resolve_manifest_path(workspace_root_path, manifest["execution"]["work_dir"]),
             plan_path=plan_path,

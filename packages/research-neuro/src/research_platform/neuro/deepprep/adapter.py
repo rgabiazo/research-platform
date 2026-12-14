@@ -7,7 +7,7 @@ from typing import Any, Mapping
 
 from research_platform.utils.text import optional_text as _optional_text
 
-from .command import build_runtime_plan
+from .command import build_runtime_plan, compact_batch_columns
 from .selection import discover_batch_rows, expected_remote_input_files
 
 _ALLOWED_TOOL_OPTIONS = frozenset(
@@ -34,6 +34,8 @@ _ALLOWED_VOLUME_SPACES = frozenset({"None", "MNI152NLin6Asym", "MNI152NLin2009cA
 
 
 class DeepPrepAdapter:
+    compact_batch_columns = staticmethod(compact_batch_columns)
+
     def tool_name(self) -> str:
         return "deepprep"
 

@@ -869,6 +869,14 @@ plus signs and zero padding. Every row needs a subject. A blank session,
 task or run cell can select several distinct runs when that field has no
 active selector. Avoid duplicate or overlapping rows.
 
+`rp batch show` inspects the table structure and displays headers even
+for a starter batch with zero rows. A missing BIDS file raises an error.
+In a mixed project, the preprocessing default takes precedence. Pass
+`--batch` with the FEAT batch name. Planning checks the workflow's column
+requirements. Use literal labels without surrounding whitespace or
+environment references. Metadata values remain literal. Check the
+[preprocessing batch formats](how-to/hpc-setup.md#review-a-bids-batch-before-planning).
+
 For older batches, correct misspelled headers or rediscover with a fresh
 `--batch` name. Review the rows before replanning and use the same name
 for planning and submission. Use explicit empty cells only for
@@ -1070,9 +1078,9 @@ With no active selectors, the plan uses the original project TSV. In either
 case `batch.source_sha256` covers the bytes of the TSV named by `batch.path`.
 FEAT checks this digest and the row count before building its runtime plan.
 Replan under a new workflow run ID after any batch edit, including row
-reordering. Older manifests without the digest cannot detect same-size
-changes. Replan those runs to bind the TSV. The digest does not cover images
-or timing and confound files.
+reordering. Older manifests check each value only when present. A row count
+alone cannot detect substitutions or reordering. Replan runs without a
+digest to bind the TSV. The digest excludes images, timings and confounds.
 
 For `rp batch discover analysis bids` and `rp hpc verify data`, use `--run-id`
 for the BIDS run label. In a project with both workflows, use
