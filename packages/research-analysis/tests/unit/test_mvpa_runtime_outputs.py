@@ -59,6 +59,8 @@ _PATTERN_ROW_HEADER = [
     "noise_feature_count",
     "noise_voxel_index_hash",
     "noise_status",
+    "feature_space_id",
+    "roi_definition_id",
 ]
 _PATTERN_QC_HEADER = [
     "level",
@@ -157,6 +159,8 @@ def _pattern_result() -> MvpaPatternRowPreparationResult:
         noise_feature_count=2,
         noise_voxel_index_hash="hash-a",
         noise_status="ok",
+        feature_space_id="aligned-space",
+        roi_definition_id="mask-a",
     )
     group = PreparedMvpaPatternGroup(
         group_id="g1",
@@ -319,6 +323,8 @@ def test_prepared_pattern_outputs_write_rows_qc_and_deterministic_columns(tmp_pa
     assert rows[0]["noise_values"] == "[0.25,0.5]"
     assert rows[0]["noise_usable"] == "true"
     assert rows[0]["noise_status"] == "ok"
+    assert rows[0]["feature_space_id"] == "aligned-space"
+    assert rows[0]["roi_definition_id"] == "mask-a"
 
     qc_rows = _read_tsv(output_root / qc_path)
     assert len(qc_rows) == 1
@@ -474,15 +480,17 @@ def test_prepared_summary_outputs_write_summaries_qc_and_provenance(tmp_path: Pa
     assert provenance["input_provenance"]["output_written"] is False
 
 
-def test_runtime_outputs_preserve_grouping_columns_and_condition_pair_ids(tmp_path: Path) -> None:
+@pytest.mark.parametrize("space", [None, "legacy-space"])
+def test_runtime_outputs_preserve_grouping_columns_and_condition_pair_ids(tmp_path: Path, space: str | None) -> None:
     output_root = tmp_path / "cache"
     group_key = {"participant_id": "participant-a", "task_id": "task-alpha"}
+    pattern_key = {**group_key, "feature_space_id": space} if space else group_key
     pattern_result = {
         "groups": [
             {
                 "group_id": "group-alpha",
-                "group_key": group_key,
-                "group_by": ["participant_id", "task_id"],
+                "group_key": pattern_key,
+                "group_by": list(pattern_key),
                 "cv_unit": "run",
                 "cv_labels": ["run-a"],
                 "condition_ids": ["condition-a"],
@@ -585,6 +593,8 @@ def test_runtime_outputs_preserve_grouping_columns_and_condition_pair_ids(tmp_pa
     assert pattern_rows[0]["mean_centering_applied"] == "true"
     assert pattern_rows[0]["event_count"] == "2"
     assert pattern_rows[0]["noise_status"] == ""
+    assert pattern_rows[0]["feature_space_id"] == (space or "")
+    assert pattern_rows[0]["roi_definition_id"] == ""
 
     assert _header(output_root / "distances/rows.tsv") == [*_DISTANCE_HEADER, "participant_id", "task_id"]
     distance_rows = _read_tsv(output_root / "distances/rows.tsv")

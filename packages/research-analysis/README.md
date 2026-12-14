@@ -168,9 +168,28 @@ unique ID and a unique mapping of grouping columns to values. Use
 needs the same key and CV unit as its group, a distinct nonnegative integer
 source index and the declared feature width. Use integers for counts.
 List all observed CV labels and condition IDs exactly once. The order
-of `condition_ids` controls pair order. Supplied voxel orders, index hashes
-and producer centering declarations must agree within a group. A scope of
-`none` means no centering.
+of `condition_ids` controls pair order. Supplied voxel orders, index hashes,
+`feature_space_id`, `roi_definition_id` and producer centering declarations
+must agree within a group. A scope of `none` means no centering.
+
+Identity normalization ignores noise. For diagonal normalization supply
+ordered, positive finite `noise_values`, boolean `noise_usable=True` and
+a `noise_voxel_index_hash` matching both row and group voxel hashes.
+Use an integer `noise_feature_count` equal to the pattern width on
+caller-built rows. Preparation infers an omitted count from the vector.
+Valid optional `noise_status` values are `ok`, `warning` and `usable`.
+On raw mappings, supply `variance` if declaring `noise_value_kind`.
+Status and kind accept mixed case. When declaring `noise_voxel_order`,
+`noise_feature_space_id` or `noise_roi_definition_id`, supply the same
+label in the corresponding pattern field without the `noise_` prefix.
+
+Prepared manual `drop_features` also accepts finite vectors containing
+nonpositive values with `noise_usable=False` and
+`noise_status="nonpositive_noise_values"`. Regenerate older unusable
+rows missing the status. All contributing observations in a run must
+agree on one vector, even across disjoint pairs. See
+[distance conventions](../../docs/mvpa-crossnobis.md#distance-conventions)
+for pooling and feature selection.
 
 The native and manual estimators retain exact means of the binary64
 observations within each condition and CV unit. They also retain exact

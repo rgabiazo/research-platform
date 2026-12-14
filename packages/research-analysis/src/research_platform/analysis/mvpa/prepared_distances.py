@@ -34,6 +34,7 @@ from .manual_crossnobis import (
     NOISE_NONPOSITIVE_POLICY_FILTER_NONPOSITIVE_FEATURES,
     NOISE_NONPOSITIVE_POLICY_STRICT,
     SUPPORTED_NOISE_NONPOSITIVE_POLICIES,
+    _validated_warn_dropped_feature_fraction,
     compute_manual_diagonal_crossnobis_v1,
 )
 from .row_preparation import (
@@ -236,7 +237,7 @@ def compute_mvpa_distances_from_prepared_groups(
     selected_pairs = _validated_condition_pairs(condition_pairs)
     thresholds = _validated_threshold_sweeps(threshold_sweeps)
     resolved_noise_policy = _validated_noise_nonpositive_policy(noise_nonpositive_policy)
-    resolved_min_retained_features = _validated_min_retained_features(min_retained_features)
+    resolved_min_retained_features = _count(min_retained_features, field_name="min_retained_features", minimum=1)
     if engine_name == ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1:
         resolved_min_retained_features = _manual_min_valid_voxels(
             resolved_noise_policy, min_retained_features=resolved_min_retained_features,
@@ -520,12 +521,10 @@ def _rows_by_pair(
 
 def _pair_support(
     rows: Sequence[PreparedMvpaPatternRow], pair: _ConditionPairSelection,
-    *, valid_runs: set[str] | None = None,
 ) -> _PairSupport:
-    if valid_runs is None:
-        left = {row.cv_label for row in rows if row.condition_id == pair.left}
-        right = {row.cv_label for row in rows if row.condition_id == pair.right}
-        valid_runs = left & right
+    left = {row.cv_label for row in rows if row.condition_id == pair.left}
+    right = {row.cv_label for row in rows if row.condition_id == pair.right}
+    valid_runs = left & right
     return _PairSupport(
         pair,
         tuple(row for row in rows if row.cv_label in valid_runs),
@@ -566,25 +565,23 @@ def _compute_group_distances(
         if validation:
             return (), validation
 
-    if engine_name == ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1:
-        return _compute_manual_diagonal_group_distances(
-            group,
-            rows=selected_rows,
-            pairs=pairs,
-            metric=metric,
-            noise_normalization_method=noise_normalization_method,
-            minimum_cv_units=minimum_cv_units,
-            threshold_sweeps=threshold_sweeps,
-            noise_nonpositive_policy=noise_nonpositive_policy,
-            min_retained_features=min_retained_features,
-            warn_dropped_feature_fraction=warn_dropped_feature_fraction,
-        )
-
+    manual = engine_name == ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1
     supports: dict[frozenset[str], _PairSupport] = {}
     qc_rows: list[PreparedMvpaDistanceQcRow] = []
     for pair, pair_rows in _rows_by_pair(selected_rows, pairs):
         support = _pair_support(pair_rows, pair)
-        if support.excluded:
+        if manual:
+            for label in _first_seen(row.cv_label for row in support.excluded):
+                qc_rows.append(_qc_row(
+                    level="cv_unit", status="warning", code="manual_pair_missing_condition_in_run",
+                    message=(
+                        f"Group {group.group_id} CV unit {label!r} does not have both "
+                        f"{pair.left!r} and {pair.right!r} and cannot contribute to this pair."
+                    ),
+                    group_id=group.group_id, group_key=group.group_key, cv_unit=group.cv_unit, cv_label=label,
+                    condition_id_a=pair.left, condition_id_b=pair.right, condition_pair_id=pair.id,
+                ))
+        elif support.excluded:
             qc_rows.append(_qc_row(
                 level="group", status="warning", code="unmatched_cv_units",
                 message=(
@@ -600,7 +597,7 @@ def _compute_group_distances(
             qc_rows.extend(failures)
         elif len(support.cv_labels) < minimum_cv_units:
             qc_rows.append(_qc_row(
-                level="group", status="failed", code="insufficient_cv_units",
+                level="group", status="failed", code="insufficient_valid_runs" if manual else "insufficient_cv_units",
                 message=(
                     f"Group {group.group_id} condition pair {pair.left}/{pair.right} requires "
                     f"{minimum_cv_units} matched CV units, found {len(support.cv_labels)}."
@@ -613,6 +610,20 @@ def _compute_group_distances(
             supports[pair.key] = support
     if not supports:
         return (), tuple(qc_rows)
+
+    if manual:
+        distances, manual_qc = _compute_manual_diagonal_group_distances(
+            group,
+            rows=selected_rows,
+            supports=tuple(supports.values()),
+            metric=metric,
+            noise_normalization_method=noise_normalization_method,
+            threshold_sweeps=threshold_sweeps,
+            noise_nonpositive_policy=noise_nonpositive_policy,
+            min_retained_features=min_retained_features,
+            warn_dropped_feature_fraction=warn_dropped_feature_fraction,
+        )
+        return distances, (*qc_rows, *manual_qc)
 
     try:
         dataset = _pattern_dataset_from_prepared_rows(group, selected_rows)
@@ -684,10 +695,9 @@ def _compute_manual_diagonal_group_distances(
     group: PreparedMvpaPatternGroup,
     *,
     rows: Sequence[PreparedMvpaPatternRow],
-    pairs: Sequence[_ConditionPairSelection],
+    supports: Sequence[_PairSupport],
     metric: str,
     noise_normalization_method: str,
-    minimum_cv_units: int,
     threshold_sweeps: Sequence[_ThresholdSweep],
     noise_nonpositive_policy: str,
     min_retained_features: int,
@@ -710,25 +720,28 @@ def _compute_manual_diagonal_group_distances(
         )
 
     distance_rows: list[PreparedMvpaDistanceRow] = []
-    qc_rows: list[PreparedMvpaDistanceQcRow] = []
+    cells, qc_rows = _manual_cells(group, rows, supports, metric=metric, policy=noise_nonpositive_policy)
     min_events = _minimum_events(threshold_sweeps)
 
-    for pair, pair_rows in _rows_by_pair(rows, pairs):
+    for support in supports:
+        pair = support.pair
         left, right = pair.left, pair.right
+        labels = support.cv_labels
+        if any((label, condition) not in cells for label in labels for condition in (left, right)):
+            # A failed cell invalidates this pair, even when other runs could meet the minimum.
+            continue
         try:
-            manual_runs, run_qc_rows = _manual_runs_from_prepared_rows(
-                group,
-                rows=pair_rows,
-                condition_id_a=left,
-                condition_id_b=right,
-                noise_nonpositive_policy=noise_nonpositive_policy,
-            )
-            qc_rows.extend(run_qc_rows)
-            support = _pair_support(pair_rows, pair, valid_runs={run.run_id for run in manual_runs})
-            failures = _observation_threshold_qc(group, support, threshold_sweeps)
-            if failures:
-                qc_rows.extend(failures)
-                continue
+            manual_runs = [
+                ManualCrossnobisRun(
+                    run_id=label,
+                    condition_a=cells[label, left].mean,
+                    condition_b=cells[label, right].mean,
+                    sigma_squared=cells[label, left].variances,
+                    event_count_a=cells[label, left].min_events,
+                    event_count_b=cells[label, right].min_events,
+                )
+                for label in labels
+            ]
             result = compute_manual_diagonal_crossnobis_v1(
                 manual_runs,
                 min_events=min_events,
@@ -752,20 +765,16 @@ def _compute_manual_diagonal_group_distances(
                 )
             )
             continue
-        if result.n_valid_runs < minimum_cv_units and result.status == "ok":
-            result_status = "insufficient_valid_runs"
-        else:
-            result_status = result.status
-        if result_status != "ok" or result.crossnobis is None:
+        if result.status != "ok" or result.crossnobis is None:
             qc_rows.append(
                 _qc_row(
                     level="group",
                     status="failed",
-                    code=result_status,
+                    code=result.status,
                     message=(
                         f"Group {group.group_id} condition pair {left}/{right} failed "
                         f"{ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1}: "
-                        f"{'; '.join(result.errors) if result.errors else result_status}."
+                        f"{'; '.join(result.errors) if result.errors else result.status}."
                     ),
                     group_id=group.group_id,
                     group_key=group.group_key,
@@ -836,229 +845,64 @@ def _compute_manual_diagonal_group_distances(
     return tuple(distance_rows), tuple(qc_rows)
 
 
-def _manual_runs_from_prepared_rows(
-    group: PreparedMvpaPatternGroup,
-    *,
-    rows: Sequence[PreparedMvpaPatternRow],
-    condition_id_a: str,
-    condition_id_b: str,
-    noise_nonpositive_policy: str,
-) -> tuple[tuple[ManualCrossnobisRun, ...], tuple[PreparedMvpaDistanceQcRow, ...]]:
-    rows_by_cv_condition: OrderedDict[tuple[str, str], list[PreparedMvpaPatternRow]] = OrderedDict()
-    for row in rows:
-        rows_by_cv_condition.setdefault((row.cv_label, row.condition_id), []).append(row)
+@dataclass(frozen=True)
+class _ManualCell:
+    mean: _PreparedMean
+    min_events: int | None
+    variances: tuple[float, ...]
 
-    cv_labels = _first_seen(row.cv_label for row in rows)
-    manual_runs: list[ManualCrossnobisRun] = []
+
+def _manual_cells(
+    group: PreparedMvpaPatternGroup,
+    rows: Sequence[PreparedMvpaPatternRow],
+    supports: Sequence[_PairSupport],
+    *,
+    metric: str,
+    policy: str,
+) -> tuple[dict[tuple[str, str], _ManualCell], list[PreparedMvpaDistanceQcRow]]:
+    """Validate each contributing row once, including across disjoint pairs."""
+    contributing = {row.pattern_id for support in supports for row in support.rows}
+    by_cell: dict[tuple[str, str], list[PreparedMvpaPatternRow]] = {}
+    variances: dict[str, tuple[float, ...]] = {}
+    invalid_cells: set[tuple[str, str]] = set()
+    conflicts: set[str] = set()
     qc_rows: list[PreparedMvpaDistanceQcRow] = []
-    for cv_label in cv_labels:
-        rows_a = tuple(rows_by_cv_condition.get((cv_label, condition_id_a), ()))
-        rows_b = tuple(rows_by_cv_condition.get((cv_label, condition_id_b), ()))
-        if not rows_a or not rows_b:
-            qc_rows.append(
-                _qc_row(
-                    level="cv_unit",
-                    status="warning",
-                    code="manual_pair_missing_condition_in_run",
-                    message=(
-                        f"Group {group.group_id} CV unit {cv_label!r} does not have both "
-                        f"{condition_id_a!r} and {condition_id_b!r}; it is not a valid manual run."
-                    ),
-                    group_id=group.group_id,
-                    group_key=group.group_key,
-                    condition_id_a=condition_id_a,
-                    condition_id_b=condition_id_b,
-                    cv_unit=group.cv_unit,
-                    cv_label=cv_label,
-                )
-            )
-            continue
-
-        noise_values, noise_qc_row = _manual_run_noise_values(
-            group,
-            cv_label=cv_label,
-            rows=(*rows_a, *rows_b),
-            condition_id_a=condition_id_a,
-            condition_id_b=condition_id_b,
-            noise_nonpositive_policy=noise_nonpositive_policy,
-        )
-        if noise_qc_row is not None:
-            qc_rows.append(noise_qc_row)
-            continue
-
-        manual_runs.append(
-            ManualCrossnobisRun(
-                run_id=cv_label,
-                condition_a=_PreparedMean([row.feature_values for row in rows_a]),
-                condition_b=_PreparedMean([row.feature_values for row in rows_b]),
-                sigma_squared=noise_values,
-                event_count_a=_minimum_present_event_count(rows_a),
-                event_count_b=_minimum_present_event_count(rows_b),
-            )
-        )
-    return tuple(manual_runs), tuple(qc_rows)
-
-
-def _manual_run_noise_values(
-    group: PreparedMvpaPatternGroup,
-    *,
-    cv_label: str,
-    rows: Sequence[PreparedMvpaPatternRow],
-    condition_id_a: str,
-    condition_id_b: str,
-    noise_nonpositive_policy: str,
-) -> tuple[tuple[float, ...], PreparedMvpaDistanceQcRow | None]:
-    if noise_nonpositive_policy == NOISE_NONPOSITIVE_POLICY_DROP_FEATURES:
-        usable_noise_rows = tuple(row for row in rows if row.noise_values)
-    else:
-        usable_noise_rows = tuple(row for row in rows if row.noise_usable is True and row.noise_values)
-    if not usable_noise_rows:
-        return (), _qc_row(
-            level="cv_unit",
-            status="failed",
-            code="manual_diagonal_noise_missing",
-            message=(
-                f"Group {group.group_id} CV unit {cv_label!r} has no usable diagonal noise values "
-                f"for pair {condition_id_a}/{condition_id_b}."
-            ),
-            group_id=group.group_id,
-            group_key=group.group_key,
-            condition_id_a=condition_id_a,
-            condition_id_b=condition_id_b,
-            cv_unit=group.cv_unit,
-            cv_label=cv_label,
-        )
-
-    hash_qc_row = _manual_run_noise_hash_qc_row(
-        group,
-        cv_label=cv_label,
-        rows=usable_noise_rows,
-        condition_id_a=condition_id_a,
-        condition_id_b=condition_id_b,
-    )
-    if hash_qc_row is not None:
-        return (), hash_qc_row
-
-    first = tuple(usable_noise_rows[0].noise_values)
-    if len(first) != group.feature_count:
-        return (), _qc_row(
-            level="cv_unit",
-            status="failed",
-            code="manual_diagonal_noise_feature_count_mismatch",
-            message=(
-                f"Group {group.group_id} CV unit {cv_label!r} noise feature count does not "
-                f"match group.feature_count={group.feature_count}."
-            ),
-            group_id=group.group_id,
-            group_key=group.group_key,
-            condition_id_a=condition_id_a,
-            condition_id_b=condition_id_b,
-            cv_unit=group.cv_unit,
-            cv_label=cv_label,
-        )
-    if noise_nonpositive_policy == NOISE_NONPOSITIVE_POLICY_STRICT:
-        for feature_index, value in enumerate(first):
-            try:
-                numeric_value = float(value)
-            except (TypeError, ValueError):
-                numeric_value = math.nan
-            if not math.isfinite(numeric_value):
-                return (), _qc_row(
-                    level="cv_unit",
-                    status="failed",
-                    code="manual_diagonal_noise_nonfinite_value",
-                    message=(
-                        f"Group {group.group_id} CV unit {cv_label!r} has non-finite "
-                        f"diagonal noise at feature {feature_index} for pair {condition_id_a}/{condition_id_b}."
-                    ),
-                    group_id=group.group_id,
-                    group_key=group.group_key,
-                    condition_id_a=condition_id_a,
-                    condition_id_b=condition_id_b,
-                    cv_unit=group.cv_unit,
-                    cv_label=cv_label,
-                    context={"feature_index": feature_index, "noise_nonpositive_policy": noise_nonpositive_policy},
-                )
-            if numeric_value <= 0.0:
-                return (), _qc_row(
-                    level="cv_unit",
-                    status="failed",
-                    code="manual_diagonal_noise_nonpositive_value",
-                    message=(
-                        f"Group {group.group_id} CV unit {cv_label!r} has zero or negative "
-                        f"diagonal noise at feature {feature_index} for pair {condition_id_a}/{condition_id_b}."
-                    ),
-                    group_id=group.group_id,
-                    group_key=group.group_key,
-                    condition_id_a=condition_id_a,
-                    condition_id_b=condition_id_b,
-                    cv_unit=group.cv_unit,
-                    cv_label=cv_label,
-                    context={"feature_index": feature_index, "noise_nonpositive_policy": noise_nonpositive_policy},
-                )
-    for row in usable_noise_rows[1:]:
-        if tuple(row.noise_values) != first:
-            return (), _qc_row(
-                level="cv_unit",
-                status="failed",
-                code="manual_diagonal_noise_mismatch_within_run",
-                message=(
-                    f"Group {group.group_id} CV unit {cv_label!r} has inconsistent diagonal "
-                    "noise values across condition rows."
-                ),
-                group_id=group.group_id,
-                group_key=group.group_key,
-                condition_id_a=condition_id_a,
-                condition_id_b=condition_id_b,
-                cv_unit=group.cv_unit,
-                cv_label=cv_label,
-            )
-    return first, None
-
-
-def _manual_run_noise_hash_qc_row(
-    group: PreparedMvpaPatternGroup,
-    *,
-    cv_label: str,
-    rows: Sequence[PreparedMvpaPatternRow],
-    condition_id_a: str,
-    condition_id_b: str,
-) -> PreparedMvpaDistanceQcRow | None:
-    group_voxel_hash = _optional_present_label(group.voxel_index_hash)
+    context = {
+        "metric": metric,
+        "engine_name": ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1,
+        "normalization_method": NOISE_NORMALIZATION_DIAGONAL,
+        "noise_nonpositive_policy": policy,
+    }
     for row in rows:
-        row_voxel_hash = _optional_present_label(row.voxel_index_hash)
-        noise_voxel_hash = _optional_present_label(row.noise_voxel_index_hash)
-        if (
-            group_voxel_hash is None
-            or row_voxel_hash is None
-            or noise_voxel_hash is None
-            or row_voxel_hash != group_voxel_hash
-            or noise_voxel_hash != group_voxel_hash
-        ):
-            return _qc_row(
-                level="cv_unit",
-                status="failed",
-                code="manual_diagonal_noise_voxel_hash_mismatch",
-                message=(
-                    f"Group {group.group_id} CV unit {cv_label!r} does not have aligned "
-                    "row, noise, and group voxel_index_hash values for manual diagonal noise."
-                ),
-                group_id=group.group_id,
-                group_key=group.group_key,
-                pattern_id=row.pattern_id,
-                condition_id=row.condition_id,
-                condition_id_a=condition_id_a,
-                condition_id_b=condition_id_b,
-                cv_unit=group.cv_unit,
-                cv_label=cv_label,
-                context={
-                    "source_row_index": row.source_row_index,
-                    "group_voxel_index_hash": group_voxel_hash,
-                    "row_voxel_index_hash": row_voxel_hash,
-                    "noise_voxel_index_hash": noise_voxel_hash,
-                },
-            )
-    return None
+        if row.pattern_id not in contributing:
+            continue
+        label = row.cv_label
+        key = (label, row.condition_id)
+        values, issues = _validated_diagonal_noise_values(group, row, context=context, manual_policy=policy)
+        if issues:
+            qc_rows.extend(issues)
+            invalid_cells.add(key)
+            continue
+        by_cell.setdefault(key, []).append(row)
+        if variances.setdefault(label, values) != values and label not in conflicts:
+            conflicts.add(label)
+            qc_rows.append(_qc_row(
+                level="cv_unit", status="failed", code="manual_diagonal_noise_mismatch_within_run",
+                message=f"Group {group.group_id} CV unit {label!r} requires one common variance vector.",
+                group_id=group.group_id, group_key=group.group_key, cv_unit=group.cv_unit, cv_label=label,
+                pattern_id=row.pattern_id, source_row_index=row.source_row_index, context=context,
+            ))
+
+    cells = {
+        key: _ManualCell(
+            _PreparedMean([row.feature_values for row in repeats]),
+            _minimum_present_event_count(repeats),
+            variances[key[0]],
+        )
+        for key, repeats in by_cell.items()
+        if key not in invalid_cells and key[0] not in conflicts
+    }
+    return cells, qc_rows
 
 
 def _minimum_events(threshold_sweeps: Sequence[_ThresholdSweep]) -> int | None:
@@ -1080,31 +924,15 @@ def _diagonal_variances_from_prepared_group(
     noise_aggregation: str,
 ) -> tuple[_PreparedMean | None, tuple[PreparedMvpaDistanceQcRow, ...]]:
     rows = tuple(group.rows)
-    base_context = _diagonal_noise_context(
-        metric=metric,
-        engine_name=engine_name,
-        normalization_method=normalization_method,
-        noise_aggregation=noise_aggregation,
-    )
-    if not rows:
-        return None, (
-            _qc_row(
-                level="group",
-                status="failed",
-                code="diagonal_noise_missing",
-                message=(
-                    f"Group {group.group_id} has no prepared rows from which to aggregate "
-                    "diagonal noise variances."
-                ),
-                group_id=group.group_id,
-                group_key=group.group_key,
-                cv_unit=group.cv_unit,
-                context=base_context,
-            ),
-        )
-
-    noise_available = tuple(_row_has_diagonal_noise_metadata(row) for row in rows)
-    if not any(noise_available):
+    base_context = {
+        "phase": "3B.4",
+        "metric": metric,
+        "engine_name": engine_name,
+        "normalization_method": normalization_method,
+        "noise_aggregation": noise_aggregation,
+    }
+    available = sum(_row_has_diagonal_noise_metadata(row) for row in rows)
+    if not available:
         return None, (
             _qc_row(
                 level="group",
@@ -1119,7 +947,7 @@ def _diagonal_variances_from_prepared_group(
         )
 
     qc_rows: list[PreparedMvpaDistanceQcRow] = []
-    if not all(noise_available):
+    if available < len(rows):
         qc_rows.append(
             _qc_row(
                 level="group",
@@ -1127,7 +955,7 @@ def _diagonal_variances_from_prepared_group(
                 code="diagonal_noise_partial_availability",
                 message=(
                     f"Group {group.group_id} has diagonal noise metadata for only "
-                    f"{sum(1 for available in noise_available if available)} of {len(rows)} prepared rows."
+                    f"{available} of {len(rows)} prepared rows."
                 ),
                 group_id=group.group_id,
                 group_key=group.group_key,
@@ -1137,39 +965,10 @@ def _diagonal_variances_from_prepared_group(
         )
 
     row_variances: list[tuple[float, ...]] = []
-    for row, available in zip(rows, noise_available):
-        row_context = _diagonal_noise_context(
-            metric=metric,
-            engine_name=engine_name,
-            normalization_method=normalization_method,
-            noise_aggregation=noise_aggregation,
-            expected_feature_count=group.feature_count,
-        )
-        if not available:
-            qc_rows.append(
-                _diagonal_noise_row_qc(
-                    group,
-                    row,
-                    code="diagonal_noise_missing",
-                    message=(
-                        f"Prepared row {row.source_row_index} in group {group.group_id} "
-                        "has no diagonal noise metadata."
-                    ),
-                    context=row_context,
-                )
-            )
-            continue
-
-        values, row_qc_rows = _validated_diagonal_noise_values(
-            group,
-            row,
-            metric=metric,
-            engine_name=engine_name,
-            normalization_method=normalization_method,
-            noise_aggregation=noise_aggregation,
-        )
-        qc_rows.extend(row_qc_rows)
-        if not row_qc_rows:
+    for row in rows:
+        values, issues = _validated_diagonal_noise_values(group, row, context=base_context)
+        qc_rows.extend(issues)
+        if not issues:
             row_variances.append(values)
 
     if qc_rows:
@@ -1182,188 +981,90 @@ def _validated_diagonal_noise_values(
     group: PreparedMvpaPatternGroup,
     row: PreparedMvpaPatternRow,
     *,
-    metric: str,
-    engine_name: str,
-    normalization_method: str,
-    noise_aggregation: str,
+    context: Mapping[str, Any],
+    manual_policy: str | None = None,
 ) -> tuple[tuple[float, ...], tuple[PreparedMvpaDistanceQcRow, ...]]:
-    qc_rows: list[PreparedMvpaDistanceQcRow] = []
-    base_context = _diagonal_noise_context(
-        metric=metric,
-        engine_name=engine_name,
-        normalization_method=normalization_method,
-        noise_aggregation=noise_aggregation,
-        expected_feature_count=group.feature_count,
-        noise_feature_count=row.noise_feature_count,
-        noise_value_count=len(row.noise_values),
-    )
+    issues: list[PreparedMvpaDistanceQcRow] = []
+    prefix = "manual_diagonal_noise_" if manual_policy is not None else "diagonal_noise_"
+    try:
+        count = _count(row.noise_feature_count, field_name="noise_feature_count")
+    except ValueError:
+        count = None
 
-    if row.noise_usable is not True:
-        qc_rows.append(
-            _diagonal_noise_row_qc(
-                group,
-                row,
-                code="diagonal_noise_unusable",
-                message=(
-                    f"Prepared row {row.source_row_index} in group {group.group_id} "
-                    "does not have noise_usable=True."
-                ),
-                context=base_context,
-            )
-        )
+    def fail(code: str, reason: str, **details: Any) -> None:
+        issues.append(_qc_row(
+            level="row", status="failed", code=prefix + code,
+            source_row_index=row.source_row_index, group_id=group.group_id, group_key=group.group_key,
+            pattern_id=row.pattern_id, condition_id=row.condition_id, cv_unit=row.cv_unit, cv_label=row.cv_label,
+            usable=True,
+            message=f"Prepared row {row.source_row_index} in group {group.group_id} {reason}.",
+            context={
+                **context,
+                "expected_feature_count": group.feature_count,
+                "noise_feature_count": count,
+                "noise_value_count": len(row.noise_values),
+                **details,
+            },
+        ))
 
+    if not _row_has_diagonal_noise_metadata(row):
+        fail("missing", "has no diagonal noise metadata")
+        return (), tuple(issues)
     if not row.noise_values:
-        qc_rows.append(
-            _diagonal_noise_row_qc(
-                group,
-                row,
-                code="diagonal_noise_values_missing",
-                message=(
-                    f"Prepared row {row.source_row_index} in group {group.group_id} "
-                    "has no noise_values for diagonal normalization."
-                ),
-                context=base_context,
-            )
+        fail("values_missing", "has no diagonal noise values")
+    if count != group.feature_count or len(row.noise_values) != group.feature_count:
+        fail(
+            "feature_count_mismatch",
+            f"requires {group.feature_count} variances and a matching integer noise_feature_count",
         )
-    elif len(row.noise_values) != group.feature_count:
-        qc_rows.append(
-            _diagonal_noise_row_qc(
-                group,
-                row,
-                code="diagonal_noise_feature_count_mismatch",
-                message=(
-                    f"Prepared row {row.source_row_index} in group {group.group_id} has "
-                    f"{len(row.noise_values)} noise_values but group.feature_count is {group.feature_count}."
-                ),
-                context=base_context,
-            )
-        )
-
-    if row.noise_feature_count != group.feature_count:
-        qc_rows.append(
-            _diagonal_noise_row_qc(
-                group,
-                row,
-                code="diagonal_noise_feature_count_mismatch",
-                message=(
-                    f"Prepared row {row.source_row_index} in group {group.group_id} declares "
-                    f"noise_feature_count={row.noise_feature_count!r}, expected {group.feature_count}."
-                ),
-                context=base_context,
-            )
-        )
-
-    group_voxel_hash = _optional_present_label(group.voxel_index_hash)
-    row_voxel_hash = _optional_present_label(row.voxel_index_hash)
-    noise_voxel_hash = _optional_present_label(row.noise_voxel_index_hash)
-    if (
-        group_voxel_hash is None
-        or row_voxel_hash is None
-        or noise_voxel_hash is None
-        or row_voxel_hash != group_voxel_hash
-        or noise_voxel_hash != group_voxel_hash
-    ):
-        qc_rows.append(
-            _diagonal_noise_row_qc(
-                group,
-                row,
-                code="diagonal_noise_voxel_hash_mismatch",
-                message=(
-                    f"Prepared row {row.source_row_index} in group {group.group_id} does not have "
-                    "aligned row, noise, and group voxel_index_hash values."
-                ),
-                context=base_context,
-            )
+    noise_hash = _clean_label(row.noise_voxel_index_hash)
+    if noise_hash is None or noise_hash != row.voxel_index_hash or noise_hash != group.voxel_index_hash:
+        fail(
+            "voxel_hash_mismatch", "requires matching pattern, noise and group voxel hashes",
+            group_voxel_index_hash=group.voxel_index_hash, row_voxel_index_hash=row.voxel_index_hash,
+            noise_voxel_index_hash=noise_hash,
         )
 
     values: list[float] = []
-    for feature_index, raw_value in enumerate(row.noise_values):
-        numeric_value, value_qc_row = _validated_diagonal_noise_value(
-            raw_value,
-            group=group,
-            row=row,
-            feature_index=feature_index,
-            metric=metric,
-            engine_name=engine_name,
-            normalization_method=normalization_method,
-            noise_aggregation=noise_aggregation,
-        )
-        if value_qc_row is not None:
-            qc_rows.append(value_qc_row)
+    dropping = manual_policy == NOISE_NONPOSITIVE_POLICY_DROP_FEATURES
+    invalid_count = nonpositive_count = 0
+    first_invalid = first_nonpositive = None
+    for index, raw in enumerate(row.noise_values):
+        try:
+            value = _real_number(raw, message="Expected finite real variance.")
+        except ValueError:
+            if first_invalid is None:
+                first_invalid = index
+            invalid_count += 1
             continue
-        values.append(numeric_value)
+        if value <= 0:
+            if first_nonpositive is None:
+                first_nonpositive = index
+            nonpositive_count += 1
+        values.append(value)
 
-    return tuple(values), tuple(qc_rows)
+    if invalid_count:
+        fail(
+            "nonfinite_value",
+            f"requires finite real variances (affected features: {invalid_count}, first index: {first_invalid})",
+            feature_index=first_invalid, affected_feature_count=invalid_count,
+        )
+    if nonpositive_count and not dropping:
+        fail(
+            "nonpositive_value",
+            f"requires positive variances (affected features: {nonpositive_count}, first index: {first_nonpositive})",
+            feature_index=first_nonpositive, affected_feature_count=nonpositive_count,
+        )
 
-
-def _validated_diagonal_noise_value(
-    value: object,
-    *,
-    group: PreparedMvpaPatternGroup,
-    row: PreparedMvpaPatternRow,
-    feature_index: int,
-    metric: str,
-    engine_name: str,
-    normalization_method: str,
-    noise_aggregation: str,
-) -> tuple[float, PreparedMvpaDistanceQcRow | None]:
-    context = _diagonal_noise_context(
-        metric=metric,
-        engine_name=engine_name,
-        normalization_method=normalization_method,
-        noise_aggregation=noise_aggregation,
-        expected_feature_count=group.feature_count,
-        noise_feature_count=row.noise_feature_count,
-        noise_value_count=len(row.noise_values),
-        feature_index=feature_index,
-    )
-    if isinstance(value, bool):
-        return 0.0, _diagonal_noise_row_qc(
-            group,
-            row,
-            code="diagonal_noise_nonfinite_value",
-            message=(
-                f"Prepared row {row.source_row_index} in group {group.group_id} has a non-numeric "
-                f"diagonal noise value at feature index {feature_index}."
-            ),
-            context=context,
-        )
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        return 0.0, _diagonal_noise_row_qc(
-            group,
-            row,
-            code="diagonal_noise_nonfinite_value",
-            message=(
-                f"Prepared row {row.source_row_index} in group {group.group_id} has a non-numeric "
-                f"diagonal noise value at feature index {feature_index}."
-            ),
-            context=context,
-        )
-    if not math.isfinite(numeric):
-        return 0.0, _diagonal_noise_row_qc(
-            group,
-            row,
-            code="diagonal_noise_nonfinite_value",
-            message=(
-                f"Prepared row {row.source_row_index} in group {group.group_id} has a non-finite "
-                f"diagonal noise value at feature index {feature_index}."
-            ),
-            context=context,
-        )
-    if numeric <= 0.0:
-        return 0.0, _diagonal_noise_row_qc(
-            group,
-            row,
-            code="diagonal_noise_nonpositive_value",
-            message=(
-                f"Prepared row {row.source_row_index} in group {group.group_id} has a non-positive "
-                f"diagonal noise value at feature index {feature_index}."
-            ),
-            context=context,
-        )
-    return numeric, None
+    status = _clean_label(row.noise_status) or ""
+    if dropping and nonpositive_count:
+        if row.noise_usable is not False or status != "nonpositive_noise_values":
+            fail("unusable", "requires noise_usable=False and noise_status=nonpositive_noise_values for feature dropping")
+    elif row.noise_usable is not True or (
+        row.noise_status is not None and status.lower() not in ("ok", "warning", "usable")
+    ):
+        fail("unusable", "requires noise_usable=True and, when provided, noise_status of ok, warning or usable")
+    return tuple(values), tuple(issues)
 
 
 def _row_has_diagonal_noise_metadata(row: PreparedMvpaPatternRow) -> bool:
@@ -1372,51 +1073,8 @@ def _row_has_diagonal_noise_metadata(row: PreparedMvpaPatternRow) -> bool:
         or bool(row.noise_values)
         or row.noise_feature_count is not None
         or row.noise_voxel_index_hash is not None
+        or row.noise_status is not None
     )
-
-
-def _diagonal_noise_row_qc(
-    group: PreparedMvpaPatternGroup,
-    row: PreparedMvpaPatternRow,
-    *,
-    code: str,
-    message: str,
-    context: Mapping[str, Any],
-) -> PreparedMvpaDistanceQcRow:
-    return _qc_row(
-        level="row",
-        status="failed",
-        code=code,
-        message=message,
-        source_row_index=row.source_row_index,
-        group_id=group.group_id,
-        group_key=group.group_key,
-        pattern_id=row.pattern_id,
-        condition_id=row.condition_id,
-        cv_unit=row.cv_unit,
-        cv_label=row.cv_label,
-        usable=True,
-        context=context,
-    )
-
-
-def _diagonal_noise_context(
-    *,
-    metric: str,
-    engine_name: str,
-    normalization_method: str,
-    noise_aggregation: str,
-    **extra: Any,
-) -> dict[str, Any]:
-    context: dict[str, Any] = {
-        "phase": "3B.4",
-        "metric": metric,
-        "engine_name": engine_name,
-        "normalization_method": normalization_method,
-        "noise_aggregation": noise_aggregation,
-    }
-    context.update(extra)
-    return context
 
 
 def _distance_row_from_estimate(
@@ -1685,32 +1343,6 @@ def _validated_noise_nonpositive_policy(policy: str) -> str:
     )
 
 
-def _validated_min_retained_features(value: int) -> int:
-    if isinstance(value, bool):
-        raise ValueError("min_retained_features must be an integer of at least 1.")
-    try:
-        resolved = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("min_retained_features must be an integer of at least 1.") from exc
-    if resolved != value:
-        raise ValueError("min_retained_features must be an integer of at least 1.")
-    if resolved < 1:
-        raise ValueError("min_retained_features must be at least 1.")
-    return resolved
-
-
-def _validated_warn_dropped_feature_fraction(value: float) -> float:
-    if isinstance(value, bool):
-        raise ValueError("warn_dropped_feature_fraction must be between 0 and 1.")
-    try:
-        resolved = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("warn_dropped_feature_fraction must be between 0 and 1.") from exc
-    if not math.isfinite(resolved) or resolved < 0.0 or resolved > 1.0:
-        raise ValueError("warn_dropped_feature_fraction must be between 0 and 1.")
-    return resolved
-
-
 def _manual_min_valid_voxels(noise_nonpositive_policy: str, *, min_retained_features: int) -> int:
     if noise_nonpositive_policy == NOISE_NONPOSITIVE_POLICY_DROP_FEATURES:
         return max(2, min_retained_features)
@@ -1893,13 +1525,6 @@ def _non_empty_label(value: object, *, field_name: str) -> str:
     if not label:
         raise ValueError(f"{field_name} must be a non-empty value.")
     return label
-
-
-def _optional_present_label(value: object) -> str | None:
-    if value is None:
-        return None
-    label = str(value).strip()
-    return label or None
 
 
 def _json_safe_dataclass(instance: object) -> dict[str, Any]:

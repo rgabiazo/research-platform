@@ -35,6 +35,7 @@ def _row(
     voxel_index_hash: str | None = None,
     noise_values: list[object] | tuple[object, ...] = (),
     noise_usable: bool | None = None,
+    noise_status: str | None = None,
     noise_feature_count: int | None = None,
     noise_voxel_index_hash: str | None = None,
 ) -> PreparedMvpaPatternRow:
@@ -50,6 +51,7 @@ def _row(
         voxel_index_hash=voxel_index_hash,
         noise_values=noise_values,
         noise_usable=noise_usable,
+        noise_status=noise_status,
         noise_feature_count=noise_feature_count,
         noise_voxel_index_hash=noise_voxel_index_hash,
     )
@@ -124,6 +126,7 @@ def _diagonal_row(
         voxel_index_hash=voxel_index_hash,
         noise_values=noise_values,
         noise_usable=noise_usable,
+        noise_status="nonpositive_noise_values" if noise_usable is False else None,
         noise_feature_count=len(noise_values) if noise_feature_count is None else noise_feature_count,
         noise_voxel_index_hash=noise_voxel_index_hash,
     )
@@ -920,6 +923,232 @@ def test_manual_sensitivity_threshold_exclusion_remains_error_when_too_few_cv_un
     assert result.errors
     assert "insufficient_valid_runs" in _codes(result)
     assert any(row.code == "insufficient_valid_runs" and row.status == "failed" for row in result.qc_rows)
+
+
+@pytest.mark.parametrize("values", ["123", b"123", {1, 2, 3}, {1: 1, 2: 2, 3: 3}])
+def test_prepared_noise_requires_ordered_vector(values) -> None:
+    with pytest.raises(ValueError, match="noise_values"):
+        replace(_valid_diagonal_group().rows[0], noise_values=values)
+
+
+@pytest.mark.parametrize("engine", ["native_reference", ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1])
+@pytest.mark.parametrize("changes", [
+    {"noise_status": "failed"}, {"noise_status": " ok"}, {"noise_status": []},
+    {"noise_usable": False}, {"noise_usable": None}, {"noise_usable": 1},
+    {"noise_voxel_index_hash": "hash-a "}, {"noise_voxel_index_hash": None},
+    {"noise_feature_count": 2.0}, {"noise_feature_count": None},
+    {"noise_values": ()}, {"noise_values": (1,)}, {"noise_values": (True, 1)},
+    {"noise_values": (10**500, 1)}, {"noise_values": ("1e-500", 1)},
+    {"noise_values": (float("inf"), 1)}, {"noise_values": (1+0j, 1)},
+])
+def test_bad_repeat_cannot_borrow_another_rows_noise(engine, changes) -> None:
+    group = _four_condition_manual_group()
+    extra = replace(group.rows[0], pattern_id="extra", source_row_index=90, **changes)
+    result = compute_mvpa_distances_from_prepared_groups(
+        [replace(group, rows=(*group.rows, extra))], engine_name=engine,
+        noise_normalization_method="diagonal", condition_pairs=[{"left": "a", "right": "b"}],
+    )
+    assert not result.distances
+    assert any(qc.pattern_id == "extra" and qc.status == "failed" for qc in result.qc_rows)
+    json.dumps(result.to_dict(), allow_nan=False)
+
+
+@pytest.mark.parametrize("engine", ["native_reference", ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1])
+def test_prepared_noise_qc_summarizes_repeated_feature_failures(engine) -> None:
+    rows = [
+        _diagonal_row(c, run, [0] * 2048, index=i, noise_values=[0, float("nan")] * 1024)
+        for i, (c, run) in enumerate([("a", "u"), ("b", "u"), ("a", "v"), ("b", "v")])
+    ]
+    result = compute_mvpa_distances_from_prepared_groups(
+        [_group(rows, voxel_index_hash="hash-a")], engine_name=engine, noise_normalization_method="diagonal",
+    )
+    assert not result.distances
+    assert len(result.qc_rows) == 8
+    for code, first in (("nonpositive_value", 0), ("nonfinite_value", 1)):
+        failures = [qc for qc in result.qc_rows if qc.code.endswith(code)]
+        assert len(failures) == 4
+        assert all(qc.context["feature_index"] == first for qc in failures)
+        assert all(qc.context["affected_feature_count"] == 1024 for qc in failures)
+
+
+@pytest.mark.parametrize("status", [None, "ok", "warning", "usable", "OK", "Warning", "USABLE"])
+def test_compatible_prepared_noise_declarations(status) -> None:
+    rows = _event_rows()
+    rows[0].update(
+        noise_values=["1.0", "1"], noise_status=status, noise_feature_count="2", noise_value_kind="VaRiAnCe",
+        voxel_order="c_flat_index", noise_voxel_order="c_flat_index",
+        feature_space_id="space", noise_feature_space_id="space", roi_definition_id="roi", noise_roi_definition_id="roi",
+    )
+    group, = prepare_mvpa_pattern_row_groups(rows).groups
+    group = replace(group, rows=[group.rows[0], replace(group.rows[1], noise_values=("1", "1")), *group.rows[2:]])
+    result = compute_mvpa_distances_from_prepared_groups(
+        [group], engine_name=ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1, noise_normalization_method="diagonal",
+    )
+    assert len(result.distances) == 1
+    assert not result.errors
+
+
+@pytest.mark.parametrize("changes", [
+    {"noise_feature_count": 2.0}, {"noise_voxel_index_hash": " hash-a"},
+    {"noise_status": True}, {"noise_status": "ok "}, {"noise_usable": "true"},
+])
+def test_malformed_raw_noise_remains_invalid_for_diagonal_only(changes) -> None:
+    rows = _event_rows()
+    rows[0].update(changes)
+    groups = prepare_mvpa_pattern_row_groups(rows).groups
+    assert compute_mvpa_distances_from_prepared_groups(groups).distances[0].observation_count == 6
+    result = compute_mvpa_distances_from_prepared_groups(groups, noise_normalization_method="diagonal")
+    assert not result.distances
+    assert result.errors
+
+
+@pytest.mark.parametrize("changes", [
+    {"noise_value_kind": "standard_deviation"}, {"noise_value_kind": " variance"}, {"noise_value_kind": 1},
+    {"noise_voxel_order": "other"}, {"noise_voxel_order": []},
+    {"noise_feature_space_id": "other"}, {"noise_feature_space_id": 1}, {"noise_feature_space_id": "space "},
+    {"noise_roi_definition_id": "other"}, {"noise_roi_definition_id": False},
+    {"noise_feature_space_id": "space", "feature_space_id": None},
+    {"noise_roi_definition_id": "roi", "roi_definition_id": None},
+    {"noise_voxel_order": "c_flat_index", "voxel_order": None},
+])
+def test_raw_noise_declarations_must_describe_matching_variances(changes) -> None:
+    rows = _event_rows()
+    rows[0].update(feature_space_id="space", roi_definition_id="roi")
+    rows[0].update(changes)
+    prepared = prepare_mvpa_pattern_row_groups(rows)
+    assert not prepared.errors and prepared.warnings
+    identity = compute_mvpa_distances_from_prepared_groups(prepared.groups)
+    assert identity.distances[0].observation_count == 6
+    for engine in ("native_reference", ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1):
+        result = compute_mvpa_distances_from_prepared_groups(
+            prepared.groups, engine_name=engine, noise_normalization_method="diagonal",
+        )
+        assert not result.distances and result.errors
+
+
+@pytest.mark.parametrize("column", ["feature_space_id", "roi_definition_id"])
+def test_feature_identity_is_checked_on_raw_and_prepared_groups(column) -> None:
+    rows = _event_rows()
+    rows[0][column] = "first"
+    group, = prepare_mvpa_pattern_row_groups(rows).groups
+    assert getattr(group.rows[0], column) == "first"
+    assert getattr(group.rows[1], column) is None
+    rows[1][column] = "second"
+    raw = prepare_mvpa_pattern_row_groups(rows)
+    assert not raw.groups
+    assert f"{column}_mismatch" in _codes(raw)
+    other = replace(group.rows[1], **{column: "second"})
+    for method in ("identity", "diagonal"):
+        result = compute_mvpa_distances_from_prepared_groups(
+            [replace(group, rows=(group.rows[0], other, *group.rows[2:]))], noise_normalization_method=method,
+        )
+        assert not result.distances and f"{column}_mismatch" in _codes(result)
+
+
+@pytest.mark.parametrize("column", ["feature_space_id", "roi_definition_id"])
+def test_feature_identity_matches_the_group_key(column) -> None:
+    group = _valid_diagonal_group()
+    key = {**group.group_key, column: "first"}
+    rows = [replace(row, group_key=key, **{column: "other"}) for row in group.rows]
+    result = compute_mvpa_distances_from_prepared_groups([
+        replace(group, rows=rows, group_key=key, group_by=tuple(key)),
+    ])
+    assert not result.distances
+    assert f"{column}_mismatch" in _codes(result)
+
+
+@pytest.mark.parametrize("usable,status,variance", [
+    (False, None, 0), (True, "ok", 0), (False, "failed", 0), (False, "nonpositive_noise_values", 1),
+    (None, "nonpositive_noise_values", 0), (False, "nonpositive_noise_values", float("inf")),
+    (False, "nonpositive_noise_values", "1e-500"),
+])
+def test_prepared_feature_dropping_requires_specific_evidence(usable, status, variance) -> None:
+    rows = [
+        _diagonal_row(c, run, [1, 0, 2], index=i, noise_values=[1, variance, 1])
+        for i, (c, run) in enumerate([("a", "u"), ("b", "u"), ("a", "v"), ("b", "v")])
+    ]
+    result = compute_mvpa_distances_from_prepared_groups(
+        [_group([replace(row, noise_usable=usable, noise_status=status) for row in rows], voxel_index_hash="hash-a")],
+        engine_name=ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1, noise_normalization_method="diagonal",
+        noise_nonpositive_policy="drop_features", min_retained_features=2,
+    )
+    assert not result.distances
+    assert result.errors
+
+
+def test_prepared_manual_drop_features_with_producer_evidence() -> None:
+    rows = [
+        _raw_manual_pattern_row(c, run, [int(c == "a"), 0, 0], event_count=2, index=i, noise_values=(1, 1, 1))
+        for i, (c, run) in enumerate([("a", "u"), ("b", "u"), ("a", "v"), ("b", "v")])
+    ]
+    for row in rows[:2]:
+        row.update(noise_values=(1, -1, 1), noise_usable=False, noise_status="nonpositive_noise_values")
+    groups = prepare_mvpa_pattern_row_groups(rows).groups
+    result = compute_mvpa_distances_from_prepared_groups(
+        groups, engine_name=ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1, noise_normalization_method="diagonal",
+        noise_nonpositive_policy="drop_features", min_retained_features=2,
+    )
+    distance, = result.distances
+    assert not result.errors
+    assert distance.feature_count == 2
+    assert distance.distance == pytest.approx(0.25)
+    assert distance.context["dropped_noise_feature_count"] == 1
+
+
+def test_unselected_noise_is_in_the_native_pool_only() -> None:
+    group = _four_condition_manual_group(d_run2_noise_voxel_hash="wrong")
+    options = dict(noise_normalization_method="diagonal", condition_pairs=[{"left": "a", "right": "b"}])
+    manual = compute_mvpa_distances_from_prepared_groups(
+        [group], engine_name=ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1, **options,
+    )
+    native = compute_mvpa_distances_from_prepared_groups([group], **options)
+    assert len(manual.distances) == 1
+    assert not manual.errors
+    assert not native.distances
+    assert "diagonal_noise_voxel_hash_mismatch" in _codes(native)
+
+
+@pytest.mark.parametrize("scope", ["both", "unmatched", "unselected", "filtered"])
+def test_manual_shared_noise_across_disjoint_requested_pairs(scope) -> None:
+    group = _four_condition_manual_group(missing_condition_d_in_run3=scope == "unmatched")
+    rows = [
+        replace(row, noise_values=(2, 1), event_count=1)
+        if row.condition_id in ("c", "d") and row.cv_label == "run-3" else replace(row, event_count=5)
+        for row in group.rows
+    ]
+    pairs = [{"left": "a", "right": "b"}, {"left": "c", "right": "d"}]
+    result = compute_mvpa_distances_from_prepared_groups(
+        [replace(group, rows=rows)], condition_pairs=pairs[:1] if scope == "unselected" else pairs,
+        engine_name=ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1, noise_normalization_method="diagonal",
+        threshold_sweeps=[{"min_events": 2}] if scope == "filtered" else None,
+    )
+    if scope == "both":
+        assert not result.distances
+        assert "manual_diagonal_noise_mismatch_within_run" in _codes(result)
+    else:
+        assert not result.errors
+        assert len(result.distances) == (1 if scope == "unselected" else 2)
+
+
+def test_noise_settings_and_variances_reject_lossy_scalars() -> None:
+    for key, value in [
+        ("min_retained_features", 2.0), ("min_retained_features", math.inf),
+        ("warn_dropped_feature_fraction", "1e-500"), ("warn_dropped_feature_fraction", 10**500),
+    ]:
+        with pytest.raises(ValueError, match=key):
+            compute_mvpa_distances_from_prepared_groups([], **{key: value})
+
+
+def test_noise_rejects_boolean_and_complex_numpy_scalars() -> None:
+    np = pytest.importorskip("numpy")
+    for value in (np.bool_(True), np.complex128(1)):
+        for key in ("min_retained_features", "warn_dropped_feature_fraction"):
+            with pytest.raises(ValueError, match=key):
+                compute_mvpa_distances_from_prepared_groups([], **{key: value})
+        group = _diagonal_group_with_first_row(noise_values=(value, 1))
+        result = compute_mvpa_distances_from_prepared_groups([group], noise_normalization_method="diagonal")
+        assert not result.distances
+        assert "diagonal_noise_nonfinite_value" in _codes(result)
 
 
 def test_manual_diagonal_strict_policy_preserves_nonpositive_noise_failure() -> None:

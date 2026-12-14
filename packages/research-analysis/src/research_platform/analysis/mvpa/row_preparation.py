@@ -29,11 +29,16 @@ _CV_LABEL_COLUMNS = {
     "subject": "subject_id",
     "custom": "cv_unit",
 }
+_NOISE_REFERENCES = ("voxel_order", "feature_space_id", "roi_definition_id")
+_PATTERN_METADATA = (*_NOISE_REFERENCES, "voxel_index_hash", "mean_centering_scope")
 _NOISE_COLUMNS = (
     "noise_values",
     "noise_usable",
     "noise_feature_count",
     "noise_voxel_index_hash",
+    "noise_status",
+    "noise_value_kind",
+    *(f"noise_{name}" for name in _NOISE_REFERENCES),
 )
 _EXPECTED_EXCLUSION_QC_CODES = frozenset({"threshold_failure"})
 
@@ -60,13 +65,15 @@ class PreparedMvpaPatternRow:
     noise_feature_count: int | None = None
     noise_voxel_index_hash: str | None = None
     noise_status: str | None = None
+    feature_space_id: str | None = None
+    roi_definition_id: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "feature_values", _ordered_tuple(self.feature_values, field_name="feature_values"))
         if not isinstance(self.group_key, Mapping):
             raise ValueError("group_key must be a mapping.")
         object.__setattr__(self, "group_key", dict(self.group_key))
-        object.__setattr__(self, "noise_values", tuple(self.noise_values))
+        object.__setattr__(self, "noise_values", _ordered_tuple(self.noise_values, field_name="noise_values"))
 
     def to_dict(self) -> dict[str, Any]:
         return _json_safe_dataclass(self)
@@ -165,6 +172,7 @@ class _ValidatedNoise:
     usable: bool | None
     feature_count: int | None
     voxel_index_hash: str | None
+    status: str | None
 
 
 @dataclass(frozen=True)
@@ -308,7 +316,7 @@ def _prepare_one_row(
     for column in group_by:
         if column not in group_key:
             qc_rows.append(finding("missing_group_value", f"requires nonblank unpadded text in {column!r}."))
-    for column in ("voxel_order", "voxel_index_hash", "mean_centering_scope"):
+    for column in _PATTERN_METADATA:
         if row.get(column) is not None and _clean_label(row[column]) is None:
             qc_rows.append(finding(f"invalid_{column}", f"requires nonblank unpadded text in {column!r}."))
     centered = _optional_bool(row.get("mean_centering_applied"))
@@ -389,7 +397,9 @@ def _prepare_one_row(
             noise_usable=noise.usable,
             noise_feature_count=noise.feature_count,
             noise_voxel_index_hash=noise.voxel_index_hash,
-            noise_status=_clean_label(row.get("noise_status")),
+            noise_status=noise.status,
+            feature_space_id=row.get("feature_space_id"),
+            roi_definition_id=row.get("roi_definition_id"),
         ),
         tuple(qc_rows),
     )
@@ -499,9 +509,9 @@ def _group_consistency_qc(group: PreparedMvpaPatternGroup) -> tuple[MvpaPatternR
         fail("invalid_condition_order", f"has invalid condition_ids. {exc}")
 
     centered = {row.mean_centering_applied for row in rows if row.mean_centering_applied is not None}
-    for name in ("voxel_order", "voxel_index_hash", "mean_centering_scope"):
+    for name in _PATTERN_METADATA:
         values = [getattr(row, name) for row in rows]
-        values.append(getattr(group, name, None))
+        values.extend((getattr(group, name, None), group.group_key.get(name)))
         present = [value for value in values if value is not None]
         if any(_clean_label(value) is None for value in present) or len(set(present)) > 1:
             fail(f"{name}_mismatch", f"has invalid or inconsistent {name} values.")
@@ -523,124 +533,72 @@ def _validated_noise(
     cv_label: str | None,
 ) -> tuple[_ValidatedNoise, tuple[MvpaPatternRowPreparationQcRow, ...]]:
     qc_rows: list[MvpaPatternRowPreparationQcRow] = []
-    noise_fields_present = any(column in row for column in _NOISE_COLUMNS)
-    raw_noise_values = row.get("noise_values")
+
+    def warn(code: str, reason: str) -> None:
+        qc_rows.append(_qc_row(
+            level="noise", status="warning", code=code,
+            message=f"Source row {source_row_index} {reason}",
+            source_row_index=source_row_index, group_key=group_key, pattern_id=pattern_id,
+            condition_id=condition_id, cv_unit=cv_unit, cv_label=cv_label, usable=True,
+        ))
+
+    raw_values = row.get("noise_values")
     noise_values: tuple[float, ...] = ()
-    noise_feature_count: int | None = None
-    identity_noise_unused = (
-        str(row.get("noise_status") or "").strip().lower() == "unused"
-        and row.get("noise_usable") is False
-        and raw_noise_values in (None, (), [])
+    noise_status = _clean_label(row.get("noise_status"))
+    noise_usable = row.get("noise_usable")
+    unused = (
+        (noise_status or "").lower() == "unused"
+        and noise_usable is False
+        and (raw_values is None or (isinstance(raw_values, (tuple, list)) and not raw_values))
     )
+    if not unused and raw_values is not None:
+        try:
+            noise_values = _float_tuple(raw_values, field_name="noise_values")
+        except ValueError as exc:
+            warn("invalid_noise_values", str(exc))
+    elif not unused and any(column in row for column in _NOISE_COLUMNS):
+        warn("missing_noise_values", "has noise metadata but no usable noise_values.")
 
-    if identity_noise_unused:
-        pass
-    elif "noise_values" in row and raw_noise_values is not None:
-        values, error = _finite_number_tuple(raw_noise_values, label="noise_values")
-        if error is None and values is not None:
-            noise_values = values
-        else:
-            qc_rows.append(
-                _qc_row(
-                    level="noise",
-                    status="warning",
-                    code="invalid_noise_values",
-                    message=f"Source row {source_row_index} {error}",
-                    source_row_index=source_row_index,
-                    group_key=group_key,
-                    pattern_id=pattern_id,
-                    condition_id=condition_id,
-                    cv_unit=cv_unit,
-                    cv_label=cv_label,
-                    usable=True,
-                )
-            )
-    elif noise_fields_present:
-        qc_rows.append(
-            _qc_row(
-                level="noise",
-                status="warning",
-                code="missing_noise_values",
-                message=f"Source row {source_row_index} has noise metadata but no usable noise_values.",
-                source_row_index=source_row_index,
-                group_key=group_key,
-                pattern_id=pattern_id,
-                condition_id=condition_id,
-                cv_unit=cv_unit,
-                cv_label=cv_label,
-                usable=True,
-            )
-        )
+    if noise_usable is not None and not isinstance(noise_usable, bool):
+        warn("invalid_noise_usable", "noise_usable must be a boolean when provided.")
+        noise_usable = None
+    if row.get("noise_status") is not None and noise_status is None:
+        warn("invalid_noise_status", "noise_status must be nonblank text without surrounding spaces.")
+        noise_usable = None
 
-    declared_noise_feature_count, count_error = _optional_non_negative_int(
-        row.get("noise_feature_count"),
-        label="noise_feature_count",
+    if row.get("noise_value_kind") is not None and (_clean_label(row["noise_value_kind"]) or "").lower() != "variance":
+        warn("invalid_noise_value_kind", "noise_value_kind must be variance.")
+        noise_usable = None
+    for name in _NOISE_REFERENCES:
+        column = f"noise_{name}"
+        if row.get(column) is None:
+            continue
+        label = _clean_label(row[column])
+        if label is None or label != _clean_label(row.get(name)):
+            warn(f"{column}_mismatch", f"requires {column} to match {name} on the same row.")
+            noise_usable = None
+
+    noise_feature_count, count_error = _optional_non_negative_int(
+        row.get("noise_feature_count"), label="noise_feature_count",
     )
     if count_error is not None:
-        qc_rows.append(
-            _qc_row(
-                level="noise",
-                status="warning",
-                code="invalid_noise_feature_count",
-                message=f"Source row {source_row_index} {count_error}",
-                source_row_index=source_row_index,
-                group_key=group_key,
-                pattern_id=pattern_id,
-                condition_id=condition_id,
-                cv_unit=cv_unit,
-                cv_label=cv_label,
-                usable=True,
-            )
-        )
-    elif declared_noise_feature_count is not None:
-        noise_feature_count = declared_noise_feature_count
-        if noise_values and declared_noise_feature_count != len(noise_values):
-            qc_rows.append(
-                _qc_row(
-                    level="noise",
-                    status="warning",
-                    code="noise_feature_count_mismatch",
-                    message=(
-                        f"Source row {source_row_index} declares noise_feature_count="
-                        f"{declared_noise_feature_count}, but noise_values has length {len(noise_values)}."
-                    ),
-                    source_row_index=source_row_index,
-                    group_key=group_key,
-                    pattern_id=pattern_id,
-                    condition_id=condition_id,
-                    cv_unit=cv_unit,
-                    cv_label=cv_label,
-                    usable=True,
-                )
-            )
-    elif noise_values:
-        noise_feature_count = len(noise_values)
-
-    noise_usable = row.get("noise_usable")
-    if noise_usable is not None and not isinstance(noise_usable, bool):
-        qc_rows.append(
-            _qc_row(
-                level="noise",
-                status="warning",
-                code="invalid_noise_usable",
-                message=f"Source row {source_row_index} noise_usable must be a boolean when provided.",
-                source_row_index=source_row_index,
-                group_key=group_key,
-                pattern_id=pattern_id,
-                condition_id=condition_id,
-                cv_unit=cv_unit,
-                cv_label=cv_label,
-                usable=True,
-            )
-        )
+        warn("invalid_noise_feature_count", count_error)
         noise_usable = None
+    elif noise_feature_count is None and noise_values:
+        noise_feature_count = len(noise_values)
+    elif noise_values and noise_feature_count != len(noise_values):
+        warn(
+            "noise_feature_count_mismatch",
+            f"declares noise_feature_count={noise_feature_count}, but noise_values has length {len(noise_values)}.",
+        )
 
     return (
         _ValidatedNoise(
             values=noise_values,
             usable=noise_usable,
             feature_count=noise_feature_count,
-            voxel_index_hash=_optional_label(row.get("noise_voxel_index_hash")),
+            voxel_index_hash=_clean_label(row.get("noise_voxel_index_hash")),
+            status=noise_status,
         ),
         tuple(qc_rows),
     )
@@ -851,13 +809,6 @@ def _clean_label(value: object) -> str | None:
         return _prepared_label(value, field_name="label")
     except ValueError:
         return None
-
-
-def _optional_label(value: object) -> str | None:
-    if value is None:
-        return None
-    label = str(value).strip()
-    return label or None
 
 
 def _optional_bool(value: object) -> bool | None:

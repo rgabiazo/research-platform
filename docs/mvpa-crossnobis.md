@@ -294,9 +294,10 @@ and [ADR-0017](decisions/ADR-0017-materialized-mvpa-pattern-tables.md).
 
 For [Python row preparation](../packages/research-analysis/README.md#preparing-mvpa-rows-in-python),
 keep pattern IDs unique within each group, including repeated observations
-in the same condition and CV unit. Check that any voxel order, index hash
-and producer centering declarations agree across the group. Review failed
-QC before interpreting results.
+in the same condition and CV unit. Within a group, check that supplied
+voxel orders, index hashes, feature space IDs, ROI definition IDs and
+producer centering declarations agree. Review failed QC before
+interpreting results.
 
 Prepared crossnobis defaults to `native_reference` with identity normalization.
 Keep features in the same order and use independent CV units. Average repeated
@@ -335,8 +336,11 @@ recover the feature sum. A missing or failing dependency
 produces an error without switching engines.
 
 The separate `manual_diagonal_crossnobis_v1` estimator defaults to pairwise
-matching. After exclusions and event filtering, it pools one common
-variance vector per contributing run. See `sigma_pooling_source_runs`.
+matching. Each pair pools one variance vector per contributing run.
+All rows contributing to any selected pair in that run must agree on
+the vector, including repeats and pairs sharing no conditions. Unmatched
+rows contribute only if matched for another selected pair. Check
+`sigma_pooling_source_runs` for the runs used by each estimate.
 It divides each run's condition difference by the square root of the pooled
 variance per feature, then subtracts the spatial mean. Each unordered run
 pair contributes its dot product divided by the retained feature count.
@@ -346,10 +350,29 @@ Centering needs at least two retained features. A single feature would
 always yield zero, so the estimator reports `insufficient_valid_voxels`.
 The direct API honors higher `min_valid_voxels` settings. Prepared strict
 mode requires positive finite noise and uses a two-feature minimum.
-With explicit `drop_features`, a nonpositive or nonfinite variance in any
-eligible run removes that feature for every run pair. Prepared filtering
-requires at least `max(2, min_retained_features)` features (default five).
-Check the effective minimum and dropped counts in the result and QC.
+
+For prepared diagonal distances, each contributing row needs an ordered
+vector of finite variances with the pattern's feature count and voxel
+index hash. Positive vectors require `noise_usable=True`. When supplied,
+`noise_status` must be `ok`, `warning` or `usable` and `noise_value_kind`
+must be `variance`. Both fields are case-insensitive. Supplied
+`noise_voxel_order`, `noise_feature_space_id` and `noise_roi_definition_id`
+must match the corresponding pattern fields on the same row.
+
+A failed noise check blocks every estimate using that row. When checking
+a prepared vector, distance QC gives the first zero-based `feature_index`
+and `affected_feature_count` for each numerical problem. If preparation
+already discarded a malformed raw vector, see the row warning instead.
+
+For prepared manual estimates, explicit `drop_features` also accepts
+finite vectors containing zero or negative variances when the producer
+reported `noise_usable=False` and `noise_status=nonpositive_noise_values`.
+If older rows lack that evidence, repeat extraction with feature dropping
+enabled. Each affected feature is removed across all runs of that estimate.
+Filtering requires at least `max(2, min_retained_features)` features
+(default five). Check the effective minimum and dropped counts in QC.
+The [direct manual API](../packages/research-analysis/README.md#direct-mvpa-distance-inputs)
+can also mask nonfinite inputs.
 
 The manual estimator keeps the condition means and pooled variance exact
 for the supplied binary64 inputs. It increases precision when rounding
@@ -466,8 +489,10 @@ manifest.json
 
 In `analysis/prepared-patterns/rows.tsv`, the optional `noise_status`
 column follows `noise_voxel_index_hash` and records the producer’s reason
-alongside `noise_usable`. Read columns by name. A blank cell or a missing
-column in an older file means the status is unknown.
+alongside `noise_usable`. The next two columns, `feature_space_id` and
+`roi_definition_id`, preserve supplied feature identifiers. Read columns
+by name. Blank cells and missing columns in older files indicate unknown
+values.
 
 `analysis/prepared-distances/distances.tsv` is the runtime's RDM-ready
 pairwise-distance table. Producing a separately exported RDM table or figure
