@@ -52,13 +52,24 @@ def sign_flip(
     exact_max_n: int = 28,
     iterations: int = 100_000,
 ) -> SignFlipResult:
+    if not values:
+        raise ValueError("Supply observations for the sign-flip test.")
+    weights, _ = integer_weights(values)
+    return sign_flip_weights(
+        weights, seed=seed, alternative=alternative, exact_max_n=exact_max_n, iterations=iterations,
+    )
+
+
+def sign_flip_weights(
+    weights: Sequence[int], *, seed: int, alternative: str, exact_max_n: int, iterations: int,
+) -> SignFlipResult:
+    """Test integer contrasts on a common scale, including exact ties."""
     if type(exact_max_n) is not int or not 0 <= exact_max_n <= 28:
         raise ValueError("exact_max_n must be an integer from 0 to 28.")
     if type(iterations) is not int or iterations < 1 or type(seed) is not int:
         raise ValueError("Use a positive integer iteration count and an integer seed.")
-    if not values or alternative not in ("greater", "less", "two_sided"):
+    if not weights or alternative not in ("greater", "less", "two_sided"):
         raise ValueError("Supply observations and a greater, less or two_sided alternative.")
-    weights, _ = integer_weights(values)
     observed = sum(weights)
     if alternative == "two_sided":
         observed = abs(observed)
@@ -68,7 +79,7 @@ def sign_flip(
         return SignFlipResult(count / draws, "exact_meet_in_middle", draws, count)
 
     # Canonical order makes seeded draws reproducible under input reordering.
-    weights.sort()
+    weights = sorted(weights)
     blocks = []
     for start in range(0, len(weights), 8):
         block = weights[start:start + 8]

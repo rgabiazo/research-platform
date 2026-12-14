@@ -96,6 +96,85 @@ prepared vectors and local crossnobis. It is not evidence for real-data
 analysis, image extraction, HPC execution, publication rendering, or a
 supported RDM-export workflow.
 
+## Generic subject inference
+
+Use `research_platform.analysis.subject_inference.summarize_subject_level_inference`
+for the equally weighted mean of independent participants in each observed
+group. Give distinct `subject_column` and `value_column` names. Use
+`group_columns` to separate incompatible measures, conditions and populations.
+Requested group and effect labels, measures and nulls must each be present
+and constant within a group. A requested `measure_column` takes precedence
+over `measure`. Mixed descriptive metadata generate a warning.
+
+Choose a single type for each participant, group, label and family field.
+Use nonempty text without tabs or line breaks, or use finite integers and
+binary floats. Numeric `1` and `1.0` coincide, as do signed zeros. Trimmed
+text preserves leading zeros, so `002` and `2` are distinct. Convert mixed
+types consistently before analysis, checking aliases against the original
+identifiers. Apply the same conversion to the optional `expected_subjects`
+roster, which must contain unique identifiers. Check `missingness_rows` for missing
+and unexpected participants. The roster describes coverage and does not
+filter observations. Duplicate participants fail a group by default.
+Choose `duplicate_subject_policy="mean"` only for comparable repeats with
+appropriate coverage. It averages all supplied repeats within participant,
+reports repeat counts in QC and gives each participant equal weight.
+Participant averages retain exact ratios of the represented binary inputs
+through centering, sign flips, resampling and leave-one-out calculations.
+Rerun earlier analyses that rounded participant means before centering.
+Check repeat identity and completeness upstream.
+
+Require `min_n` of at least two independent participants. Earlier runs with
+`min_n=1` could report zero dispersion for singletons. Resolve invalid
+observations and rerun entire groups, including any previously analyzed
+using only their valid rows. An invalid repeat fails the group even when
+averaging. Inspect `errors`, `qc_rows` and row status before using results.
+`valid_row_count` and `invalid_row_count` describe individual observations
+before group checks. For example, a row with a valid participant, group key,
+value and null can count as valid even when a blank requested measure
+causes the group to fail.
+
+The default two-sided 95% interval uses the normal approximation with
+sample SD divided by the square root of N. Check the approximation for
+small or skewed samples. With `ci_method="bootstrap"`, each draw samples N
+participants with replacement from ascending text IDs. For B sorted means
+(default 2,000, minimum two), use zero-based indices
+`floor((1-level)/2 × (B-1))` and `ceil((1+level)/2 × (B-1))`.
+MVPA bootstrap percentiles use linear interpolation. Constant samples
+retain the sign-flip test but have no interval, t or standardized
+effect. Coincident bootstrap bounds and unrepresentable statistics are
+unavailable with warnings. Leave-one-out rows report mean and median
+even for a retained singleton, whose sample SD and SE are undefined.
+
+The p-value tests the mean contrast under independent sign symmetry about
+the null. It includes exact ties for the represented binary inputs. The
+default test compares absolute mean contrasts. Use `greater` or `less`
+for one-sided alternatives.
+Exact testing covers N through `exact_max_n` (default 20, allowed 0–28).
+Larger samples use Monte Carlo with 10,000 draws by default and
+`(exceedances + 1) / (draws + 1)`. Keep the `signflip_method`, `signflip_seed`,
+`signflip_draws` and `signflip_exceedances` fields. The seed defaults to zero.
+Each group restarts the seeded generator separately for bootstrap and sign
+flips. Sorted contrasts and random bits in blocks of up to eight replaced
+per-observation uniform draws. Regenerate seeded results and corrections
+together.
+
+Supply `provenance_rows` as a sequence of `SubjectInferenceProvenanceRow`
+objects or mappings with `key`, `value` and optional `source`. Use nonempty
+text without tabs or line breaks for keys and sources. Keys must be unique
+and cannot replace settings. When migrating older records, assign each a
+key and move extra fields such as `reference` into a mapping under `value`.
+
+Prespecify all hypotheses and supply the complete set. Entirely absent
+groups cannot be detected. Omit `fdr_family_columns` for raw results or
+pass `()` for one Benjamini–Hochberg family. Otherwise specify grouping
+fields, constant metadata or `group_label`, `effect_label`, `measure`.
+If one of these label names also names a grouping or metadata column,
+use that same column for the label or rename the field.
+Choose families where independence or suitable positive dependence holds.
+A failed test withholds q-values for its family. Unassignable observations
+or ambiguous families withhold all q-values. Raw results remain available
+for valid groups.
+
 ## Experimental MVPA exports
 
 Check `valid` and `errors` in the plan before writing exports. Preserve
@@ -159,6 +238,7 @@ Tabular and statistics behaviour is exercised by:
 - [`test_splits.py`](tests/unit/test_splits.py);
 - [`test_tabular_cli.py`](tests/unit/test_tabular_cli.py);
 - [`test_tabular_input_integrity.py`](tests/unit/test_tabular_input_integrity.py);
+- [`test_subject_inference.py`](tests/unit/test_subject_inference.py);
 - [`test_publication_tables.py`](tests/unit/test_publication_tables.py);
 - the focused `test_tabular_association_*.py` modules under `tests/unit/`.
 
