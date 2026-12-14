@@ -44,6 +44,13 @@ def build_stage_plan(
     config_path: str | Path | None = None,
 ) -> dict[str, Any]:
     workspace_root_path = Path(workspace_root).resolve()
+    provision = manifest.get("provision", {})
+    remote_workspace_root = provision.get("remote_workspace_root") or manifest.get("hpc", {}).get("remote_workspace_root", "")
+    _validate_workspace_package_transfers(
+        workspace_root=workspace_root_path,
+        remote_workspace_root=remote_workspace_root,
+        provision=provision,
+    )
     run_root_path = Path(run_root)
     stage_dir = run_root_path / "hpc" / "stage"
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -55,7 +62,6 @@ def build_stage_plan(
         workspace_root=workspace_root_path,
     )
     remote_run_root = _require_remote_run_root(manifest)
-    remote_workspace_root = manifest.get("provision", {}).get("remote_workspace_root") or manifest.get("hpc", {}).get("remote_workspace_root", "")
     staged_files = _stage_scope_payload(workspace_root=workspace_root_path, run_root=run_root_path, manifest=manifest, stage_dir=stage_dir)
     prepare_commands: list[list[str]] = []
     push_commands: list[dict[str, Any]] = []
@@ -82,7 +88,7 @@ def build_stage_plan(
             ),
         }
     )
-    for scope in manifest.get("provision", {}).get("scopes", []):
+    for scope in provision.get("scopes", []):
         for entry in scope.get("entries", []):
             push_commands.append(
                 _build_scope_push_command(
@@ -293,6 +299,52 @@ def _timestamp() -> str:
     from datetime import datetime, timezone
 
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _validate_workspace_package_transfers(
+    *, workspace_root: Path, remote_workspace_root: str, provision: dict[str, Any]
+) -> None:
+    if provision.get("kind") != "workspace-sync-plan":
+        return
+    entries = [
+        entry
+        for scope in provision.get("scopes", [])
+        for entry in scope.get("entries", [])
+    ]
+    core_sources = {workspace_root / "packages/research-core", workspace_root / "packages/research-hpc"}
+    if not any((workspace_root / entry["source"]) in core_sources for entry in entries):
+        return
+
+    utils_path = "packages/research-utils"
+    utils_source = workspace_root / utils_path
+    source_root = utils_source / "src"
+    package_dir = source_root / "research_platform/utils"
+    project_file = utils_source / "pyproject.toml"
+    package_marker = package_dir / "__init__.py"
+    # Check parent paths first so the check stops at a redirected directory.
+    source_paths = (
+        utils_source.parent, utils_source, source_root, package_dir.parent, package_dir, project_file, package_marker
+    )
+    if any(path.is_symlink() for path in source_paths) or not (project_file.is_file() and package_marker.is_file()):
+        raise ValueError(
+            f"Cannot stage the run without a complete local {utils_path} directory. "
+            "Restore a complete workspace checkout and regenerate the plan with a new run ID."
+        )
+    utils_destination = _resolve_remote_destination_path(
+        remote_workspace_root=remote_workspace_root, destination=utils_path
+    )
+    if not any(
+        entry.get("kind") == "directory"
+        and (workspace_root / entry["source"]) == utils_source
+        and _resolve_remote_destination_path(
+            remote_workspace_root=remote_workspace_root, destination=entry["destination"]
+        ) == utils_destination
+        for entry in entries
+    ):
+        raise ValueError(
+            f"The workspace sync plan needs a {utils_path} directory transfer to the matching remote path. "
+            "Regenerate the plan with a new run ID."
+        )
 
 
 def _stage_scope_payload(

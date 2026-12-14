@@ -671,6 +671,8 @@ class CoreCliTests(unittest.TestCase):
     def _write_tabular_slurm_workspace(self, workspace_root: Path) -> Path:
         project_root = workspace_root / "project" / "test-tabular"
         feature_root = workspace_root / "datasets" / "ds-tabular" / "derivatives" / "features" / "test-tabular"
+        utils_root = workspace_root / "packages" / "research-utils"
+        utils_module = utils_root / "src" / "research_platform" / "utils"
         for path in (
             project_root / "config",
             project_root / "manifests" / "batches",
@@ -680,9 +682,12 @@ class CoreCliTests(unittest.TestCase):
             workspace_root / "packages" / "research-hpc",
             workspace_root / "packages" / "research-analysis",
             workspace_root / "packages" / "research-ml",
+            utils_module,
             feature_root,
         ):
             path.mkdir(parents=True, exist_ok=True)
+        (utils_root / "pyproject.toml").write_text('[project]\nname = "research-utils"\n', encoding="utf-8")
+        (utils_module / "__init__.py").touch()
 
         write_yaml(
             workspace_root / "WORKSPACE.yaml",
@@ -3857,12 +3862,19 @@ class CoreCliTests(unittest.TestCase):
         )
         self.assertIn("bash /remote/project/shared-artifacts/runs/unit-tabular-remote-artifacts/execute.sh", submit_script)
         self.assertIn("cd /remote/workspace", execute_script)
-        self.assertIn("packages/research-analysis/src:packages/research-ml/src", execute_script)
+        self.assertIn("packages/research-analysis/src:packages/research-ml/src:packages/research-utils/src", execute_script)
         self.assertIn("/remote/project/shared-artifacts/runs/unit-tabular-remote-artifacts/outputs/model.json", execute_script)
         self.assertIn("datasets/ds-tabular/derivatives/features/test-tabular/toy_features.tsv", execute_script)
         staged_files = stage_plan["staged_files"]
         self.assertTrue(any(path.endswith("/execute.sh") for path in staged_files))
         self.assertEqual(stage_plan["push_commands"][0]["destination"], "/remote/project/shared-artifacts/runs/unit-tabular-remote-artifacts")
+        utils_path = "packages/research-utils"
+        utils_transfers = [push for push in stage_plan["push_commands"] if push["source"] == utils_path]
+        self.assertEqual(len(utils_transfers), 1)
+        utils_transfer = utils_transfers[0]
+        self.assertEqual(utils_transfer["kind"], "directory")
+        self.assertEqual(utils_transfer["destination"], utils_path)
+        self.assertTrue(utils_transfer["command"][-1].endswith(f":/remote/workspace/{utils_path}/"))
         prepare_command = " ".join(stage_plan["prepare_commands"][0])
         self.assertIn("/remote/project/shared-artifacts/runs/unit-tabular-remote-artifacts", prepare_command)
 

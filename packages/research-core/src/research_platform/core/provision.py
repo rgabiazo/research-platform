@@ -46,11 +46,7 @@ def build_project_sync_plan(*, context: dict[str, Any]) -> dict[str, Any]:
             if entry.get("sync_scope") == "project"
         )
     elif slice_name == "tabular":
-        entries.extend(
-            entry
-            for entry in build_tabular_ml_sync_scope(context=context, manifest=manifest)["entries"]
-            if entry.get("sync_scope") == "project"
-        )
+        entries.extend(_build_tabular_package_entries(Path(context["workspace_root"]).resolve()))
     return {
         "kind": "project-sync-plan",
         "entries": entries,
@@ -132,6 +128,12 @@ def build_common_sync_scope(*, context: dict[str, Any], manifest: dict[str, Any]
             exclude_files=common_excludes,
             label="research-hpc",
         ),
+        build_scope_entry(
+            workspace_root=workspace_root,
+            source=workspace_root / "packages" / "research-utils",
+            exclude_files=common_excludes,
+            label="research-utils",
+        ),
     ]
     return {
         "name": "common",
@@ -181,34 +183,36 @@ def build_bids_tool_sync_scope(*, context: dict[str, Any], manifest: dict[str, A
 
 def build_tabular_ml_sync_scope(*, context: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
     workspace_root = Path(context["workspace_root"]).resolve()
+    entries = _build_tabular_package_entries(workspace_root)
+    feature_table = build_scope_entry(
+        workspace_root=workspace_root,
+        source=context["feature_table_path"],
+        kind="file",
+        exclude_files=exclude_file_paths(workspace_root, _GLOBAL_EXCLUDE),
+        label="feature-table",
+        sync_scope="data",
+    )
+    if feature_table is not None:
+        entries.append(feature_table)
+    return {
+        "name": "tabular-ml",
+        "description": "Slice-selected tabular feature table plus analysis and ML package payload.",
+        "entries": entries,
+    }
+
+
+def _build_tabular_package_entries(workspace_root: Path) -> list[dict[str, Any]]:
     package_excludes = exclude_file_paths(workspace_root, _GLOBAL_EXCLUDE, _TABULAR_ML_EXCLUDE)
     entries = [
         build_scope_entry(
             workspace_root=workspace_root,
-            source=workspace_root / "packages" / "research-analysis",
+            source=workspace_root / "packages" / package_name,
             exclude_files=package_excludes,
-            label="research-analysis",
-        ),
-        build_scope_entry(
-            workspace_root=workspace_root,
-            source=workspace_root / "packages" / "research-ml",
-            exclude_files=package_excludes,
-            label="research-ml",
-        ),
-        build_scope_entry(
-            workspace_root=workspace_root,
-            source=context["feature_table_path"],
-            kind="file",
-            exclude_files=exclude_file_paths(workspace_root, _GLOBAL_EXCLUDE),
-            label="feature-table",
-            sync_scope="data",
-        ),
+            label=package_name,
+        )
+        for package_name in ("research-analysis", "research-ml")
     ]
-    return {
-        "name": "tabular-ml",
-        "description": "Slice-selected tabular feature table plus analysis and ML package payload.",
-        "entries": [entry for entry in entries if entry],
-    }
+    return [entry for entry in entries if entry is not None]
 
 
 def build_scope_entry(

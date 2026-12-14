@@ -250,6 +250,9 @@ promotion policy as declared, not remotely verified; it does not prove
 authentication, remote path existence, atomic promotion support, installed
 software, quota, or data readiness.
 
+For tabular projects, `rp hpc sync project` selects project and package sources,
+and `rp hpc sync data` selects feature data.
+
 Review the reported local plan files, sources, exclusions, and remote
 destinations. Planning may write local manifests, plans, or status files, but
 invokes no remote subprocess. Then repeat only the required commands with
