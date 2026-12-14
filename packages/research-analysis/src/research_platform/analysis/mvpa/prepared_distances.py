@@ -17,6 +17,7 @@ from .contracts import (
     NoiseNormalization,
     PatternDataset,
     PatternObservation,
+    _finite_distance,
 )
 from .native_reference import NativeReferenceDistanceEngine
 from .manual_crossnobis import (
@@ -80,7 +81,7 @@ class PreparedMvpaDistanceRow:
             "condition_id_b",
             _non_empty_label(self.condition_id_b, field_name="condition_id_b"),
         )
-        object.__setattr__(self, "distance", _finite_float(self.distance, field_name="distance"))
+        object.__setattr__(self, "distance", _finite_distance(self.distance, allow_text=True))
         object.__setattr__(self, "metric", _non_empty_label(self.metric, field_name="metric"))
         object.__setattr__(self, "engine_name", _non_empty_label(self.engine_name, field_name="engine_name"))
         object.__setattr__(
@@ -1982,18 +1983,6 @@ def _optional_present_label(value: object) -> str | None:
         return None
     label = str(value).strip()
     return label or None
-
-
-def _finite_float(value: object, *, field_name: str) -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"{field_name} must be a finite numeric value.")
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{field_name} must be a finite numeric value.") from exc
-    if not math.isfinite(numeric):
-        raise ValueError(f"{field_name} must be a finite numeric value.")
-    return numeric
 
 
 def _json_safe_dataclass(instance: object) -> dict[str, Any]:

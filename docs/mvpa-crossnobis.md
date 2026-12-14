@@ -401,6 +401,20 @@ pairwise-distance table. Producing a separately exported RDM table or figure
 still requires the advanced export surfaces and is not part of this local
 walkthrough.
 
+`analysis/prepared-summaries/summaries.tsv` describes the distance rows
+within each group and condition pair, keeping metrics, engines and
+normalization methods separate. Each row contributes equally, including
+negative distances. `n` counts rows. Repeated observations from a participant
+can contribute more than once, so these summaries alone do not establish
+participant-level uncertainty.
+
+With two or more rows, `std_distance` is the sample SD (denominator
+`n - 1`) and `sem_distance` is that SD divided by `sqrt(n)`. A single
+row gives a mean, minimum and maximum but no estimate of sample spread.
+Read both empty dispersion cells as missing. For older results, treat
+zeros in those two columns as missing when `n = 1`. Equal distances with
+`n > 1` still give zero spread.
+
 For the implemented materialized-table execution path, the manifest records
 status `succeeded`, project and MVPA identity, MVPA and
 bundle/batch/selection digests, planned and loaded source-table digest,

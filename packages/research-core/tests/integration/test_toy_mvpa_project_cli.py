@@ -283,8 +283,8 @@ class ToyMvpaProjectCliIntegrationTests(unittest.TestCase):
             self.assertAlmostEqual(float(row["mean_distance"]), expected, places=12)
             self.assertAlmostEqual(float(row["min_distance"]), expected, places=12)
             self.assertAlmostEqual(float(row["max_distance"]), expected, places=12)
-            self.assertEqual(float(row["std_distance"]), 0.0)
-            self.assertEqual(float(row["sem_distance"]), 0.0)
+            self.assertEqual(row["std_distance"], "")
+            self.assertEqual(row["sem_distance"], "")
 
         manifest_path = runtime_root / "manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

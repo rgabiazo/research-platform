@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import csv
 import io
 import json
 import os
@@ -797,8 +798,8 @@ class MvpaCliTests(unittest.TestCase):
                     "normalization_method": "identity",
                     "n": 1,
                     "mean_distance": 0.25,
-                    "std_distance": 0.0,
-                    "sem_distance": 0.0,
+                    "std_distance": None,
+                    "sem_distance": None,
                     "min_distance": 0.25,
                     "max_distance": 0.25,
                 }
@@ -1921,6 +1922,9 @@ class MvpaCliTests(unittest.TestCase):
             runtime_files = sorted(path.relative_to(runtime_root).as_posix() for path in runtime_root.rglob("*") if path.is_file())
             after_files = set(self._workspace_file_snapshot(workspace_root))
             added_files = sorted(after_files - before_files)
+            summary_qc_path = runtime_root / "analysis/prepared-summaries/qc.tsv"
+            with summary_qc_path.open(encoding="utf-8", newline="") as stream:
+                summary_qc = list(csv.DictReader(stream, delimiter="\t"))
 
         payload = json.loads(output)
         self.assertEqual(code, 0)
@@ -1970,7 +1974,8 @@ class MvpaCliTests(unittest.TestCase):
         self.assertEqual(payload["distances"]["distance_row_count"], 1)
         self.assertEqual(payload["distances"]["usable_distance_rows"], 1)
         self.assertEqual(payload["summaries"]["summary_row_count"], 1)
-        self.assertEqual(payload["summaries"]["qc_row_count"], 0)
+        self.assertEqual(payload["summaries"]["qc_row_count"], 1)
+        self.assertEqual([(row["status"], row["code"]) for row in summary_qc], [("ok", "distance")])
         self.assertEqual(payload["manifest"]["status"], "succeeded")
         self.assertEqual(payload["manifest"]["representation_kind"], "prepared_features")
         self.assertEqual(payload["manifest"]["errors"], [])
@@ -2893,8 +2898,8 @@ class MvpaCliTests(unittest.TestCase):
                             "normalization_method": "identity",
                             "n": 1,
                             "mean_distance": 1.0,
-                            "std_distance": 0.0,
-                            "sem_distance": 0.0,
+                            "std_distance": None,
+                            "sem_distance": None,
                             "min_distance": 1.0,
                             "max_distance": 1.0,
                         }}],

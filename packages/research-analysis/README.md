@@ -96,6 +96,43 @@ prepared vectors and local crossnobis. It is not evidence for real-data
 analysis, image extraction, HPC execution, publication rendering, or a
 supported RDM-export workflow.
 
+## Descriptive MVPA distance summaries
+
+In `research_platform.analysis.mvpa`, `distance_summary_rows_from_estimates`
+and `distance_summary_rows_from_long_rows` summarize all rows together
+unless given `group_by`. Pass a complete distance result to
+`summarize_prepared_mvpa_distances` to retain upstream failures, warnings and
+exclusions. Its default grouping keeps `group_id`, both condition IDs,
+metric, engine and normalization method separate. Use `group_by=()` for
+one overall summary. Check warnings if that combines methods.
+
+Give each field one kind of label across rows (nonblank text, number or
+boolean). Optional labels can be `None`. Integral numeric labels become
+integers. Keep identifiers with leading zeros as text. Fields repeated in
+`group_key` and the row must agree. Reserve `n` and the five summary value
+columns for output.
+
+Supply finite real distances as numbers in mappings. `DistanceEstimate` and
+`PreparedMvpaDistanceRow` also parse numeric strings using Python's `float`
+syntax. Conversion to binary64 rejects booleans, complex values, durations,
+overflow and nonzero input rounded to zero.
+Rescale distances if the mean rounds from nonzero to zero, sample SD
+overflows or a varying group's SEM falls below the normal binary64 range.
+
+Each valid row has equal weight. The [summary columns](../../docs/mvpa-crossnobis.md#complete-v1-output-inventory)
+describe rows without assuming independent participants. For `n = 1`, sample
+SD and SEM are `None` (empty TSV cells). Update readers that expect zero.
+An empty overall summary has `n = 0` and all other values missing.
+
+Check `errors` before using prepared summaries. Row failures can leave
+diagnostic summaries of the valid rows. QC reports zero-based row indices
+and provenance counts valid and invalid inputs. Summary QC retains
+upstream records, including successes (`ok`). A success adds no warning.
+A record marked both `ok` and unusable fails QC.
+An unexecuted source, mixed label types or an out-of-range result
+suppresses all summaries.
+`prepared_mvpa_distance_summary_rows` raises on failed QC.
+
 ## Generic subject inference
 
 Use `research_platform.analysis.subject_inference.summarize_subject_level_inference`

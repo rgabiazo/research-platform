@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 import math
+from numbers import Real
 from typing import Any, Mapping, Sequence
 
 
@@ -124,7 +126,7 @@ class DistanceEstimate:
         object.__setattr__(
             self, "condition_id_b", _non_empty_label(self.condition_id_b, field_name="condition_id_b")
         )
-        object.__setattr__(self, "distance", _finite_float(self.distance, field_name="distance"))
+        object.__setattr__(self, "distance", _finite_distance(self.distance, allow_text=True))
         object.__setattr__(self, "metric", _non_empty_label(self.metric, field_name="metric"))
         object.__setattr__(self, "engine_name", _non_empty_label(self.engine_name, field_name="engine_name"))
         object.__setattr__(
@@ -142,6 +144,30 @@ def _non_empty_label(value: object, *, field_name: str) -> str:
     if not label:
         raise ValueError(f"{field_name} must be a non-empty value.")
     return label
+
+
+def _is_temporal(value: object) -> bool:
+    # NumPy durations can satisfy Integral and convert to numbers in some units.
+    return getattr(getattr(value, "dtype", None), "kind", None) in ("m", "M")
+
+
+def _finite_distance(value: object, *, allow_text: bool = False) -> float:
+    """Convert real distances without discarding imaginary parts or rounding nonzero input to zero."""
+    if type(value) is float and math.isfinite(value):
+        return value
+    message = "distance must be a finite real number. Check or rescale the distances."
+    text = allow_text and isinstance(value, str)
+    if not text and (isinstance(value, bool) or not isinstance(value, (Real, Decimal)) or _is_temporal(value)):
+        raise ValueError(message)
+    try:
+        distance = float(value)
+        if text and distance == 0:
+            value = Decimal(value)
+    except (TypeError, ValueError, OverflowError, InvalidOperation) as exc:
+        raise ValueError(message) from exc
+    if not math.isfinite(distance) or (distance == 0 and value != 0):
+        raise ValueError(message)
+    return distance
 
 
 def _finite_float(value: object, *, field_name: str) -> float:

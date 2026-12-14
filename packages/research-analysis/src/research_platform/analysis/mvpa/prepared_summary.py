@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
 import math
 from typing import Any
 
-from .prepared_distances import PreparedMvpaDistanceResult, PreparedMvpaDistanceRow
-from .summary import distance_summary_rows_from_long_rows
+from .contracts import _finite_distance
+from .prepared_distances import PreparedMvpaDistanceQcRow, PreparedMvpaDistanceResult, PreparedMvpaDistanceRow
+from .summary import _SummaryGroups, _conflicting_group_field
 
 
 DEFAULT_PREPARED_MVPA_DISTANCE_SUMMARY_GROUP_BY = (
@@ -18,23 +18,7 @@ DEFAULT_PREPARED_MVPA_DISTANCE_SUMMARY_GROUP_BY = (
     "engine_name",
     "normalization_method",
 )
-_PREPARED_DISTANCE_TOP_LEVEL_FIELDS = frozenset(
-    {
-        "group_id",
-        "group_key",
-        "condition_id_a",
-        "condition_id_b",
-        "condition_pair_id",
-        "distance",
-        "metric",
-        "engine_name",
-        "normalization_method",
-        "cv_unit_count",
-        "feature_count",
-        "observation_count",
-        "context",
-    }
-)
+_PREPARED_DISTANCE_TOP_LEVEL_FIELDS = frozenset(f.name for f in fields(PreparedMvpaDistanceRow))
 _MIXED_METADATA_FIELDS = ("metric", "engine_name", "normalization_method")
 
 
@@ -111,54 +95,53 @@ def summarize_prepared_mvpa_distances(
 ) -> PreparedMvpaDistanceSummaryResult:
     """Summarize in-memory prepared MVPA distance rows without computing distances."""
 
-    resolved_group_by = _resolved_group_by(group_by)
-    grouping_policy = _grouping_policy(group_by, resolved_group_by)
-    raw_rows, source_qc_rows = _source_rows(source)
-    qc_rows = list(source_qc_rows)
-    normalized_rows: list[dict[str, Any]] = []
-    invalid_distance_row_count = 0
+    groups = _SummaryGroups(DEFAULT_PREPARED_MVPA_DISTANCE_SUMMARY_GROUP_BY if group_by is None else group_by)
+    metadata: dict[str, set[str]] = {name: set() for name in _MIXED_METADATA_FIELDS if name not in groups.group_by}
+    rows, qc_rows, executed = _source_rows(source)
+    count = invalid = 0
+    for index, row in enumerate(rows):
+        count += 1
+        failures = _add_distance(row, index, groups, metadata)
+        if failures:
+            invalid += 1
+            qc_rows.extend(failures)
 
-    if not raw_rows and not any(qc_row.status == "failed" for qc_row in qc_rows):
-        qc_rows.append(
-            _qc_row(
-                level="input",
-                status="warning",
-                code="empty_input",
-                message="Prepared MVPA distance summary input contains no distance rows.",
-            )
-        )
+    if not count and not any(qc.status == "failed" for qc in qc_rows):
+        qc_rows.append(PreparedMvpaDistanceSummaryQcRow(
+            "input", "warning", "empty_input", "Prepared MVPA distance summary input contains no distance rows.",
+        ))
+    for name, values in metadata.items():
+        if len(values) > 1:
+            qc_rows.append(PreparedMvpaDistanceSummaryQcRow(
+                "summary", "warning", "mixed_metadata_not_grouped",
+                f"Prepared MVPA distance rows mix {name!r} values, but that field is not included in group_by.",
+                field_name=name, context={"distinct_value_count": len(values)},
+            ))
 
-    for source_row_index, raw_row in enumerate(raw_rows):
-        normalized_row, row_qc_rows = _normalized_prepared_distance_row(
-            raw_row,
-            source_row_index=source_row_index,
-            group_by=resolved_group_by,
-        )
-        qc_rows.extend(row_qc_rows)
-        if normalized_row is None:
-            invalid_distance_row_count += 1
-            continue
-        normalized_rows.append(normalized_row)
+    try:
+        summary_rows = groups.summary_rows() if executed else []
+    except ValueError as exc:
+        summary_rows = []
+        code = "mixed_group_labels" if groups.mixed_fields else "summary_out_of_range"
+        qc_rows.append(PreparedMvpaDistanceSummaryQcRow("summary", "failed", code, str(exc)))
 
-    qc_rows.extend(_mixed_metadata_qc_rows(normalized_rows, group_by=resolved_group_by))
-    summary_rows = distance_summary_rows_from_long_rows(normalized_rows, group_by=resolved_group_by)
     warnings, errors = _messages_from_qc(qc_rows)
     provenance = _provenance_rows(
-        input_row_count=len(raw_rows),
-        valid_distance_row_count=len(normalized_rows),
-        invalid_distance_row_count=invalid_distance_row_count,
+        input_row_count=count,
+        valid_distance_row_count=count - invalid,
+        invalid_distance_row_count=invalid,
         summary_row_count=len(summary_rows),
         qc_row_count=len(qc_rows),
-        group_by=resolved_group_by,
-        grouping_policy=grouping_policy,
+        group_by=groups.group_by,
+        grouping_policy=_grouping_policy(group_by, groups.group_by),
     )
     return PreparedMvpaDistanceSummaryResult(
-        summary_rows=tuple(summary_rows),
-        qc_rows=tuple(qc_rows),
+        summary_rows=summary_rows,
+        qc_rows=qc_rows,
         provenance=provenance,
         warnings=warnings,
         errors=errors,
-        executed=True,
+        executed=executed,
     )
 
 
@@ -173,36 +156,8 @@ def prepared_mvpa_distance_summary_rows(
     failed_qc_rows = tuple(qc_row for qc_row in result.qc_rows if qc_row.status == "failed")
     if failed_qc_rows:
         codes = ", ".join(_unique(qc_row.code for qc_row in failed_qc_rows))
-        raise ValueError(f"Prepared MVPA distance summary failed QC: {codes}.")
+        raise ValueError(f"Prepared MVPA distance summary failed QC ({codes}). {failed_qc_rows[0].message}")
     return [dict(row) for row in result.summary_rows]
-
-
-def _resolved_group_by(group_by: Sequence[str] | None) -> tuple[str, ...]:
-    if group_by is None:
-        return DEFAULT_PREPARED_MVPA_DISTANCE_SUMMARY_GROUP_BY
-    if isinstance(group_by, (str, bytes)):
-        raise ValueError("group_by must be a sequence of field names.")
-
-    try:
-        raw_fields = tuple(group_by)
-    except TypeError as exc:
-        raise ValueError("group_by must be a sequence of field names.") from exc
-
-    fields_: list[str] = []
-    seen: set[str] = set()
-    duplicates: list[str] = []
-    for value in raw_fields:
-        field_name = str(value).strip()
-        if not field_name:
-            raise ValueError("group_by must not contain empty field names.")
-        if field_name in seen and field_name not in duplicates:
-            duplicates.append(field_name)
-        seen.add(field_name)
-        fields_.append(field_name)
-
-    if duplicates:
-        raise ValueError(f"group_by field names must be unique: {', '.join(duplicates)}.")
-    return tuple(fields_)
 
 
 def _grouping_policy(group_by: Sequence[str] | None, resolved_group_by: Sequence[str]) -> str:
@@ -213,242 +168,151 @@ def _grouping_policy(group_by: Sequence[str] | None, resolved_group_by: Sequence
     return "explicit"
 
 
-def _source_rows(source: Any) -> tuple[tuple[Any, ...], tuple[PreparedMvpaDistanceSummaryQcRow, ...]]:
+def _source_rows(source: Any) -> tuple[Iterable[Any], list[PreparedMvpaDistanceSummaryQcRow], bool]:
     if isinstance(source, PreparedMvpaDistanceResult):
-        return tuple(source.distances), ()
-    if isinstance(source, PreparedMvpaDistanceRow):
-        return (source,), ()
-    if isinstance(source, Mapping):
-        if "distances" in source:
-            return _rows_from_result_mapping(source)
-        return (source,), ()
-    if isinstance(source, (str, bytes)):
-        return (), (
-            _qc_row(
-                level="input",
-                status="failed",
-                code="unsupported_row_shape",
-                message="Prepared MVPA distance summary source must be a result, row, mapping, or iterable rows.",
-            ),
-        )
-    if isinstance(source, Iterable):
-        return tuple(source), ()
-    return (), (
-        _qc_row(
-            level="input",
-            status="failed",
-            code="unsupported_row_shape",
-            message="Prepared MVPA distance summary source must be a result, row, mapping, or iterable rows.",
-        ),
-    )
-
-
-def _rows_from_result_mapping(
-    source: Mapping[str, Any],
-) -> tuple[tuple[Any, ...], tuple[PreparedMvpaDistanceSummaryQcRow, ...]]:
-    distances = source.get("distances")
-    if isinstance(distances, Mapping) or isinstance(distances, PreparedMvpaDistanceRow):
-        return (distances,), ()
-    if isinstance(distances, (str, bytes)) or not isinstance(distances, Iterable):
-        return (), (
-            _qc_row(
-                level="input",
-                status="failed",
-                code="unsupported_row_shape",
-                message="Prepared MVPA distance result mapping field 'distances' must be iterable rows.",
-                field_name="distances",
-            ),
-        )
-    return tuple(distances), ()
-
-
-def _normalized_prepared_distance_row(
-    row: Any,
-    *,
-    source_row_index: int,
-    group_by: Sequence[str],
-) -> tuple[dict[str, Any] | None, tuple[PreparedMvpaDistanceSummaryQcRow, ...]]:
-    if isinstance(row, PreparedMvpaDistanceRow):
-        row_mapping = row.to_dict()
-    elif isinstance(row, Mapping):
-        row_mapping = dict(row)
-    else:
-        return None, (
-            _qc_row(
-                level="row",
-                status="failed",
-                code="unsupported_row_shape",
-                message=f"Prepared MVPA distance row {source_row_index} must be a mapping or PreparedMvpaDistanceRow.",
-                source_row_index=source_row_index,
-            ),
-        )
-
-    group_key = row_mapping.get("group_key", {})
-    if "group_key" in row_mapping and not isinstance(group_key, Mapping):
-        return None, (
-            _qc_row(
-                level="row",
-                status="failed",
-                code="invalid_group_key",
-                message=f"Prepared MVPA distance row {source_row_index} has a non-mapping group_key.",
-                source_row_index=source_row_index,
-                group_id=_optional_label(row_mapping.get("group_id")),
-                condition_id_a=_optional_label(row_mapping.get("condition_id_a")),
-                condition_id_b=_optional_label(row_mapping.get("condition_id_b")),
-            ),
-        )
-
-    normalized_row = _flattened_row(row_mapping, group_key=group_key)
-    if "distance" not in normalized_row or normalized_row["distance"] is None:
-        return None, (
-            _qc_row(
-                level="row",
-                status="failed",
-                code="missing_distance",
-                message=f"Prepared MVPA distance row {source_row_index} is missing required field 'distance'.",
-                source_row_index=source_row_index,
-                group_id=_optional_label(normalized_row.get("group_id")),
-                group_key=_qc_group_key(group_key),
-                condition_id_a=_optional_label(normalized_row.get("condition_id_a")),
-                condition_id_b=_optional_label(normalized_row.get("condition_id_b")),
-                field_name="distance",
-            ),
-        )
-
-    distance, distance_qc_row = _validated_distance(
-        normalized_row["distance"],
-        source_row_index=source_row_index,
-        normalized_row=normalized_row,
-        group_key=group_key,
-    )
-    if distance_qc_row is not None:
-        return None, (distance_qc_row,)
-    normalized_row["distance"] = distance
-
-    missing_group_fields = tuple(field_name for field_name in group_by if field_name not in normalized_row)
-    if missing_group_fields:
-        return None, tuple(
-            _qc_row(
-                level="row",
-                status="failed",
-                code="missing_group_field",
-                message=(
-                    f"Prepared MVPA distance row {source_row_index} is missing requested "
-                    f"group field {field_name!r}."
-                ),
-                source_row_index=source_row_index,
-                group_id=_optional_label(normalized_row.get("group_id")),
-                group_key=_qc_group_key(group_key),
-                condition_id_a=_optional_label(normalized_row.get("condition_id_a")),
-                condition_id_b=_optional_label(normalized_row.get("condition_id_b")),
-                field_name=field_name,
-            )
-            for field_name in missing_group_fields
-        )
-
-    return normalized_row, ()
-
-
-def _flattened_row(row: Mapping[str, Any], *, group_key: Mapping[Any, Any]) -> dict[str, Any]:
-    normalized_row: dict[str, Any] = {}
-    for key, value in group_key.items():
-        if isinstance(key, str) and key not in _PREPARED_DISTANCE_TOP_LEVEL_FIELDS:
-            normalized_row[key] = value
-    for key, value in row.items():
-        if key == "group_key":
-            continue
-        normalized_row[str(key)] = value
-    return normalized_row
-
-
-def _validated_distance(
-    value: Any,
-    *,
-    source_row_index: int,
-    normalized_row: Mapping[str, Any],
-    group_key: Mapping[Any, Any],
-) -> tuple[float, PreparedMvpaDistanceSummaryQcRow | None]:
-    if isinstance(value, bool) or isinstance(value, (str, bytes)):
-        return 0.0, _invalid_distance_qc_row(
-            source_row_index=source_row_index,
-            normalized_row=normalized_row,
-            group_key=group_key,
-        )
-    try:
-        distance = float(value)
-    except (TypeError, ValueError):
-        return 0.0, _invalid_distance_qc_row(
-            source_row_index=source_row_index,
-            normalized_row=normalized_row,
-            group_key=group_key,
-        )
-    if not math.isfinite(distance):
-        return 0.0, _invalid_distance_qc_row(
-            source_row_index=source_row_index,
-            normalized_row=normalized_row,
-            group_key=group_key,
-        )
-    return distance, None
-
-
-def _invalid_distance_qc_row(
-    *,
-    source_row_index: int,
-    normalized_row: Mapping[str, Any],
-    group_key: Mapping[Any, Any],
-) -> PreparedMvpaDistanceSummaryQcRow:
-    return _qc_row(
-        level="row",
-        status="failed",
-        code="invalid_distance",
-        message=f"Prepared MVPA distance row {source_row_index} has a non-numeric or non-finite distance.",
-        source_row_index=source_row_index,
-        group_id=_optional_label(normalized_row.get("group_id")),
-        group_key=_qc_group_key(group_key),
-        condition_id_a=_optional_label(normalized_row.get("condition_id_a")),
-        condition_id_b=_optional_label(normalized_row.get("condition_id_b")),
-        field_name="distance",
-    )
-
-
-def _mixed_metadata_qc_rows(
-    rows: Sequence[Mapping[str, Any]],
-    *,
-    group_by: Sequence[str],
-) -> tuple[PreparedMvpaDistanceSummaryQcRow, ...]:
+        source = vars(source)
     qc_rows: list[PreparedMvpaDistanceSummaryQcRow] = []
-    grouped_fields = set(group_by)
-    for field_name in _MIXED_METADATA_FIELDS:
-        if field_name in grouped_fields:
+    executed = True
+    if isinstance(source, Mapping) and "distances" in source:
+        qc_rows = _source_qc_rows(source)
+        executed = source.get("executed", True) is True
+        if not executed:
+            qc_rows.append(PreparedMvpaDistanceSummaryQcRow(
+                "input", "failed", "source_not_executed", "Prepared MVPA distance computation did not execute.",
+            ))
+        source = source["distances"]
+    if isinstance(source, (PreparedMvpaDistanceRow, Mapping)):
+        return (source,), qc_rows, executed
+    if isinstance(source, (str, bytes)) or not isinstance(source, Iterable):
+        qc_rows.append(PreparedMvpaDistanceSummaryQcRow(
+            "input", "failed", "unsupported_row_shape",
+            "Prepared MVPA distance summary source must be a result, row, mapping, or iterable rows.",
+        ))
+        return (), qc_rows, executed
+    return source, qc_rows, executed
+
+
+def _source_qc_rows(source: Mapping[str, Any]) -> list[PreparedMvpaDistanceSummaryQcRow]:
+    rows: list[PreparedMvpaDistanceSummaryQcRow] = []
+    records = source.get("qc_rows", ())
+    if not isinstance(records, Iterable) or isinstance(records, (str, bytes, Mapping)):
+        records = (records,)
+    for record in records:
+        if isinstance(record, PreparedMvpaDistanceQcRow):
+            record = vars(record)
+        if not isinstance(record, Mapping):
+            record = {}
+        details = record.get("context")
+        context = dict(details) if isinstance(details, Mapping) else {}
+        for name in ("pattern_id", "condition_id", "condition_pair_id", "cv_unit", "cv_label", "usable"):
+            if record.get(name) is not None:
+                context[name] = record[name]
+        index = record.get("source_row_index")
+        status = record.get("status")
+        usable = context.get("usable")
+        if (
+            not isinstance(status, str)
+            or status not in ("ok", "warning", "excluded", "failed")
+            or (usable is not None and type(usable) is not bool)
+            or (status == "ok" and usable is False)
+            or (index is not None and (type(index) is not int or index < 0))
+        ):
+            rows.append(PreparedMvpaDistanceSummaryQcRow(
+                "input", "failed", "invalid_source_qc", "Invalid prepared distance QC record.",
+            ))
             continue
-        values = _distinct_present_values(rows, field_name=field_name)
-        if len(values) <= 1:
-            continue
-        qc_rows.append(
-            _qc_row(
-                level="summary",
-                status="warning",
-                code="mixed_metadata_not_grouped",
-                message=(
-                    f"Prepared MVPA distance rows mix {field_name!r} values, but "
-                    "that field is not included in group_by."
-                ),
-                field_name=field_name,
-                context={"distinct_value_count": len(values)},
-            )
+        rows.append(PreparedMvpaDistanceSummaryQcRow(
+            level=_optional_label(record.get("level")) or "input",
+            status=status,
+            code=_optional_label(record.get("code")) or f"source_{status}",
+            message=_optional_label(record.get("message")) or f"Prepared distance QC reported {status}.",
+            source=_optional_label(record.get("source")) or "prepared_distances",
+            source_row_index=index,
+            group_id=_optional_label(record.get("group_id")),
+            group_key=_qc_mapping(record.get("group_key")),
+            condition_id_a=_optional_label(record.get("condition_id_a")),
+            condition_id_b=_optional_label(record.get("condition_id_b")),
+            field_name=_optional_label(record.get("field_name")),
+            context=_qc_mapping(context),
+        ))
+
+    # A result can carry messages separately or repeat its QC messages.
+    seen = {(row.status == "failed", row.message) for row in rows if row.status != "ok"}
+    for field_name, status in (("errors", "failed"), ("warnings", "warning")):
+        messages = source.get(field_name, ())
+        if isinstance(messages, (str, bytes, Mapping)) or not isinstance(messages, Iterable):
+            messages = (messages,)
+        for message in messages:
+            text = _optional_label(message) or f"Prepared distance source reported {field_name}."
+            key = (status == "failed", text)
+            if key not in seen:
+                rows.append(PreparedMvpaDistanceSummaryQcRow(
+                    "input", status, f"source_{status}", text, source="prepared_distances",
+                ))
+                seen.add(key)
+    return rows
+
+
+def _add_distance(
+    row: Any,
+    index: int,
+    groups: _SummaryGroups,
+    metadata: dict[str, set[str]],
+) -> list[PreparedMvpaDistanceSummaryQcRow]:
+    if isinstance(row, PreparedMvpaDistanceRow):
+        row = vars(row)
+    if not isinstance(row, Mapping):
+        return [PreparedMvpaDistanceSummaryQcRow(
+            "row", "failed", "unsupported_row_shape",
+            f"Prepared MVPA distance row {index} must be a mapping or PreparedMvpaDistanceRow.",
+            source_row_index=index,
+        )]
+    group_key = row.get("group_key", {})
+
+    def failed(code: str, message: str, name: str | None = None) -> PreparedMvpaDistanceSummaryQcRow:
+        return PreparedMvpaDistanceSummaryQcRow(
+            "row", "failed", code, f"Prepared MVPA distance row {index} {message}",
+            source_row_index=index, group_id=_optional_label(row.get("group_id")),
+            group_key=_qc_mapping(group_key), condition_id_a=_optional_label(row.get("condition_id_a")),
+            condition_id_b=_optional_label(row.get("condition_id_b")), field_name=name,
         )
-    return tuple(qc_rows)
 
+    if not isinstance(group_key, Mapping):
+        return [failed("invalid_group_key", "has a non-mapping group_key.", "group_key")]
+    if row.get("distance") is None:
+        return [failed("missing_distance", "is missing required field 'distance'.", "distance")]
+    try:
+        distance = _finite_distance(row["distance"])
+    except ValueError as exc:
+        return [failed("invalid_distance", f"has an invalid distance. {exc}", "distance")]
 
-def _distinct_present_values(rows: Sequence[Mapping[str, Any]], *, field_name: str) -> tuple[Any, ...]:
-    values: list[Any] = []
-    for row in rows:
-        if field_name not in row:
-            continue
-        value = row[field_name]
-        if not any(value == existing for existing in values):
-            values.append(value)
-    return tuple(values)
+    conflict = _conflicting_group_field(row, group_key)
+    if conflict is not None:
+        return [failed("conflicting_group_field", f"disagrees with group_key on {conflict!r}.", conflict)]
+    key = []
+    missing = []
+    for name in groups.group_by:
+        required = name in DEFAULT_PREPARED_MVPA_DISTANCE_SUMMARY_GROUP_BY
+        if name in row and name != "group_key" and (row[name] is not None or not required):
+            key.append(row[name])
+        elif name in group_key and name not in _PREPARED_DISTANCE_TOP_LEVEL_FIELDS:
+            key.append(group_key[name])
+        else:
+            missing.append(failed("missing_group_field", f"is missing requested group field {name!r}.", name))
+    if missing:
+        return missing
+
+    for name in _MIXED_METADATA_FIELDS:
+        if name in row and (not isinstance(row[name], str) or not row[name].strip()):
+            return [failed("invalid_metadata", f"requires a nonblank {name!r}.", name)]
+    try:
+        groups.add(tuple(key), distance)
+    except ValueError as exc:
+        return [failed("invalid_group_field", f"has an invalid group label. {exc}")]
+    for name, values in metadata.items():
+        if name in row:
+            values.add(row[name])
+    return []
 
 
 def _provenance_rows(
@@ -476,38 +340,17 @@ def _provenance_rows(
     )
 
 
-def _qc_row(
-    *,
-    level: str,
-    status: str,
-    code: str,
-    message: str,
-    source_row_index: int | None = None,
-    group_id: str | None = None,
-    group_key: Mapping[str, Any] | None = None,
-    condition_id_a: str | None = None,
-    condition_id_b: str | None = None,
-    field_name: str | None = None,
-    context: Mapping[str, Any] | None = None,
-) -> PreparedMvpaDistanceSummaryQcRow:
-    return PreparedMvpaDistanceSummaryQcRow(
-        level=level,
-        status=status,
-        code=code,
-        message=message,
-        source="prepared_summary",
-        source_row_index=source_row_index,
-        group_id=group_id,
-        group_key=group_key or {},
-        condition_id_a=condition_id_a,
-        condition_id_b=condition_id_b,
-        field_name=field_name,
-        context=context or {},
-    )
-
-
-def _qc_group_key(group_key: Mapping[Any, Any]) -> dict[str, Any]:
-    return {key: value for key, value in group_key.items() if isinstance(key, str)}
+def _qc_mapping(value: Any) -> dict[str, Any]:
+    """Keep failed labels inspectable even if they cannot be serialized as numbers."""
+    result = {}
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if isinstance(key, str):
+                try:
+                    result[key] = _json_safe(item)
+                except ValueError:
+                    result[key] = str(item)
+    return result
 
 
 def _messages_from_qc(
@@ -518,16 +361,13 @@ def _messages_from_qc(
     for qc_row in qc_rows:
         if qc_row.status == "failed":
             errors.append(qc_row.message)
-        else:
+        elif qc_row.status in ("warning", "excluded"):
             warnings.append(qc_row.message)
     return _unique(warnings), _unique(errors)
 
 
 def _unique(values: Iterable[str]) -> tuple[str, ...]:
-    ordered: OrderedDict[str, None] = OrderedDict()
-    for value in values:
-        ordered[value] = None
-    return tuple(ordered)
+    return tuple(dict.fromkeys(values))
 
 
 def _non_empty_label(value: object, *, field_name: str) -> str:

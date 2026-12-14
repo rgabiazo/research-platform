@@ -511,8 +511,8 @@ def test_runtime_outputs_preserve_grouping_columns_and_condition_pair_ids(tmp_pa
                 "normalization_method": "identity",
                 "n": 1,
                 "mean_distance": 1.0,
-                "std_distance": 0.0,
-                "sem_distance": 0.0,
+                "std_distance": None,
+                "sem_distance": None,
                 "min_distance": 1.0,
                 "max_distance": 1.0,
             }
@@ -569,6 +569,7 @@ def test_runtime_outputs_preserve_grouping_columns_and_condition_pair_ids(tmp_pa
     assert summary_rows[0]["participant_id"] == "participant-a"
     assert summary_rows[0]["task_id"] == "task-alpha"
     assert summary_rows[0]["condition_pair_id"] == "pair-alpha"
+    assert summary_rows[0]["std_distance"] == summary_rows[0]["sem_distance"] == ""
 
 
 def test_dry_run_preview_creates_no_files_or_directories(tmp_path: Path) -> None:
@@ -764,8 +765,8 @@ def test_prepared_summary_outputs_use_deterministic_headers_and_exported_api(tmp
                 "normalization_method": "identity",
                 "n": 1,
                 "mean_distance": 2.0,
-                "std_distance": 0.0,
-                "sem_distance": 0.0,
+                "std_distance": None,
+                "sem_distance": None,
                 "min_distance": 2.0,
                 "max_distance": 2.0,
                 "zeta_extra": "last",
