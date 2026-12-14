@@ -1,30 +1,165 @@
 from __future__ import annotations
 
-import math
 import random
-from typing import Sequence
+from collections.abc import Sequence
+from fractions import Fraction
+
+from ._validation import finite_float, integer
+
+
+def _check_vector(values: Sequence[float], name: str) -> None:
+    if isinstance(values, Sequence) and not isinstance(values, (str, bytes, bytearray, memoryview)):
+        return
+    import numpy as np
+
+    if not isinstance(values, np.ndarray) or values.ndim != 1:
+        raise ValueError(f"{name} must be an ordered numeric vector.")
+
+
+def _ratio(numerator: int, denominator: int, metric: str) -> float:
+    try:
+        result = numerator / denominator
+    except OverflowError as exc:
+        raise ValueError(f"{metric} exceeds the float64 range. Please rescale the data.") from exc
+    if numerator and result == 0:
+        raise ValueError(f"{metric} underflows float64. Please rescale the data.")
+    return result
+
+
+def _r2(count: int, total: int, squares: int, squared_error: int) -> float | None:
+    variation = count * squares - total * total
+    if variation == 0:
+        return None
+    return _ratio(variation - count * squared_error, variation, "R²")
+
+
+class _RegressionSample:
+    """Exact row contributions shared by point estimates and paired draws."""
+
+    def __init__(self, actuals: Sequence[float], predictions: Sequence[float], *, keep_rows: bool = False) -> None:
+        _check_vector(actuals, "actuals")
+        _check_vector(predictions, "predictions")
+        self.count = len(actuals)
+        if not self.count or len(predictions) != self.count:
+            raise ValueError("actuals and predictions must have the same nonzero length.")
+
+        self.rows: list[tuple[int, int, int]] = []
+        self.total = self.squares = self.squared_error = self.absolute_error = 0
+        self.scale = 1
+        for actual, predicted in zip(actuals, predictions, strict=True):
+            a, b = finite_float(actual, "Actual").as_integer_ratio()
+            p, q = finite_float(predicted, "Prediction").as_integer_ratio()
+            # Binary64 denominators are powers of two. Increase the common scale exactly.
+            scale = max(b, q)
+            if scale > self.scale:
+                factor = scale // self.scale
+                self.total *= factor
+                self.absolute_error *= factor
+                self.squares *= factor * factor
+                self.squared_error *= factor * factor
+                self.scale = scale
+            value = a * (self.scale // b)
+            residual = value - p * (self.scale // q)
+            self.total += value
+            self.squares += value * value
+            self.squared_error += residual * residual
+            self.absolute_error += abs(residual)
+            if keep_rows:
+                self.rows.append((value, residual, self.scale))
+
+        # Convert retained rows in place to contributions for paired draws.
+        for index, (value, residual, scale) in enumerate(self.rows):
+            factor = self.scale // scale
+            value *= factor
+            residual *= factor
+            self.rows[index] = (value, value * value, residual * residual)
+
+    def mse(self) -> float:
+        return _ratio(self.squared_error, self.count * self.scale**2, "MSE")
+
+    def mae(self) -> float:
+        return _ratio(self.absolute_error, self.count * self.scale, "MAE")
+
+    def r2(self) -> float | None:
+        return _r2(self.count, self.total, self.squares, self.squared_error)
+
+    def _reason(self, estimate: float | None) -> str | None:
+        if estimate is not None:
+            return None
+        return "insufficient_rows" if self.count < 2 else "constant_target"
+
+    def scores(self) -> dict[str, float | str | None]:
+        estimate = self.r2()
+        return {"r2": estimate, "r2_reason": self._reason(estimate), "mse": self.mse(), "mae": self.mae()}
+
+    def _draw_r2(self, rng: random.Random) -> float | None:
+        total = squares = squared_error = 0
+        for _ in range(self.count):
+            value, square, error = self.rows[rng.randrange(self.count)]
+            total += value
+            squares += square
+            squared_error += error
+        return _r2(self.count, total, squares, squared_error)
+
+    def interval(self, *, iterations: int, confidence_level: float, seed: int) -> dict[str, float | int | str | None]:
+        if not self.rows:
+            raise ValueError("Bootstrap intervals require paired rows. Construct the sample with keep_rows=True.")
+        iterations = integer(iterations, "iterations")
+        seed = integer(seed, "seed")
+        level = finite_float(confidence_level, "confidence_level")
+        if iterations < 1:
+            raise ValueError("iterations must be positive.")
+        if not 0 < level < 1:
+            raise ValueError("confidence_level must be between 0 and 1.")
+
+        estimate = self.r2()
+        reason = self._reason(estimate)
+        estimates: list[float] = []
+        lower = upper = None
+        # With constant targets every possible resample is also constant.
+        if estimate is not None:
+            rng = random.Random(seed)
+            for _ in range(iterations):
+                draw = self._draw_r2(rng)
+                if draw is not None:
+                    estimates.append(draw)
+
+            tail = (1 - Fraction(str(level))) / 2
+            k = int(tail * len(estimates))
+            if k < 1:
+                reason = "insufficient_tail_draws"
+            else:
+                estimates.sort()
+                if estimates[k] == estimates[-1 - k]:
+                    reason = "equal_endpoints"
+                else:
+                    lower, upper = estimates[k], estimates[-1 - k]
+
+        return {
+            "estimate": estimate,
+            "lower": lower,
+            "upper": upper,
+            "confidence_level": level,
+            "bootstrap_iterations": iterations,
+            "seed": seed,
+            "valid_draws": len(estimates),
+            "invalid_draws": iterations - len(estimates),
+            "method": "conditional_paired_row_percentile_fixed_predictions",
+            "reason": reason,
+        }
 
 
 def mean_squared_error(*, actuals: Sequence[float], predictions: Sequence[float]) -> float:
-    _validate_pairs(actuals=actuals, predictions=predictions)
-    total_error = 0.0
-    for actual, predicted in zip(actuals, predictions, strict=True):
-        total_error += (float(actual) - float(predicted)) ** 2
-    return total_error / len(actuals)
+    return _RegressionSample(actuals, predictions).mse()
 
 
-def r2_score(*, actuals: Sequence[float], predictions: Sequence[float]) -> float:
-    _validate_pairs(actuals=actuals, predictions=predictions)
-    mean_actual = sum(float(actual) for actual in actuals) / len(actuals)
-    residual_sum_squares = 0.0
-    total_sum_squares = 0.0
-    for actual, predicted in zip(actuals, predictions, strict=True):
-        actual_value = float(actual)
-        residual_sum_squares += (actual_value - float(predicted)) ** 2
-        total_sum_squares += (actual_value - mean_actual) ** 2
-    if math.isclose(total_sum_squares, 0.0):
-        return 1.0 if math.isclose(residual_sum_squares, 0.0) else 0.0
-    return 1.0 - (residual_sum_squares / total_sum_squares)
+def mean_absolute_error(*, actuals: Sequence[float], predictions: Sequence[float]) -> float:
+    return _RegressionSample(actuals, predictions).mae()
+
+
+def r2_score(*, actuals: Sequence[float], predictions: Sequence[float]) -> float | None:
+    """Return R², or None for a single observation or constant targets."""
+    return _RegressionSample(actuals, predictions).r2()
 
 
 def bootstrap_r2_confidence_interval(
@@ -34,38 +169,8 @@ def bootstrap_r2_confidence_interval(
     iterations: int = 1000,
     confidence_level: float = 0.95,
     seed: int = 23,
-) -> dict[str, float | int]:
-    _validate_pairs(actuals=actuals, predictions=predictions)
-    if iterations < 1:
-        raise ValueError("Bootstrap iterations must be at least 1.")
-    if not 0 < confidence_level < 1:
-        raise ValueError("confidence_level must be between 0 and 1.")
-
-    sample_count = len(actuals)
-    randomizer = random.Random(seed)
-    estimates: list[float] = []
-
-    for _ in range(iterations):
-        sample_indices = [randomizer.randrange(sample_count) for _ in range(sample_count)]
-        sample_actuals = [float(actuals[index]) for index in sample_indices]
-        sample_predictions = [float(predictions[index]) for index in sample_indices]
-        estimates.append(r2_score(actuals=sample_actuals, predictions=sample_predictions))
-
-    estimates.sort()
-    alpha = 1.0 - confidence_level
-    lower_index = max(0, min(iterations - 1, int(math.floor((alpha / 2.0) * iterations))))
-    upper_index = max(0, min(iterations - 1, int(math.ceil((1.0 - (alpha / 2.0)) * iterations)) - 1))
-    return {
-        "estimate": r2_score(actuals=actuals, predictions=predictions),
-        "lower": estimates[lower_index],
-        "upper": estimates[upper_index],
-        "confidence_level": confidence_level,
-        "bootstrap_iterations": iterations,
-    }
-
-
-def _validate_pairs(*, actuals: Sequence[float], predictions: Sequence[float]) -> None:
-    if not actuals:
-        raise ValueError("At least one value is required.")
-    if len(actuals) != len(predictions):
-        raise ValueError("actuals and predictions must have the same length.")
+) -> dict[str, float | int | str | None]:
+    """Resample independent paired rows with predictions fixed, conditional on estimable R²."""
+    return _RegressionSample(actuals, predictions, keep_rows=True).interval(
+        iterations=iterations, confidence_level=confidence_level, seed=seed
+    )

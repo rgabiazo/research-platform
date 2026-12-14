@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from ._validation import binary_targets, table_reference
-from .metrics import bootstrap_r2_confidence_interval, mean_squared_error, r2_score
+from .metrics import _RegressionSample
 from .train import _predict_probabilities, predict_regression
 
 
@@ -157,9 +157,9 @@ def _evaluate_regression_predictions(
         raise ValueError("Evaluation requires at least one row.")
 
     predictions = [predict_regression(row=row, model=model) for row in feature_rows]
-    r2_interval = bootstrap_r2_confidence_interval(
-        actuals=targets,
-        predictions=predictions,
+    sample = _RegressionSample(targets, predictions, keep_rows=True)
+    scores = sample.scores()
+    r2_interval = sample.interval(
         iterations=bootstrap_iterations,
         confidence_level=confidence_level,
         seed=bootstrap_seed,
@@ -171,7 +171,7 @@ def _evaluate_regression_predictions(
             "actual": actual,
             "residual": actual - predicted,
         }
-        for row_number, (actual, predicted) in enumerate(zip(targets, predictions, strict=True))
+        for row_number, (actual, predicted) in enumerate(zip(map(float, targets), predictions, strict=True))
     ]
     return {
         "kind": f"{model['kind']}_evaluation",
@@ -179,11 +179,15 @@ def _evaluate_regression_predictions(
         "target_column": target_column,
         "feature_columns": model["feature_columns"],
         "metrics": {
-            "r2": r2_score(actuals=targets, predictions=predictions),
-            "mse": mean_squared_error(actuals=targets, predictions=predictions),
+            **scores,
             "test_count": len(targets),
             "r2_ci_lower": r2_interval["lower"],
             "r2_ci_upper": r2_interval["upper"],
+            "r2_ci_reason": r2_interval["reason"],
+            "bootstrap_method": r2_interval["method"],
+            "bootstrap_seed": r2_interval["seed"],
+            "bootstrap_valid_draws": r2_interval["valid_draws"],
+            "bootstrap_invalid_draws": r2_interval["invalid_draws"],
             "bootstrap_iterations": r2_interval["bootstrap_iterations"],
             "confidence_level": r2_interval["confidence_level"],
         },

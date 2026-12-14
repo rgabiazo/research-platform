@@ -16,7 +16,7 @@ from ._validation import (
     validate_columns,
     validate_logistic_model,
 )
-from .metrics import mean_squared_error, r2_score
+from .metrics import _RegressionSample
 
 if TYPE_CHECKING:
     import numpy as np
@@ -248,12 +248,10 @@ def _design_matrix(*, feature_rows: list[dict[str, float]], feature_columns: lis
     return [[float(row[column]) for column in feature_columns] for row in feature_rows]
 
 
-def _regression_training_metrics(*, targets: list[float], predictions: list[float]) -> dict[str, float | int]:
-    return {
-        "r2": r2_score(actuals=targets, predictions=predictions),
-        "mse": mean_squared_error(actuals=targets, predictions=predictions),
-        "train_count": len(targets),
-    }
+def _regression_training_metrics(
+    *, targets: list[float], predictions: list[float]
+) -> dict[str, float | int | str | None]:
+    return {**_RegressionSample(targets, predictions).scores(), "train_count": len(targets)}
 
 
 def _require_xgboost() -> Any:

@@ -20,8 +20,8 @@ status and limitations.
 
 - binary logistic-regression fit, probability prediction, and evaluation;
 - ElasticNet regression fit, prediction, and evaluation;
-- mean squared error and R² metrics;
-- deterministic bootstrap intervals for R²;
+- mean absolute error (MAE), mean squared error (MSE) and R²;
+- conditional percentile bootstrap intervals for R²;
 - an optional XGBoost regression adapter with explicit dependency handling.
 
 It does not own:
@@ -50,12 +50,13 @@ the primary continuous-target example uses ElasticNet.
 ## Tested metrics example
 
 ```python
-from research_platform.ml.metrics import mean_squared_error, r2_score
+from research_platform.ml.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 actuals = [1.0, 2.0, 3.0, 4.0]
 predictions = [1.0, 2.0, 3.0, 5.0]
 
 assert mean_squared_error(actuals=actuals, predictions=predictions) == 0.25
+assert mean_absolute_error(actuals=actuals, predictions=predictions) == 0.25
 assert r2_score(actuals=actuals, predictions=predictions) == 0.8
 ```
 
@@ -65,6 +66,28 @@ return JSON-compatible model and evaluation dictionaries containing model
 parameters, metrics, predictions, residuals or confusion counts, and provenance
 fields. The caller owns split integrity, persistence, access control, and any
 publication decision.
+
+## Regression scores and intervals
+
+Pass nonempty, aligned sequences of finite real values exactly representable
+as float64. Scores use exact integer sums and round only the final ratio.
+Rescale the data if the requested score overflows or a nonzero value rounds
+to zero. R² can be negative. With one row or constant targets, R² is undefined
+even for perfect predictions. Training and evaluation report a null `r2` with
+`r2_reason` and retain MAE and MSE.
+
+`bootstrap_r2_confidence_interval` assumes independent rows. Each draw samples
+the original number of actual and predicted pairs with replacement. Predictions
+stay fixed, so the interval excludes model fitting and selection uncertainty.
+Repeated observations from the same participant require a grouped analysis.
+The interval is conditional on draws with varying targets. Evaluation records
+the seed, method, requested iterations, and counts of valid and constant draws.
+
+For confidence level `c` and `v` valid draws, the helper trims
+`floor((1 - c) * v / 2)` estimates from each end of the sorted scores and
+returns the two remaining extremes. Bounds are null if R² is undefined, a tail
+contains fewer than one draw, or both endpoints coincide. The helper reports
+the reason in `reason` and evaluation uses `r2_ci_reason`.
 
 ## Binary logistic regression
 
@@ -89,9 +112,10 @@ check does not bound error across training iterations.
 
 - [`test_classification.py`](tests/unit/test_classification.py) checks gradient
   steps, single-row and batch predictions, input validation and fitted models.
-- [`test_regression.py`](tests/unit/test_regression.py) covers metric values,
-  deterministic bootstrap behaviour, synthetic ElasticNet fit/evaluation, and
-  the missing-XGBoost error.
+- [`test_metrics.py`](tests/unit/test_metrics.py) checks numerical range,
+  undefined scores, paired resampling and percentile ranks.
+- [`test_regression.py`](tests/unit/test_regression.py) covers synthetic
+  ElasticNet fit and evaluation, score reporting and the missing-XGBoost error.
 - [`research-analysis/test_tabular_cli.py`](../research-analysis/tests/unit/test_tabular_cli.py)
   exercises the package through synthetic logistic-classification and
   ElasticNet-regression lifecycles.
