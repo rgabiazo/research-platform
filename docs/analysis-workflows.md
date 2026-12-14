@@ -125,6 +125,11 @@ second is accepted only for that exact reviewed submission plan. Remote staging
 and submission remain external-runtime functionality and have not been validated
 on a live cluster for this alpha.
 
+If an older SLURM plan lacks the `packages/research-utils` transfer, regenerate
+it from a complete checkout with a fresh run ID. Review the new stage plan
+before refreshing the remote packages. Reviewed tabular submission also checks
+the exact script bytes against the plan.
+
 Every other existing-root use fails closed before a subprocess or mutation. A
 second plan, second execution, cross-workflow collision, changed request,
 foreign or unexpected payload, malformed control file, modified script, or a

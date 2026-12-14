@@ -436,6 +436,96 @@ class HpcHelperTests(unittest.TestCase):
         self.assertIn("remote/workspace", report["prepare_commands"][0][-1])
         self.assertIn("remote/workspace/packages/research-core", report["prepare_commands"][0][-1])
 
+    def test_build_stage_plan_requires_utils_for_generated_package_transfers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            workspace_root = Path(tmp_dir) / "workspace"
+            run_id = "unit-stage-generated"
+            run_root = workspace_root / "artifacts" / "runs" / run_id
+            run_root.mkdir(parents=True)
+            script = run_root / "submit.sbatch"
+            script.write_text("#!/bin/bash\n", encoding="utf-8")
+            package_entries = [
+                {
+                    "label": package,
+                    "kind": "directory",
+                    "source": f"packages/{package}",
+                    "destination": f"packages/{package}",
+                    "exclude_files": [],
+                }
+                for package in ("research-core", "research-hpc", "research-utils")
+            ]
+            for entry in package_entries:
+                (workspace_root / entry["source"]).mkdir(parents=True)
+            utils_entry = package_entries[-1]
+            utils_source = workspace_root / utils_entry["source"]
+            project_file = utils_source / "pyproject.toml"
+            project_file.write_text('[project]\nname = "research-utils"\n', encoding="utf-8")
+            package_marker = utils_source / "src/research_platform/utils/__init__.py"
+            package_marker.parent.mkdir(parents=True)
+            package_marker.touch()
+            scope = {"name": "common", "entries": package_entries[:-1]}
+            manifest = {
+                "run_id": run_id,
+                "slurm": {"script_path": str(script.relative_to(workspace_root))},
+                "hpc": {"ssh_host": "example-hpc", "remote_run_root": "remote/run"},
+                "provision": {
+                    "kind": "workspace-sync-plan",
+                    "remote_workspace_root": "remote/workspace",
+                    "scopes": [scope],
+                },
+            }
+            status = {"run_id": run_id, "state": "planned"}
+            write_run_manifest(run_root, manifest)
+            write_status(run_root, status)
+            original_files = {path: path.read_bytes() for path in run_root.iterdir()}
+            stage_args = {
+                "workspace_root": workspace_root,
+                "run_root": run_root,
+                "manifest": manifest,
+                "status": status,
+                "exclude_file": None,
+            }
+
+            def assert_rejected(message: str) -> None:
+                with self.assertRaisesRegex(ValueError, message):
+                    build_stage_plan(**stage_args)
+                self.assertEqual(set(run_root.iterdir()), set(original_files))
+                self.assertEqual({path: path.read_bytes() for path in original_files}, original_files)
+
+            for invalid_utils_entries in (
+                [],
+                [utils_entry | {"kind": "file"}],
+                [utils_entry | {"source": "packages/research-core"}],
+                [utils_entry | {"destination": "packages/other-utils"}],
+            ):
+                with self.subTest(utils_entries=invalid_utils_entries):
+                    scope["entries"] = package_entries[:-1] + invalid_utils_entries
+                    assert_rejected("packages/research-utils.*matching remote path.*new run ID")
+
+            scope["entries"] = package_entries
+            restore_message = "Restore a complete workspace checkout.*new run ID"
+            for source_file in (project_file, package_marker):
+                with self.subTest(missing=source_file.name):
+                    source_bytes = source_file.read_bytes()
+                    source_file.unlink()
+                    assert_rejected(restore_message)
+                    source_file.write_bytes(source_bytes)
+
+            relocated_source = Path(tmp_dir) / "relocated-utils"
+            utils_source.rename(relocated_source)
+            assert_rejected(restore_message)
+            utils_source.symlink_to(relocated_source, target_is_directory=True)
+            assert_rejected(restore_message)
+            utils_source.unlink()
+            relocated_source.rename(utils_source)
+
+            result = build_stage_plan(**stage_args)
+            self.assertEqual(result["status"]["state"], "stage-prepared")
+            self.assertEqual(
+                result["report"]["push_commands"][-1]["command"][-2:],
+                [f"{utils_source.resolve()}/", "example-hpc:remote/workspace/packages/research-utils/"],
+            )
+
     def test_build_stage_plan_prepares_remote_runtime_directories_from_shared_manifest_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir) / "workspace"
@@ -465,7 +555,7 @@ class HpcHelperTests(unittest.TestCase):
                         },
                     },
                     "hpc": {"ssh_host": "example-hpc", "remote_run_root": "remote/run", "remote_workspace_root": "remote/workspace"},
-                    "provision": {"scopes": []},
+                    "provision": {"kind": "workspace-sync-plan", "scopes": []},
                 },
                 status={"run_id": "unit-stage-runtime-dirs", "state": "planned"},
                 exclude_file=None,
