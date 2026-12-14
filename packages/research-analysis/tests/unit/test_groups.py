@@ -4,7 +4,7 @@ import random
 
 import pytest
 
-from research_platform.analysis._groups import grouped_holdout
+from research_platform.analysis._groups import grouped_folds, grouped_holdout
 
 
 @pytest.mark.parametrize("fraction,count", [(0.01, 1), (0.5, 2), (0.7, 4), (0.99, 4)])
@@ -80,3 +80,49 @@ def test_seeded_ties_are_invariant_to_row_order_and_binary_coding() -> None:
         for subset in (held_out, training):
             assert {y for unit, y in zip(units, labels) if unit in subset} == set(labels)
     assert pure_counts == {1, 2}
+
+
+@pytest.mark.parametrize("folds", [True, False, 1, 0, -1, 2.0, "3"])
+def test_folds_require_integer_count_at_least_two(folds: object) -> None:
+    with pytest.raises(ValueError, match="folds"):
+        grouped_folds("abcd", folds=folds, seed=1)
+
+
+@pytest.mark.parametrize("units,labels,reason", [
+    ("", None, "units"), ("aaab", None, "units"),
+    ("abcd", "0001", "class"), ("aabbc", "01010", "class"),
+    ("abc", "000", "two classes"), ("abc", "01", "length"),
+])
+def test_folds_require_training_support(units: str, labels: str | None, reason: str) -> None:
+    with pytest.raises(ValueError, match=reason):
+        grouped_folds(units, labels, folds=3, seed=23)
+
+
+def test_regression_folds_shuffle_distinct_training_ids_once() -> None:
+    units = ["01", "1", "é", "e\u0301", "g", "h", "i"] + ["01"] * 20
+    order = sorted(set(units))
+    random.Random(-23).shuffle(order)
+    expected = {unit: 1 + i % 3 for i, unit in enumerate(order)}
+    assert grouped_folds(reversed(units), folds=3, seed=-23) == expected
+
+
+@pytest.mark.parametrize("a,mixed,b", [
+    ("de", "a", "bc"), ("abc", "", "defg"), ("", "abc", ""), ("ab", "cdef", ""), ("acde", "bf", "ghijk"),
+])
+def test_binary_folds_balance_profiles_and_cover_both_classes(a: str, mixed: str, b: str) -> None:
+    units = a + mixed * 2 + b
+    labels = "0" * (len(a) + len(mixed)) + "1" * (len(b) + len(mixed))
+    assignment = grouped_folds(iter(units), iter(labels), folds=3, seed=7)
+    assert set(assignment) == set(units)
+    assert set(assignment.values()) == {1, 2, 3}
+    assert assignment == grouped_folds(reversed(units), reversed(labels), folds=3, seed=7)
+    assert assignment == grouped_folds(units + units[0] * 10, labels + labels[0] * 10, folds=3, seed=7)
+    renamed = ["mixed" if y == "0" else "A" for y in labels]
+    assert assignment == grouped_folds(units, renamed, folds=3, seed=7)
+    for block in (a, mixed, b, a + mixed + b):
+        counts = [sum(assignment[u] == f for u in block) for f in (1, 2, 3)]
+        assert max(counts) - min(counts) <= 1
+    for f in (1, 2, 3):
+        for validation in (True, False):
+            rows = zip(units, labels, strict=True)
+            assert {y for u, y in rows if (assignment[u] == f) == validation} == {"0", "1"}

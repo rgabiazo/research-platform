@@ -1,10 +1,10 @@
-"""Whole-unit allocation for random and binary holdouts."""
+"""Whole-unit allocation for holdouts and training folds."""
 
 from __future__ import annotations
 
 import random
 from collections.abc import Iterable
-from itertools import islice, zip_longest
+from itertools import chain, islice, zip_longest
 
 
 def _binary_profiles(units: Iterable[str], labels: Iterable[str]) -> dict[str | None, list[str]]:
@@ -16,17 +16,53 @@ def _binary_profiles(units: Iterable[str], labels: Iterable[str]) -> dict[str | 
             raise ValueError("Unit IDs and labels must have equal length.")
         classes.add(label)
         if len(classes) > 2:
-            raise ValueError("Binary holdout requires exactly two classes.")
+            raise ValueError("Binary allocation requires exactly two classes.")
         if profile.setdefault(unit, label) != label:
             profile[unit] = None
     if len(classes) != 2:
-        raise ValueError("Binary holdout requires exactly two classes.")
+        raise ValueError("Binary allocation requires exactly two classes.")
 
     # First ID orders the profiles independently of row order and class names.
     profiles: dict[str | None, list[str]] = {}
     for unit in sorted(profile):
         profiles.setdefault(profile[unit], []).append(unit)
     return profiles
+
+
+def grouped_folds(
+    units: Iterable[str],
+    labels: Iterable[str] | None = None,
+    *,
+    folds: int,
+    seed: int,
+) -> dict[str, int]:
+    """Assign validated training units to one-based validation folds."""
+    if type(folds) is not int or folds < 2:
+        raise ValueError("Set folds to an integer of at least 2.")
+
+    if labels is None:
+        blocks = [sorted(set(units))]
+    else:
+        profiles = _binary_profiles(units, labels)
+        mixed = profiles.pop(None, [])
+        pure = iter(profiles.values())
+        blocks = [next(pure, []), mixed, next(pure, [])]
+
+    total = sum(map(len, blocks))
+    if folds > total:
+        raise ValueError(f"Requested {folds} folds but only {total} distinct training units are available.")
+    if labels is not None:
+        left, mixed, right = blocks
+        support = min(len(left), len(right)) + len(mixed)
+        if support < folds:
+            raise ValueError(f"Requested {folds} folds but one class occurs in only {support} training units.")
+
+    # Placing mixed units in the middle makes each class's block contiguous.
+    # One continuous cycle balances each profile and the overall unit count.
+    rng = random.Random(seed)
+    for block in blocks:
+        rng.shuffle(block)
+    return {unit: 1 + index % folds for index, unit in enumerate(chain.from_iterable(blocks))}
 
 
 def _allocation(
