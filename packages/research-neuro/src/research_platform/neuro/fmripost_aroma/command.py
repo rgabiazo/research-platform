@@ -25,7 +25,6 @@ DEFAULT_APPTAINER_IMAGE_ROOT = "${RP_REMOTE_CONTAINER_ROOT:-$SCRATCH/containers/
 DEFAULT_APPTAINER_CACHE_DIR = "${SCRATCH}/apptainer-cache"
 DEFAULT_APPTAINER_TMPDIR = '${SLURM_TMPDIR:-$SCRATCH/apptainer-tmp}'
 MIN_GB_PER_FMRIPOST_AROMA_PROCESS = 8
-SUCCESS_MARKERS = ("fMRIPost-AROMA finished successfully!",)
 THREAD_ENVIRONMENT = {
     "OMP_NUM_THREADS": "1",
     "MKL_NUM_THREADS": "1",
@@ -267,7 +266,6 @@ def build_batch_runtime_plan(
                 "work_dir": str(step_work_root),
                 "env": env,
                 "command": command,
-                "success_markers": list(SUCCESS_MARKERS),
             }
         )
 

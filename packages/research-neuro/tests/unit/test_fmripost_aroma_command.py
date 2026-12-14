@@ -98,7 +98,8 @@ class FmripostAromaCommandTests(unittest.TestCase):
             self.assertIn("nipreps-fmripost-aroma-0.0.12.sif", command[2])
             self.assertIn('exec apptainer run --cleanenv', command[2])
             self.assertIn("/data /out participant", command[2])
-            self.assertEqual(plan["steps"][0]["success_markers"], ["fMRIPost-AROMA finished successfully!"])
+            self.assertNotIn("success_markers", plan["steps"][0])
+            self.assertNotIn("success_markers", plan["units"][0]["steps"][0])
 
     def test_build_plan_allows_prepulled_apptainer_image_without_pull_wrapper(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

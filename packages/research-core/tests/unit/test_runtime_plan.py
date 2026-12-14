@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,186 +15,153 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(PACKAGE_ROOT / "src"))
 
-from research_platform.core.runtime_plan import execute_runtime_plan_unit, write_runtime_plan_marker
-
-
-class _FakePopenProcess:
-    def __init__(
-        self,
-        *,
-        stdout_lines: list[str] | None = None,
-        wait_results: list[object] | None = None,
-    ) -> None:
-        self.stdout = io.StringIO("".join(stdout_lines or []))
-        self._wait_results = list(wait_results or [0])
-        self.returncode: int | None = None
-        self.wait_timeouts: list[float | None] = []
-        self.terminate_called = False
-        self.kill_called = False
-
-    def wait(self, timeout: float | None = None) -> int:
-        self.wait_timeouts.append(timeout)
-        if self._wait_results:
-            result = self._wait_results.pop(0)
-            if isinstance(result, BaseException):
-                raise result
-            self.returncode = int(result)
-            return self.returncode
-        if self.returncode is None:
-            self.returncode = 0
-        return self.returncode
-
-    def poll(self) -> int | None:
-        return self.returncode
-
-    def terminate(self) -> None:
-        self.terminate_called = True
-
-    def kill(self) -> None:
-        self.kill_called = True
-        self.returncode = -9
+from research_platform.core.runtime_plan import (
+    execute_runtime_plan_steps,
+    execute_runtime_plan_unit,
+    find_runtime_plan_unit,
+    runtime_plan_unit_ids,
+    runtime_plan_units,
+    write_runtime_plan_marker,
+)
 
 
 class RuntimePlanTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.run_mock = self.enterContext(mock.patch.object(subprocess, "run"))
+        self.run_mock.return_value = subprocess.CompletedProcess([], 0)
+        self.popen_mock = self.enterContext(mock.patch.object(subprocess, "Popen"))
+
     def test_execute_runtime_plan_unit_runs_only_selected_unit_steps(self) -> None:
         plan = {
             "units": [
-                {
-                    "unit_id": "sub-001",
-                    "steps": [
-                        {"command": ["echo", "first"]},
-                        {"command": ["echo", "second"]},
-                    ],
-                },
-                {
-                    "unit_id": "sub-002",
-                    "steps": [
-                        {"command": ["echo", "third"]},
-                    ],
-                },
+                {"unit_id": "sub-001", "steps": [{"command": ["first"]}]},
+                {"unit_id": "sub-002", "steps": [{"command": ["second", ""]}]},
             ]
         }
+        self.assertEqual(execute_runtime_plan_unit(plan, "sub-002", cwd="workspace"), 0)
+        self.run_mock.assert_called_once_with(["second", ""], cwd=Path("workspace"), check=False, env=None)
+        self.popen_mock.assert_not_called()
 
-        with (
-            mock.patch("research_platform.core.runtime_plan.subprocess.run") as run_mock,
-            mock.patch("research_platform.core.runtime_plan.subprocess.Popen") as popen_mock,
+    def test_first_failure_or_signal_stops_remaining_steps(self) -> None:
+        for code in (17, -9):
+            with self.subTest(code=code):
+                steps = [{"command": [name]} for name in ("first", "second", "third")]
+                if code < 0:
+                    steps[1]["success_markers"] = ["finished successfully"]
+                self.run_mock.reset_mock()
+                self.run_mock.side_effect = [
+                    subprocess.CompletedProcess(["first"], 0),
+                    subprocess.CompletedProcess(["second"], code, stdout="finished successfully"),
+                ]
+                self.assertEqual(execute_runtime_plan_steps(steps, cwd="."), code)
+                self.assertEqual([call.args[0] for call in self.run_mock.call_args_list], [["first"], ["second"]])
+        self.popen_mock.assert_not_called()
+
+    def test_legacy_markers_do_not_impose_a_timeout_or_require_output(self) -> None:
+        step = {"command": ["slow-tool"], "success_markers": ["finished successfully"]}
+        self.assertEqual(execute_runtime_plan_steps([step], cwd="."), 0)
+        self.run_mock.assert_called_once_with(["slow-tool"], cwd=Path("."), check=False, env=None)
+        self.popen_mock.assert_not_called()
+
+    def test_step_environment_preserves_parent_and_applies_overrides(self) -> None:
+        overrides = {"FSLOUTPUTTYPE": "NIFTI_GZ", "EMPTY": "", "PADDED": " value "}
+        step = {"command": ["synthetic-tool"], "env": overrides}
+        with mock.patch.dict(os.environ, {"KEEP": "yes", "FSLOUTPUTTYPE": "NIFTI"}, clear=True):
+            self.assertEqual(execute_runtime_plan_steps([step], cwd="."), 0)
+            self.assertEqual(os.environ["FSLOUTPUTTYPE"], "NIFTI")
+        self.assertEqual(self.run_mock.call_args.kwargs["env"], {"KEEP": "yes", **overrides})
+
+    @mock.patch.dict(os.environ, clear=True)
+    def test_malformed_environment_prevents_earlier_launches(self) -> None:
+        for env in (None, [], "bad", {"": "x"}, {1: "x"}, {"A=B": "x"}, {"A\0": "x"}, {"A": 1}, {"A": "x\0"}):
+            with self.subTest(env=env), self.assertRaisesRegex(ValueError, r"steps\[1\]\.env"):
+                execute_runtime_plan_steps([{"command": ["first"]}, {"command": ["second"], "env": env}], cwd=".")
+        self.run_mock.assert_not_called()
+        self.popen_mock.assert_not_called()
+
+    def test_malformed_steps_are_rejected_before_the_first_launch(self) -> None:
+        for command in (None, "tool", b"tool", [], [""], [" "], ["tool", 1], ["tool", "a\0b"]):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                execute_runtime_plan_steps([{"command": ["first"]}, {"command": command}], cwd=".")
+        for steps in (None, "tool", {}, [None], [{}]):
+            with self.subTest(steps=steps), self.assertRaises(ValueError):
+                execute_runtime_plan_steps(steps, cwd=".")
+        self.run_mock.assert_not_called()
+        self.popen_mock.assert_not_called()
+
+    def test_empty_plan_has_no_units_and_cannot_report_execution_success(self) -> None:
+        self.assertEqual(runtime_plan_units({}), [])
+        self.assertEqual(runtime_plan_unit_ids({"units": []}), [])
+        self.assertNotEqual(execute_runtime_plan_steps([], cwd="."), 0)
+        self.run_mock.assert_not_called()
+        self.popen_mock.assert_not_called()
+
+    def test_invalid_units_anywhere_in_plan_prevent_lookup_and_execution(self) -> None:
+        valid = {"unit_id": "sub-001", "steps": [{"command": ["first"]}]}
+        for units in (None, {}, "bad", [valid, None], [valid, {}], [valid, valid]):
+            plan = {"units": units}
+            with self.subTest(units=units):
+                with self.assertRaises(ValueError):
+                    runtime_plan_units(plan)
+                with self.assertRaises(ValueError):
+                    runtime_plan_unit_ids(plan)
+                with self.assertRaises(ValueError):
+                    execute_runtime_plan_unit(plan, "sub-001", cwd=".")
+        self.run_mock.assert_not_called()
+        self.popen_mock.assert_not_called()
+
+    def test_unit_ids_are_safe_and_exact_for_listing_and_lookup(self) -> None:
+        ids = ["1", "sub-002_run.1", "_extra-sub-001-memory", ".preview-sub-001-memory"]
+        valid = {"units": [{"unit_id": name} for name in ids]}
+        self.assertEqual(runtime_plan_unit_ids(valid), ids)
+        with self.assertRaises(KeyError):
+            find_runtime_plan_unit(valid, "missing")
+        for unit_id in (
+            None, 1, "", " ", " 1", "1 ", ".", "..", "../x", "a/b", "a\\b", "-x", "a b", "a\nb",
+            "_container-ready", "_Container-Ready",
         ):
-            run_mock.return_value = mock.Mock(returncode=0, stdout="", stderr="")
-            exit_code = execute_runtime_plan_unit(plan, "sub-002", cwd="/tmp/workspace")
+            with self.subTest(unit_id=unit_id):
+                invalid = {"units": [*valid["units"], {"unit_id": unit_id}]}
+                with self.assertRaisesRegex(ValueError, r"units\[4\]\.unit_id"):
+                    runtime_plan_unit_ids(invalid)
+                with self.assertRaises(ValueError):
+                    find_runtime_plan_unit(invalid, "1")
+                with self.assertRaises(ValueError):
+                    find_runtime_plan_unit(valid, unit_id)
 
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(run_mock.call_count, 1)
-        popen_mock.assert_not_called()
-        self.assertEqual(run_mock.call_args.args[0], ["echo", "third"])
-        self.assertTrue(run_mock.call_args.kwargs["capture_output"])
-        self.assertTrue(run_mock.call_args.kwargs["text"])
+    def test_unit_marker_names_must_be_distinct_even_on_case_insensitive_filesystems(self) -> None:
+        plan = {"units": [{"unit_id": "sub-X"}, {"unit_id": "sub-x"}]}
+        with self.assertRaisesRegex(ValueError, r"units\[1\]\.unit_id"):
+            find_runtime_plan_unit(plan, "sub-X")
 
-    def test_execute_runtime_plan_unit_treats_opt_in_success_markers_as_success_even_with_nonzero_exit(self) -> None:
-        plan = {
-            "units": [
-                {
-                    "unit_id": "sub-007",
-                    "steps": [
-                        {
-                            "command": ["synthetic-tool", "--run"],
-                            "success_markers": ["finished successfully"],
-                        },
-                    ],
-                }
-            ]
-        }
+    @mock.patch.dict(os.environ, clear=True)
+    def test_aroma_plan_with_plus_in_subject_label_executes_by_exact_id(self) -> None:
+        neuro_src = WORKSPACE_ROOT / "packages" / "research-neuro" / "src"
+        with mock.patch.object(sys, "path", [str(neuro_src), *sys.path]):
+            from research_platform.neuro.fmripost_aroma import build_batch_runtime_plan
 
-        with (
-            mock.patch("research_platform.core.runtime_plan.subprocess.run") as run_mock,
-            mock.patch("research_platform.core.runtime_plan.subprocess.Popen") as popen_mock,
-        ):
-            process = _FakePopenProcess(
-                stdout_lines=["synthetic-tool finished successfully\n", "trailing wrapper noise\n"],
-                wait_results=[1],
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            func = root / "derivatives" / "sub-S+Z" / "func"
+            func.mkdir(parents=True)
+            (func / "sub-S+Z_task-rest_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz").touch()
+            plan = build_batch_runtime_plan(
+                raw_bids_root=root / "rawdata",
+                derivative_root=root / "derivatives",
+                derivative_name="fmriprep",
+                batch_rows=[{"subject_id": "sub-S+Z"}],
+                output_root=root / "outputs",
+                work_root=root / "work",
+                plan_path=root / "plan.json",
+                command_script_path=root / "run.sh",
+                templateflow_home=root / "templateflow",
             )
-            popen_mock.return_value = process
-            exit_code = execute_runtime_plan_unit(plan, "sub-007", cwd="/tmp/workspace")
-
-        self.assertEqual(exit_code, 0)
-        run_mock.assert_not_called()
-        self.assertEqual(popen_mock.call_args.args[0], ["synthetic-tool", "--run"])
-        self.assertIs(popen_mock.call_args.kwargs["stdout"], subprocess.PIPE)
-        self.assertIs(popen_mock.call_args.kwargs["stderr"], subprocess.STDOUT)
-        self.assertTrue(popen_mock.call_args.kwargs["text"])
-        self.assertEqual(popen_mock.call_args.kwargs["bufsize"], 1)
-        self.assertEqual(process.wait_timeouts, [10.0])
-
-    def test_execute_runtime_plan_unit_keeps_non_opt_in_nonzero_failures_fatal(self) -> None:
-        plan = {
-            "units": [
-                {
-                    "unit_id": "sub-007",
-                    "steps": [
-                        {"command": ["synthetic-tool", "--run"]},
-                    ],
-                }
-            ]
-        }
-
-        with mock.patch("research_platform.core.runtime_plan.subprocess.run") as run_mock:
-            run_mock.return_value = mock.Mock(
-                returncode=1,
-                stdout="some progress output\n",
-                stderr="FATAL: container runtime failed\n",
-            )
-            exit_code = execute_runtime_plan_unit(plan, "sub-007", cwd="/tmp/workspace")
-
-        self.assertEqual(exit_code, 1)
-        self.assertIsNone(run_mock.call_args.kwargs["env"])
-
-    def test_execute_runtime_plan_unit_passes_step_environment_through_to_subprocess(self) -> None:
-        plan = {
-            "units": [
-                {
-                    "unit_id": "sub-010",
-                    "steps": [
-                        {"command": ["synthetic-tool", "--run"], "env": {"FSLOUTPUTTYPE": "NIFTI_GZ"}},
-                    ],
-                }
-            ]
-        }
-
-        with mock.patch("research_platform.core.runtime_plan.subprocess.run") as run_mock:
-            run_mock.return_value = mock.Mock(returncode=0, stdout="", stderr="")
-            exit_code = execute_runtime_plan_unit(plan, "sub-010", cwd="/tmp/workspace")
-
-        self.assertEqual(exit_code, 0)
-        self.assertIn("env", run_mock.call_args.kwargs)
-        self.assertEqual(run_mock.call_args.kwargs["env"]["FSLOUTPUTTYPE"], "NIFTI_GZ")
-
-    def test_execute_runtime_plan_unit_terminates_lingering_process_after_success_marker(self) -> None:
-        plan = {
-            "units": [
-                {
-                    "unit_id": "sub-007",
-                    "steps": [
-                        {
-                            "command": ["synthetic-tool", "--run"],
-                            "success_markers": ["fMRIPost-AROMA finished successfully!"],
-                        },
-                    ],
-                }
-            ]
-        }
-
-        lingering_timeout = subprocess.TimeoutExpired(cmd="synthetic-tool", timeout=10)
-        with mock.patch("research_platform.core.runtime_plan.subprocess.Popen") as popen_mock:
-            process = _FakePopenProcess(
-                stdout_lines=["fMRIPost-AROMA finished successfully!\n"],
-                wait_results=[lingering_timeout, 0],
-            )
-            popen_mock.return_value = process
-            exit_code = execute_runtime_plan_unit(plan, "sub-007", cwd="/tmp/workspace")
-
-        self.assertEqual(exit_code, 0)
-        self.assertTrue(process.terminate_called)
-        self.assertFalse(process.kill_called)
-        self.assertEqual(process.wait_timeouts, [10.0, 5.0])
+            self.assertEqual(runtime_plan_unit_ids(plan), ["sub-S+Z"])
+            with self.assertRaises(KeyError):
+                find_runtime_plan_unit(plan, "sub-s+z")
+            self.assertEqual(execute_runtime_plan_unit(plan, "sub-S+Z", cwd=root), 0)
+            self.run_mock.assert_called_once()
+            self.assertEqual(self.run_mock.call_args.args[0], plan["steps"][0]["command"])
 
     def test_write_runtime_plan_marker_writes_deterministic_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -664,7 +632,7 @@ class RuntimePlanTests(unittest.TestCase):
         run_mock.assert_called_once()
         self.assertEqual(prep_marker_text, "steps=1\n")
 
-    def test_run_fmripost_aroma_script_writes_marker_when_step_reports_opt_in_success_marker(self) -> None:
+    def test_run_fmripost_aroma_script_does_not_mark_a_late_report_failure_complete(self) -> None:
         module_path = WORKSPACE_ROOT / "pipelines" / "preprocess-bids" / "scripts" / "run_fmripost_aroma.py"
         module_spec = importlib.util.spec_from_file_location("run_fmripost_aroma_test_module_success_markers", module_path)
         assert module_spec is not None
@@ -745,31 +713,29 @@ class RuntimePlanTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with mock.patch("research_platform.core.runtime_plan.subprocess.Popen") as popen_mock:
-                popen_mock.return_value = _FakePopenProcess(
-                    stdout_lines=[
-                        "fMRIPost-AROMA finished successfully!\n",
-                        "wrapper returned exit 1 after tool completion\n",
-                    ],
-                    wait_results=[1],
-                )
-                exit_code = runner_module.main(
-                    [
-                        "--run-manifest",
-                        str(manifest_path),
-                        "--plan-path",
-                        str(plan_path),
-                        "--unit-id",
-                        "sub-007",
-                        "--marker",
-                        str(unit_marker_path),
-                    ]
-                )
+            # fMRIPost-AROMA 0.0.12 logs workflow success before generating reports.
+            log = "fMRIPost-AROMA finished successfully!\nReport generation failed\n"
+            process = self.popen_mock.return_value
+            process.stdout = io.StringIO(log)
+            process.wait.side_effect = [subprocess.TimeoutExpired("apptainer", 10), 17]
+            self.run_mock.return_value = subprocess.CompletedProcess(["apptainer"], 17, stderr=log)
+            exit_code = runner_module.main(
+                [
+                    "--run-manifest",
+                    str(manifest_path),
+                    "--plan-path",
+                    str(plan_path),
+                    "--unit-id",
+                    "sub-007",
+                    "--marker",
+                    str(unit_marker_path),
+                ]
+            )
 
-            marker_text = unit_marker_path.read_text(encoding="utf-8")
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(marker_text, "unit_id=sub-007\nsteps=1\n")
+            self.assertEqual(exit_code, 17)
+            self.assertFalse(unit_marker_path.exists())
+            self.popen_mock.assert_not_called()
+            self.run_mock.assert_called_once()
 
     def test_run_fmripost_aroma_script_rejects_local_plan_only_for_remote_slurm_paths(self) -> None:
         module_path = WORKSPACE_ROOT / "pipelines" / "preprocess-bids" / "scripts" / "run_fmripost_aroma.py"
