@@ -68,6 +68,13 @@ settings and record the chosen `models.default.positive_label`. The exact
 labels `0` and `1` default to positive class `1`. Other pairs require an
 explicit text label. Evaluation uses the class mapping in the saved model.
 
+Set `preprocessing.objective` and `preprocessing.unit_column` in
+`config/preprocessing.yaml` before planning. The pilot uses `new_groups`
+with `level_id`. For `independent_rows` each ID must occur once. Evaluation
+uses the original training settings, including the seed and test fraction,
+and verifies row-weighted accuracy and fixed-prediction uncertainty against
+the reviewed inputs.
+
 The checked-in synthetic tabular workflow is the primary runnable `rp` example:
 
 ```bash

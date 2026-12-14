@@ -7,6 +7,21 @@
 - Prefer environment variables for machine-specific overrides
 - Do not bake cluster names, mount points, or usernames into source files
 
+## Tabular prediction
+
+Set `preprocessing.objective` and `preprocessing.unit_column` in
+`config/preprocessing.yaml` before planning preprocessing or training.
+Choose `independent_rows` for unique, independent observations or
+`new_groups` for whole units. The defaults `split_seed: 23` and
+`test_fraction: 0.25` give a repeatable starting split. Review the
+resulting unit counts. The other supported keys are `slice`,
+`default_batch`, `local_profile`, `slurm_profile` and `publish_back`.
+Remove unused options such as `group_by` or `imputation`.
+
+The selected batch supplies the table and target. Keep the unit column
+out of `models.default.feature_columns`. See the
+[holdout guide](../analysis-workflows.md#choose-what-to-hold-out).
+
 ## Machine-local input roots
 
 For a canonical dataset name not explicitly mapped in `WORKSPACE.yaml`,

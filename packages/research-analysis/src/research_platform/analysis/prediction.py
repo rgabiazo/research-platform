@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterator, Mapping
+from copy import deepcopy
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, TypedDict, TypeVar, Unpack
@@ -17,9 +18,11 @@ from research_platform.ml.train import (
     regression_setting_names,
 )
 
+from research_platform.ml.uncertainty import bootstrap_prediction_intervals
+
 from ._identity import SCHEMA_VERSION, _CANONICAL, model_sha256, table_sha256, valid_digest
 from ._tabular import _json_from_bytes, _rows_from_bytes, numeric_value
-from .prep import _check_plan, _predictors
+from .prep import _check_plan, _predictors, _settings_match
 from .splits import _validate_split, create_split_manifest
 
 
@@ -37,12 +40,12 @@ _IDENTITY = ("split_sha256", "input_table_sha256", "plan_sha256", "model_sha256"
 
 def _partition(
     rows: list[dict[str, str]], split: dict[str, Any], target: str, *, prepared: bool,
-) -> tuple[Iterator[str], str]:
+) -> tuple[Iterator[str], str, list[str] | None]:
     if not isinstance(rows, list) or not rows:
         raise ValueError("Supply the ordered rows used to create the split.")
-    labels = _validate_split(split, rows=rows, target_column=target, prepared=prepared)
+    labels, strata = _validate_split(split, rows=rows, target_column=target, prepared=prepared)
     digest = table_sha256(rows, prepared=True) if prepared else split["table_sha256"]
-    return labels, digest
+    return labels, digest, strata
 
 
 _Target = TypeVar("_Target", int, float)
@@ -80,7 +83,10 @@ def _training_labels(
         if len(observed) > 2:
             raise ValueError(f"Binary target has more than two training classes at row {index + 1}.")
     if len(observed) != 2:
-        raise ValueError("Binary classification requires both classes in training.")
+        raise ValueError(
+            f"Binary classification requires both classes in training. Found {len(observed)} class "
+            f"across {len(indices)} training rows. Check the split design."
+        )
     if positive_label is None:
         if observed != {"0", "1"}:
             raise ValueError(f"Supply {option} for binary classes other than the exact labels 0 and 1.")
@@ -94,6 +100,8 @@ def _training_labels(
 def validate_tabular_inputs(
     *,
     source_bytes: bytes,
+    objective: str,
+    unit_column: str,
     table_path: str | Path,
     target_column: str,
     feature_columns: list[str],
@@ -107,9 +115,10 @@ def validate_tabular_inputs(
     names, rows = _rows_from_bytes(source_bytes, path=table_path)
     if target_column not in names:
         raise ValueError(f"Selected target_column {target_column!r} is not present in the feature table.")
-    columns = _predictors(names, target_column, feature_columns)
+    columns = _predictors(names, target_column, feature_columns, unit_column)
     split = create_split_manifest(
         rows=rows, table_path=table_path, target_column=target_column, seed=seed, test_fraction=test_fraction,
+        objective=objective, unit_column=unit_column,
     )
     predictors = set(columns)
     copied = [name for name in names if name not in predictors]
@@ -179,7 +188,7 @@ def fit_partition_model(
 ) -> dict[str, Any]:
     """Train on the split source or the exact output of an explicit preprocessing plan."""
 
-    labels, digest = _partition(rows, split_manifest, target_column, prepared=plan is not None)
+    labels, digest, _ = _partition(rows, split_manifest, target_column, prepared=plan is not None)
     fieldnames = list(rows[0])
     if plan is not None:
         _check_plan(plan, fieldnames, split_manifest)
@@ -188,7 +197,7 @@ def fit_partition_model(
         if feature_columns is not None and feature_columns != plan["feature_columns"]:
             raise ValueError("Training predictors and their order must match the preprocessing plan.")
         feature_columns = plan["feature_columns"]
-    columns = _predictors(fieldnames, target_column, feature_columns)
+    columns = _predictors(fieldnames, target_column, feature_columns, split_manifest["unit_column"])
     if kind == "logistic_regression":
         if settings.keys() - {"learning_rate", "iterations"}:
             raise ValueError("Logistic regression accepts only learning_rate and iterations.")
@@ -275,12 +284,12 @@ def evaluate_partition_model(
     if settings.keys() - EvaluationSettings.__optional_keys__:
         raise ValueError("Only bootstrap_iterations and bootstrap_seed are supported for regression evaluation.")
     _check_model(model, task=task, target_column=target_column)
-    labels, digest = _partition(rows, split_manifest, target_column, prepared=model["plan_sha256"] is not None)
+    labels, digest, strata = _partition(rows, split_manifest, target_column, prepared=model["plan_sha256"] is not None)
     if model["input_table_sha256"] != digest or model["split_sha256"] != split_manifest["split_sha256"]:
         raise ValueError("Evaluation requires the exact table and split used for training.")
     if task == "regression" and model["training_metrics"]["train_count"] != len(split_manifest["train_rows"]):
         raise ValueError("Model train_count differs from the training split.")
-    columns = _predictors(list(rows[0]), target_column, model["feature_columns"])
+    columns = _predictors(list(rows[0]), target_column, model["feature_columns"], split_manifest["unit_column"])
     if task == "classification":
         if settings:
             raise ValueError("Bootstrap settings apply only to regression.")
@@ -296,11 +305,28 @@ def evaluate_partition_model(
         features, targets = _numeric_rows(rows, labels, columns, target_column, partition="test", parse=_continuous_target)
         report = evaluate_regression_model(
             feature_rows=features, targets=targets, model=model, target_column=target_column,
-            table_path=table_path, **settings,
+            table_path=table_path, bootstrap_iterations=None,
         )
     # ML numbers its input batch. We selected held-out rows in source-table order.
-    for prediction, index in zip(report["predictions"], sorted(split_manifest["test_rows"]), strict=True):
+    indices = split_manifest["test_rows"]
+    predictions = report["predictions"]
+    for prediction, index in zip(predictions, indices, strict=True):
         prediction["row_number"] = index
+    test_strata = [strata[i] for i in indices] if strata is not None else None
+    uncertainty = bootstrap_prediction_intervals(
+        task=task,
+        actuals=[p["actual"] for p in predictions],
+        predictions=[p["predicted"] for p in predictions],
+        units=[rows[i][split_manifest["unit_column"]] for i in indices],
+        strata=test_strata,
+        iterations=settings.get("bootstrap_iterations", 1000),
+        seed=settings.get("bootstrap_seed", 23),
+    )
+    uncertainty["absent_strata"] = sorted(set(strata or ()) - set(test_strata or ()))
+    uncertainty["scope"] = "conditional_on_represented_strata"
+    report["uncertainty"] = uncertainty
+    report.update({key: split_manifest[key] for key in ("objective", "unit_column", "split_strategy")})
+    report["counts"] = deepcopy(split_manifest["counts"])
     report.update({key: model[key] for key in _IDENTITY})
     return report
 
@@ -337,6 +363,7 @@ def validate_tabular_model(
 def validate_tabular_evaluation(
     *,
     evaluation_bytes: bytes,
+    split_settings: Mapping[str, Any],
     model_bytes: bytes,
     split_bytes: bytes,
     features_bytes: bytes,
@@ -350,6 +377,15 @@ def validate_tabular_evaluation(
     if model.get("feature_columns") != feature_columns:
         raise ValueError("Model predictors differ from the reviewed evaluation predictors.")
     split = _json_from_bytes(split_bytes, path="split.json")
+    expected_settings = {
+        "split_seed": split.get("seed"), "test_fraction": split.get("test_fraction"),
+        "unit_column": split.get("unit_column"), "objective": split.get("objective"),
+    }
+    if (
+        not isinstance(split_settings, Mapping) or split_settings.keys() != expected_settings.keys()
+        or not _settings_match(split_settings, expected_settings)
+    ):
+        raise ValueError("Evaluation settings differ from the reviewed split.")
     _, rows = _rows_from_bytes(features_bytes, path=table_path)
     expected = evaluate_partition_model(
         rows=rows, split_manifest=split, model=model, target_column=target_column,

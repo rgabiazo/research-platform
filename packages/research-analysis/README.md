@@ -68,13 +68,14 @@ binary-stratified split:
 python -m research_platform.analysis.cli split create \
   --table datasets/ds-derivatives-example/derivatives/features/project-pilot-tabular/toy_features.tsv \
   --target-column binary_target \
+  --objective new_groups --unit-column level_id \
   --output artifacts/package-doc-example/analysis/split.json
 ```
 
 The package tests continue this exact table through training-only
 standardization, application, logistic classification, and evaluation with an
 explicit ordered predictor list. A separate test follows the continuous target
-through binned stratification, standardization, ElasticNet training, and
+through a random whole-level split, standardization, ElasticNet training, and
 evaluation. The primary integrated execution path remains the `rp` tabular
 workflow described in the [quickstart](../../docs/onboarding/quickstart.md).
 
@@ -102,31 +103,47 @@ multi-file transactions.
 
 ### Tabular split manifests
 
-Each zero-based integer index must appear exactly once across the two
-nonempty lists `train_rows` and `test_rows`. The declared `row_count`
-must match the table. Use the same `target_column` for the split,
-preprocessing plan, model and evaluation. Every row needs an observed,
-nonblank target. The generated column `split_set` is reserved for train
-and test labels. When given rows, the validator also checks that both
-sets contain every declared class or rank bin.
+Declare `objective` and `unit_column` in `create_split_manifest` or use
+`--objective` and `--unit-column` with `split create`. Each unit ID must
+be printable text without padding. Exact Unicode, case and leading zeros
+matter. Keep this column separate from predictors, the target and the
+generated `split_set`. Each row needs an observed nonblank target.
 
-You can inspect older manifests without supplying rows. The loader treats
-a missing legacy `split_strategy` as `stratified_binary`. Recreate unbound
-splits, refit their plans and rerun dependent steps before analyzing data.
+- `independent_rows` requires one row per unit. Within each stratum the
+  seeded shuffle reserves the rounded test fraction, clamped to leave at
+  least one row on each side. Rounding uses ties to even. Binary splits
+  stratify by the two exact target classes. Binned splits rank finite
+  outcomes in ascending order, breaking ties in input order, then use
+  equal-width rank intervals (default five bins). Each stratum needs at
+  least two rows.
+- `new_groups` keeps whole units together. With `G` units the test size
+  `T` is the rounded test fraction of `G`, clamped to `1…G−1`. Random
+  selection shuffles sorted IDs. Binary stratification groups units by
+  profile (one class only, the other only, or both). For profile sizes
+  `nᵢ` it chooses test counts `xᵢ` minimizing `Σ(G xᵢ − T nᵢ)²` subject
+  to both classes on both sides. Ties and selection within profiles use
+  the seed. An infeasible split fails. Row totals and class proportions
+  can differ across sets. Use random selection for grouped regression.
 
-Split creation shuffles with the integer seed (default 23). The requested
-test fraction (default 0.25) must be strictly between zero and one. Each
-stratum rounds its test count to the nearest integer with ties to even,
-then reserves at least one row for each set. This can change the overall
-fraction. Random splitting uses one stratum. Binary stratification needs
-two classes with at least two rows each. Binned splitting ranks finite
-targets in ascending order, preserving input order for ties, then assigns
-equal-width rank intervals to at least two bins (default five). Each bin
-needs at least two rows.
+Random selection uses a single stratum. The default seed is 23 and the
+default test fraction is 0.25. Choose independent, exchangeable units
+within strata. Check for undeclared dependencies. These splits do not
+test forecasting.
+
+Each zero-based row index appears exactly once in the sorted `train_rows`
+or `test_rows`. When rows are supplied, validation repeats the allocation
+and checks the assignments and counts. Raw inputs must match the complete
+table digest. Prepared inputs retain the unit and target columns and
+must match the plan at training and the model at evaluation. Checking
+prepared data alone cannot verify a raw table that was never supplied.
+
+Unbound and version 1 splits support inspection without rows only. The
+loader treats a missing legacy `split_strategy` as `stratified_binary`.
+Recreate the split, refit preprocessing, regenerate features and retrain.
 
 ### Table and split identity
 
-Version 1 uses SHA-256 over compact UTF-8 JSON with sorted object keys,
+Each digest uses SHA-256 over compact UTF-8 JSON with sorted object keys,
 literal Unicode and no spaces between fields. Each record ends in LF.
 
 - `table_sha256` starts with `research-platform:tabular-table:v1` and LF,
@@ -135,17 +152,19 @@ literal Unicode and no spaces between fields. Each record ends in LF.
   unused columns. Preserve exact text, including whitespace and leading
   zeros. Python callers must supply ordered dictionaries with matching
   keys and text values.
-- `split_sha256` starts with `research-platform:tabular-split:v1` and LF,
+- `split_sha256` starts with `research-platform:tabular-split:v2` and LF,
   followed by the manifest object excluding `table_path` and
-  `split_sha256`. The object includes `schema_version` (1), `kind`,
-  `table_sha256`, row count, target, split settings and ordered index lists.
+  `split_sha256`. The object includes `schema_version` (2), `kind`,
+  `table_sha256`, row count, objective, unit column, target, split settings,
+  ordered index lists and train/test counts of rows and units. Binary
+  stratification also records row counts by class and mixed-unit counts.
 - `prepared_table_sha256` uses the table format above for the expected
   standardized table, including unchanged cells and the final `split_set`
   column. Fitting computes means and population standard deviations on
   training rows only, then transforms every row to calculate this digest.
 - `plan_sha256` starts with `research-platform:tabular-plan:v1` and LF,
   followed by the plan object excluding `table_path` and `plan_sha256`.
-  It covers the target, ordered predictors, fitted statistics, source,
+  It covers the target, unit column, ordered predictors, fitted statistics, source,
   split, expected prepared table, version and kind.
 - `model_sha256` starts with `research-platform:tabular-model:v1` and LF,
   followed by the full model excluding `table_path` and `model_sha256`.
@@ -236,9 +255,22 @@ Retrain older models without this binding.
 
 For both tasks, `predictions[].row_number` is the zero-based index in
 the full input table, excluding the header. Predictions follow table
-order even if the split lists test rows in another order. Regenerate
+order. Regenerate
 earlier reports that numbered the test subset from zero. Standalone ML
 evaluators still number rows within the batch supplied by the caller.
+
+Read `uncertainty` for row-weighted 95% percentile intervals from the
+[unit bootstrap](../research-ml/README.md#fixed-prediction-intervals-for-independent-units).
+With fixed predictions, resample test units within their original split
+strata. The report names strata `all`, `bin-1` and so on, `mixed` or
+`class:` followed by the JSON-encoded class text. `absent_strata` lists
+source profiles missing from the holdout. The intervals condition on
+represented strata and exclude fitting and split uncertainty. Inspect
+`reason` for null bounds, including strata with a single test unit.
+Accuracy uses 1,000 draws and seed 23. For regression the same defaults
+apply to MAE and MSE. Override them with `--bootstrap-iterations` and
+`--bootstrap-seed`. R² remains a point estimate with null interval bounds
+and `r2_ci_reason` set to `not_requested`.
 
 Before publishing, local `rp` training repeats the logistic fit using the
 verified prepared rows and reviewed settings, including the positive label.

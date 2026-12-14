@@ -1297,6 +1297,13 @@ def validate_project_bundle(
                             )
                         )
     elif slice_name == "tabular":
+        allowed_preprocessing = {
+            "slice", "default_batch", "local_profile", "slurm_profile", "publish_back",
+            "split_seed", "test_fraction", "objective", "unit_column",
+        }
+        unused = [str(key) for key in preprocessing if key not in allowed_preprocessing]
+        if unused:
+            errors.append(f"Remove unsupported tabular settings {', '.join(unused)} from config/preprocessing.yaml.")
         canonical_dataset = dataset.get("canonical_dataset")
         canonical_features_root = dataset.get("canonical_features_root")
         if canonical_dataset is None:

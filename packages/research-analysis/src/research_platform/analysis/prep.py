@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 from ._identity import SCHEMA_VERSION, plan_sha256, table_sha256, valid_digest, validate_header
 from ._standardization import Standardizer, compile_column, fit_column
 from ._tabular import _json_from_bytes, _rows_from_bytes, numeric_value, resolve_feature_columns
-from .splits import _validate_split, create_split_manifest
+from .splits import _validate_split
 
 
 def fit_standardization_plan(
@@ -18,9 +18,9 @@ def fit_standardization_plan(
     split_manifest: dict[str, Any],
     table_path: str | Path,
 ) -> dict[str, Any]:
-    labels = _validate_split(split_manifest, rows=rows, target_column=target_column)
+    labels, _ = _validate_split(split_manifest, rows=rows, target_column=target_column)
     fieldnames = list(rows[0])
-    columns = _predictors(fieldnames, target_column, feature_columns)
+    columns = _predictors(fieldnames, target_column, feature_columns, split_manifest["unit_column"])
     statistics = {}
     for column in columns:
         values = [
@@ -36,6 +36,7 @@ def fit_standardization_plan(
         "split_sha256": split_manifest["split_sha256"],
         "table_path": str(Path(table_path)),
         "target_column": target_column,
+        "unit_column": split_manifest["unit_column"],
         "feature_columns": columns,
         "statistics": statistics,
     }
@@ -46,9 +47,11 @@ def fit_standardization_plan(
     return plan
 
 
-def _predictors(fieldnames: list[str], target: str, columns: Any) -> list[str]:
+def _predictors(fieldnames: list[str], target: str, columns: Any, unit: str) -> list[str]:
     if not isinstance(columns, list) or not columns:
         raise ValueError("Supply a nonempty ordered list of predictors with --feature-columns.")
+    if unit in columns:
+        raise ValueError("Exclude the unit_column from predictors.")
     return resolve_feature_columns(fieldnames, target_column=target, feature_columns=columns)
 
 
@@ -56,24 +59,26 @@ def _check_plan(
     plan: dict[str, Any], fieldnames: list[str], split: dict[str, Any] | None
 ) -> list[Standardizer]:
     required = {
-        "kind", "schema_version", "table_path", "target_column", "feature_columns", "statistics",
+        "kind", "schema_version", "table_path", "target_column", "unit_column", "feature_columns", "statistics",
         "table_sha256", "split_sha256", "prepared_table_sha256", "plan_sha256",
     }
     if not isinstance(plan, dict) or set(plan) != required:
         raise ValueError("Missing or unexpected preprocessing plan fields. Refit the plan.")
-    target = plan["target_column"]
+    target, unit = plan["target_column"], plan["unit_column"]
     if (
         plan["kind"] != "standardize_numeric"
         or type(plan["schema_version"]) is not int
         or plan["schema_version"] != SCHEMA_VERSION
         or not isinstance(plan["table_path"], str)
         or not isinstance(target, str) or not target.strip() or target == "split_set"
+        or not isinstance(unit, str) or not unit.strip() or unit in ("split_set", target)
         or not all(valid_digest(plan[key]) for key in required if key.endswith("_sha256"))
     ):
         raise ValueError("Invalid preprocessing plan metadata. Refit the plan.")
-    if split is not None and any(plan[key] != split[key] for key in ("table_sha256", "split_sha256", "target_column")):
+    shared = ("table_sha256", "split_sha256", "target_column", "unit_column")
+    if split is not None and any(plan[key] != split[key] for key in shared):
         raise ValueError("Preprocessing plan differs from the split. Refit the plan with this split.")
-    columns = _predictors(fieldnames, target, plan["feature_columns"])
+    columns = _predictors(fieldnames, target, plan["feature_columns"], unit)
     statistics = plan["statistics"]
     if not isinstance(statistics, dict) or set(statistics) != set(columns):
         raise ValueError("Preprocessing statistics must match the planned predictors.")
@@ -98,7 +103,7 @@ def apply_standardization_plan(
     if split_manifest is not None:
         if not isinstance(plan, dict) or "target_column" not in plan:
             raise ValueError("A preprocessing plan used with a split must declare its target_column.")
-        labels = _validate_split(split_manifest, rows=rows, target_column=plan["target_column"])
+        labels, _ = _validate_split(split_manifest, rows=rows, target_column=plan["target_column"])
         output_fields.append("split_set")
     transforms = _check_plan(plan, fieldnames, split_manifest)
     output_rows = list(_project_rows(rows, fieldnames, transforms, labels))
@@ -128,9 +133,18 @@ def _project_rows(
         yield transformed
 
 
+def _settings_match(actual: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+    # Python considers True, 1 and 1.0 equal. Reviewed settings must preserve their types.
+    return all(
+        key in actual and type(actual[key]) is type(value) and actual[key] == value for key, value in expected.items()
+    )
+
+
 def validate_tabular_preparation(
     *,
     source_bytes: bytes,
+    objective: str,
+    unit_column: str,
     table_path: str,
     split_bytes: bytes,
     plan_bytes: bytes,
@@ -144,12 +158,13 @@ def validate_tabular_preparation(
 
     fields, rows = _rows_from_bytes(source_bytes, path=table_path)
     split = _json_from_bytes(split_bytes, path="split.json")
-    expected_split = create_split_manifest(
-        rows=rows, table_path=table_path, target_column=target_column, seed=seed, test_fraction=test_fraction
+    settings = dict(
+        table_path=table_path, target_column=target_column, seed=seed, test_fraction=test_fraction,
+        objective=objective, unit_column=unit_column, split_strategy="stratified_binary",
     )
-    if split != expected_split or split.get("table_path") != table_path:
-        raise ValueError("Split output conflicts with the reviewed table, settings or assignments.")
-    # The fit checks types and digests as well as coverage (True compares equal to 1).
+    if not _settings_match(split, settings):
+        raise ValueError("Split output conflicts with the reviewed table or settings.")
+    # Fitting verifies the complete source digest and replays the recorded allocation.
     fitted = fit_standardization_plan(
         rows=rows, table_path=table_path, split_manifest=split, target_column=target_column,
         feature_columns=feature_columns,

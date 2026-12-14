@@ -99,7 +99,9 @@ def _write_workspace(root: Path) -> tuple[Path, Path, Path]:
     )
     write_yaml(
         project_root / "config" / "preprocessing.yaml",
-        {"preprocessing": {"slice": "tabular", "default_batch": "default"}},
+        {"preprocessing": {
+            "slice": "tabular", "default_batch": "default", "objective": "independent_rows", "unit_column": "record_id",
+        }},
     )
     write_yaml(
         project_root / "config" / "models.yaml",
@@ -263,6 +265,7 @@ def _write_mock_outputs(kwargs: dict[str, object]) -> Path:
     split = create_split_manifest(
         rows=source_rows, target_column=target, table_path=source_reference,
         seed=settings["split_seed"], test_fraction=settings["test_fraction"],
+        objective=settings["objective"], unit_column=settings["unit_column"],
     )
     plan = fit_standardization_plan(
         rows=source_rows, target_column=target, table_path=source_reference,
@@ -325,19 +328,35 @@ def _plan_and_execute_train(*, workspace_root: Path, artifact_root: Path, run_id
     return artifact_root / "runs" / run_id
 
 
+@pytest.mark.parametrize("missing", ["objective", "unit_column"])
+def test_missing_split_design_points_to_project_config(tmp_path: Path, missing: str) -> None:
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    project, _, _ = _write_workspace(workspace)
+    path = project / "config" / "preprocessing.yaml"
+    doc = load_yaml(path)
+    del doc["preprocessing"][missing]
+    write_yaml(path, doc)
+    code, output = _run_cli(
+        _preprocess_args("review", execute=False), workspace_root=workspace, artifact_root=artifacts,
+    )
+    assert code != 0 and "config/preprocessing.yaml" in output and missing in output
+    assert not (artifacts / "runs" / "review").exists()
+
+
 @pytest.mark.parametrize("mode", ["plan", "local"])
 @pytest.mark.parametrize("defect", [
     "duplicate_header", "width", "malformed", "underflow", "infinite", "third_class", "rare_class",
-    "blank_target", "test_fraction", "split_seed",
+    "blank_target", "test_fraction", "split_seed", "group_by", "standardize", "imputation", "splti_seed",
 ])
 def test_invalid_inputs_stop_before_preprocessing_or_training_plans(tmp_path: Path, mode: str, defect: str) -> None:
     workspace = tmp_path / "workspace"
     artifacts = workspace / "artifacts"
     project, _, table = _write_workspace(workspace)
-    if defect in {"test_fraction", "split_seed"}:
+    if defect in {"test_fraction", "split_seed", "group_by", "standardize", "imputation", "splti_seed"}:
         path = project / "config" / "preprocessing.yaml"
         doc = load_yaml(path)
-        doc["preprocessing"][defect] = 1.0
+        doc["preprocessing"][defect] = False if defect == "standardize" else 1.0
         write_yaml(path, doc)
     else:
         original = table.read_bytes()
@@ -438,6 +457,8 @@ def test_plans_reject_cells_that_cannot_be_copied_to_tsv(tmp_path: Path, column:
     for row in rows:
         if row["binary_target"] == "0":
             row[column] = value
+            if column == "record_id":
+                break
     with table.open("w", encoding="utf-8", newline="") as destination:
         writer = csv.DictWriter(destination, fieldnames=list(rows[0]), delimiter="\t")
         writer.writeheader()
@@ -464,7 +485,11 @@ def test_option_like_column_names_survive_real_training_and_evaluation(
     config["models"]["default"]["feature_columns"] = columns
     write_yaml(path, config)
     batch.write_bytes(batch.read_bytes().replace(b"binary_target", b"--target"))
-    table.write_bytes(b"plain\t--foo\t-x\t--target\n1\t3\t0\t0\n2\t4\t1\t1\n3\t2\t2\t0\n4\t1\t3\t1\n")
+    path = project / "config" / "preprocessing.yaml"
+    config = load_yaml(path)
+    config["preprocessing"]["unit_column"] = "--id"
+    write_yaml(path, config)
+    table.write_bytes(b"--id\tplain\t--foo\t-x\t--target\na\t1\t3\t0\t0\nb\t2\t4\t1\t1\nc\t3\t2\t2\t0\nd\t4\t1\t3\t1\n")
     for action, inputs in (("train", []), ("evaluate", ["--input-run", "train"])):
         args = [action, "model", "--project", "test-tabular", "--run-id", action, *inputs]
         for command in (["run", "plan", *args], ["run", "local", *args, "--execute"]):
@@ -505,12 +530,19 @@ def test_project_training_and_evaluation_keep_the_reviewed_positive_class(
     assert f"--positive-label={positive}" in plan["plan"]["commands"][-1]
     config["models"]["default"]["positive_label"] = "control"
     write_yaml(path, config)
+    settings = project / "config" / "preprocessing.yaml"
+    changed = load_yaml(settings)
+    changed["preprocessing"].update(split_seed=139, test_fraction=0.375, objective="new_groups", unit_column="other")
+    write_yaml(settings, changed)
     code, output = _run_cli(
         ["run", "local", "evaluate", "model", "--project", "test-tabular",
          "--run-id", "score", "--input-run", "training", "--execute"], **options,
     )
     assert code == 0, output
     report = json.loads((artifacts / "runs" / "score" / "outputs" / "evaluation.json").read_bytes())
+    recorded = load_yaml(artifacts / "runs" / "score" / "run-manifest.yaml")
+    assert recorded["settings"]["preprocessing"] == plan["settings"]["preprocessing"]
+    assert report["objective"] == "independent_rows" and report["unit_column"] == "record_id"
     assert (report["positive_label"], report["negative_label"]) == (positive, "control")
     assert [item["actual"] for item in report["predictions"]] == [0, 1]
 
@@ -1109,9 +1141,13 @@ def test_publication_preserves_quoted_text_and_rejects_wrong_preparation(tmp_pat
     workspace_root = tmp_path / "workspace"
     artifact_root = workspace_root / "artifacts"
     _, _, table_path = _write_workspace(workspace_root)
-    table_path.write_text(
-        table_path.read_text(encoding="utf-8").replace("record-001", '"record\né\u2028\u0085"'), encoding="utf-8"
-    )
+    with table_path.open(encoding="utf-8", newline="") as stream:
+        source = list(csv.reader(stream, delimiter="\t"))
+    with table_path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, delimiter="\t")
+        writer.writerow([*source[0], "note"])
+        writer.writerow([*source[1], "record\né\u2028\u0085"])
+        writer.writerows([*row, ""] for row in source[2:])
     run_id = f"prepared-{mutation}"
 
     def stage(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[list[str]]:
@@ -1125,20 +1161,26 @@ def test_publication_preserves_quoted_text_and_rejects_wrong_preparation(tmp_pat
             path = root / "features.tsv"
             with path.open(encoding="utf-8", newline="") as handle:
                 rows = list(csv.reader(handle, delimiter="\t"))
-            rows[1][1] = "99"
+            rows[1][rows[0].index("feature_a")] = "99"
             with path.open("w", encoding="utf-8", newline="") as handle:
                 csv.writer(handle, delimiter="\t").writerows(rows)
         return subprocess.CompletedProcess(command, 0)
 
     with mock.patch("research_platform.core.cli.shutil.which", return_value="/bin/bash"), mock.patch(
         "research_platform.core.cli.subprocess.run", side_effect=stage
-    ):
+    ) as process:
         code, output = _run_cli(
             _preprocess_args(run_id, execute=True), workspace_root=workspace_root, artifact_root=artifact_root
         )
+    process.assert_called_once()
     run = artifact_root / "runs" / run_id
     assert (code == 0) == (mutation == "none"), output
     assert (run / "outputs").exists() == (mutation == "none")
+    if mutation == "none":
+        with (run / "outputs" / "features.tsv").open(encoding="utf-8", newline="") as stream:
+            first = next(csv.DictReader(stream, delimiter="\t"))
+        assert first["record_id"] == "record-001"
+        assert first["note"] == "record\né\u2028\u0085"
     assert not tuple(run.glob(".outputs.*.staging"))
 
 

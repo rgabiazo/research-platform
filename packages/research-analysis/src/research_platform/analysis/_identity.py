@@ -11,6 +11,7 @@ from typing import Any
 
 
 SCHEMA_VERSION = 1
+SPLIT_VERSION = 2
 _CANONICAL = json.JSONEncoder(ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _BINDING = {"schema_version", "table_sha256", "split_sha256"}
@@ -60,7 +61,9 @@ def _document_sha256(manifest: dict[str, Any], *, domain: bytes, digest_key: str
 
 
 def split_sha256(manifest: dict[str, Any]) -> str:
-    return _document_sha256(manifest, domain=b"research-platform:tabular-split:v1\n", digest_key="split_sha256")
+    version = manifest.get("schema_version")
+    domain = f"research-platform:tabular-split:v{version}\n".encode()
+    return _document_sha256(manifest, domain=domain, digest_key="split_sha256")
 
 
 def plan_sha256(plan: dict[str, Any]) -> str:
@@ -77,16 +80,19 @@ def valid_digest(value: object) -> bool:
 
 def validate_binding(manifest: dict[str, Any], *, allow_legacy: bool) -> None:
     if not _BINDING.intersection(manifest):
-        if allow_legacy:
+        if allow_legacy and not {"unit_column", "objective", "counts"}.intersection(manifest):
             return
         raise ValueError("Legacy split has no table identity. Recreate the split from the original table.")
     version = manifest.get("schema_version")
-    if type(version) is not int or version != SCHEMA_VERSION:
-        raise ValueError("Unsupported split schema_version. Recreate the split.")
+    supported = (1, SPLIT_VERSION) if allow_legacy else (SPLIT_VERSION,)
+    if type(version) is not int or version not in supported:
+        raise ValueError("Unsupported split schema_version. Recreate the split with an objective and unit, then refit.")
     required = _BINDING | {
         "kind", "table_path", "row_count", "target_column", "seed", "test_fraction",
         "split_strategy", "train_rows", "test_rows",
     }
+    if version == SPLIT_VERSION:
+        required.update(("objective", "unit_column", "counts"))
     if manifest.get("split_strategy") == "stratified_binned":
         required.add("stratify_bin_count")
     if manifest.keys() != required or not isinstance(manifest["table_path"], str):

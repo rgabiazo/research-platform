@@ -70,6 +70,11 @@ def grouped_holdout(
 ) -> set[str]:
     """Select whole test units from validated IDs and optional binary labels."""
     profiles = {None: sorted(set(units))} if labels is None else _binary_profiles(units, labels)
+    return _select_groups(profiles, test_fraction, seed)
+
+
+def _select_groups(profiles: dict[str | None, list[str]], test_fraction: float, seed: int) -> set[str]:
+    """Shuffle disposable profile lists and select the requested units."""
     total = sum(map(len, profiles.values()))
     if total < 2:
         raise ValueError("Holdout requires at least two distinct units.")

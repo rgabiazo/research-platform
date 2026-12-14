@@ -149,6 +149,11 @@ the reason in `reason` and evaluation uses `r2_ci_reason`.
 
 ## Fixed-prediction intervals for independent units
 
+Analysis split evaluation uses this method for accuracy, MAE and MSE.
+It passes `bootstrap_iterations=None` to regression scoring so R² remains
+a point estimate. Its regression CLI bootstrap options control MAE and
+MSE intervals.
+
 Use `bootstrap_prediction_intervals` from `research_platform.ml.uncertainty`
 when observations may repeat within an independent unit. Pass aligned
 `actuals`, `predictions` and text `units`. For `task="classification"`,

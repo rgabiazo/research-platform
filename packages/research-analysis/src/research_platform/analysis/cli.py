@@ -11,6 +11,17 @@ from .splits import create_split_manifest, write_split_manifest
 from .statistics import anova_report, correlation_report, linear_model_report, mixed_effects_report, summary_table_report
 
 
+class _Once(argparse.Action):
+    """Reject repeated options even when the supplied values agree."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        supplied = vars(namespace).setdefault("_supplied", set())
+        if self.dest in supplied:
+            raise argparse.ArgumentError(self, "supply this option only once")
+        supplied.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Split-aware tabular analysis CLI.")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -18,24 +29,34 @@ def _build_parser() -> argparse.ArgumentParser:
     split = subparsers.add_parser("split", help="Split manifest operations.")
     split_subparsers = split.add_subparsers(dest="split_command", required=True)
     split_create = split_subparsers.add_parser("create", help="Create a train/test split manifest.")
-    split_create.add_argument("--table", required=True, help="Canonical feature table path.")
-    split_create.add_argument("--expected-table-sha256", help="Optional expected SHA-256 of the exact table bytes.")
-    split_create.add_argument("--target-column", required=True, help="Target column used for stratification.")
-    split_create.add_argument("--test-fraction", type=float, default=0.25, help="Fraction assigned to test.")
-    split_create.add_argument("--seed", type=int, default=23, help="Split seed.")
+    split_create.add_argument("--table", action=_Once, required=True, help="Canonical feature table path.")
+    split_create.add_argument("--expected-table-sha256", action=_Once, help="Expected SHA-256 of the exact table bytes.")
+    split_create.add_argument("--target-column", action=_Once, required=True, help="Target column used for stratification.")
+    split_create.add_argument(
+        "--objective", action=_Once, required=True, choices=["independent_rows", "new_groups"],
+        help="Use independent_rows for unique independent IDs or new_groups to hold out entire units.",
+    )
+    split_create.add_argument("--unit-column", action=_Once, required=True, help="Column identifying independent units.")
+    split_create.add_argument(
+        "--test-fraction", action=_Once, type=float, default=0.25,
+        help="Requested fraction of rows within strata or whole units for new_groups (default 0.25).",
+    )
+    split_create.add_argument("--seed", action=_Once, type=int, default=23, help="Split seed.")
     split_create.add_argument(
         "--strategy",
+        action=_Once,
         default="stratified_binary",
         choices=["random", "stratified_binary", "stratified_binned"],
         help="Train/test split strategy.",
     )
     split_create.add_argument(
         "--stratify-bin-count",
+        action=_Once,
         type=int,
         default=5,
-        help="Quantile bin count for stratified_binned splits.",
+        help="Quantile bin count for stratified_binned splits only (default 5).",
     )
-    split_create.add_argument("--output", required=True, help="Output split manifest path.")
+    split_create.add_argument("--output", action=_Once, required=True, help="Output split manifest path.")
     split_create.set_defaults(handler=_run_split_create)
 
     prep = subparsers.add_parser("prep", help="Preprocessing plan operations.")
@@ -45,7 +66,7 @@ def _build_parser() -> argparse.ArgumentParser:
     prep_fit.add_argument("--split", required=True, help="Split manifest path.")
     prep_fit.add_argument("--expected-table-sha256", help="Optional expected SHA-256 of the exact table bytes.")
     prep_fit.add_argument("--expected-split-sha256", help="Optional expected SHA-256 of the exact split bytes.")
-    prep_fit.add_argument("--target-column", required=True, help="Target column in the split.")
+    prep_fit.add_argument("--target-column", help="Target column in the split.")
     prep_fit.add_argument("--feature-columns", nargs="+", action="extend", help="Required ordered predictor columns.")
     prep_fit.add_argument("--output", required=True, help="Output preprocessing plan path.")
     prep_fit.set_defaults(handler=_run_prep_fit)
@@ -71,12 +92,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--table-reference",
         help="Optional metadata-only table reference; the input is still read from --table.",
     )
-    model_train.add_argument("--target-column", required=True, help="Binary target column.")
+    model_train.add_argument("--target-column", help="Binary target column.")
     model_train.add_argument(
         "--positive-label", action="append", metavar="LABEL",
         help="Exact target text encoded as 1. Required unless the two classes are 0 and 1.",
     )
-    model_train.add_argument("--feature-columns", nargs="+", action="extend", help="Ordered predictors. Required without --plan.")
     model_train.add_argument("--kind", default="logistic_regression", help="Only logistic_regression is supported.")
     model_train.add_argument("--learning-rate", type=finite_float, default=argparse.SUPPRESS)
     model_train.add_argument("--iterations", type=int, default=argparse.SUPPRESS)
@@ -86,7 +106,7 @@ def _build_parser() -> argparse.ArgumentParser:
     model_evaluate = model_subparsers.add_parser("evaluate", help="Evaluate a logistic regression model.")
     model_evaluate.add_argument("--table", required=True, help="Exact feature table used for training.")
     model_evaluate.add_argument("--split", required=True, help="Split manifest path.")
-    model_evaluate.add_argument("--target-column", required=True, help="Binary target column.")
+    model_evaluate.add_argument("--target-column", help="Binary target column.")
     model_evaluate.add_argument("--model", required=True, help="Trained model manifest path.")
     model_evaluate.add_argument("--expected-table-sha256", help="Optional expected SHA-256 of the exact table bytes.")
     model_evaluate.add_argument("--expected-split-sha256", help="Optional expected SHA-256 of the exact split bytes.")
@@ -106,8 +126,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--table-reference",
         help="Optional metadata-only table reference; the input is still read from --table.",
     )
-    regression_train.add_argument("--target-column", required=True, help="Continuous target column.")
-    regression_train.add_argument("--feature-columns", nargs="+", help="Ordered predictors. Required without --plan.")
+    regression_train.add_argument("--target-column", help="Continuous target column.")
     regression_train.add_argument(
         "--kind",
         default="elastic_net_regression",
@@ -132,13 +151,16 @@ def _build_parser() -> argparse.ArgumentParser:
     regression_train.set_defaults(handler=_run_model_train)
 
     for training in (model_train, regression_train):
+        training.add_argument(
+            "--feature-columns", nargs="+", action="extend", help="Ordered predictors. Required without --plan.",
+        )
         training.add_argument("--plan", help="Required for prepared tables. Omit for the original split source.")
         training.add_argument("--expected-plan-sha256", help="Optional expected SHA-256 of the exact plan bytes.")
 
     regression_evaluate = regression_subparsers.add_parser("evaluate", help="Evaluate a regression model.")
     regression_evaluate.add_argument("--table", required=True, help="Exact feature table used for training.")
     regression_evaluate.add_argument("--split", required=True, help="Split manifest path.")
-    regression_evaluate.add_argument("--target-column", required=True, help="Continuous target column.")
+    regression_evaluate.add_argument("--target-column", help="Continuous target column.")
     regression_evaluate.add_argument("--model", required=True, help="Trained model manifest path.")
     regression_evaluate.add_argument("--expected-table-sha256", help="Optional expected SHA-256 of the exact table bytes.")
     regression_evaluate.add_argument("--expected-split-sha256", help="Optional expected SHA-256 of the exact split bytes.")
@@ -147,7 +169,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--bootstrap-iterations",
         type=int,
         default=1000,
-        help="Bootstrap iterations for the R2 confidence interval.",
+        help="Independent-unit draws for MAE and MSE intervals.",
     )
     regression_evaluate.add_argument("--bootstrap-seed", type=int, default=23, help="Bootstrap random seed.")
     regression_evaluate.add_argument("--output", required=True, help="Output evaluation report path.")
@@ -204,7 +226,7 @@ def _run_split_create(args: argparse.Namespace) -> int:
         _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
         manifest = create_split_manifest(
             rows=rows,
-            target_column=args.target_column,
+            target_column=args.target_column, objective=args.objective, unit_column=args.unit_column,
             table_path=args.table,
             test_fraction=args.test_fraction,
             seed=args.seed,
@@ -219,6 +241,10 @@ def _run_split_create(args: argparse.Namespace) -> int:
     return 0
 
 
+def _target(args: argparse.Namespace, split: dict) -> str:
+    return args.target_column if args.target_column is not None else split.get("target_column", "")
+
+
 def _run_prep_fit(args: argparse.Namespace) -> int:
     try:
         _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
@@ -226,7 +252,7 @@ def _run_prep_fit(args: argparse.Namespace) -> int:
         plan = fit_standardization_plan(
             rows=rows,
             feature_columns=args.feature_columns,
-            target_column=args.target_column,
+            target_column=_target(args, split),
             split_manifest=split,
             table_path=args.table,
         )
@@ -276,7 +302,7 @@ def _run_model_train(args: argparse.Namespace) -> int:
         model = fit_partition_model(
             rows=rows, split_manifest=split, plan=plan, kind=args.kind,
             positive_label=positive[0] if positive else None,
-            target_column=args.target_column, feature_columns=args.feature_columns,
+            target_column=_target(args, split), feature_columns=args.feature_columns,
             table_path=args.table_reference if args.table_reference is not None else args.table,
             **{name: value for name, value in vars(args).items() if name in TrainingSettings.__optional_keys__},
         )
@@ -297,7 +323,7 @@ def _run_model_evaluate(args: argparse.Namespace) -> int:
         split = read_json(args.split, expected_sha256=args.expected_split_sha256)
         model = read_json(args.model, expected_sha256=args.expected_model_sha256)
         report = evaluate_partition_model(
-            rows=rows, split_manifest=split, model=model, target_column=args.target_column, table_path=args.table,
+            rows=rows, split_manifest=split, model=model, target_column=_target(args, split), table_path=args.table,
             task="classification" if args.command == "model" else "regression",
             **{name: value for name, value in vars(args).items() if name in EvaluationSettings.__optional_keys__},
         )
@@ -378,6 +404,8 @@ def _run_stats_mixed_effects(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.command == "split" and "stratify_bin_count" in args._supplied and args.strategy != "stratified_binned":
+        parser.error("--stratify-bin-count requires --strategy stratified_binned")
     try:
         return args.handler(args)
     except OSError as exc:

@@ -22,6 +22,35 @@ from research_platform.analysis.splits import create_split_manifest, write_split
 
 
 BAD_DIGEST = "0" * 64
+SPLIT_CREATE = ["split", "create", "--objective", "independent_rows", "--unit-column", "id"]
+
+
+@pytest.mark.parametrize("extra,flag", [
+    (["--unit-column=school"], "--unit-column"),
+    (["--unit-column=id"], "--unit-column"),
+    (["--objective=independent_rows"], "--objective"),
+    (["--target-column=target"], "--target-column"),
+    (["--seed=0", "--seed", "23"], "--seed"),
+    (["--strategy=random", "--strategy=random"], "--strategy"),
+    (["--test-fraction=0.5", "--test-fraction=0.5"], "--test-fraction"),
+    (["--stratify-bin-count=2"], "--stratify-bin-count"),
+    (["--strategy=stratified_binned", "--stratify-bin-count=2", "--stratify-bin-count=2"], "--stratify-bin-count"),
+])
+def test_split_cli_rejects_ambiguous_or_unused_options(
+    tmp_path: Path, extra: list[str], flag: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    table = tmp_path / "data.tsv"
+    table.write_text("id\tschool\ttarget\na\tA\t0\nb\tA\t1\nc\tB\t0\nd\tB\t1\n")
+    output = tmp_path / "split.json"
+    design = SPLIT_CREATE
+    if flag == "--unit-column":
+        design = ["split", "create", "--objective", "new_groups", "--unit-column", "school"]
+    args = [*design, "--table", str(table), "--target-column", "target", *extra, "--output", str(output)]
+    with pytest.raises(SystemExit) as error:
+        main(args)
+    assert error.value.code == 2
+    assert flag in capsys.readouterr().err
+    assert not output.exists()
 
 
 @pytest.mark.parametrize(
@@ -56,7 +85,7 @@ def test_document_reader_requires_unique_keys_and_representable_numbers(tmp_path
 
 def test_stale_raw_table_is_rejected_by_model_train_and_evaluate(tmp_path: Path) -> None:
     inputs = _write_inputs(tmp_path)
-    inputs["table"].write_text("x\ttarget\n-1\t0\n-2\t0\n1\t1\n2\t1\n", encoding="utf-8")
+    inputs["table"].write_text("x\ttarget\tid\n-1\t0\t0\n-2\t0\t1\n1\t1\t2\n2\t1\t3\n", encoding="utf-8")
     for action in ("train", "evaluate"):
         output = tmp_path / f"{action}.json"
         extra = ["--model", str(inputs["model"])] if action == "evaluate" else ["--feature-columns", "x"]
@@ -82,6 +111,7 @@ def test_logical_digest_uses_ordered_text_across_table_encodings(tmp_path: Path)
         names, parsed = _tabular.read_rows(path, expected_sha256=_sha256(path))
         assert names == list(rows[0]) and parsed == rows
         split = create_split_manifest(
+            objective="independent_rows", unit_column="id",
             rows=parsed, target_column="target", table_path=path, test_fraction=0.5, seed=23,
         )
         assert split["table_sha256"] == expected
@@ -198,7 +228,10 @@ def test_evaluation_requires_exact_prepared_input_and_training_split(tmp_path: P
     assert evaluate(features, rejected) == 1
     features.write_bytes(original)
     _, rows = _tabular.read_rows(inputs["table"])
-    other = create_split_manifest(rows=rows, target_column="target", table_path="table.tsv", seed=7, test_fraction=0.5)
+    other = create_split_manifest(
+        objective="independent_rows", unit_column="id",
+        rows=rows, target_column="target", table_path="table.tsv", seed=7, test_fraction=0.5,
+    )
     assert other["train_rows"] == _tabular.read_json(split)["train_rows"]
     split.write_text(json.dumps(other), encoding="utf-8")
     assert evaluate(features, rejected) == 1
@@ -211,10 +244,11 @@ def _sha256(path: Path) -> str:
 
 def _write_inputs(tmp_path: Path, *, regression: bool = False) -> dict[str, Path]:
     table = tmp_path / "features.tsv"
-    table.write_text("x\ttarget\n-2\t0\n-1\t0\n1\t1\n2\t1\n", encoding="utf-8")
+    table.write_text("x\ttarget\tid\n-2\t0\t0\n-1\t0\t1\n1\t1\t2\n2\t1\t3\n", encoding="utf-8")
     split = tmp_path / "split.json"
     _, rows = _tabular.read_rows(table)
     manifest = create_split_manifest(
+        objective="independent_rows", unit_column="id",
         rows=rows, target_column="target", table_path="inputs/features.tsv", test_fraction=0.5, seed=23,
     )
     write_split_manifest(split, manifest)
@@ -242,7 +276,7 @@ def test_cli_preserves_input_when_output_aliases_it(
     table = inputs["table"]
     original = table.read_bytes()
     arguments = {
-        "split": ["split", "create", "--target-column", "target"],
+        "split": [*SPLIT_CREATE, "--target-column", "target"],
         "prep": ["prep", "apply", "--plan", str(inputs["plan"])],
         "stats": ["stats", "summary_table", "--column", "x"],
     }[command]
@@ -342,10 +376,10 @@ def test_cli_rejects_bad_splits_before_preprocessing_or_modeling(
 
 def test_cli_rejects_singleton_bins_without_writing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     table = tmp_path / "input.csv"
-    table.write_text("target\n1\n2\n3\n4\n5\n", encoding="utf-8")
+    table.write_text("id,target\na,1\nb,2\nc,3\nd,4\ne,5\n", encoding="utf-8")
     output = tmp_path / "out" / "split.json"
     result = main([
-        "split", "create", "--table", str(table), "--target-column", "target",
+        *SPLIT_CREATE, "--table", str(table), "--target-column", "target",
         "--strategy", "stratified_binned", "--output", str(output),
     ])
     assert result == 1
@@ -375,10 +409,11 @@ def test_cli_rejects_invalid_target_without_echoing_cell(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], value: str
 ) -> None:
     inputs = _write_inputs(tmp_path)
-    inputs["table"].write_text(f"x\ttarget\n-2\t0\n-1\t{value}\n1\t1\n2\t1\n", encoding="utf-8")
+    inputs["table"].write_text(f"x\ttarget\tid\n-2\t0\t0\n-1\t{value}\t1\n1\t1\t2\n2\t1\t3\n", encoding="utf-8")
     if value:
         _, rows = _tabular.read_rows(inputs["table"])
         split = create_split_manifest(
+            objective="independent_rows", unit_column="id",
             rows=rows, target_column="target", table_path=inputs["table"], test_fraction=0.5, seed=2,
             split_strategy="random",
         )
@@ -574,7 +609,7 @@ def test_verified_input_rejects_malformed_digest(tmp_path: Path, expected_sha256
 @pytest.mark.parametrize(
     "arguments",
     [
-        ["split", "create", "--target-column", "target"],
+        [*SPLIT_CREATE, "--target-column", "target"],
         ["prep", "fit", "--split", "{split}", "--target-column", "target", "--feature-columns", "x"],
         ["prep", "apply", "--plan", "{plan}", "--split", "{split}"],
         ["model", "train", "--split", "{split}", "--target-column", "target", "--feature-columns", "x"],
@@ -725,7 +760,7 @@ def test_evaluation_detects_source_mutation_before_same_byte_read(
 ) -> None:
     inputs = _write_inputs(tmp_path)
     planned_table_sha256 = _sha256(inputs["table"])
-    inputs["table"].write_text("x\ttarget\n-3\t0\n-1\t0\n1\t1\n2\t1\n", encoding="utf-8")
+    inputs["table"].write_text("x\ttarget\tid\n-3\t0\t0\n-1\t0\t1\n1\t1\t2\n2\t1\t3\n", encoding="utf-8")
     output = tmp_path / "evaluation.json"
 
     result = main(

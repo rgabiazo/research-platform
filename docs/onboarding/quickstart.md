@@ -93,6 +93,11 @@ rp batch show \
   --batch toy_binary_logreg
 ```
 
+The pilot holds out three of twelve synthetic pairs. In
+`config/preprocessing.yaml`, `objective: new_groups` keeps each pair's
+`level_id` together. `record_id` is the unique join key. Exclude both IDs
+from predictors.
+
 The selected batch row owns `feature_table` and `target_column`. Before
 planning, review the ordered predictor list at
 `project/project-pilot-tabular/config/models.yaml` under

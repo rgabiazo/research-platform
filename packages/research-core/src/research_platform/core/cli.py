@@ -12716,6 +12716,10 @@ def _resolve_tabular_predictor_contract(
 
     table_path = Path(context["feature_table_path"])
     settings = context["preprocessing"]
+    if not settings.get("objective") or not settings.get("unit_column"):
+        raise RunLifecycleError(
+            "Set preprocessing.objective and preprocessing.unit_column in config/preprocessing.yaml before planning."
+        )
     fraction = settings.get("test_fraction", 0.25)
     if isinstance(fraction, str):
         raise RunLifecycleError("Set preprocessing.test_fraction to an unquoted decimal such as 0.25.")
@@ -12730,6 +12734,7 @@ def _resolve_tabular_predictor_contract(
         positive_label = validate_tabular_inputs(
             source_bytes=source, table_path=table_path, target_column=target_column,
             feature_columns=feature_columns, seed=settings.get("split_seed", 23), test_fraction=fraction,
+            objective=settings.get("objective"), unit_column=settings.get("unit_column"),
             model_settings=model_config if training else None,
             check_copied_cell=_check_tabular_copied_cell,
         )
@@ -12881,6 +12886,12 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
             else _load_legacy_tabular_input_run(context, getattr(args, "input_run"))
         )
         predictor_contract = _tabular_input_predictor_contract(run_id=input_run["run_id"], manifest=input_run["manifest"])
+        source_settings = input_run["manifest"].get("settings")
+        split_settings = source_settings.get("preprocessing") if isinstance(source_settings, dict) else None
+        if not isinstance(split_settings, dict) or split_settings.keys() != {
+            "split_seed", "test_fraction", "objective", "unit_column",
+        }:
+            raise RunLifecycleError("Input run lacks a complete split design. Retrain with objective and unit_column.")
         source_table = Path(context["feature_table_path"])
         if mode in {"plan", "local"}:
             source_table_sha256 = _stable_regular_file_sha256(source_table, label="Tabular input table")
@@ -12895,6 +12906,13 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
         predictor_contract, source_table_sha256, positive_label = _resolve_tabular_predictor_contract(
             context, training=args.run_action == "train",
         )
+        settings = context["preprocessing"]
+        split_settings = {
+            "split_seed": settings.get("split_seed", 23),
+            "test_fraction": settings.get("test_fraction", 0.25),
+            "objective": settings["objective"],
+            "unit_column": settings["unit_column"],
+        }
         if positive_label is not None:
             model_config["positive_label"] = positive_label
 
@@ -13011,10 +13029,13 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
                 feature_table_value,
                 *table_integrity_args,
                 *target_args,
+                "--objective",
+                split_settings["objective"],
+                f"--unit-column={split_settings['unit_column']}",
                 "--seed",
-                str(context["preprocessing"].get("split_seed", 23)),
+                str(split_settings["split_seed"]),
                 "--test-fraction",
-                str(context["preprocessing"].get("test_fraction", 0.25)),
+                str(split_settings["test_fraction"]),
                 "--output",
                 split_path_value,
             ],
@@ -13125,10 +13146,7 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
             "input_table_sha256": source_table_sha256,
         },
         "settings": {
-            "preprocessing": {
-                "split_seed": context["preprocessing"].get("split_seed", 23),
-                "test_fraction": context["preprocessing"].get("test_fraction", 0.25),
-            },
+            "preprocessing": split_settings,
             "model": dict(model_config) if args.run_action == "train" else {},
         },
         "plan": {"commands": [list(item) for item in commands]},
@@ -14300,6 +14318,7 @@ def _validate_tabular_scientific_contract(
 
             validate_tabular_evaluation(
                 evaluation_bytes=checked["evaluation.json"],
+                split_settings=manifest["settings"]["preprocessing"],
                 model_bytes=inputs["model"],
                 split_bytes=inputs["split_manifest"],
                 features_bytes=inputs["features_table"],
@@ -14342,6 +14361,8 @@ def _validate_tabular_scientific_contract(
             feature_columns=features,
             seed=settings.get("split_seed"),
             test_fraction=settings.get("test_fraction"),
+            objective=settings.get("objective"),
+            unit_column=settings.get("unit_column"),
         )
     except ValueError as exc:
         raise TabularOutputTransactionError(f"Tabular preparation verification failed. {exc}") from exc
@@ -15564,6 +15585,8 @@ def _render_tabular_model_project_init_summary(payload: dict[str, Any]) -> list[
             "Next commands",
             f"- rp config validate --project {project_name}",
             f"- edit project/{project_name}/manifests/batches/{payload['default_batch']}.tsv",
+            f"- set objective and unit_column in project/{project_name}/config/preprocessing.yaml",
+            f"- set ordered predictors in models.default.feature_columns in project/{project_name}/config/models.yaml",
             f"- rp run plan preprocess tabular --project {project_name} --run-id {project_name}-preprocess",
         ]
     )

@@ -25,11 +25,51 @@ def _source() -> list[dict[str, str]]:
 
 
 def _fit(rows: list[dict[str, str]], columns: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-    split = create_split_manifest(rows=rows, target_column="target", table_path="table.csv", seed=23, test_fraction=0.5)
+    split = create_split_manifest(
+        objective="independent_rows", unit_column="id",
+        rows=rows, target_column="target", table_path="table.csv", seed=23, test_fraction=0.5,
+    )
     plan = fit_standardization_plan(
         rows=rows, feature_columns=columns, target_column="target", split_manifest=split, table_path="table.csv",
     )
     return split, plan
+
+
+@pytest.mark.parametrize("stage", ["preparation", "evaluation"])
+@pytest.mark.parametrize("seed", [True, 1.0])
+def test_reviewed_seed_requires_exact_type(tmp_path: Path, stage: str, seed: Any) -> None:
+    from research_platform.analysis.prediction import (
+        evaluate_partition_model, fit_partition_model, validate_tabular_evaluation,
+    )
+    from research_platform.analysis.prep import validate_tabular_preparation
+
+    rows = _source()
+    design = dict(objective="independent_rows", unit_column="id", test_fraction=0.5)
+    split = create_split_manifest(**design, rows=rows, target_column="target", table_path="data.csv", seed=1)
+    inputs = dict(rows=rows, target_column="target", split_manifest=split, table_path="data.csv")
+    plan = fit_standardization_plan(**inputs, feature_columns=["x"])
+    names, prepared = apply_standardization_plan(rows=rows, fieldnames=list(rows[0]), plan=plan, split_manifest=split)
+    source = _tabular.write_rows(tmp_path / "data.csv", fieldnames=list(rows[0]), rows=rows)
+    features = _tabular.write_rows(tmp_path / "features.tsv", fieldnames=names, rows=prepared)
+    shared = dict(
+        target_column="target", split_bytes=json.dumps(split).encode(), feature_columns=["x"],
+        features_bytes=features.read_bytes(),
+    )
+    if stage == "preparation":
+        with pytest.raises(ValueError, match="settings"):
+            validate_tabular_preparation(
+                **shared, **design, seed=seed, source_bytes=source.read_bytes(),
+                table_path="data.csv", plan_bytes=json.dumps(plan).encode(),
+            )
+    else:
+        inputs.update(rows=prepared, table_path="features.tsv")
+        model = fit_partition_model(**inputs, plan=plan, kind="logistic_regression")
+        report = evaluate_partition_model(**inputs, task="classification", model=model)
+        with pytest.raises(ValueError, match="settings"):
+            validate_tabular_evaluation(
+                **shared, table_path="features.tsv", model_bytes=json.dumps(model).encode(),
+                evaluation_bytes=json.dumps(report).encode(), split_settings=dict(**design, split_seed=seed),
+            )
 
 
 def test_plan_copies_columns_and_projects_all_rows_from_training_statistics() -> None:
@@ -55,10 +95,11 @@ def test_plan_copies_columns_and_projects_all_rows_from_training_statistics() ->
 
 
 def _numeric_case(training: list[float], held_out: float) -> tuple[list[dict[str, str]], dict[str, Any]]:
-    rows = [{"x": "0", "target": "0"} for _ in range(len(training) + 1)]
+    rows = [{"id": str(i), "x": "0", "target": "0"} for i in range(len(training) + 1)]
 
     def split() -> dict[str, Any]:
         return create_split_manifest(
+            objective="independent_rows", unit_column="id",
             rows=rows, target_column="target", table_path="table.tsv", seed=23,
             test_fraction=1 / len(rows), split_strategy="random",
         )
@@ -98,7 +139,7 @@ def test_standardization_rounds_once_from_the_exact_center(
     assert stats["std"] == expected_std
     assert stats["scale"] == (expected_std or 1.0)
     _, prepared = apply_standardization_plan(
-        rows=rows, fieldnames=["x", "target"], plan=json.loads(json.dumps(plan)), split_manifest=split,
+        rows=rows, fieldnames=list(rows[0]), plan=json.loads(json.dumps(plan)), split_manifest=split,
     )
     for source, output in zip(rows, prepared, strict=True):
         exact = (Fraction(float(source["x"])) - center) / Fraction(stats["scale"])
@@ -146,7 +187,7 @@ def test_cli_roundtrips_scores_and_reports_unrepresentable_rows(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], held_out: float
 ) -> None:
     rows, split = _numeric_case([-2.0, 2.0], held_out)
-    table = _tabular.write_rows(tmp_path / "table.tsv", fieldnames=["x", "target"], rows=rows)
+    table = _tabular.write_rows(tmp_path / "table.tsv", fieldnames=list(rows[0]), rows=rows)
     manifest = _tabular.write_json(tmp_path / "split.json", split)
     plan = tmp_path / "plan.json"
     shared = ["--table", str(table), "--split", str(manifest)]
@@ -234,7 +275,7 @@ def test_publication_recomputes_from_source_even_after_rehashing(tmp_path: Path,
         return validate_tabular_preparation(
             source_bytes=source.read_bytes(), table_path="table.csv", split_bytes=json.dumps(split).encode(),
             plan_bytes=json.dumps(plan).encode(), features_bytes=features.read_bytes(), target_column="target",
-            feature_columns=["x"], seed=23, test_fraction=0.5,
+            feature_columns=["x"], seed=23, test_fraction=0.5, objective="independent_rows", unit_column="id",
         )
 
     if mutation == "none":

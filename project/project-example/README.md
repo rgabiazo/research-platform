@@ -31,6 +31,11 @@ with `rp config validate --project <name>` before adding project-specific config
 
 ## Tabular predictor contract
 
+In `config/preprocessing.yaml`, `objective: new_groups` and
+`unit_column: level_id` keep each synthetic pair in one split. Exclude
+`level_id` and the join key `record_id` from predictors. Choose the
+independent unit for your own table before planning.
+
 For the root tabular example, the batch row owns `feature_table` and
 `target_column`, while `config/models.yaml` owns the ordered
 `models.default.feature_columns` list. Public `rp` workflows do not infer that

@@ -199,6 +199,7 @@ def _write_mock_tabular_scientific_outputs(execution_kwargs: object) -> Path:
     split = create_split_manifest(
         rows=source_rows, target_column=target, table_path=source_reference,
         seed=settings["split_seed"], test_fraction=settings["test_fraction"],
+        objective=settings["objective"], unit_column=settings["unit_column"],
     )
     plan = fit_standardization_plan(
         rows=source_rows, target_column=target, table_path=source_reference,
@@ -755,6 +756,8 @@ class CoreCliTests(unittest.TestCase):
             {
                 "preprocessing": {
                     "slice": "tabular",
+                    "objective": "independent_rows",
+                    "unit_column": "record_id",
                     "default_batch": "default",
                 }
             },
@@ -776,11 +779,11 @@ class CoreCliTests(unittest.TestCase):
             encoding="utf-8",
         )
         (feature_root / "toy_features.tsv").write_text(
-            "record_id\tfeature_a\tbinary_target\n"
-            "record-001\t1\t0\n"
-            "record-002\t2\t1\n"
-            "record-003\t3\t0\n"
-            "record-004\t4\t1\n",
+            "text\trecord_id\tfeature_a\tbinary_target\n"
+            "text\trecord-001\t1\t0\n"
+            "text\trecord-002\t2\t1\n"
+            "text\trecord-003\t3\t0\n"
+            "text\trecord-004\t4\t1\n",
             encoding="utf-8",
         )
         (workspace_root / "ops" / "sync" / "rsync" / "exclude.txt").write_text("", encoding="utf-8")
@@ -1225,6 +1228,11 @@ class CoreCliTests(unittest.TestCase):
         self.assertTrue(json.loads(validate_output)["valid"])
         self.assertEqual(errors, [])
         self.assertIn("Initialized tabular model project: project-new-tabular", output)
+        self.assertIn("objective", output)
+        self.assertIn("unit_column", output)
+        self.assertIn("feature_columns", output)
+        self.assertNotIn("objective", bundle["preprocessing"]["preprocessing"])
+        self.assertNotIn("unit_column", bundle["preprocessing"]["preprocessing"])
         self.assertIn("project/project-new-tabular/config/models.yaml", output)
         self.assertIn("datasets/ds-tabular-inputs", output)
         self.assertIn("datasets/ds-tabular-derived/derivatives/features/project-new-tabular", output)
@@ -3509,7 +3517,8 @@ class CoreCliTests(unittest.TestCase):
             ("target", ["binary_target"], "selected target_column"),
             ("reserved", ["split_set"], "reserved generated column"),
             ("unknown", ["missing_feature"], "Unknown feature columns"),
-            ("nonnumeric", ["record_id"], "must be numeric"),
+            ("unit", ["record_id"], "unit_column"),
+            ("nonnumeric", ["text"], "must be numeric"),
         )
         for case_name, feature_columns, expected_message in invalid_contracts:
             with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp_dir:

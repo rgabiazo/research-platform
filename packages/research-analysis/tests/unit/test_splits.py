@@ -18,11 +18,58 @@ from research_platform.analysis.splits import (
 
 def _create(values: list[str], **options: Any) -> dict[str, Any]:
     return create_split_manifest(
-        rows=[{"target": value} for value in values],
+        rows=[{"id": str(i), "target": value} for i, value in enumerate(values)],
         target_column="target",
         table_path="table.tsv",
-        **{"seed": 23, "test_fraction": 0.5, **options},
+        **{"objective": "independent_rows", "unit_column": "id", "seed": 23, "test_fraction": 0.5, **options},
     )
+
+
+@pytest.mark.parametrize("unit", ["", " x", "x ", "a\tb", "a\x7fb", "a\u2028b", "a\u200bb", 1, None])
+def test_units_require_exact_unpadded_text(unit: Any) -> None:
+    rows = [{"id": unit, "target": "0"}, {"id": "2", "target": "1"}]
+    with pytest.raises(ValueError, match="unit"):
+        create_split_manifest(
+            rows=rows, target_column="target", table_path="source.tsv", seed=1, test_fraction=0.5,
+            objective="new_groups", unit_column="id", split_strategy="random",
+        )
+
+
+def test_grouped_assignment_replays_exact_units_and_classes() -> None:
+    from enum import Enum
+
+    class Category(str, Enum):
+        EXPOSED = "mixed"
+
+    rows = [{"id": u, "target": y, "x": "2"} for u in ("01", "1", "é", "e\u0301")
+            for y in (Category.EXPOSED, "control")]
+    options = dict(rows=rows, target_column="target", table_path="source.tsv", seed=0, test_fraction=0.5)
+    split = create_split_manifest(**options, objective="new_groups", unit_column="id")
+    assert split["schema_version"] == 2
+    for name in ("train", "test"):
+        assert split["counts"][name] == {
+            "rows": 4, "units": 2, "class_rows": {"mixed": 2, "control": 2}, "mixed_units": 2,
+        }
+    membership = split_membership(split, rows=rows, target_column="target")
+    assert all(membership[i] == membership[i + 1] for i in range(0, 8, 2))
+    for changes in [
+        {"train_rows": split["test_rows"], "test_rows": split["train_rows"]},
+        {"counts": {**split["counts"], "test": {**split["counts"]["test"], "units": 3}}},
+    ]:
+        altered = split | changes
+        altered["split_sha256"] = _identity.split_sha256(altered)
+        with pytest.raises(ValueError):
+            split_membership(altered, rows=rows, target_column="target")
+    with pytest.raises(ValueError, match="unique"):
+        create_split_manifest(**options, objective="independent_rows", unit_column="id")
+    with pytest.raises(ValueError, match="binned"):
+        create_split_manifest(**options, objective="new_groups", unit_column="id", split_strategy="stratified_binned")
+
+
+@pytest.mark.parametrize("column", ["target", "split_set", "absent", "", None])
+def test_unit_column_must_be_declared_separately(column: Any) -> None:
+    with pytest.raises(ValueError, match="unit"):
+        _create(list("0011"), unit_column=column)
 
 
 @pytest.mark.parametrize(
@@ -75,6 +122,7 @@ def test_split_creation_rejects_infeasible_or_invalid_requests(
 def test_every_strategy_requires_observed_targets(strategy: str, bad_row: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="target"):
         create_split_manifest(
+            objective="independent_rows", unit_column="id",
             rows=[bad_row, {"target": "1"}, {"target": "1"}, {"target": "0"}],
             target_column="target", table_path="input.tsv", test_fraction=0.25, seed=0,
             split_strategy=strategy, stratify_bin_count=2,
@@ -149,7 +197,7 @@ def test_direct_prep_checks_supplied_split_before_selecting_rows() -> None:
     ],
 )
 def test_consumers_require_each_stratum_in_both_sets(values: str, strategy: str) -> None:
-    rows = [{"target": value, "x": "1"} for value in values]
+    rows = [{"id": str(i), "target": value, "x": "1"} for i, value in enumerate(values)]
     half = len(rows) // 2
     split = {
         "kind": "tabular_split",
@@ -161,8 +209,13 @@ def test_consumers_require_each_stratum_in_both_sets(values: str, strategy: str)
     }
     if strategy == "stratified_binned":
         split["stratify_bin_count"] = 2
+    counts = {name: {"rows": half, "units": half} for name in ("train", "test")}
+    if strategy == "stratified_binary":
+        for side in counts.values():
+            side.update(class_rows={"0": 1, "1": 1}, mixed_units=0)
     split.update(
-        schema_version=1, table_sha256=_identity.table_sha256(rows), seed=23, test_fraction=0.5, table_path="table.tsv"
+        schema_version=2, table_sha256=_identity.table_sha256(rows), seed=23, test_fraction=0.5,
+        table_path="table.tsv", unit_column="id", objective="independent_rows", counts=counts,
     )
     split["split_sha256"] = _identity.split_sha256(split)
     with pytest.raises(ValueError, match="split"):
@@ -181,7 +234,7 @@ def test_consumers_require_each_stratum_in_both_sets(values: str, strategy: str)
 @pytest.mark.parametrize("strategy", ["stratified_binary", "stratified_binned"])
 def test_consumers_accept_each_stratum_on_both_sides(strategy: str) -> None:
     split = _create(list("0101"), split_strategy=strategy, stratify_bin_count=2, seed=1)
-    rows = [{"target": value} for value in "0101"]
+    rows = [{"id": str(i), "target": value} for i, value in enumerate("0101")]
     assert split_membership(split, rows=rows, target_column="target") == {
         0: "train", 1: "train", 2: "test", 3: "test",
     }
@@ -191,6 +244,7 @@ def test_split_annotation_cannot_be_the_target() -> None:
     rows = [{"split_set": value} for value in "0101"]
     with pytest.raises(ValueError, match="split_set"):
         create_split_manifest(
+            objective="independent_rows", unit_column="id",
             rows=rows, target_column="split_set", table_path="table.tsv", test_fraction=0.5, seed=23,
         )
     split = {**_create(list("0101")), "target_column": "split_set"}
@@ -213,9 +267,10 @@ def test_apply_requires_matching_plan_target_when_split_supplied(plan: Any) -> N
 
 
 def test_create_random_split_manifest() -> None:
-    rows = [{"target": str(index % 2)} for index in range(10)]
+    rows = [{"id": str(index), "target": str(index % 2)} for index in range(10)]
 
     manifest = create_split_manifest(
+        objective="independent_rows", unit_column="id",
         rows=rows,
         target_column="target",
         table_path="table.tsv",
@@ -231,9 +286,10 @@ def test_create_random_split_manifest() -> None:
 
 
 def test_create_stratified_binary_split_manifest() -> None:
-    rows = [{"target": "0"} for _ in range(4)] + [{"target": "1"} for _ in range(4)]
+    rows = [{"id": str(i), "target": str(i // 4)} for i in range(8)]
 
     manifest = create_split_manifest(
+        objective="independent_rows", unit_column="id",
         rows=rows,
         target_column="target",
         table_path="table.tsv",
@@ -251,9 +307,10 @@ def test_create_stratified_binary_split_manifest() -> None:
 
 
 def test_create_stratified_binned_split_manifest() -> None:
-    rows = [{"score": str(index)} for index in range(12)]
+    rows = [{"id": str(index), "score": str(index)} for index in range(12)]
 
     manifest = create_split_manifest(
+        objective="independent_rows", unit_column="id",
         rows=rows,
         target_column="score",
         table_path="table.tsv",
@@ -299,8 +356,25 @@ def test_load_split_manifest_backfills_legacy_strategy(tmp_path: Path) -> None:
         split_membership(manifest, rows=[{"target": v} for v in "0101"], target_column="target")
 
 
+def test_version_one_split_is_inspectable_but_requires_regeneration(tmp_path: Path) -> None:
+    rows = [{"id": str(i), "target": y} for i, y in enumerate("0011")]
+    manifest = _bound_split(rows)
+    for key in ("objective", "unit_column", "counts"):
+        del manifest[key]
+    manifest["schema_version"] = 1
+    manifest["split_sha256"] = _identity.split_sha256(manifest)
+    path = tmp_path / "old.json"
+    path.write_text(json.dumps(manifest))
+    assert load_split_manifest(path) == manifest
+    with pytest.raises(ValueError, match="Recreate"):
+        load_split_manifest(path, rows=rows, target_column="target")
+    with pytest.raises(ValueError, match="Recreate"):
+        write_split_manifest(tmp_path / "new.json", manifest)
+
+
 def _bound_split(rows: list[dict[str, str]], path: str = "source.tsv") -> dict[str, Any]:
     return create_split_manifest(
+        objective="independent_rows", unit_column="id",
         rows=rows, target_column="target", table_path=path, test_fraction=0.5, seed=23,
     )
 
@@ -313,7 +387,7 @@ def _bound_split(rows: list[dict[str, str]], path: str = "source.tsv") -> dict[s
     ],
 )
 def test_raw_table_requires_consistent_ordered_text_cells(change: dict[str, Any]) -> None:
-    rows = [{"target": v, "id": "001"} for v in "0011"]
+    rows = [{"target": v, "id": str(i)} for i, v in enumerate("0011")]
     rows[1].update(change)
     with pytest.raises(ValueError):
         _bound_split(rows)
@@ -349,7 +423,7 @@ def test_source_identity_checks_all_cells_and_order_before_prep(mutation: str) -
     "change",
     [
         {"seed": 0}, {"test_fraction": 0.1}, {"target_column": "alternate"},
-        {"schema_version": True}, {"schema_version": 2}, {"extra": "x"},
+        {"schema_version": True}, {"schema_version": 3}, {"extra": "x"},
         {"split_strategy": "random"}, {"table_sha256": "f" * 64}, {"split_sha256": None},
         {"train_rows": [2, 1]}, {"test_rows": [3, 0]},
     ],
@@ -378,15 +452,18 @@ def test_partial_binding_cannot_be_inspected_as_legacy(missing: str) -> None:
 
 
 def test_binding_is_independent_of_location_but_plan_requires_matching_split() -> None:
-    rows = [{"x": str(i), "target": value} for i, value in enumerate("0011")]
+    rows = [{"id": str(i), "x": str(i), "target": value} for i, value in enumerate("0011")]
     split = _bound_split(rows)
     moved = _bound_split(rows, "new/location.csv")
     assert moved == {**split, "table_path": "new/location.csv"}
     plan = fit_standardization_plan(
         rows=rows, feature_columns=["x"], target_column="target", split_manifest=split, table_path="table.tsv"
     )
-    other = create_split_manifest(rows=rows, target_column="target", table_path="table.tsv", seed=1, test_fraction=0.5)
+    other = create_split_manifest(
+        objective="independent_rows", unit_column="id",
+        rows=rows, target_column="target", table_path="table.tsv", seed=1, test_fraction=0.5,
+    )
     with pytest.raises(ValueError, match="Refit"):
-        apply_standardization_plan(rows=rows, fieldnames=["x", "target"], plan=plan, split_manifest=other)
+        apply_standardization_plan(rows=rows, fieldnames=list(rows[0]), plan=plan, split_manifest=other)
     with pytest.raises(ValueError, match="header"):
-        apply_standardization_plan(rows=rows, fieldnames=["target", "x"], plan=plan, split_manifest=moved)
+        apply_standardization_plan(rows=rows, fieldnames=["target", "x", "id"], plan=plan, split_manifest=moved)

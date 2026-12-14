@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
 import random
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from ._identity import SCHEMA_VERSION, split_sha256, table_sha256, validate_binding
+from ._groups import _binary_profiles, _select_groups
+from ._identity import SPLIT_VERSION, split_sha256, table_sha256, validate_binding
 from ._tabular import finite_float, read_json, write_json
 
 
@@ -26,6 +29,15 @@ def _validate_settings(manifest: dict[str, Any]) -> None:
     strategy = manifest.get("split_strategy", "stratified_binary")
     if strategy not in ("random", "stratified_binary", "stratified_binned"):
         raise ValueError("Use split strategy random, stratified_binary, or stratified_binned.")
+    if manifest.get("schema_version") == SPLIT_VERSION:
+        objective = manifest.get("objective")
+        if objective not in ("independent_rows", "new_groups"):
+            raise ValueError("Choose objective independent_rows or new_groups.")
+        unit = manifest.get("unit_column")
+        if not isinstance(unit, str) or not unit.strip() or unit in (target, "split_set"):
+            raise ValueError("Use a unit_column distinct from the target and split_set.")
+        if objective == "new_groups" and strategy == "stratified_binned":
+            raise ValueError("Grouped binned splitting is unsupported. Use random for grouped regression.")
     if "seed" in manifest and type(manifest["seed"]) is not int:
         raise ValueError("Split seed must be an integer.")
     if "test_fraction" in manifest:
@@ -40,22 +52,12 @@ def _validate_settings(manifest: dict[str, Any]) -> None:
             raise ValueError("Each split bin needs at least two rows. Reduce stratify_bin_count or use random.")
 
 
-def _validate_targets(rows: list[dict[str, str]], target_column: str, *, binned: bool) -> None:
-    for number, row in enumerate(rows, start=1):
-        value = row.get(target_column) if isinstance(row, dict) else None
-        if value is None or not str(value).strip():
-            raise ValueError(f"Split target is missing or blank at row {number}. Check the target column.")
-        if binned:
-            try:
-                finite_float(value)
-            except (TypeError, ValueError, OverflowError):
-                raise ValueError(f"Binned split target must be a finite number in range at row {number}.") from None
-
-
 def create_split_manifest(
     *,
     rows: list[dict[str, str]],
     target_column: str,
+    objective: str,
+    unit_column: str,
     table_path: str | Path,
     test_fraction: float,
     seed: int,
@@ -64,6 +66,9 @@ def create_split_manifest(
 ) -> dict[str, Any]:
     manifest: dict[str, Any] = {
         "kind": "tabular_split",
+        "schema_version": SPLIT_VERSION,
+        "objective": objective,
+        "unit_column": unit_column,
         "table_path": str(Path(table_path)),
         "target_column": target_column,
         "row_count": len(rows),
@@ -73,58 +78,122 @@ def create_split_manifest(
         "stratify_bin_count": stratify_bin_count,
     }
     _validate_settings(manifest)
-    _validate_targets(rows, target_column, binned=split_strategy == "stratified_binned")
-    manifest["schema_version"] = SCHEMA_VERSION
-    manifest["table_sha256"] = table_sha256(rows)
     if split_strategy != "stratified_binned":
         del manifest["stratify_bin_count"]
-
-    randomizer = random.Random(seed)
-    split_groups: dict[str | int, list[int]] = {}
-    for index, stratum in _row_strata(rows, manifest):
-        split_groups.setdefault(stratum, []).append(index)
-
-    train_rows: list[int] = []
-    test_rows: list[int] = []
-    for indices in split_groups.values():
-        if len(indices) < 2:
-            raise ValueError("Each split stratum needs at least two rows. Add rows or choose random splitting.")
-        randomizer.shuffle(indices)
-        group_test_count = min(len(indices) - 1, max(1, round(len(indices) * test_fraction)))
-        test_rows.extend(indices[:group_test_count])
-        train_rows.extend(indices[group_test_count:])
-
-    train_rows.sort()
-    test_rows.sort()
-    manifest.update(train_rows=train_rows, test_rows=test_rows)
-    _partition(manifest)
+    membership, counts, _ = _allocate(rows, manifest)
+    manifest["counts"] = counts
+    for code, name in enumerate(_SPLIT_NAMES, 1):
+        manifest[f"{name}_rows"] = [i for i, assigned in enumerate(membership) if assigned == code]
+    manifest["table_sha256"] = table_sha256(rows)
     manifest["split_sha256"] = split_sha256(manifest)
     return manifest
 
 
-def _row_strata(rows: list[dict[str, str]], manifest: dict[str, Any]) -> Iterator[tuple[int, str | int]]:
-    """Use the same stratum and row order when creating and checking a split."""
+def _class_stratum(label: str) -> str:
+    # JSON preserves labels with invisible Unicode while keeping stratum IDs printable.
+    return "class:" + json.dumps(label, ensure_ascii=True)
 
-    target = manifest["target_column"]
-    strategy = manifest.get("split_strategy", "stratified_binary")
-    if strategy == "random":
-        for index in range(len(rows)):
-            yield index, 0
+
+def _independent_rows(
+    targets: list[str], manifest: dict[str, Any],
+) -> tuple[bytearray, list[str] | None]:
+    """Retain the original row and stratum order, including ties in rank bins."""
+
+    strategy = manifest["split_strategy"]
+    groups: dict[str, list[int]] = {}
+    strata = None
+    if strategy == "stratified_binned":
+        values = []
+        for number, value in enumerate(targets, 1):
+            try:
+                values.append(finite_float(value))
+            except ValueError:
+                raise ValueError(f"Binned split target must be a finite number in range at row {number}.") from None
+        strata = [""] * len(targets)
+        bins = manifest["stratify_bin_count"]
+        for rank, index in enumerate(sorted(range(len(values)), key=values.__getitem__)):
+            name = f"bin-{rank * bins // len(values) + 1}"
+            strata[index] = name
+            groups.setdefault(name, []).append(index)
     elif strategy == "stratified_binary":
-        classes: set[str] = set()
-        for index, row in enumerate(rows):
-            label = str(row[target])
-            classes.add(label)
-            if len(classes) > 2:
-                raise ValueError("Binary splitting requires exactly two distinct target values.")
-            yield index, label
+        classes = set(targets)
         if len(classes) != 2:
             raise ValueError("Binary splitting requires exactly two distinct target values.")
+        names = {label: _class_stratum(label) for label in classes}
+        strata = [names[label] for label in targets]
+        for index, name in enumerate(strata):
+            groups.setdefault(name, []).append(index)
     else:
-        bins = manifest["stratify_bin_count"]
-        ordered = sorted(range(len(rows)), key=lambda index: float(rows[index][target]))
-        for rank, index in enumerate(ordered):
-            yield index, rank * bins // len(rows)
+        groups["all"] = list(range(len(targets)))
+
+    rng = random.Random(manifest["seed"])
+    membership = bytearray([1]) * len(targets)
+    for indices in groups.values():
+        if len(indices) < 2:
+            raise ValueError("Each split stratum needs at least two rows. Add rows or choose random splitting.")
+        rng.shuffle(indices)
+        test = min(len(indices) - 1, max(1, round(len(indices) * manifest["test_fraction"])))
+        for index in indices[:test]:
+            membership[index] = 2
+    return membership, strata
+
+
+def _allocate(
+    rows: list[dict[str, str]], manifest: dict[str, Any],
+) -> tuple[bytearray, dict[str, Any], list[str] | None]:
+    """Derive membership, counts and resampling strata from the declared design."""
+
+    strategy = manifest["split_strategy"]
+    grouped = manifest["objective"] == "new_groups"
+    fraction, seed = manifest["test_fraction"], manifest["seed"]
+    units, targets = [], []
+    for number, row in enumerate(rows, 1):
+        value = row.get(manifest["target_column"]) if isinstance(row, dict) else None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Split target is missing or blank at row {number}. Check the target column.")
+        unit = row.get(manifest["unit_column"])
+        if not isinstance(unit, str) or not unit or not unit.isprintable() or unit != unit.strip():
+            raise ValueError(f"Invalid unit at row {number}. Supply a text unit ID without padding or controls.")
+        units.append(str.__str__(unit))
+        targets.append(str.__str__(value))
+
+    binary = strategy == "stratified_binary"
+    mixed_total = mixed_test = 0
+    if grouped:
+        profiles = _binary_profiles(units, targets) if binary else {None: sorted(set(units))}
+        held_out = _select_groups(profiles, fraction, seed)
+        unit_total = sum(map(len, profiles.values()))
+        unit_test = len(held_out)
+        membership = bytearray(2 if unit in held_out else 1 for unit in units)
+        strata = None
+        if binary:
+            by_unit: dict[str, str] = {}
+            for label, ids in profiles.items():
+                name = "mixed" if label is None else _class_stratum(label)
+                for key in ids:
+                    by_unit[key] = name
+            strata = [by_unit[unit] for unit in units]
+            mixed = profiles.get(None, [])
+            mixed_total = len(mixed)
+            mixed_test = sum(unit in held_out for unit in mixed)
+    else:
+        if len(set(units)) != len(units):
+            raise ValueError("independent_rows requires unique unit IDs. Use new_groups for repeated units.")
+        membership, strata = _independent_rows(targets, manifest)
+        unit_total = len(units)
+        unit_test = membership.count(2)
+
+    counts: dict[str, Any] = {
+        "train": {"rows": membership.count(1), "units": unit_total - unit_test},
+        "test": {"rows": membership.count(2), "units": unit_test},
+    }
+    if binary:
+        for code, name in enumerate(_SPLIT_NAMES, 1):
+            classes = Counter(label for label, side in zip(targets, membership, strict=True) if side == code)
+            counts[name]["class_rows"] = dict(classes)
+        counts["train"]["mixed_units"] = mixed_total - mixed_test
+        counts["test"]["mixed_units"] = mixed_test
+    return membership, counts, strata
 
 
 def write_split_manifest(path: str | Path, manifest: dict[str, Any]) -> Path:
@@ -169,15 +238,52 @@ def _partition(split_manifest: dict[str, Any]) -> bytearray:
         raise ValueError("Split train_rows and test_rows must cover every row exactly once.")
 
     # Allocate only after bounding row_count by the two supplied lists.
+    ordered = split_manifest.get("schema_version") == SPLIT_VERSION
     membership = bytearray(count)
     for code, name in enumerate(_SPLIT_NAMES, start=1):
+        previous = -1
         for index in split_manifest[f"{name}_rows"]:
             if type(index) is not int or not 0 <= index < count:
                 raise ValueError(f"Split {name}_rows requires integer indices from zero through row_count minus one.")
             if membership[index]:
                 raise ValueError("Split rows must be unique within and across train and test sets.")
+            if ordered and index < previous:
+                raise ValueError("Split indices must be in source row order. Recreate the split.")
+            previous = index
             membership[index] = code
     return membership
+
+
+def _check_counts(manifest: dict[str, Any]) -> None:
+    counts = manifest["counts"]
+    error = "Invalid split counts. Recreate the split."
+    if not isinstance(counts, dict) or counts.keys() != set(_SPLIT_NAMES):
+        raise ValueError(error)
+    binary = manifest["split_strategy"] == "stratified_binary"
+    expected = {"rows", "units", "class_rows", "mixed_units"} if binary else {"rows", "units"}
+    for name, side in counts.items():
+        if not isinstance(side, dict) or side.keys() != expected:
+            raise ValueError(error)
+        rows, units = side["rows"], side["units"]
+        if (
+            type(rows) is not int or rows != len(manifest[f"{name}_rows"])
+            or type(units) is not int or not 1 <= units <= rows
+        ):
+            raise ValueError(error)
+        if manifest["objective"] == "independent_rows" and units != rows:
+            raise ValueError(error)
+        if binary:
+            classes, mixed = side["class_rows"], side["mixed_units"]
+            if (
+                not isinstance(classes, dict) or len(classes) != 2
+                or any(not isinstance(k, str) or not k.strip() for k in classes)
+                or any(type(n) is not int or n < 1 for n in classes.values()) or sum(classes.values()) != rows
+                or type(mixed) is not int or not 0 <= mixed <= min(units, rows - units, *classes.values())
+                or units == 1 and not mixed
+            ):
+                raise ValueError(error)
+    if binary and counts["train"]["class_rows"].keys() != counts["test"]["class_rows"].keys():
+        raise ValueError(error)
 
 
 def _validate_split(
@@ -187,8 +293,8 @@ def _validate_split(
     target_column: str | None = None,
     allow_legacy: bool = False,
     prepared: bool = False,
-) -> Iterator[str]:
-    """Check the full partition immediately and return labels in table order."""
+) -> tuple[Iterator[str], list[str] | None]:
+    """Check the partition and return membership labels and resampling strata in table order."""
 
     _validate_settings(split_manifest)
     if rows is not None and split_manifest["row_count"] != len(rows):
@@ -198,20 +304,17 @@ def _validate_split(
 
     membership = _partition(split_manifest)
     validate_binding(split_manifest, allow_legacy=allow_legacy and rows is None)
+    if split_manifest.get("schema_version") == SPLIT_VERSION:
+        _check_counts(split_manifest)
+    strata = None
     if rows is not None:
-        strategy = split_manifest.get("split_strategy", "stratified_binary")
-        target = split_manifest["target_column"]
-        _validate_targets(rows, target, binned=strategy == "stratified_binned")
-        if strategy != "random":
-            strata: dict[int, set[str | int]] = {1: set(), 2: set()}
-            for index, stratum in _row_strata(rows, split_manifest):
-                strata[membership[index]].add(stratum)
-            if strata[1] != strata[2]:
-                raise ValueError("Each split stratum must occur in both train and test. Recreate the split.")
+        assigned, counts, strata = _allocate(rows, split_manifest)
+        if membership != assigned or counts != split_manifest["counts"]:
+            raise ValueError("Recorded split assignments or counts differ from the design. Recreate the split.")
         if prepared:
             for row, code in zip(rows, membership, strict=True):
                 if row.get("split_set") != _SPLIT_NAMES[code - 1]:
                     raise ValueError("Prepared split_set labels differ from the split. Regenerate the features.")
         elif table_sha256(rows) != split_manifest["table_sha256"]:
             raise ValueError("Source table differs from the split. Recreate the split for this table.")
-    return (_SPLIT_NAMES[code - 1] for code in membership)
+    return (_SPLIT_NAMES[code - 1] for code in membership), strata

@@ -222,7 +222,7 @@ invent optional entities, or construct a Cartesian grid.
 
 | Input you already have | Local route | Profile | Primary configuration |
 | --- | --- | --- | --- |
-| UTF-8 CSV, TSV, or tab-delimited TXT | Tabular preprocessing, binary logistic training, and evaluation | `minimal` | one-row batch plus `models.default.feature_columns` |
+| UTF-8 CSV, TSV, or tab-delimited TXT | Tabular preprocessing, binary logistic training, and evaluation | `minimal` | one-row batch, objective, unit column and `models.default.feature_columns` |
 | One 3D reference NIfTI and one matching 3D value NIfTI | coordinate sphere plus generic-NIfTI extraction | `minimal` (including NumPy and nibabel through declared dependencies) | ROI and extraction YAML using one named root |
 | ROI-final prepared vectors | materialized-pattern crossnobis | `minimal` | v1 pattern table, exact-unit batch/cohort/bundle, and MVPA YAML |
 
@@ -246,8 +246,18 @@ features.tsv	binary_target
 
 The public tabular commands have no row selector, automatic row iteration, or
 Cartesian expansion. The referenced table may contain many records, but its
-selected batch must contain one row. Use two target classes with at least
-two rows each. With the exact labels `0` and `1`, `1` is positive by default.
+selected batch must contain one row. Each binary class must occur in at
+least two independent units. For grouped splits, choose a test fraction
+that allows both classes in training and test. With exact labels `0` and
+`1`, `1` is positive by default.
+
+Under `preprocessing` in `config/preprocessing.yaml`, set `objective`
+and `unit_column` before planning. For repeated observations of participants,
+use `objective: new_groups` and set `unit_column: participant_id` if that
+column identifies participants. Use `independent_rows` only when each ID
+appears once and the rows are independent. Preserve exact printable IDs,
+including leading zeros. Keep the ID out of the predictor list. Review
+[the holdout assumptions](analysis-workflows.md#choose-what-to-hold-out).
 
 In `config/models.yaml`, replace the example names with a reviewed, ordered,
 nonempty predictor list:

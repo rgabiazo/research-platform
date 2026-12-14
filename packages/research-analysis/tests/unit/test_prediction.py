@@ -14,8 +14,9 @@ from research_platform.analysis.splits import create_split_manifest
 
 
 def _inputs(tmp_path: Path, *, labels: str | list[str] = "0011") -> list[str]:
-    rows = [{"x": str(i), "target": label} for i, label in enumerate(labels)]
+    rows = [{"id": f"row-{i}", "x": str(i), "target": label} for i, label in enumerate(labels)]
     split = create_split_manifest(
+        objective="independent_rows", unit_column="id",
         rows=rows, table_path="data.tsv", target_column="target", seed=23, test_fraction=0.5,
     )
     table = _tabular.write_rows(tmp_path / "data.tsv", fieldnames=list(rows[0]), rows=rows)
@@ -27,6 +28,54 @@ def _digest(model: dict[str, Any]) -> str:
     payload = {key: value for key, value in model.items() if key not in ("model_sha256", "table_path")}
     text = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(f"research-platform:tabular-model:v1\n{text}\n".encode()).hexdigest()
+
+
+def test_grouped_report_uses_test_units_and_preserves_absent_profiles() -> None:
+    from research_platform.analysis.prep import fit_standardization_plan
+
+    rows = [{"id": i, "x": str(j), "target": label}
+            for j, (i, label) in enumerate(zip("012344", "001101", strict=True))]
+    options = dict(rows=rows, target_column="target", table_path="source.tsv")
+    split = create_split_manifest(**options, seed=0, test_fraction=0.4, objective="new_groups", unit_column="id")
+    inputs = dict(**options, split_manifest=split)
+    with pytest.raises(ValueError, match="unit"):
+        fit_standardization_plan(**inputs, feature_columns=["id"])
+    with pytest.raises(ValueError, match="unit"):
+        fit_partition_model(**inputs, kind="logistic_regression", feature_columns=["id"])
+    model = fit_partition_model(**inputs, kind="logistic_regression", feature_columns=["x"])
+    report = evaluate_partition_model(**inputs, task="classification", model=model)
+    assert report["counts"] == split["counts"]
+    assert report["objective"] == "new_groups" and report["unit_column"] == "id"
+    intervals = report["uncertainty"]
+    assert intervals["weighting"] == "per_row" and intervals["unit_count"] == 2
+    assert intervals["absent_strata"] == ["mixed"]
+    assert set(intervals["intervals"]) == {"accuracy"}
+    report["counts"]["test"]["class_rows"]["0"] = 99
+    assert split["counts"]["test"]["class_rows"]["0"] == 1
+
+
+def test_binned_regression_reuses_original_ranks_for_test_intervals() -> None:
+    from research_platform.ml.uncertainty import bootstrap_prediction_intervals
+
+    rows = [{"id": str(i), "x": str(i % 5), "target": label} for i, label in enumerate("333333331111")]
+    data = dict(rows=rows, table_path="table.tsv", target_column="target")
+    split = create_split_manifest(
+        **data, objective="independent_rows", unit_column="id", seed=23, test_fraction=0.5,
+        split_strategy="stratified_binned", stratify_bin_count=3,
+    )
+    model = fit_partition_model(**data, split_manifest=split, kind="elastic_net_regression", feature_columns=["x"])
+    report = evaluate_partition_model(
+        **data, split_manifest=split, task="regression", model=model, bootstrap_iterations=80, bootstrap_seed=5,
+    )
+    expected = bootstrap_prediction_intervals(
+        task="regression", actuals=[p["actual"] for p in report["predictions"]],
+        predictions=[p["predicted"] for p in report["predictions"]],
+        units=[str(i) for i in split["test_rows"]],
+        strata=[("bin-2", "bin-3", "bin-1")[i // 4] for i in split["test_rows"]],
+        iterations=80, seed=5,
+    )
+    assert {k: report["uncertainty"][k] for k in expected} == expected
+    assert report["metrics"]["r2_ci_reason"] == "not_requested"
 
 
 @pytest.mark.parametrize("command", ["model", "regression"])
@@ -92,8 +141,12 @@ def test_regression_rejects_inapplicable_flags_even_at_default(
 
 
 def test_one_step_uses_train_rows_only_and_scores_in_table_order() -> None:
-    rows = [{"x": x, "target": y} for x, y in zip(["8", "-1", "1", "-8"], "0011", strict=True)]
-    split = create_split_manifest(rows=rows, target_column="target", table_path="table.tsv", seed=23, test_fraction=0.5)
+    values = zip(["8", "-1", "1", "-8"], "0011", strict=True)
+    rows = [{"id": str(i), "x": x, "target": y} for i, (x, y) in enumerate(values)]
+    split = create_split_manifest(
+        objective="independent_rows", unit_column="id",
+        rows=rows, target_column="target", table_path="table.tsv", seed=23, test_fraction=0.5,
+    )
     assert split["train_rows"] == [1, 2]
     inputs = dict(rows=rows, split_manifest=split, target_column="target", table_path="table.tsv")
     model = fit_partition_model(**inputs, feature_columns=["x"], kind="logistic_regression", iterations=1)
@@ -147,8 +200,9 @@ def test_rehashed_regression_model_still_requires_complete_valid_schema(tmp_path
 
 
 def test_held_out_binary_labels_checked_at_fit() -> None:
-    rows = [{"x": str(i), "target": label} for i, label in enumerate(["0", "1.1", "0", "1"])]
+    rows = [{"id": f"row-{i}", "x": str(i), "target": label} for i, label in enumerate(["0", "1.1", "0", "1"])]
     split = create_split_manifest(
+        objective="independent_rows", unit_column="id",
         rows=rows, target_column="target", table_path="data.tsv", seed=2, test_fraction=0.5, split_strategy="random",
     )
     assert 1 in split["test_rows"]
@@ -198,8 +252,9 @@ def test_xgboost_partition_roundtrip_with_simulated_backend(tmp_path: Path, monk
 def test_elastic_net_distinguishes_exact_zero_from_underflow(
     tmp_path: Path, ratio: str, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    rows = [{"x": str(i), "target": "1"} for i in range(4)]
+    rows = [{"id": f"row-{i}", "x": str(i), "target": "1"} for i in range(4)]
     split = create_split_manifest(
+        objective="independent_rows", unit_column="id",
         rows=rows, table_path="data.tsv", target_column="target", seed=23, test_fraction=0.5, split_strategy="random",
     )
     table = _tabular.write_rows(tmp_path / "data.tsv", fieldnames=list(rows[0]), rows=rows)
@@ -226,19 +281,22 @@ def test_elastic_net_distinguishes_exact_zero_from_underflow(
 def test_predictions_retain_source_indices_in_table_order(task: str, kind: str) -> None:
     from research_platform.analysis._identity import split_sha256
 
-    rows = [{"x": str(i), "target": label} for i, label in enumerate("0011")]
-    split = create_split_manifest(rows=rows, target_column="target", table_path="data.tsv", seed=23, test_fraction=0.5)
-    split["test_rows"].reverse()
-    assert split["test_rows"] == [3, 0]
-    split["split_sha256"] = split_sha256(split)
+    rows = [{"id": f"row-{i}", "x": str(i), "target": label} for i, label in enumerate("0011")]
+    split = create_split_manifest(
+        objective="independent_rows", unit_column="id",
+        rows=rows, target_column="target", table_path="data.tsv", seed=23, test_fraction=0.5,
+    )
     inputs = dict(rows=rows, target_column="target", table_path="data.tsv", split_manifest=split)
     model = fit_partition_model(**inputs, kind=kind, feature_columns=["x"])
     report = evaluate_partition_model(**inputs, task=task, model=model)
     assert [(p["row_number"], p["actual"]) for p in report["predictions"]] == [(0, 0), (3, 1)]
-    assert split["test_rows"] == [3, 0]
+    split["test_rows"].reverse()
+    split["split_sha256"] = split_sha256(split)
+    with pytest.raises(ValueError, match="order"):
+        evaluate_partition_model(**inputs, task=task, model=model)
 
 
-@pytest.mark.parametrize("stage", [("prep", "fit"), ("model", "train")])
+@pytest.mark.parametrize("stage", [("prep", "fit"), ("model", "train"), ("regression", "train")])
 def test_repeated_predictor_arguments_still_require_unique_names(
     tmp_path: Path, stage: tuple[str, str], capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -257,9 +315,9 @@ def test_input_validation_rejects_inconsistent_logistic_settings(settings: Any) 
 
     with pytest.raises(ValueError):
         validate_tabular_inputs(
-            source_bytes=b"x\ty\ttarget\n0\t1\t0\n1\t1\t0\n2\t2\t1\n3\t2\t1\n",
+            source_bytes=b"id\tx\ty\ttarget\na\t0\t1\t0\nb\t1\t1\t0\nc\t2\t2\t1\nd\t3\t2\t1\n",
             table_path="data.tsv", target_column="target", feature_columns=["x", "y"],
-            seed=23, test_fraction=0.5, model_settings=settings,
+            objective="independent_rows", unit_column="id", seed=23, test_fraction=0.5, model_settings=settings,
         )
 
 
@@ -270,8 +328,11 @@ def test_binary_input_validation_checks_all_rows_without_fitting(monkeypatch: py
         pytest.fail("Input validation must not fit an estimator.")
 
     monkeypatch.setattr(prediction, "fit_logistic_regression", no_fit)
-    data = b"x\ttarget\n0\tA\n1\tA\n2\tB\n3\tB\n"
-    options = dict(table_path="data.tsv", target_column="target", feature_columns=["x"], seed=23, test_fraction=0.5)
+    data = b"id\tx\ttarget\na\t0\tA\nb\t1\tA\nc\t2\tB\nd\t3\tB\n"
+    options = dict(
+        objective="new_groups", unit_column="id", table_path="data.tsv", target_column="target",
+        feature_columns=["x"], seed=23, test_fraction=0.5,
+    )
     assert prediction.validate_tabular_inputs(source_bytes=data, **options) is None
     assert prediction.validate_tabular_inputs(source_bytes=data, model_settings={"positive_label": "B"}, **options) == "B"
     with pytest.raises(ValueError, match="numeric"):
@@ -321,6 +382,7 @@ def test_prepared_training_carries_both_labels_into_the_report(tmp_path: Path) -
 @pytest.mark.parametrize("negative,positive", [
     ("0", "1"), ("1", "0"), ("no", "yes"), ("1.0", "1"), ("01", "１"), ("é", "e\u0301"),
     ("case", "Case"), ("-1", "study group"), ("1e-999", "-2"), ("0", "--flag"),
+    ("A\u00a0B", "🥼\u200d⚕️"),
 ])
 def test_cli_preserves_exact_binary_class_meaning(tmp_path: Path, negative: str, positive: str) -> None:
     args = _inputs(tmp_path, labels=[negative, negative, positive, positive])
@@ -339,8 +401,12 @@ def test_cli_preserves_exact_binary_class_meaning(tmp_path: Path, negative: str,
 
 
 def test_reversing_binary_direction_changes_fitted_sign_and_complements_probabilities() -> None:
-    rows = [{"x": x, "target": y} for x, y in zip(["-2", "-1", "1", "2"], "0011", strict=True)]
-    split = create_split_manifest(rows=rows, target_column="target", table_path="table.tsv", seed=23, test_fraction=0.5)
+    values = zip(["-2", "-1", "1", "2"], "0011", strict=True)
+    rows = [{"id": str(i), "x": x, "target": y} for i, (x, y) in enumerate(values)]
+    split = create_split_manifest(
+        objective="independent_rows", unit_column="id",
+        rows=rows, target_column="target", table_path="table.tsv", seed=23, test_fraction=0.5,
+    )
     inputs = dict(rows=rows, split_manifest=split, target_column="target", table_path="table.tsv")
     training = dict(**inputs, feature_columns=["x"], kind="logistic_regression", iterations=1)
     default = fit_partition_model(**training)
@@ -405,8 +471,9 @@ def test_noncanonical_classes_require_one_exact_choice(
 
 
 def test_class_present_only_in_holdout_cannot_supply_a_training_class() -> None:
-    rows = [{"x": str(i), "target": label} for i, label in enumerate(["no", "yes", "yes", "no"])]
+    rows = [{"id": f"row-{i}", "x": str(i), "target": label} for i, label in enumerate(["no", "yes", "yes", "no"])]
     split = create_split_manifest(
+        objective="independent_rows", unit_column="id",
         rows=rows, target_column="target", table_path="table.tsv", seed=2, test_fraction=0.5, split_strategy="random",
     )
     assert split["train_rows"] == [0, 3]

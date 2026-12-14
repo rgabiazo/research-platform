@@ -222,7 +222,7 @@ staging path. Training records the portable final `outputs/features.tsv`
 reference in model provenance even though fitting reads the owned staged file.
 
 Before publishing local preprocessing or training outputs, `rp` reproduces
-the binary split from the reviewed table, seed and test fraction. It refits
+the split from the reviewed table, objective, unit column, seed and test fraction. It refits
 the preprocessing plan using training rows and checks the staged feature
 table against the expected transformed values, unchanged cells and labels.
 For local training it also repeats the logistic fit with the reviewed
@@ -312,7 +312,7 @@ Review that path with `rp config paths` and the batch row with `rp batch show`.
 Keep the table unchanged through execution and evaluation. Before creating
 a preprocessing or training plan, Core reads the table once and records the
 SHA-256 of the bytes checked by Analysis. The binary split needs exactly two
-target classes with at least two rows each. Planning validates row structure,
+target classes with each class represented in both sets. Planning validates row structure,
 ordered predictors and split settings without fitting a model. A successful
 plan cannot establish that a later fit or remote job will succeed.
 
@@ -376,8 +376,35 @@ provenance, transaction manifest, and evaluation metrics. A failed,
 interrupted, running, or completed run root is never reused. Preserve its QC,
 claim, staging, and recovery evidence, then choose a new run ID.
 
-### Predictor contract
+### Choose what to hold out
 
+Decide which observations can be treated as independent before reviewing
+scores. Set `objective` and `unit_column` once in the `preprocessing`
+mapping of `config/preprocessing.yaml`. For the package CLI, make the
+same choice at `split create` using `--objective` and `--unit-column`.
+
+- Use `independent_rows` for one row per independent observation. The unit
+  column must identify each row uniquely.
+- Use `new_groups` to predict for previously unseen units. Give related
+  rows the same ID. All observations for that ID stay together, including
+  singleton units. The test fraction applies to units, so the fraction
+  of rows held out may differ.
+
+Use exact, printable text IDs without surrounding whitespace. Case and
+leading zeros matter. Keep the unit column separate from the target,
+`split_set` and predictors. A unique row key cannot establish independence.
+Check for shared participants, sites or other dependencies yourself. Neither
+choice validates forecasting or protects against undeclared relationships.
+
+The synthetic pilot's 24 rows represent 12 pairs. The join key `record_id`
+differs within each pair. The pilot uses `new_groups` and `level_id` to
+hold out three whole pairs. For grouped binary stratification, each class
+must occur in at least two distinct units. The requested number of test
+units must also allow both classes in each set. If it cannot, review the
+design and test fraction. Evaluation uses the training run's recorded
+split settings even if the project settings have since changed.
+
+### Predictor contract
 
 Public `rp` preprocessing and model-training workflows take their ordered
 predictor contract only from `models.default.feature_columns` in
@@ -434,18 +461,21 @@ Earlier files remain if a later command fails. Use the `rp` workflow above
 for local run transactions.
 
 Every row needs a nonblank target. For binary stratification, supply two
-classes with at least two rows each. Binned stratification uses finite
-numbers and needs at least two rows per bin. Reduce `--stratify-bin-count`
-if there are too few rows. Use `--strategy random` when an unstratified
-split is appropriate.
+classes with at least two independent units each. Choose a test size that
+can retain both classes in both sets. Binned stratification uses finite
+numbers and needs at least two rows per bin. Use it only with
+`independent_rows`. Choose `--strategy random` for grouped regression.
+A random split does not enforce class balance. Logistic training requires
+both classes in training and never retries the split.
 
 Keep the table in its original order and use the same target throughout.
 Reserve `split_set` for the generated train and test labels. For a
 stratified split, both sets must contain every class or bin.
 Moving the source file preserves its identity. Changing a cell, even in
 an unused column, or reordering rows or columns requires a fresh split
-and new downstream outputs. Recreate older splits without table and split
-digests and refit their plans.
+and new downstream outputs. Recreate splits predating schema version 2,
+refit their plans, regenerate prepared tables and retrain. Later CLI steps
+read the target from the split. If you supply it again, it must match.
 
 Use `prep apply` with the matching `--split` to generate labeled features.
 Omit `--split` to transform a compatible new table without assigning it
@@ -456,7 +486,8 @@ when training directly on the original table used to create the split.
 Supply an ordered `--feature-columns` list for `prep fit` and raw training.
 For prepared training, omit the list to use the plan's predictors or
 repeat them in the same order. For names starting with a dash, use
-`--target-column=--target`. On `prep fit` and `model train`, use one
+`--target-column=--target` and `--unit-column=--unit`. Specify each split
+option once. On `prep fit`, `model train` and `regression train`, use one
 argument per predictor in order, for example
 `--feature-columns=-x --feature-columns=plain --feature-columns=--other`.
 
@@ -500,6 +531,17 @@ preprocessing plan. Retrain older models without `model_sha256`.
 These digests detect changes but do not authenticate a model. Use only
 trusted models.
 
+Read `counts` for training and test rows and independent units. Binary
+stratification also reports rows by class and counts of mixed units.
+`uncertainty` gives fixed-prediction, row-weighted 95% intervals for
+accuracy or for MAE and MSE. R² is a point estimate only. Resampling
+draws whole test units with replacement within the represented split
+strata. For grouped binary splits these are the two pure classes and
+mixed units. `absent_strata` lists source strata missing from the test set.
+Intervals condition on represented strata and exclude training, model
+selection and split uncertainty. A null bound has a reason, such as a
+single test unit in a stratum or equal endpoints.
+
 ```bash
 python -m research_platform.io.cli merge \
   datasets/ds-derivatives-example/derivatives/features/project-pilot-tabular/sources/toy_core.tsv \
@@ -512,12 +554,12 @@ python -m research_platform.io.cli merge \
 python -m research_platform.analysis.cli split create \
   --table artifacts/tabular-example/input.tsv \
   --target-column binary_target \
+  --objective new_groups --unit-column level_id \
   --output artifacts/tabular-example/split.json
 
 python -m research_platform.analysis.cli prep fit \
   --table artifacts/tabular-example/input.tsv \
   --split artifacts/tabular-example/split.json \
-  --target-column binary_target \
   --feature-columns feature_a feature_b feature_c measure_x measure_y feature_d \
   --output artifacts/tabular-example/prep.json
 
@@ -531,13 +573,11 @@ python -m research_platform.analysis.cli model train \
   --table artifacts/tabular-example/features.tsv \
   --plan artifacts/tabular-example/prep.json \
   --split artifacts/tabular-example/split.json \
-  --target-column binary_target \
   --output artifacts/tabular-example/model.json
 
 python -m research_platform.analysis.cli model evaluate \
   --table artifacts/tabular-example/features.tsv \
   --split artifacts/tabular-example/split.json \
-  --target-column binary_target \
   --model artifacts/tabular-example/model.json \
   --output artifacts/tabular-example/evaluation.json
 ```
@@ -548,14 +588,13 @@ For regression, reuse the merged input table from the first command.
 python -m research_platform.analysis.cli split create \
   --table artifacts/tabular-example/input.tsv \
   --target-column continuous_target \
-  --strategy stratified_binned \
-  --stratify-bin-count 4 \
+  --objective new_groups --unit-column level_id \
+  --strategy random \
   --output artifacts/tabular-example/regression-split.json
 
 python -m research_platform.analysis.cli prep fit \
   --table artifacts/tabular-example/input.tsv \
   --split artifacts/tabular-example/regression-split.json \
-  --target-column continuous_target \
   --feature-columns feature_a feature_b feature_c measure_x measure_y feature_d \
   --output artifacts/tabular-example/regression-prep.json
 
@@ -569,14 +608,12 @@ python -m research_platform.analysis.cli regression train \
   --table artifacts/tabular-example/regression-features.tsv \
   --plan artifacts/tabular-example/regression-prep.json \
   --split artifacts/tabular-example/regression-split.json \
-  --target-column continuous_target \
   --kind elastic_net_regression \
   --output artifacts/tabular-example/regression-model.json
 
 python -m research_platform.analysis.cli regression evaluate \
   --table artifacts/tabular-example/regression-features.tsv \
   --split artifacts/tabular-example/regression-split.json \
-  --target-column continuous_target \
   --model artifacts/tabular-example/regression-model.json \
   --output artifacts/tabular-example/regression-evaluation.json
 ```
