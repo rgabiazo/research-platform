@@ -483,6 +483,21 @@ Place `filters` on each inference table, figure or RDM. Use a mapping to
 nonempty values or lists, with no null choices. Set `enabled` with unquoted
 booleans. Individual phase groups select their phase and ROI labels only.
 
+Publication figures select complete cells from the inference tables.
+Each entry in `figures.items` can use its own `display_labels` without
+changing table labels, other figures or adjusted p-values. Manuscript
+figures use the publication settings `labels.roi_display_labels` and
+`labels.phase_display_labels`. Remove any manuscript `display_labels`.
+
+Under `figures.manuscript_primary_main`, explicit `phase_order` and
+`roi_order` lists must include each selected phase and ROI exactly once.
+The ROI plots share positions from `roi_order`. Omit `encoding_roi_order`
+and `recognition_roi_order` to show every selected ROI for each phase.
+To show fewer, supply a nonempty subset of that phase's ROI identifiers
+in the shared order, without duplicates. Skipped ROIs retain their places
+in the shared coordinates and in the adjustment family. To reorder a
+subset, update `roi_order` and the phase list together.
+
 Start with unpooled crossnobis distances for Table A, participant figures,
 RDMs and publication inference. Keep the metric, engine and normalization
 in prepared distances. If the source supplies a JSON `group_key`, the flat

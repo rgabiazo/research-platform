@@ -285,8 +285,9 @@ def check_identity(row: Mapping[str, Any], label: str, errors: list[str]) -> str
     return participant
 
 
-def filter_rows(rows: Sequence[Mapping[str, Any]], filters: Mapping[str, Any]) -> list[dict[str, Any]]:
-    selected = list(rows)
+def filter_rows(rows: Sequence[Mapping[str, Any]], filters: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
+    """Select original rows for read-only use."""
+    selected = rows
     for column, expected in filters.items():
         choices = expected if isinstance(expected, (list, tuple)) else [expected]
         if column in ("participant_id", "subject_id"):
@@ -295,7 +296,7 @@ def filter_rows(rows: Sequence[Mapping[str, Any]], filters: Mapping[str, Any]) -
         else:
             allowed = {entity_value(column, item) for item in choices}
             selected = [row for row in selected if column in row and str(row[column]) in allowed]
-    return [dict(row) for row in selected]
+    return selected
 
 
 def check_entities(

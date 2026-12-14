@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import random
 import re
+from types import MappingProxyType
 from unittest.mock import MagicMock
 
 import pytest
@@ -19,6 +20,7 @@ from research_platform.analysis.mvpa.publication_export import (
     _compact_table_rows,
     _formatted_mean_interval,
     _group_stats,
+    _prepare_figures,
     _rdm_compact_rows,
     _render_publication_figure,
     _signflip_p_two,
@@ -736,12 +738,18 @@ def test_publication_text_validation_preserves_sentinel_and_leaves_no_temporary_
     assert set(tmp_path.iterdir()) == entries_before
 
 
-def test_manuscript_primary_main_filters_and_counts_in_plan_mode(tmp_path: Path) -> None:
+@pytest.mark.parametrize("default_order", [True, False])
+def test_manuscript_primary_main_filters_and_counts_in_plan_mode(tmp_path: Path, default_order: bool) -> None:
     artifact_root = tmp_path / "artifacts"
     _write_toy_publication_style_sources(artifact_root)
+    config = _toy_publication_style_config()
+    if default_order:
+        manuscript = config["mvpa_publication_export"]["figures"]["manuscript_primary_main"]
+        for key in ("phase_order", "roi_order", "encoding_roi_order", "recognition_roi_order"):
+            del manuscript[key]
 
     result = plan_or_execute_mvpa_publication_export(
-        _toy_publication_style_config(),
+        config,
         workspace_root=tmp_path,
         root_refs={"artifact_root": artifact_root},
     )
@@ -755,8 +763,89 @@ def test_manuscript_primary_main_filters_and_counts_in_plan_mode(tmp_path: Path)
         "roi_subject_values": 24,
         "roi_stats": 8,
     }
-    assert len(result["manuscript_primary_main"]["figures"]) == 4
+    figures = result["manuscript_primary_main"]["figures"]
+    assert len(figures) == 4
+    assert figures[2]["row_counts"] == {"plot_data": 18, "summary": 6}
+    assert figures[3]["row_counts"] == {"plot_data": 6, "summary": 2}
     assert not output_root.exists()
+
+
+@pytest.mark.parametrize(("setting", "value"), [
+    ("encoding_roi_order", ["EncodingRoi1", "Unknown"]),
+    ("encoding_roi_order", ["EncodingRoi1", "RecognitionRoi1"]),
+    ("encoding_roi_order", ["EncodingRoi3", "EncodingRoi1"]),
+    ("encoding_roi_order", ["EncodingRoi1", "EncodingRoi1"]),
+    ("encoding_roi_order", ["EncodingRoi1", " "]),
+    ("recognition_roi_order", ["RecognitionRoi1", None]),
+    ("recognition_roi_order", ["RecognitionRoi1", []]),
+    ("recognition_roi_order", []),
+    ("recognition_roi_order", None),
+    ("recognition_roi_order", "RecognitionRoi1"),
+    ("roi_order", {}),
+    ("phase_order", []),
+    ("display_labels", {"encoding": "Study"}),
+    ("figure_defaults.display_labels", {"encoding": "Study"}),
+    ("figures.display_labels", {"encoding": "Study"}),
+    ("figures.roi_forest.display_labels", {"EncodingRoi1": "First"}),
+])
+def test_manuscript_invalid_selection_stops_before_writes(
+    tmp_path: Path, setting: str, value: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from research_platform.analysis.mvpa import publication_export
+
+    config = _toy_publication_style_config()["mvpa_publication_export"]
+    _write_toy_publication_style_sources(tmp_path)
+    target = config["figures"]["manuscript_primary_main"]
+    *parents, key = setting.split(".")
+    for name in parents:
+        target = target[name]
+    target[key] = value
+    loader = MagicMock(side_effect=AssertionError("invalid selection reached renderer"))
+    monkeypatch.setattr(publication_export, "_load_matplotlib_pyplot", loader)
+    for execute in (False, True):
+        result = plan_or_execute_mvpa_publication_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+        )
+        assert not result["valid"] and not result["executed"]
+        assert any(key in error for error in result["errors"]), result["errors"]
+        assert not (tmp_path / config["outputs"]["path"]).exists()
+
+
+def test_manuscript_subset_preserves_global_order_labels_and_fdr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from research_platform.analysis.mvpa import publication_export
+
+    config = _toy_publication_style_config()["mvpa_publication_export"]
+    _write_toy_publication_style_sources(tmp_path)
+    manuscript = config["figures"]["manuscript_primary_main"]
+    manuscript["roi_order"].reverse()
+    manuscript["recognition_roi_order"].reverse()
+    subset = ["EncodingRoi6", "EncodingRoi3"]
+    manuscript["encoding_roi_order"] = subset
+    config["labels"]["roi_display_labels"][subset[0]] = "Sixth"
+    config["labels"]["phase_display_labels"]["encoding"] = "Study"
+    # Four omitted tests have p=1, so the two visible p=.25 tests have q=.75.
+    path = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    rows = _read_tsv(path)
+    for row in rows:
+        if row["phase_id"] == "encoding" and row["roi_label"] not in subset and row["participant_id"] == "sub-001":
+            row["crossnobis"] = "-1"
+    _write_tsv(path, rows)
+    writer = MagicMock(side_effect=lambda result, plt: result)
+    monkeypatch.setattr(publication_export, "_load_matplotlib_pyplot", MagicMock())
+    monkeypatch.setattr(publication_export, "_write_manuscript_primary_outputs", writer)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"], result["errors"]
+    phase, forest, encoding, recognition = writer.call_args.args[0]["figures"]
+    assert phase["summary_rows"][0]["phase_display_label"] == "Study"
+    assert [row["roi_label"] for row in recognition["summary_rows"]] == manuscript["recognition_roi_order"]
+    assert [row["roi_label"] for row in forest["summary_rows"]] == manuscript["roi_order"]
+    shown = encoding["summary_rows"]
+    assert [row["roi_label"] for row in shown] == subset
+    assert [row["y_position"] for row in shown] == [2, 5]
+    assert encoding["plot_rows"][0]["roi_display_label"] == shown[0]["roi_display_label"] == "Sixth"
+    assert {(row["fdr_family_size"], row["p_signflip"], row["q_FDR"]) for row in shown} == {(6, .25, .75)}
 
 
 def test_manuscript_primary_main_filters_counts_and_outputs(tmp_path: Path) -> None:
@@ -960,6 +1049,35 @@ def test_publication_joins_visits_before_selection_and_reports_membership(tmp_pa
         assert all(row["session_id"] == "ses-01" for row in membership)
         if key == "PhasePooled":
             assert json.loads(membership[0]["roi_labels"]) == ["RoiA", "RoiB"]
+
+
+def test_publication_figure_labels_leave_other_figures_and_fdr_intact(tmp_path: Path) -> None:
+    cell = dict(analysis_variant="main", family_id="primary", phase_id="encoding", contrast_id="pair")
+    stats = [{**cell, "roi_label": roi, "p_signflip": p} for roi, p in (("A", .125), ("B", .75))]
+    _apply_fdr(stats, ["phase_id"])
+    subjects = [{**cell, "roi_label": "A", "participant_id": f"sub-{i}"} for i in range(4)]
+    results = {"stats_rows": list(map(MappingProxyType, stats)), "subject_rows": list(map(MappingProxyType, subjects))}
+    items = [
+        {"figure_id": name, "kind": kind, "output_basename": name,
+         "filters": {"roi_label": "A"}, "display_labels": {"A": name}}
+        for name, kind in (("Forest", "roi_group_forest"), ("First", "roi_group_violin_dot"),
+                           ("Second", "roi_group_violin_dot"))
+    ]
+    figures = _prepare_figures(
+        roi_result=results, phase_result={}, config={"items": items}, labels={},
+        output_root=tmp_path, output_relroot="figures", prefix="example",
+    )
+    for figure in figures:
+        assert not figure["errors"]
+        assert {row["cell_label"] for row in figure["plot_rows"]} == {figure["figure_id"]}
+        assert figure["summary_rows"] == [{**stats[0], "cell_label": figure["figure_id"]}]
+    forest, first, second = figures
+    forest["plot_rows"][0]["q_FDR"] = 1
+    first["plot_rows"][0]["cell_label"] = "Changed"
+    assert forest["summary_rows"][0]["q_FDR"] == stats[0]["q_FDR"] == .25
+    assert second["summary_rows"][0]["fdr_family_size"] == 2
+    assert second["plot_rows"][0]["cell_label"] == "Second"
+    assert all("cell_label" not in row for row in stats + subjects)
 
 
 def test_publication_violin_keeps_variants_separate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

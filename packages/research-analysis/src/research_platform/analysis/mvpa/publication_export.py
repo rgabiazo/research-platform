@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 import csv
 import io
+from itertools import chain
 import json
 import math
 from pathlib import Path
@@ -337,6 +338,16 @@ def _validate_plot_settings(figure: Mapping[str, Any], errors: list[str]) -> Non
         errors.append("Publication display_labels must map categories to nonempty labels.")
 
 
+def _validate_manuscript_orders(config: Mapping[str, Any], errors: list[str]) -> None:
+    for key in ("phase_order", "roi_order", "encoding_roi_order", "recognition_roi_order"):
+        if key not in config:
+            continue
+        values = _sequence(config[key])
+        if (not values or any(not isinstance(value, str) or not value.strip() or value != value.strip() for value in values)
+                or len(set(values)) != len(values)):
+            errors.append(f"Manuscript {key} requires a nonempty list of distinct, trimmed identifiers.")
+
+
 def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any) -> list[str]:
     if not isinstance(document, Mapping):
         return ["MVPA publication export config must contain a mapping."]
@@ -408,13 +419,16 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
     for key in ("manuscript_primary_main", "manuscript_primary_figures"):
         manuscript = _mapping(figures.get(key))
         validate_selection(manuscript, key, errors)
-        _validate_plot_settings(manuscript, errors)
-        _validate_plot_settings(_mapping(manuscript.get("figure_defaults")), errors)
+        _validate_manuscript_orders(manuscript, errors)
+        plots = _mapping(manuscript.get("figures"))
+        settings = [manuscript, _mapping(manuscript.get("figure_defaults")), *map(_mapping, plots.values())]
+        if "display_labels" in plots or any("display_labels" in item for item in settings):
+            errors.append(f"Remove display_labels from {key}. Set labels.roi_display_labels or labels.phase_display_labels at publication level.")
+        for item in settings:
+            _validate_plot_settings(item, errors)
         formats = _text_sequence(manuscript.get("output_formats")) or OUTPUT_FORMATS
         if len(set(formats)) != len(formats) or not set(formats).issubset(OUTPUT_FORMATS):
             errors.append(f"{key}.output_formats requires distinct png, pdf or svg formats.")
-        for figure in _mapping(manuscript.get("figures")).values():
-            _validate_plot_settings(_mapping(figure), errors)
     return errors
 
 
@@ -1048,6 +1062,23 @@ def _bh_fdr(p_values: Sequence[float]) -> list[float]:
     return q
 
 
+def _manuscript_phase_rois(
+    config: Mapping[str, Any], phase: str, roi_order: Sequence[str],
+    stats: Sequence[Mapping[str, Any]], errors: list[str],
+) -> set[str]:
+    available = {row["roi_label"] for row in stats if row["phase_id"] == phase}
+    key = f"{phase}_roi_order"
+    if key not in config:
+        return available
+    requested = config[key]
+    selected = set(requested)
+    if not selected <= available:
+        errors.append(f"Manuscript {key} must contain only ROIs in the selected {phase} cells. Check filters and ROI labels.")
+    elif list(requested) != [roi for roi in roi_order if roi in selected]:
+        errors.append(f"Manuscript {key} must follow roi_order. To reorder the figure, change the shared roi_order too.")
+    return selected
+
+
 def _prepare_manuscript_primary_main_figures(
     *,
     phase_result: Mapping[str, Any],
@@ -1071,29 +1102,25 @@ def _prepare_manuscript_primary_main_figures(
         }
 
     filters = _mapping(config.get("filters")) or {"analysis_variant": "main", "family_id": "primary_main"}
-    phase_subject_rows = filter_rows(list(phase_result.get("subject_rows", [])), filters)
-    phase_stats_rows = filter_rows(list(phase_result.get("stats_rows", [])), filters)
-    roi_subject_rows = filter_rows(list(roi_result.get("subject_rows", [])), filters)
-    roi_stats_rows = filter_rows(list(roi_result.get("stats_rows", [])), filters)
+    phase_subject_rows = filter_rows(phase_result.get("subject_rows", []), filters)
+    phase_stats_rows = filter_rows(phase_result.get("stats_rows", []), filters)
+    roi_subject_rows = filter_rows(roi_result.get("subject_rows", []), filters)
+    roi_stats_rows = filter_rows(roi_result.get("stats_rows", []), filters)
 
-    phase_order = _text_sequence(config.get("phase_order")) or tuple(
-        phase for phase in ("encoding", "recognition") if any(row.get("phase_id") == phase for row in [*phase_subject_rows, *phase_stats_rows])
-    )
+    phase_order = _text_sequence(config.get("phase_order"))
     if not phase_order:
-        phase_order = tuple(sorted({str(row.get("phase_id", "")) for row in [*phase_subject_rows, *phase_stats_rows] if row.get("phase_id")}))
+        phases = {row["phase_id"] for row in chain(phase_subject_rows, phase_stats_rows) if row.get("phase_id")}
+        phase_order = tuple(phase for phase in ("encoding", "recognition") if phase in phases) or tuple(sorted(phases))
     roi_order = _text_sequence(config.get("roi_order")) or tuple(
-        sorted({str(row.get("roi_label", "")) for row in [*roi_subject_rows, *roi_stats_rows] if row.get("roi_label")})
+        sorted({row["roi_label"] for row in chain(roi_subject_rows, roi_stats_rows) if row.get("roi_label")})
     )
-    encoding_roi_order = _text_sequence(config.get("encoding_roi_order")) or tuple(
-        roi for roi in roi_order if any(row.get("roi_label") == roi and row.get("phase_id") == "encoding" for row in [*roi_subject_rows, *roi_stats_rows])
-    )
-    recognition_roi_order = _text_sequence(config.get("recognition_roi_order")) or tuple(
-        roi for roi in roi_order if any(row.get("roi_label") == roi and row.get("phase_id") == "recognition" for row in [*roi_subject_rows, *roi_stats_rows])
-    )
+    encoding_rois = _manuscript_phase_rois(config, "encoding", roi_order, roi_stats_rows, result["errors"])
+    recognition_rois = _manuscript_phase_rois(config, "recognition", roi_order, roi_stats_rows, result["errors"])
     for key, stats, order in (("phase_id", phase_stats_rows, phase_order), ("roi_label", roi_stats_rows, roi_order)):
         values = [row[key] for row in stats]
         if not values or len(set(values)) != len(values) or set(order) != set(values) or len(order) != len(values):
-            result["errors"].append(f"Manuscript figures require one inference cell per {key}. Check filters and order.")
+            setting = "phase_order" if key == "phase_id" else "roi_order"
+            result["errors"].append(f"Manuscript {setting} must list every selected {key} once, with one inference cell per label. Check filters.")
     if not phase_subject_rows or not roi_subject_rows:
         result["errors"].append("Manuscript filters must retain complete participant cells.")
     if result["errors"]:
@@ -1189,8 +1216,8 @@ def _prepare_manuscript_primary_main_figures(
                 or f"{prefix}_desc-ManuscriptPrimaryMainEncodingROICrossnobisDotCI"
             ),
             output_formats=output_formats,
-            plot_rows=[row for row in result["roi_subject_rows"] if row.get("phase_id") == "encoding" and row.get("roi_label") in set(encoding_roi_order)],
-            summary_rows=[row for row in result["roi_stats_rows"] if row.get("phase_id") == "encoding" and row.get("roi_label") in set(encoding_roi_order)],
+            plot_rows=[row for row in result["roi_subject_rows"] if row.get("phase_id") == "encoding" and row.get("roi_label") in encoding_rois],
+            summary_rows=[row for row in result["roi_stats_rows"] if row.get("phase_id") == "encoding" and row.get("roi_label") in encoding_rois],
             source_tables=result["source_tables"],
             filters={**dict(filters), "phase_id": "encoding"},
         ),
@@ -1206,8 +1233,8 @@ def _prepare_manuscript_primary_main_figures(
                 or f"{prefix}_desc-ManuscriptPrimaryMainRecognitionROICrossnobisDotCI"
             ),
             output_formats=output_formats,
-            plot_rows=[row for row in result["roi_subject_rows"] if row.get("phase_id") == "recognition" and row.get("roi_label") in set(recognition_roi_order)],
-            summary_rows=[row for row in result["roi_stats_rows"] if row.get("phase_id") == "recognition" and row.get("roi_label") in set(recognition_roi_order)],
+            plot_rows=[row for row in result["roi_subject_rows"] if row.get("phase_id") == "recognition" and row.get("roi_label") in recognition_rois],
+            summary_rows=[row for row in result["roi_stats_rows"] if row.get("phase_id") == "recognition" and row.get("roi_label") in recognition_rois],
             source_tables=result["source_tables"],
             filters={**dict(filters), "phase_id": "recognition"},
         ),
@@ -1367,7 +1394,7 @@ def _manuscript_phase_subject_rows(
         value = row.get("crossnobis", "")
         output.append(
             {
-                **dict(row),
+                **row,
                 "phase_display_label": _display_label(labels, "phase_display_labels", phase_id),
                 "plot_value": value,
                 "x_position": x_position,
@@ -1384,7 +1411,7 @@ def _manuscript_phase_stats_rows(rows: Sequence[Mapping[str, Any]], *, labels: M
         phase_id = str(row.get("phase_id", ""))
         output.append(
             {
-                **dict(row),
+                **row,
                 "phase_display_label": row.get("phase_display_label") or _display_label(labels, "phase_display_labels", phase_id),
                 "x_position": float(positions.get(phase_id, len(positions) + 1)),
             }
@@ -1409,7 +1436,7 @@ def _manuscript_roi_subject_rows(
         value = row.get("crossnobis", "")
         output.append(
             {
-                **dict(row),
+                **row,
                 "roi_display_label": _display_label(labels, "roi_display_labels", roi_label),
                 "plot_value": value,
                 "x_position": value,
@@ -1427,7 +1454,7 @@ def _manuscript_roi_stats_rows(rows: Sequence[Mapping[str, Any]], *, labels: Map
         roi_label = str(row.get("roi_label", ""))
         output.append(
             {
-                **dict(row),
+                **row,
                 "roi_display_label": row.get("roi_display_label") or _display_label(labels, "roi_display_labels", roi_label),
                 "y_position": float(positions.get(roi_label, len(positions))),
             }
@@ -1626,10 +1653,10 @@ def _manuscript_expected_count_errors(expected: Mapping[str, Any], actual: Mappi
     return errors
 
 
-def _sort_by_order(rows: Sequence[Mapping[str, Any]], key: str, order: Sequence[str]) -> list[dict[str, Any]]:
+def _sort_by_order(rows: Sequence[Mapping[str, Any]], key: str, order: Sequence[str]) -> list[Mapping[str, Any]]:
     positions = {value: index for index, value in enumerate(order)}
     return sorted(
-        [dict(row) for row in rows],
+        rows,
         key=lambda row: (positions.get(str(row.get(key, "")), len(positions)), str(row.get(key, "")), str(row.get("participant_id", ""))),
     )
 
@@ -1695,26 +1722,22 @@ def _prepare_figures(
         basename = str(figure.get("output_basename") or f"{prefix}_desc-{desc}")
         outputs = _figure_outputs(output_root, output_relroot, basename)
         normalized_kind = _normalize_figure_kind(kind)
-        if normalized_kind == "roi_group_forest":
-            plot_rows = list(roi_result.get("stats_rows", []))
-            summary_rows = plot_rows
-        elif normalized_kind == "roi_group_violin_dot":
-            plot_rows = list(roi_result.get("subject_rows", []))
-            summary_rows = list(roi_result.get("stats_rows", []))
-        elif normalized_kind == "phase_pooled_violin_dot":
-            plot_rows = list(phase_result.get("subject_rows", []))
-            summary_rows = list(phase_result.get("stats_rows", []))
-        else:
+        if normalized_kind not in ("roi_group_forest", "roi_group_violin_dot", "phase_pooled_violin_dot"):
             results.append({"figure_id": str(figure.get("figure_id") or kind), "kind": kind, "outputs": outputs, "plot_rows": [], "summary_rows": [], "manifest": {}, "warnings": [], "errors": [f"Unsupported publication figure kind: {kind}."]})
             continue
         errors: list[str] = []
         filters = _mapping(figure.get("filters"))
-        plot_rows = filter_rows(plot_rows, filters)
-        summary_rows = filter_rows(summary_rows, filters)
+        phase = normalized_kind == "phase_pooled_violin_dot"
+        source = phase_result if phase else roi_result
+        summaries = filter_rows(source.get("stats_rows", []), filters)
+        points = summaries if normalized_kind == "roi_group_forest" else filter_rows(source.get("subject_rows", []), filters)
+        # Labels belong to this figure, including separate forest plot and summary rows.
+        plot_rows = [dict(row) for row in points]
+        summary_rows = [dict(row) for row in summaries]
         if not plot_rows or not summary_rows:
             errors.append(f"Figure {kind} selected no complete inference cells. Check filters and enabled tables.")
         check_entities(summary_rows, {}, kind, errors, basename=basename)
-        _label_figure_cells(plot_rows, summary_rows, figure, phase=normalized_kind == "phase_pooled_violin_dot", errors=errors)
+        _label_figure_cells(plot_rows, summary_rows, figure, phase=phase, errors=errors)
         results.append(
             {
                 "figure_id": str(figure.get("figure_id") or kind),
@@ -1991,22 +2014,19 @@ def _normalize_figure_kind(kind: str) -> str:
     return aliases.get(kind, kind)
 
 
-def _attach_audit_metadata(
-    subject_rows: list[dict[str, str]],
-    audit_rows: list[dict[str, str]],
+def _audit_join_columns(
+    subject_rows: Sequence[Mapping[str, str]],
+    audit_rows: Sequence[Mapping[str, str]],
     entities: Mapping[str, str],
     errors: list[str],
-) -> list[dict[str, str]]:
-    if not subject_rows or not audit_rows:
-        errors.append("Supply nonempty subject and audit tables from the same export.")
-        return subject_rows
-
-    context = ("analysis_variant", "phase_id", "roi_label", "contrast_id")
-    metadata = ("family_id", *METHODS, *SOURCE_COLUMNS, "mvpa_set")
-    key = ["participant_id", *context]
+) -> tuple[list[str], list[str]]:
+    key = ["participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id"]
+    audit_required = ["subject_id", "family_id", "session_id"]
     task_present = bool(entities.get("task_id")) or any(
         row.get("task_id") for table in (subject_rows, audit_rows) for row in table
     )
+    if task_present:
+        audit_required.append("task_id")
     for column in ENTITIES:
         if column == "task_id" and not task_present:
             continue
@@ -2026,69 +2046,87 @@ def _attach_audit_metadata(
                 check_entities(audit_rows, {column: entities[column]}, "Audit", errors)
     if "family_id" in subject_rows[0]:
         key.append("family_id")
+    return key, audit_required
 
-    def indexed(rows: list[dict[str, str]], name: str) -> dict[tuple[str, ...], dict[str, str]]:
-        required = [*key]
-        if name == "audit":
-            required.extend(("subject_id", "family_id", "session_id"))
-            if task_present:
-                required.append("task_id")
-        index: dict[tuple[str, ...], dict[str, str]] = {}
-        for number, row in enumerate(rows, start=2):
-            label = f"Publication {name} row {number}"
-            row["participant_id"] = check_identity(row, label, errors)
-            for column in required:
-                if not _optional_text(row.get(column)) or row[column] != row[column].strip():
-                    errors.append(f"{label} needs a nonempty, trimmed {column}.")
-            identity = tuple(row.get(column, "") for column in key)
-            if identity in index:
-                errors.append(f"{label} duplicates a participant/context key. Regenerate both tables.")
-            else:
-                index[identity] = row
-        return index
 
-    subjects = indexed(subject_rows, "subject")
-    audits = indexed(audit_rows, "audit")
+def _index_publication_rows(
+    rows: Sequence[dict[str, str]], name: str, key: Sequence[str], errors: list[str],
+    *, additional: Sequence[str] = (),
+) -> dict[tuple[str, ...], dict[str, str]]:
+    required = (*key, *additional)
+    index: dict[tuple[str, ...], dict[str, str]] = {}
+    for number, row in enumerate(rows, start=2):
+        label = f"Publication {name} row {number}"
+        row["participant_id"] = check_identity(row, label, errors)
+        for column in required:
+            if not _optional_text(row.get(column)) or row[column] != row[column].strip():
+                errors.append(f"{label} needs a nonempty, trimmed {column}.")
+        identity = tuple(row.get(column, "") for column in key)
+        if identity in index:
+            errors.append(f"{label} duplicates a participant/context key. Regenerate both tables.")
+        else:
+            index[identity] = row
+    return index
+
+
+def _attach_audit_row(row: dict[str, str], audit: Mapping[str, str], errors: list[str]) -> None:
+    for column in (*ENTITIES, "family_id", *METHODS, *SOURCE_COLUMNS, "mvpa_set"):
+        if column in SOURCE_COLUMNS and column not in audit:
+            continue
+        if column in row and row[column] != audit.get(column, ""):
+            errors.append(f"Subject and audit {column} disagree. Regenerate both tables.")
+        elif column in audit:
+            row[column] = audit[column]
+    if audit.get("condition_id_a"):
+        if row.get("condition_id_a") and {row[key] for key in ENDPOINTS} != {audit[key] for key in ENDPOINTS}:
+            errors.append("Subject and audit condition pairs disagree. Regenerate both tables.")
+        row.update({key: audit[key] for key in ENDPOINTS})
+    for column in COUNTS:
+        if column in audit and audit[column] != row.get(column):
+            errors.append(f"Subject and audit {column} disagree. Regenerate both tables.")
+    if "crossnobis" in audit:
+        try:
+            matched = Decimal(audit["crossnobis"]) == Decimal(row.get("crossnobis", ""))
+        except InvalidOperation:
+            matched = False
+        if not matched:
+            errors.append("Subject and audit crossnobis disagree. Regenerate both tables.")
+    value = _float(row.get("crossnobis"))
+    if value is None:
+        errors.append("Every subject crossnobis must be finite numeric. Check or rescale the source distances.")
+
+
+def _attach_audit_metadata(
+    subject_rows: list[dict[str, str]],
+    audit_rows: list[dict[str, str]],
+    entities: Mapping[str, str],
+    errors: list[str],
+) -> list[dict[str, str]]:
+    if not subject_rows or not audit_rows:
+        errors.append("Supply nonempty subject and audit tables from the same export.")
+        return subject_rows
+
+    key, audit_required = _audit_join_columns(subject_rows, audit_rows, entities, errors)
+    subjects = _index_publication_rows(subject_rows, "subject", key, errors)
+    audits = _index_publication_rows(audit_rows, "audit", key, errors, additional=audit_required)
     if subjects.keys() != audits.keys():
         errors.append(f"Subject and audit keys must match one-to-one on {', '.join(key)}. Regenerate both tables.")
     if errors:
         return subject_rows
 
     for identity, row in subjects.items():
-        audit = audits[identity]
-        for column in (*ENTITIES, *metadata):
-            if column in SOURCE_COLUMNS and column not in audit:
-                continue
-            if column in row and row[column] != audit.get(column, ""):
-                errors.append(f"Subject and audit {column} disagree. Regenerate both tables.")
-            elif column in audit:
-                row[column] = audit[column]
-        if audit.get("condition_id_a"):
-            if row.get("condition_id_a") and {row[key] for key in ENDPOINTS} != {audit[key] for key in ENDPOINTS}:
-                errors.append("Subject and audit condition pairs disagree. Regenerate both tables.")
-            row.update({key: audit[key] for key in ENDPOINTS})
-        for column in COUNTS:
-            if column in audit and audit[column] != row.get(column):
-                errors.append(f"Subject and audit {column} disagree. Regenerate both tables.")
-        if "crossnobis" in audit:
-            try:
-                matched = Decimal(audit["crossnobis"]) == Decimal(row.get("crossnobis", ""))
-            except InvalidOperation:
-                matched = False
-            if not matched:
-                errors.append("Subject and audit crossnobis disagree. Regenerate both tables.")
-        value = _float(row.get("crossnobis"))
-        if value is None:
-            errors.append("Every subject crossnobis must be finite numeric. Check or rescale the source distances.")
+        _attach_audit_row(row, audits[identity], errors)
     check_condition_pairs(subject_rows, errors)
     return subject_rows
 
 
-def _group_rows(rows: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> dict[tuple[str, ...], list[dict[str, Any]]]:
-    grouped: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+def _group_rows(
+    rows: Sequence[Mapping[str, Any]], columns: Sequence[str],
+) -> dict[tuple[str, ...], list[Mapping[str, Any]]]:
+    grouped: dict[tuple[str, ...], list[Mapping[str, Any]]] = {}
     for row in rows:
         key = tuple(str(row.get(column, "")) for column in columns)
-        grouped.setdefault(key, []).append(dict(row))
+        grouped.setdefault(key, []).append(row)
     return grouped
 
 
