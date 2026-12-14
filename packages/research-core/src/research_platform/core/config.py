@@ -1305,7 +1305,14 @@ def validate_project_bundle(
             errors.append("config/dataset.yaml must define dataset.canonical_features_root for the tabular slice.")
         default_model = _expect_mapping(models.get("default"), "config/models.yaml models.default", errors)
         if default_model.get("kind") != "logistic_regression":
-            errors.append("This slice supports only models.default.kind=logistic_regression.")
+            errors.append("Tabular training requires models.default.kind=logistic_regression.")
+        allowed = ("kind", "feature_columns", "learning_rate", "iterations")
+        unused = [str(key) for key in default_model if key not in allowed]
+        if unused:
+            errors.append(
+                f"Remove unsupported settings {', '.join(unused)} from config/models.yaml models.default. "
+                f"Tabular training accepts only {', '.join(allowed)}."
+            )
         try:
             validate_tabular_feature_columns(default_model.get("feature_columns"))
         except ValueError as exc:

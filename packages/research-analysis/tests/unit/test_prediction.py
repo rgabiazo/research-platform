@@ -1,0 +1,216 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from research_platform.analysis import _tabular
+from research_platform.analysis.cli import main
+from research_platform.analysis.splits import create_split_manifest
+
+
+def _inputs(tmp_path: Path, *, labels: str | list[str] = "0011") -> list[str]:
+    rows = [{"x": str(i), "target": label} for i, label in enumerate(labels)]
+    split = create_split_manifest(
+        rows=rows, table_path="data.tsv", target_column="target", seed=23, test_fraction=0.5,
+    )
+    table = _tabular.write_rows(tmp_path / "data.tsv", fieldnames=list(rows[0]), rows=rows)
+    manifest = _tabular.write_json(tmp_path / "split.json", split)
+    return ["--table", str(table), "--split", str(manifest), "--target-column", "target"]
+
+
+def _digest(model: dict[str, Any]) -> str:
+    payload = {key: value for key, value in model.items() if key not in ("model_sha256", "table_path")}
+    text = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(f"research-platform:tabular-model:v1\n{text}\n".encode()).hexdigest()
+
+
+@pytest.mark.parametrize("command", ["model", "regression"])
+def test_model_and_report_bind_complete_fit_after_relocation(tmp_path: Path, command: str) -> None:
+    args = _inputs(tmp_path)
+    path, out = tmp_path / "model.json", tmp_path / "test.json"
+    assert main([command, "train", *args, "--feature-columns", "x", "--output", str(path)]) == 0
+    model = _tabular.read_json(path)
+    split = _tabular.read_json(tmp_path / "split.json")
+    assert model["schema_version"] == 1
+    assert model["model_sha256"] == _digest(model)
+    assert model["plan_sha256"] is None
+    assert model["split_sha256"] == split["split_sha256"]
+    assert model["input_table_sha256"] == split["table_sha256"]
+    path.write_text(json.dumps({**model, "table_path": "elsewhere.tsv"}))
+    assert main([command, "evaluate", *args, "--model", str(path), "--output", str(out)]) == 0
+    report = _tabular.read_json(out)
+    for field in ("model_sha256", "plan_sha256", "split_sha256", "input_table_sha256"):
+        assert report[field] == model[field]
+    assert report["metrics"]["test_count"] == len(split["test_rows"])
+
+
+@pytest.mark.parametrize("change", [
+    {"weights": {"x": 9.0}}, {"training_metrics": {"accuracy": 0.123}}, {"iterations": 1},
+    {"feature_columns": None}, {"feature_columns": [[]]}, {"feature_columns": ["unknown"]},
+    {"plan_sha256": "a" * 64}, {"kind": []}, {"schema_version": True}, {"extra": 1},
+])
+def test_evaluation_rejects_changed_model_without_writing(tmp_path: Path, change: dict[str, Any]) -> None:
+    args = _inputs(tmp_path)
+    path, out = tmp_path / "model.json", tmp_path / "test.json"
+    assert main(["model", "train", *args, "--feature-columns", "x", "--output", str(path)]) == 0
+    path.write_text(json.dumps({**_tabular.read_json(path), **change}))
+    assert main(["model", "evaluate", *args, "--model", str(path), "--output", str(out)]) == 1
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("label", ["0.5", "1.1", "01", "１", "1.0", " 1"])
+def test_binary_targets_require_literal_zero_or_one(tmp_path: Path, label: str) -> None:
+    args = _inputs(tmp_path, labels=["0", "0", label, label])
+    out = tmp_path / "model.json"
+    assert main(["model", "train", *args, "--feature-columns", "x", "--output", str(out)]) == 1
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("kind,option,value", [
+    ("elastic_net_regression", "--n-estimators", "200"),
+    ("xgboost_regression", "--alpha", "1.0"),
+])
+def test_regression_rejects_inapplicable_flags_even_at_default(
+    tmp_path: Path, kind: str, option: str, value: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    out = tmp_path / "model.json"
+    assert main([
+        "regression", "train", *_inputs(tmp_path), "--feature-columns", "x",
+        "--kind", kind, option, value, "--output", str(out),
+    ]) == 1
+    assert option in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_one_step_uses_train_rows_only_and_scores_in_table_order() -> None:
+    from research_platform.analysis.prediction import evaluate_partition_model, fit_partition_model
+
+    rows = [{"x": x, "target": y} for x, y in zip(["8", "-1", "1", "-8"], "0011", strict=True)]
+    split = create_split_manifest(rows=rows, target_column="target", table_path="table.tsv", seed=23, test_fraction=0.5)
+    assert split["train_rows"] == [1, 2]
+    inputs = dict(rows=rows, split_manifest=split, target_column="target", table_path="table.tsv")
+    model = fit_partition_model(**inputs, feature_columns=["x"], kind="logistic_regression", iterations=1)
+    # At zero weights each training row contributes -0.5 to the gradient.
+    assert model["weights"] == {"x": 0.1}
+    assert model["intercept"] == 0
+    assert model["training_metrics"] == {"accuracy": 1.0}
+    report = evaluate_partition_model(**inputs, task="classification", model=model)
+    assert report["metrics"]["accuracy"] == 0
+    assert [(p["actual"], p["predicted"]) for p in report["predictions"]] == [(0, 1), (1, 0)]
+
+
+@pytest.mark.parametrize("mutation", [
+    "unbound", "legacy_coordinates", "missing_metric", "extra_metric", "train_count", "extra_field",
+    "unknown_feature", "invalid_version", "wrong_task", "wrong_plan", "boolean_intercept",
+])
+def test_rehashed_regression_model_still_requires_complete_valid_schema(tmp_path: Path, mutation: str) -> None:
+    args = _inputs(tmp_path)
+    path, out = tmp_path / "model.json", tmp_path / "test.json"
+    assert main(["regression", "train", *args, "--feature-columns", "x", "--output", str(path)]) == 0
+    model = _tabular.read_json(path)
+    if mutation == "legacy_coordinates":
+        for key in ("coordinate_system", "feature_offsets", "target_offset", "shifted_intercept"):
+            del model[key]
+    elif mutation == "missing_metric":
+        del model["training_metrics"]["mae"]
+    elif mutation == "extra_metric":
+        model["training_metrics"]["accuracy"] = 1
+    elif mutation == "train_count":
+        model["training_metrics"]["train_count"] += 1
+    elif mutation == "extra_field":
+        model["n_estimators"] = 200
+    elif mutation == "unknown_feature":
+        model["feature_columns"] = ["absent"]
+    elif mutation == "invalid_version":
+        model["schema_version"] = True
+    elif mutation == "wrong_plan":
+        model["plan_sha256"] = "0" * 64
+    elif mutation == "boolean_intercept":
+        model["intercept"] = False
+    model["model_sha256"] = _digest(model)
+    if mutation == "unbound":
+        del model["model_sha256"]
+    path.write_text(json.dumps(model))
+    command = "model" if mutation == "wrong_task" else "regression"
+    assert main([command, "evaluate", *args, "--model", str(path), "--output", str(out)]) == 1
+    assert not out.exists()
+
+
+def test_held_out_binary_labels_checked_at_fit() -> None:
+    from research_platform.analysis.prediction import fit_partition_model
+
+    rows = [{"x": str(i), "target": label} for i, label in enumerate(["0", "1.1", "0", "1"])]
+    split = create_split_manifest(
+        rows=rows, target_column="target", table_path="data.tsv", seed=2, test_fraction=0.5, split_strategy="random",
+    )
+    assert 1 in split["test_rows"]
+    with pytest.raises(ValueError, match="row 2"):
+        fit_partition_model(
+            rows=rows, split_manifest=split, target_column="target", table_path="data.tsv",
+            kind="logistic_regression", feature_columns=["x"],
+        )
+
+
+def test_xgboost_partition_roundtrip_with_simulated_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from unittest.mock import Mock
+
+    backend = Mock()
+    backend.DMatrix.side_effect = lambda matrix, feature_names: matrix
+    fitted = backend.XGBRegressor.return_value.get_booster.return_value
+    fitted.feature_names = ["x"]
+    fitted.save_raw.return_value = b"booster"
+    booster = backend.Booster.return_value
+    booster.feature_names = ["x"]
+    booster.num_features.return_value = 1
+    booster.num_boosted_rounds.return_value = 3
+    booster.save_config.return_value = '{"learner":{"objective":{"name":"reg:squarederror"}}}'
+    booster.predict.side_effect = lambda matrix: matrix[:, 0]
+    monkeypatch.setitem(sys.modules, "xgboost", backend)
+
+    args = _inputs(tmp_path)
+    path, out = tmp_path / "model.json", tmp_path / "test.json"
+    assert main([
+        "regression", "train", *args, "--feature-columns", "x", "--kind", "xgboost_regression",
+        "--n-estimators", "3", "--output", str(path),
+    ]) == 0
+    model = _tabular.read_json(path)
+    assert model["model_sha256"] == _digest(model)
+    assert model["n_estimators"] == 3 and model["learning_rate"] == 0.1
+    evaluate = ["regression", "evaluate", *args, "--model", str(path), "--output"]
+    assert main([*evaluate, str(out)]) == 0
+    assert _tabular.read_json(out)["model_sha256"] == model["model_sha256"]
+    booster.reset_mock()
+    path.write_text(json.dumps({**model, "booster": "bmV3"}))
+    assert main([*evaluate, str(tmp_path / "invalid.json")]) == 1
+    booster.load_model.assert_not_called()
+
+
+@pytest.mark.parametrize("ratio", ["1e-999", "1e-500", "0", "0e-999", "-0.0"])
+def test_elastic_net_distinguishes_exact_zero_from_underflow(
+    tmp_path: Path, ratio: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    rows = [{"x": str(i), "target": "1"} for i in range(4)]
+    split = create_split_manifest(
+        rows=rows, table_path="data.tsv", target_column="target", seed=23, test_fraction=0.5, split_strategy="random",
+    )
+    table = _tabular.write_rows(tmp_path / "data.tsv", fieldnames=list(rows[0]), rows=rows)
+    manifest = _tabular.write_json(tmp_path / "split.json", split)
+    out = tmp_path / "model.json"
+    args = [
+        "regression", "train", "--table", str(table), "--split", str(manifest), "--target-column", "target",
+        "--feature-columns", "x", "--l1-ratio", ratio, "--output", str(out),
+    ]
+    if ratio.startswith("1e"):
+        with pytest.raises(SystemExit) as error:
+            main(args)
+        assert error.value.code == 2
+        assert "--l1-ratio" in capsys.readouterr().err
+        assert not out.exists()
+    else:
+        assert main(args) == 0
+        assert _tabular.read_json(out)["l1_ratio"] == 0.0

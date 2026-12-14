@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
 from ._linear import linear_sums
 from ._regression import fit_elastic_terms, predict_elastic_net
@@ -92,6 +92,28 @@ def predict_probability(*, row: dict[str, float], model: dict[str, Any]) -> floa
     return float(_predict_probabilities([row], model)[0])
 
 
+class RegressionSettings(TypedDict, total=False):
+    alpha: float
+    l1_ratio: float
+    max_iter: int
+    random_state: int
+    learning_rate: float
+    n_estimators: int
+    max_depth: int
+    subsample: float
+    colsample_bytree: float
+
+
+def regression_setting_names(kind: str) -> frozenset[str]:
+    """Return the settings accepted and recorded by this estimator."""
+
+    if kind == "elastic_net_regression":
+        return frozenset({"alpha", "l1_ratio", "max_iter", "random_state"})
+    if kind == "xgboost_regression":
+        return frozenset({"learning_rate", "n_estimators", "max_depth", "subsample", "colsample_bytree", "random_state"})
+    raise ValueError("Use elastic_net_regression or xgboost_regression.")
+
+
 def fit_regression_model(
     *,
     kind: str,
@@ -100,46 +122,21 @@ def fit_regression_model(
     feature_columns: list[str],
     target_column: str,
     table_path: str | Path,
-    alpha: float = 1.0,
-    l1_ratio: float = 0.5,
-    max_iter: int = 1000,
-    random_state: int = 23,
-    learning_rate: float = 0.1,
-    n_estimators: int = 200,
-    max_depth: int = 6,
-    subsample: float = 1.0,
-    colsample_bytree: float = 1.0,
+    **settings: Unpack[RegressionSettings],
 ) -> dict[str, Any]:
-    if not isinstance(kind, str):
-        raise ValueError("Supply a regression kind by name.")
-    if kind == "elastic_net_regression":
-        return fit_elastic_net_regression(
-            feature_rows=feature_rows,
-            targets=targets,
-            feature_columns=feature_columns,
-            target_column=target_column,
-            table_path=table_path,
-            alpha=alpha,
-            l1_ratio=l1_ratio,
-            max_iter=max_iter,
-            random_state=random_state,
-        )
-    if kind == "xgboost_regression":
-        return fit_xgboost_regression(
-            feature_rows=feature_rows,
-            targets=targets,
-            feature_columns=feature_columns,
-            target_column=target_column,
-            table_path=table_path,
-            learning_rate=learning_rate,
-            n_estimators=n_estimators,
-            max_depth=max_depth,
-            subsample=subsample,
-            colsample_bytree=colsample_bytree,
-            random_state=random_state,
-        )
-    raise ValueError(
-        f"Unsupported regression kind {kind!r}. Use elastic_net_regression or xgboost_regression."
+    invalid = settings.keys() - regression_setting_names(kind)
+    if invalid:
+        name = min(invalid)
+        flag = "--" + name.replace("_", "-")
+        raise ValueError(f"{kind} does not accept {name} ({flag}). Remove this setting or change the estimator.")
+    fit = fit_elastic_net_regression if kind == "elastic_net_regression" else fit_xgboost_regression
+    return fit(
+        feature_rows=feature_rows,
+        targets=targets,
+        feature_columns=feature_columns,
+        target_column=target_column,
+        table_path=table_path,
+        **settings,
     )
 
 

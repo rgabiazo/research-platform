@@ -147,6 +147,11 @@ literal Unicode and no spaces between fields. Each record ends in LF.
   followed by the plan object excluding `table_path` and `plan_sha256`.
   It covers the target, ordered predictors, fitted statistics, source,
   split, expected prepared table, version and kind.
+- `model_sha256` starts with `research-platform:tabular-model:v1` and LF,
+  followed by the full model excluding `table_path` and `model_sha256`.
+  It covers `schema_version` (1), estimator kind, settings, fitted
+  parameters, training metrics, target, ordered predictors and input
+  digests. `plan_sha256` is null only for original tables.
 
 Relocation or conversion between CSV and tab-delimited files preserves
 identity when the parsed table stays identical. An optional expected file
@@ -182,10 +187,28 @@ Before local publication, `rp` uses `validate_tabular_preparation` in
 `research_platform.analysis.prep` to reproduce the split and plan from
 the reviewed input bytes and compare them with the staged outputs.
 
-Models record `split_sha256` and `input_table_sha256`. The latter uses
-the same table digest format, including labels for prepared inputs.
-Evaluation requires the same split and ordered input table used in
-training. Retrain models that lack these digests.
+### Fitting and evaluating a partition
+
+Use `fit_partition_model` and `evaluate_partition_model` from
+`research_platform.analysis.prediction` for the same checks in Python.
+Both take ordered text `rows`, a `split_manifest`, `target_column` and
+`table_path`. For fitting, supply the estimator `kind`, its settings,
+and either `feature_columns` or the fitted `plan`. Only training rows
+enter the estimator. All predictor and target cells must be valid,
+including held-out cells. Logistic regression requires literal ASCII
+`0` or `1` labels with both classes present in training.
+
+For evaluation, pass the fitted `model` and its `task` (`classification`
+or `regression`). The model identifies whether to use the original
+or prepared table. Evaluation requires the same split and ordered table
+and scores only test rows. The report carries `model_sha256`,
+`split_sha256`, `plan_sha256` and `input_table_sha256`. The input digest
+uses the table format above, including labels for prepared inputs.
+Retrain older models without this binding.
+
+Local `rp` training also reproduces the logistic fit from the verified
+prepared rows and reviewed settings before publishing. It checks both
+the model digest and the portable `outputs/features.tsv` reference.
 
 ### MVPA inputs and outputs
 

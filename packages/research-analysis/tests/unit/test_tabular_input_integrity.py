@@ -15,6 +15,7 @@ from typing import Any, TextIO
 import pytest
 
 from research_platform.analysis import _tabular
+from research_platform.analysis._identity import model_sha256
 from research_platform.analysis.cli import main
 from research_platform.analysis.prep import fit_standardization_plan
 from research_platform.analysis.splits import create_split_manifest, write_split_manifest
@@ -127,7 +128,7 @@ def test_model_training_checks_each_generated_label(tmp_path: Path) -> None:
 @pytest.mark.parametrize("command", ["model", "regression"])
 @pytest.mark.parametrize("action", ["train", "evaluate"])
 def test_matching_labels_do_not_authorize_altered_raw_table(tmp_path: Path, command: str, action: str) -> None:
-    inputs = _write_inputs(tmp_path)
+    inputs = _write_inputs(tmp_path, regression=command == "regression" and action == "evaluate")
     features = _prepare_table(tmp_path, inputs)
     names, rows = _tabular.read_rows(features)
     rows[0]["x"] = "999"
@@ -176,6 +177,7 @@ def test_evaluation_requires_exact_prepared_input_and_training_split(tmp_path: P
         "--split", str(split), "--target-column", "target", "--output", str(model),
     ]) == 0
     trained = _tabular.read_json(model)
+    assert trained["plan_sha256"] == _tabular.read_json(inputs["plan"])["plan_sha256"]
     assert trained["split_sha256"] == _tabular.read_json(split)["split_sha256"]
     assert trained["input_table_sha256"] != _tabular.read_json(split)["table_sha256"]
 
@@ -186,6 +188,9 @@ def test_evaluation_requires_exact_prepared_input_and_training_split(tmp_path: P
         ])
 
     assert evaluate(features, tmp_path / "ok.json") == 0
+    report = _tabular.read_json(tmp_path / "ok.json")
+    for field in ("model_sha256", "plan_sha256", "input_table_sha256", "split_sha256"):
+        assert report[field] == trained[field]
     rejected = tmp_path / "failed.json"
     assert evaluate(inputs["table"], rejected) == 1
     original = features.read_bytes()
@@ -204,15 +209,7 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _train_raw(table: Path, split: Path, model: Path) -> None:
-    with redirect_stdout(io.StringIO()):
-        assert main([
-            "model", "train", "--table", str(table), "--split", str(split), "--target-column", "target",
-            "--feature-columns", "x", "--iterations", "2", "--output", str(model),
-        ]) == 0
-
-
-def _write_inputs(tmp_path: Path) -> dict[str, Path]:
+def _write_inputs(tmp_path: Path, *, regression: bool = False) -> dict[str, Path]:
     table = tmp_path / "features.tsv"
     table.write_text("x\ttarget\n-2\t0\n-1\t0\n1\t1\n2\t1\n", encoding="utf-8")
     split = tmp_path / "split.json"
@@ -227,7 +224,12 @@ def _write_inputs(tmp_path: Path) -> dict[str, Path]:
     )
     _tabular.write_json(plan, fitted)
     model = tmp_path / "model.json"
-    _train_raw(table, split, model)
+    with redirect_stdout(io.StringIO()):
+        assert main([
+            "regression" if regression else "model", "train", "--table", str(table), "--split", str(split),
+            "--target-column", "target", "--feature-columns", "x", "--output", str(model),
+            *([] if regression else ["--iterations", "2"]),
+        ]) == 0
     return {"table": table, "split": split, "plan": plan, "model": model}
 
 
@@ -309,7 +311,7 @@ def test_cli_rejects_bad_splits_before_preprocessing_or_modeling(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str, change: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    inputs = _write_inputs(tmp_path)
+    inputs = _write_inputs(tmp_path, regression=command == "regression evaluate")
     split = {**_tabular.read_json(inputs["split"]), **change}
     inputs["split"].write_text(json.dumps(split), encoding="utf-8")
     output = tmp_path / "out" / "result.tsv"
@@ -323,14 +325,14 @@ def test_cli_rejects_bad_splits_before_preprocessing_or_modeling(
         else:
             arguments += ["--feature-columns", "x"]
 
-    def unexpected_processing(**kwargs: Any) -> None:
+    def unexpected_processing(*args: Any, **kwargs: Any) -> None:
         pytest.fail("invalid split reached feature inference or model code")
 
     for function in (
         "fit_regression_model", "evaluate_regression_model", "fit_logistic_regression",
-        "evaluate_logistic_regression", "infer_numeric_feature_columns",
+        "evaluate_logistic_regression", "_numeric_rows",
     ):
-        monkeypatch.setattr(f"research_platform.analysis.cli.{function}", unexpected_processing)
+        monkeypatch.setattr(f"research_platform.analysis.prediction.{function}", unexpected_processing)
 
     assert main([*command.split(), *arguments]) == 1
     captured = capsys.readouterr()
@@ -355,7 +357,7 @@ def test_cli_rejects_singleton_bins_without_writing(tmp_path: Path, capsys: pyte
 def test_evaluation_requires_matching_model_target(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
 ) -> None:
-    inputs = _write_inputs(tmp_path)
+    inputs = _write_inputs(tmp_path, regression=command == "regression")
     model = {**_tabular.read_json(inputs["model"]), "target_column": "alternate"}
     inputs["model"].write_text(json.dumps(model), encoding="utf-8")
     output = tmp_path / "result.json"
@@ -381,8 +383,11 @@ def test_cli_rejects_invalid_target_without_echoing_cell(
             split_strategy="random",
         )
         inputs["split"].write_text(json.dumps(split), encoding="utf-8")
-        inputs["model"] = tmp_path / "random-model.json"
-        _train_raw(inputs["table"], inputs["split"], inputs["model"])
+        # Rebind the original model to exercise evaluation independently of training validation.
+        model = _tabular.read_json(inputs["model"])
+        model.update(split_sha256=split["split_sha256"], input_table_sha256=split["table_sha256"])
+        model["model_sha256"] = model_sha256(model)
+        inputs["model"].write_text(json.dumps(model), encoding="utf-8")
     output = tmp_path / "result.json"
     result = main([
         "model", "evaluate", "--table", str(inputs["table"]), "--target-column", "target",
@@ -812,20 +817,9 @@ def test_training_without_table_reference_preserves_existing_provenance(
 def test_regression_training_table_reference_is_metadata_only(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     inputs = _write_inputs(tmp_path)
     output = tmp_path / "regression-model.json"
-
-    def fake_fit_regression_model(**values: object) -> dict[str, object]:
-        return {
-            "kind": values["kind"],
-            "table_path": values["table_path"],
-            "target_column": values["target_column"],
-            "feature_columns": values["feature_columns"],
-        }
-
-    monkeypatch.setattr("research_platform.analysis.cli.fit_regression_model", fake_fit_regression_model)
 
     result = main(
         [

@@ -300,20 +300,15 @@ def _write_mock_outputs(kwargs: dict[str, object]) -> Path:
         writer.writeheader()
         writer.writerows(prepared)
     if workflow == {"action": "train", "target": "model"}:
-        write_json(
-            "model.json",
-            {
-                "kind": manifest["tool"]["model"],
-                "target_column": target,
-                "feature_columns": features,
-                "intercept": 0.0,
-                "weights": {feature: 0.5 for feature in features},
-                "learning_rate": manifest["settings"]["model"]["learning_rate"],
-                "iterations": manifest["settings"]["model"]["iterations"],
-                "training_metrics": {"accuracy": 1.0},
-                "table_path": "outputs/features.tsv",
-            },
+        from research_platform.analysis.prediction import fit_partition_model
+
+        settings = manifest["settings"]["model"]
+        model = fit_partition_model(
+            rows=prepared, split_manifest=split, plan=plan, target_column=target, feature_columns=features,
+            kind=manifest["tool"]["model"], table_path="outputs/features.tsv",
+            learning_rate=settings.get("learning_rate", 0.2), iterations=settings.get("iterations", 350),
         )
+        write_json("model.json", model)
     return output_root
 
 
@@ -1168,3 +1163,71 @@ def test_stable_control_file_read_rejects_fifo_without_blocking(tmp_path: Path) 
 
     with pytest.raises(core_cli.RunLifecycleError, match="not a regular file"):
         core_cli._stable_regular_file_bytes(fifo, label="Run status")
+
+
+@pytest.mark.parametrize("mutation", ["weight", "accuracy", "boolean", "iterations", "duplicate", "path"])
+def test_training_rejects_altered_models_even_after_rehashing(tmp_path: Path, mutation: str) -> None:
+    workspace_root = tmp_path / "workspace"
+    artifact_root = workspace_root / "artifacts"
+    _write_workspace(workspace_root)
+    run_id = f"model-{mutation}"
+
+    def stage(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[list[str]]:
+        path = _write_mock_outputs(kwargs) / "model.json"
+        model = json.loads(path.read_bytes())
+        if mutation == "weight":
+            model["weights"]["feature_a"] += 0.01
+        elif mutation == "accuracy":
+            model["training_metrics"]["accuracy"] = 0.125
+        elif mutation == "boolean":
+            model["training_metrics"]["accuracy"] = True
+        elif mutation == "iterations":
+            model["iterations"] = float(model["iterations"])
+        elif mutation == "path":
+            model["table_path"] = "other.tsv"
+        fields = {k: v for k, v in model.items() if k not in ("table_path", "model_sha256")}
+        text = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        model["model_sha256"] = hashlib.sha256(f"research-platform:tabular-model:v1\n{text}\n".encode()).hexdigest()
+        payload = json.dumps(model)
+        if mutation == "duplicate":
+            payload = '{"iterations": 1, ' + payload[1:]
+        path.write_text(payload, encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0)
+
+    with mock.patch("research_platform.core.cli.shutil.which", return_value="/bin/bash"), mock.patch(
+        "research_platform.core.cli.subprocess.run", side_effect=stage
+    ) as process:
+        code, output = _run_cli(
+            ["run", "local", "train", "model", "--project", "test-tabular", "--run-id", run_id, "--execute"],
+            workspace_root=workspace_root, artifact_root=artifact_root,
+        )
+    process.assert_called_once()
+    run = artifact_root / "runs" / run_id
+    assert code != 0 and "model" in output.lower(), output
+    assert load_yaml(run / "status.yaml")["state"] == "failed"
+    assert not (run / "outputs").exists()
+    assert not tuple(run.glob(".outputs.*.staging"))
+    assert not (run.parent / f".{run_id}.claim").exists()
+
+
+@pytest.mark.parametrize("mode", ["plan", "local", "slurm"])
+@pytest.mark.parametrize("setting", ["alpha", "n_estimators", "max_iter", "objective", "lr", "random_state", "l1_ratio"])
+def test_tabular_training_rejects_unused_model_settings_before_planning(
+    tmp_path: Path, mode: str, setting: str,
+) -> None:
+    workspace_root = tmp_path / "workspace"
+    artifact_root = workspace_root / "artifacts"
+    project_root, _, _ = _write_workspace(workspace_root)
+    path = project_root / "config" / "models.yaml"
+    config = load_yaml(path)
+    config["models"]["default"][setting] = 1
+    write_yaml(path, config)
+    run_id = "unused-setting"
+    args = ["run", mode, "train", "model", "--project", "test-tabular", "--run-id", run_id]
+    if mode == "local":
+        args.append("--execute")
+    with mock.patch("research_platform.core.cli.subprocess.run", side_effect=_mocked_success) as process:
+        code, output = _run_cli(args, workspace_root=workspace_root, artifact_root=artifact_root)
+    assert code != 0 and "models.default" in output and setting in output, output
+    process.assert_not_called()
+    assert not (artifact_root / "runs" / run_id).exists()

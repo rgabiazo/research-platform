@@ -181,7 +181,7 @@ def _evaluate_regression_predictions(
         "kind": f"{model['kind']}_evaluation",
         "table_path": table_reference(table_path),
         "target_column": target_column,
-        "feature_columns": model["feature_columns"],
+        "feature_columns": list(model["feature_columns"]),
         "metrics": {
             **scores,
             "test_count": len(targets),

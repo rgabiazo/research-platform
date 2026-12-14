@@ -216,7 +216,9 @@ Before publishing local preprocessing or training outputs, `rp` reproduces
 the binary split from the reviewed table, seed and test fraction. It refits
 the preprocessing plan using training rows and checks the staged feature
 table against the expected transformed values, unchanged cells and labels.
-This check does not refit the model or recalculate evaluation metrics.
+For local training it also repeats the logistic fit with the reviewed
+settings and verifies the complete model and its portable table reference.
+Local publication does not independently recalculate evaluation metrics.
 
 The batch and selected input-table bytes are checked against the reviewed
 digests before computation, after staged validation, and immediately before
@@ -350,11 +352,17 @@ is scientifically meaningful and is preserved in preprocessing, model, run,
 and evaluation provenance. Invalid contracts fail before a run directory or
 scientific output is written.
 
+In a tabular project, `models.default` accepts only `kind`,
+`feature_columns`, `learning_rate` and `iterations`. The last two are
+optional and default to 0.2 and 350. Remove any other settings before
+planning a run.
+
 The public synthetic binary model uses this exact order:
 
 ```yaml
 models:
   default:
+    kind: logistic_regression
     feature_columns:
       - feature_a
       - feature_b
@@ -408,8 +416,19 @@ the supported range, check the units and rescale the input before fitting.
 The plan records a digest of the expected output for every row, so
 changed test values or labels invalidate prepared training. Refit plans
 that lack exact centers, scales or digests and regenerate the features.
-Evaluation requires the exact training table and split. Retrain older
-models that lack input digests.
+
+For logistic regression, encode every target as exactly `0` or `1`
+using ASCII digits. Include both classes in training. Decimal spellings
+and surrounding spaces are rejected. For regression, supply only settings
+for the chosen estimator. For example, `--alpha` applies to ElasticNet
+and `--n-estimators` applies to XGBoost. Numeric estimator options
+must be finite. A nonzero value that rounds to zero is rejected.
+
+Evaluation requires the same ordered table and split used for training.
+The report records digests of that table, split, fitted model and any
+preprocessing plan. Retrain older models without `model_sha256`.
+These digests detect changes but do not authenticate a model. Use only
+trusted models.
 
 ```bash
 python -m research_platform.io.cli merge \

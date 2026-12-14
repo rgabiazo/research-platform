@@ -14200,11 +14200,11 @@ def _validate_tabular_scientific_contract(
     manifest: dict[str, Any],
     specs: tuple[TabularOutputSpec, ...],
 ) -> tuple[TabularOutputRecord, ...]:
-    """Verify scientific outputs and reproduce split-aware preprocessing before publication."""
+    """Verify scientific outputs and reproduce preparation and model fitting before publication."""
 
     validated_records = validate_tabular_staged_outputs(staging, specs)
     digests = {record.relative_path: record.sha256 for record in validated_records}
-    preparation: dict[str, bytes] = {}
+    checked: dict[str, bytes] = {}
     for spec in specs:
         data = read_tabular_transaction_file(staging.path, spec.relative_path)
         if hashlib.sha256(data).hexdigest() != digests[spec.relative_path]:
@@ -14215,8 +14215,8 @@ def _validate_tabular_scientific_contract(
             raise TabularOutputTransactionError(
                 f"Tabular output {spec.relative_path!r} contains a temporary staging reference."
             )
-        if spec.relative_path in {"split.json", "prep.json", "features.tsv"}:
-            preparation[spec.relative_path] = data
+        if spec.relative_path in {"split.json", "prep.json", "features.tsv", "model.json"}:
+            checked[spec.relative_path] = data
         del data
 
     workflow = manifest.get("workflow")
@@ -14349,12 +14349,12 @@ def _validate_tabular_scientific_contract(
         raise TabularOutputTransactionError("Install research-analysis to verify tabular preparation.") from exc
     settings = manifest.get("settings", {}).get("preprocessing", {})
     try:
-        validate_tabular_preparation(
+        split, plan, prepared = validate_tabular_preparation(
             source_bytes=source_bytes,
             table_path=source_reference,
-            split_bytes=preparation["split.json"],
-            plan_bytes=preparation["prep.json"],
-            features_bytes=preparation["features.tsv"],
+            split_bytes=checked["split.json"],
+            plan_bytes=checked["prep.json"],
+            features_bytes=checked.pop("features.tsv"),
             target_column=target,
             feature_columns=features,
             seed=settings.get("split_seed"),
@@ -14363,32 +14363,28 @@ def _validate_tabular_scientific_contract(
     except ValueError as exc:
         raise TabularOutputTransactionError(f"Tabular preparation verification failed. {exc}") from exc
 
+    del source_bytes
     if workflow == {"action": "train", "target": "model"}:
-        model = _transaction_json(
-            staging,
-            "model.json",
-            expected_sha256=digests["model.json"],
-        )
-        model_settings = manifest.get("settings", {}).get("model", {})
-        training_metrics = model.get("training_metrics")
-        if (
-            model.get("kind") != manifest.get("tool", {}).get("model")
-            or model.get("target_column") != target
-            or model.get("feature_columns") != features
-            or model.get("table_path") != "outputs/features.tsv"
-            or model.get("learning_rate") != model_settings.get("learning_rate", 0.2)
-            or model.get("iterations") != model_settings.get("iterations", 350)
-            or not _is_finite_json_number(model.get("intercept"))
-            or not isinstance(model.get("weights"), dict)
-            or set(model["weights"]) != set(features)
-            or len(model["weights"]) != len(features)
-            or not all(_is_finite_json_number(value) for value in model["weights"].values())
-            or not isinstance(training_metrics, dict)
-            or set(training_metrics) != {"accuracy"}
-            or not _is_finite_json_number(training_metrics.get("accuracy"))
-            or not 0.0 <= float(training_metrics["accuracy"]) <= 1.0
-        ):
-            raise TabularOutputTransactionError("Model output conflicts with its reviewed predictor or provenance contract.")
+        try:
+            from research_platform.analysis.prediction import validate_tabular_model
+
+            model_settings = manifest.get("settings", {}).get("model", {})
+            validate_tabular_model(
+                model_bytes=checked["model.json"],
+                rows=prepared,
+                split_manifest=split,
+                plan=plan,
+                target_column=target,
+                feature_columns=features,
+                table_path="outputs/features.tsv",
+                kind=manifest.get("tool", {}).get("model"),
+                learning_rate=model_settings.get("learning_rate", 0.2),
+                iterations=model_settings.get("iterations", 350),
+            )
+        except ImportError as exc:
+            raise TabularOutputTransactionError("Install research-analysis and research-ml to verify training.") from exc
+        except (ValueError, RuntimeError) as exc:
+            raise TabularOutputTransactionError(f"Tabular model verification failed. {exc}") from exc
     return _confirm_tabular_scientific_records(
         staging=staging,
         specs=specs,

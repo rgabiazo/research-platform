@@ -226,20 +226,15 @@ def _write_mock_tabular_scientific_outputs(execution_kwargs: object) -> Path:
         writer.writeheader()
         writer.writerows(prepared)
     if workflow == {"action": "train", "target": "model"}:
-        write_json(
-            "model.json",
-            {
-                "kind": manifest["tool"]["model"],
-                "target_column": target,
-                "feature_columns": features,
-                "table_path": "outputs/features.tsv",
-                "weights": {feature: 0.0 for feature in features},
-                "intercept": 0.0,
-                "learning_rate": manifest["settings"]["model"].get("learning_rate", 0.2),
-                "iterations": manifest["settings"]["model"].get("iterations", 350),
-                "training_metrics": {"accuracy": 1.0},
-            },
+        from research_platform.analysis.prediction import fit_partition_model
+
+        settings = manifest["settings"]["model"]
+        model = fit_partition_model(
+            rows=prepared, split_manifest=split, plan=plan, target_column=target, feature_columns=features,
+            kind=manifest["tool"]["model"], table_path="outputs/features.tsv",
+            learning_rate=settings.get("learning_rate", 0.2), iterations=settings.get("iterations", 350),
         )
+        write_json("model.json", model)
     return run_root
 
 

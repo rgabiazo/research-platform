@@ -67,6 +67,10 @@ def plan_sha256(plan: dict[str, Any]) -> str:
     return _document_sha256(plan, domain=b"research-platform:tabular-plan:v1\n", digest_key="plan_sha256")
 
 
+def model_sha256(model: dict[str, Any]) -> str:
+    return _document_sha256(model, domain=b"research-platform:tabular-model:v1\n", digest_key="model_sha256")
+
+
 def valid_digest(value: object) -> bool:
     return isinstance(value, str) and _DIGEST.fullmatch(value) is not None
 

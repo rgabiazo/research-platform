@@ -230,15 +230,15 @@ def test_publication_recomputes_from_source_even_after_rehashing(tmp_path: Path,
     source = _tabular.write_rows(tmp_path / "table.csv", fieldnames=list(rows[0]), rows=rows)
     features = _tabular.write_rows(tmp_path / "features.tsv", fieldnames=names, rows=prepared)
 
-    def verify() -> None:
-        validate_tabular_preparation(
+    def verify():
+        return validate_tabular_preparation(
             source_bytes=source.read_bytes(), table_path="table.csv", split_bytes=json.dumps(split).encode(),
             plan_bytes=json.dumps(plan).encode(), features_bytes=features.read_bytes(), target_column="target",
             feature_columns=["x"], seed=23, test_fraction=0.5,
         )
 
     if mutation == "none":
-        verify()
+        assert verify() == (split, plan, prepared)
     else:
         with pytest.raises(ValueError):
             verify()

@@ -3,19 +3,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Iterator
-from typing import Any, Callable, TypeVar
 
-from research_platform.ml.evaluate import evaluate_logistic_regression, evaluate_regression_model
-from research_platform.ml.train import fit_logistic_regression, fit_regression_model
-
-from ._tabular import finite_float, infer_numeric_feature_columns, numeric_value, read_json, read_rows, write_json, write_rows
-from .prep import _model_inputs, apply_standardization_plan, fit_standardization_plan
+from ._tabular import finite_float, read_json, read_rows, write_json, write_rows
+from .prediction import EvaluationSettings, TrainingSettings, evaluate_partition_model, fit_partition_model
+from .prep import apply_standardization_plan, fit_standardization_plan
 from .splits import create_split_manifest, write_split_manifest
 from .statistics import anova_report, correlation_report, linear_model_report, mixed_effects_report, summary_table_report
-
-
-TargetValue = TypeVar("TargetValue", int, float)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -81,8 +74,8 @@ def _build_parser() -> argparse.ArgumentParser:
     model_train.add_argument("--target-column", required=True, help="Binary target column.")
     model_train.add_argument("--feature-columns", nargs="+", help="Ordered predictors. Required without --plan.")
     model_train.add_argument("--kind", default="logistic_regression", help="Only logistic_regression is supported.")
-    model_train.add_argument("--learning-rate", type=float, default=0.2)
-    model_train.add_argument("--iterations", type=int, default=350)
+    model_train.add_argument("--learning-rate", type=finite_float, default=argparse.SUPPRESS)
+    model_train.add_argument("--iterations", type=int, default=argparse.SUPPRESS)
     model_train.add_argument("--output", required=True, help="Output model manifest path.")
     model_train.set_defaults(handler=_run_model_train)
 
@@ -117,22 +110,22 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["elastic_net_regression", "xgboost_regression"],
         help="Regression model kind.",
     )
-    regression_train.add_argument("--alpha", type=float, default=1.0, help="ElasticNet alpha penalty.")
-    regression_train.add_argument("--l1-ratio", type=float, default=0.5, help="ElasticNet L1/L2 mixing.")
-    regression_train.add_argument("--max-iter", type=int, default=1000, help="ElasticNet max iterations.")
-    regression_train.add_argument("--random-state", type=int, default=23, help="Model random seed.")
-    regression_train.add_argument("--learning-rate", type=float, default=0.1, help="XGBoost learning rate.")
-    regression_train.add_argument("--n-estimators", type=int, default=200, help="XGBoost tree count.")
-    regression_train.add_argument("--max-depth", type=int, default=6, help="XGBoost max tree depth.")
-    regression_train.add_argument("--subsample", type=float, default=1.0, help="XGBoost row subsample ratio.")
+    regression_train.add_argument("--alpha", type=finite_float, default=argparse.SUPPRESS, help="ElasticNet alpha penalty.")
+    regression_train.add_argument("--l1-ratio", type=finite_float, default=argparse.SUPPRESS, help="ElasticNet L1/L2 mixing.")
+    regression_train.add_argument("--max-iter", type=int, default=argparse.SUPPRESS, help="ElasticNet max iterations.")
+    regression_train.add_argument("--random-state", type=int, default=argparse.SUPPRESS, help="Model random seed.")
+    regression_train.add_argument("--learning-rate", type=finite_float, default=argparse.SUPPRESS, help="XGBoost learning rate.")
+    regression_train.add_argument("--n-estimators", type=int, default=argparse.SUPPRESS, help="XGBoost tree count.")
+    regression_train.add_argument("--max-depth", type=int, default=argparse.SUPPRESS, help="XGBoost max tree depth.")
+    regression_train.add_argument("--subsample", type=finite_float, default=argparse.SUPPRESS, help="XGBoost row subsample ratio.")
     regression_train.add_argument(
         "--colsample-bytree",
-        type=float,
-        default=1.0,
+        type=finite_float,
+        default=argparse.SUPPRESS,
         help="XGBoost feature subsample ratio per tree.",
     )
     regression_train.add_argument("--output", required=True, help="Output regression model manifest path.")
-    regression_train.set_defaults(handler=_run_regression_train)
+    regression_train.set_defaults(handler=_run_model_train)
 
     for training in (model_train, regression_train):
         training.add_argument("--plan", help="Required for prepared tables. Omit for the original split source.")
@@ -154,7 +147,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     regression_evaluate.add_argument("--bootstrap-seed", type=int, default=23, help="Bootstrap random seed.")
     regression_evaluate.add_argument("--output", required=True, help="Output evaluation report path.")
-    regression_evaluate.set_defaults(handler=_run_regression_evaluate)
+    regression_evaluate.set_defaults(handler=_run_model_evaluate)
 
     stats = subparsers.add_parser("stats", help="Statistical analysis operations.")
     stats_subparsers = stats.add_subparsers(dest="stats_command", required=True)
@@ -222,42 +215,6 @@ def _run_split_create(args: argparse.Namespace) -> int:
     return 0
 
 
-def _training_inputs(
-    args: argparse.Namespace,
-) -> tuple[list[dict[str, str]], Iterator[str], list[str], dict[str, str]]:
-    if args.expected_plan_sha256 is not None and args.plan is None:
-        raise ValueError("--expected-plan-sha256 requires --plan.")
-    fieldnames, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
-    split = read_json(args.split, expected_sha256=args.expected_split_sha256)
-    plan = read_json(args.plan, expected_sha256=args.expected_plan_sha256) if args.plan is not None else None
-    labels, identity = _model_inputs(rows, split, args.target_column, plan=plan)
-    requested = args.feature_columns
-    if plan is not None:
-        planned = plan.get("feature_columns")
-        if not isinstance(planned, list) or not planned or (requested is not None and requested != planned):
-            raise ValueError("Training predictors and their order must match the preprocessing plan.")
-        requested = planned
-    if requested is None:
-        raise ValueError("Supply ordered --feature-columns for training on the original table.")
-    columns = infer_numeric_feature_columns(
-        rows=rows,
-        fieldnames=fieldnames,
-        target_column=args.target_column,
-        feature_columns=requested,
-    )
-    return rows, labels, columns, identity
-
-
-def _evaluation_inputs(args: argparse.Namespace) -> tuple[list[dict[str, str]], Iterator[str], dict[str, Any]]:
-    _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
-    split = read_json(args.split, expected_sha256=args.expected_split_sha256)
-    model = read_json(args.model, expected_sha256=args.expected_model_sha256)
-    if model.get("target_column") != args.target_column:
-        raise ValueError("Model target_column must match --target-column.")
-    labels, _ = _model_inputs(rows, split, args.target_column, model=model)
-    return rows, labels, model
-
-
 def _run_prep_fit(args: argparse.Namespace) -> int:
     try:
         _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
@@ -302,28 +259,24 @@ def _run_prep_apply(args: argparse.Namespace) -> int:
 
 def _run_model_train(args: argparse.Namespace) -> int:
     try:
-        if args.kind != "logistic_regression":
-            raise ValueError("Only logistic_regression is supported in this slice.")
-        rows, labels, feature_columns, identity = _training_inputs(args)
-        feature_rows, targets = _numeric_split_rows(
-            rows=rows,
-            labels=labels,
-            split_name="train",
-            feature_columns=feature_columns,
-            target_column=args.target_column,
-        )
-        model = fit_logistic_regression(
-            feature_rows=feature_rows,
-            targets=targets,
-            feature_columns=feature_columns,
-            target_column=args.target_column,
-            learning_rate=args.learning_rate,
-            iterations=args.iterations,
+        if args.command == "model" and args.kind != "logistic_regression":
+            raise ValueError("Use logistic_regression for binary classification.")
+        if args.expected_plan_sha256 is not None and args.plan is None:
+            raise ValueError("--expected-plan-sha256 requires --plan.")
+        _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
+        split = read_json(args.split, expected_sha256=args.expected_split_sha256)
+        plan = read_json(args.plan, expected_sha256=args.expected_plan_sha256) if args.plan is not None else None
+        model = fit_partition_model(
+            rows=rows, split_manifest=split, plan=plan, kind=args.kind,
+            target_column=args.target_column, feature_columns=args.feature_columns,
             table_path=args.table_reference if args.table_reference is not None else args.table,
+            **{name: value for name, value in vars(args).items() if name in TrainingSettings.__optional_keys__},
         )
-        model.update(identity)
         write_json(args.output, model)
-        print(json.dumps({"written": args.output, "feature_count": len(feature_columns)}, indent=2))
+        summary = {"written": args.output, "feature_count": len(model["feature_columns"])}
+        if args.command == "regression":
+            summary["kind"] = model["kind"]
+        print(json.dumps(summary, indent=2))
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -332,93 +285,17 @@ def _run_model_train(args: argparse.Namespace) -> int:
 
 def _run_model_evaluate(args: argparse.Namespace) -> int:
     try:
-        rows, labels, model = _evaluation_inputs(args)
-        feature_rows, targets = _numeric_split_rows(
-            rows=rows,
-            labels=labels,
-            split_name="test",
-            feature_columns=list(model["feature_columns"]),
-            target_column=args.target_column,
-        )
-        report = evaluate_logistic_regression(
-            feature_rows=feature_rows,
-            targets=targets,
-            model=model,
-            target_column=args.target_column,
-            table_path=args.table,
+        _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
+        split = read_json(args.split, expected_sha256=args.expected_split_sha256)
+        model = read_json(args.model, expected_sha256=args.expected_model_sha256)
+        report = evaluate_partition_model(
+            rows=rows, split_manifest=split, model=model, target_column=args.target_column, table_path=args.table,
+            task="classification" if args.command == "model" else "regression",
+            **{name: value for name, value in vars(args).items() if name in EvaluationSettings.__optional_keys__},
         )
         write_json(args.output, report)
-        print(json.dumps({"written": args.output, "accuracy": report["metrics"]["accuracy"]}, indent=2))
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    return 0
-
-
-def _run_regression_train(args: argparse.Namespace) -> int:
-    try:
-        rows, labels, feature_columns, identity = _training_inputs(args)
-        feature_rows, targets = _typed_numeric_split_rows(
-            rows=rows,
-            labels=labels,
-            split_name="train",
-            feature_columns=feature_columns,
-            target_column=args.target_column,
-            target_parser=float,
-        )
-        model = fit_regression_model(
-            kind=args.kind,
-            feature_rows=feature_rows,
-            targets=targets,
-            feature_columns=feature_columns,
-            target_column=args.target_column,
-            table_path=args.table_reference if args.table_reference is not None else args.table,
-            alpha=args.alpha,
-            l1_ratio=args.l1_ratio,
-            max_iter=args.max_iter,
-            random_state=args.random_state,
-            learning_rate=args.learning_rate,
-            n_estimators=args.n_estimators,
-            max_depth=args.max_depth,
-            subsample=args.subsample,
-            colsample_bytree=args.colsample_bytree,
-        )
-        model.update(identity)
-        write_json(args.output, model)
-        print(
-            json.dumps(
-                {"written": args.output, "feature_count": len(feature_columns), "kind": model["kind"]},
-                indent=2,
-            )
-        )
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    return 0
-
-
-def _run_regression_evaluate(args: argparse.Namespace) -> int:
-    try:
-        rows, labels, model = _evaluation_inputs(args)
-        feature_rows, targets = _typed_numeric_split_rows(
-            rows=rows,
-            labels=labels,
-            split_name="test",
-            feature_columns=list(model["feature_columns"]),
-            target_column=args.target_column,
-            target_parser=float,
-        )
-        report = evaluate_regression_model(
-            feature_rows=feature_rows,
-            targets=targets,
-            model=model,
-            target_column=args.target_column,
-            table_path=args.table,
-            bootstrap_iterations=args.bootstrap_iterations,
-            bootstrap_seed=args.bootstrap_seed,
-        )
-        write_json(args.output, report)
-        print(json.dumps({"written": args.output, "r2": report["metrics"]["r2"]}, indent=2))
+        metric = "accuracy" if args.command == "model" else "r2"
+        print(json.dumps({"written": args.output, metric: report["metrics"][metric]}, indent=2))
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -498,48 +375,6 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-
-
-def _numeric_split_rows(
-    *,
-    rows: list[dict[str, str]],
-    labels: Iterator[str],
-    split_name: str,
-    feature_columns: list[str],
-    target_column: str,
-) -> tuple[list[dict[str, float]], list[int]]:
-    return _typed_numeric_split_rows(
-        rows=rows,
-        labels=labels,
-        split_name=split_name,
-        feature_columns=feature_columns,
-        target_column=target_column,
-        target_parser=int,
-    )
-
-
-def _typed_numeric_split_rows(
-    *,
-    rows: list[dict[str, str]],
-    labels: Iterator[str],
-    split_name: str,
-    feature_columns: list[str],
-    target_column: str,
-    target_parser: Callable[[float], TargetValue],
-) -> tuple[list[dict[str, float]], list[TargetValue]]:
-    numeric_rows: list[dict[str, float]] = []
-    targets: list[TargetValue] = []
-    for index, (row, label) in enumerate(zip(rows, labels, strict=True)):
-        if label != split_name:
-            continue
-        numeric_rows.append(
-            {column: numeric_value(row[column], column=column, row_number=index + 1) for column in feature_columns}
-        )
-        try:
-            targets.append(target_parser(finite_float(row[target_column])))
-        except (TypeError, ValueError, OverflowError):
-            raise ValueError(f"Target must be numeric at row {index + 1}.") from None
-    return numeric_rows, targets
 
 
 if __name__ == "__main__":

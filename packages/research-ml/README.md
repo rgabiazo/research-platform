@@ -78,6 +78,17 @@ parameters, metrics, predictions, residuals or confusion counts, and provenance
 fields. The caller owns split integrity, persistence, access control, and any
 publication decision.
 
+`fit_regression_model` accepts `random_state` for either estimator.
+Supply `alpha`, `l1_ratio` and `max_iter` only for ElasticNet. Supply
+`learning_rate`, `n_estimators`, `max_depth`, `subsample` and
+`colsample_bytree` only for XGBoost. Passing a setting for a different
+estimator raises an error even if the value equals its default.
+
+For training and evaluation bound to an explicit partition, use
+[the Analysis helpers](../research-analysis/README.md#fitting-and-evaluating-a-partition).
+Their versioned models require the complete fitted parameters and input
+digests, including translated coordinates for ElasticNet.
+
 ## ElasticNet regression
 
 Choose a positive `alpha` and an `l1_ratio` between 0 and 1. Scikit-learn

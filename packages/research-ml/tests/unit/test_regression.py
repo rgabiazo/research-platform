@@ -313,3 +313,28 @@ def test_xgboost_regression_fails_clearly_when_dependency_is_missing(monkeypatch
             target_column="score",
             table_path="table.tsv",
         )
+
+
+@pytest.mark.parametrize("kind, option, value", [
+    ("elastic_net_regression", "learning_rate", 0.1),
+    ("elastic_net_regression", "n_estimators", 200),
+    ("elastic_net_regression", "max_depth", 6),
+    ("elastic_net_regression", "subsample", 1.0),
+    ("elastic_net_regression", "colsample_bytree", 1.0),
+    ("xgboost_regression", "alpha", 1.0),
+    ("xgboost_regression", "l1_ratio", 0.5),
+    ("xgboost_regression", "max_iter", 1000),
+])
+def test_dispatch_rejects_settings_for_another_estimator(kind, option, value):
+    with pytest.raises(ValueError, match=option):
+        fit_regression_model(
+            kind=kind, feature_rows=[{"x": 0}, {"x": 1}], targets=[0, 1], feature_columns=["x"],
+            target_column="target", table_path="train.tsv", **{option: value},
+        )
+
+
+def test_report_feature_columns_are_independent_of_fitted_model():
+    model = _fit()
+    report = _evaluate(model)
+    report["feature_columns"].append("other")
+    assert model["feature_columns"] == ["x"]

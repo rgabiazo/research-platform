@@ -83,35 +83,6 @@ def _check_plan(
     return transforms
 
 
-def _model_inputs(
-    rows: list[dict[str, str]],
-    split: dict[str, Any],
-    target_column: str,
-    *,
-    plan: dict[str, Any] | None = None,
-    model: dict[str, Any] | None = None,
-) -> tuple[Iterator[str], dict[str, str]]:
-    """Select prepared data only from an explicit plan or a trained model's recorded input."""
-
-    prepared = plan is not None
-    if model is not None:
-        if not model.get("input_table_sha256") or not model.get("split_sha256"):
-            raise ValueError("Model lacks input and split digests. Retrain before evaluation.")
-        prepared = model["input_table_sha256"] != split.get("table_sha256")
-    labels = _validate_split(split, rows=rows, target_column=target_column, prepared=prepared)
-    if plan is not None:
-        _check_plan(plan, list(rows[0]), split)
-    identity = {
-        "split_sha256": split["split_sha256"],
-        "input_table_sha256": table_sha256(rows, prepared=True) if prepared else split["table_sha256"],
-    }
-    if plan is not None and identity["input_table_sha256"] != plan["prepared_table_sha256"]:
-        raise ValueError("Prepared table differs from the preprocessing plan. Regenerate the features.")
-    if model is not None and any(model[key] != value for key, value in identity.items()):
-        raise ValueError("Evaluation requires the exact table and split used for training.")
-    return labels, identity
-
-
 def apply_standardization_plan(
     *,
     rows: list[dict[str, str]],
@@ -168,8 +139,8 @@ def validate_tabular_preparation(
     feature_columns: list[str],
     seed: int,
     test_fraction: float,
-) -> None:
-    """Reproduce a local binary split and training fit from the reviewed input bytes."""
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, str]]]:
+    """Return the split, plan and prepared rows verified against reviewed input bytes."""
 
     fields, rows = _rows_from_bytes(source_bytes, path=table_path)
     split = _json_from_bytes(split_bytes, path="split.json")
@@ -191,3 +162,4 @@ def validate_tabular_preparation(
     _, features = _rows_from_bytes(features_bytes, path="features.tsv")
     if table_sha256(features, prepared=True) != fitted["prepared_table_sha256"]:
         raise ValueError("Prepared feature output differs from the reviewed source and training fit.")
+    return split, plan, features
