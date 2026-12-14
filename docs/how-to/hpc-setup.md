@@ -199,6 +199,19 @@ values when constructing runtime plans. Use regular TSV files without
 symbolic or extra hard links. Keep the project or run directory and its
 batch directories free of links. Avoid `..` in batch paths.
 
+For filtered SLURM runs, review `batch.local_path` on the workstation.
+It is relative to the workspace or absolute for an external artifact root.
+The command's `batch_manifest` and the manifest's `batch.path` both point to
+the same filename under `hpc.remote_run_root/inputs/`. Staging checks the
+local and staged TSV against the saved digest. Unfiltered runs keep using
+the project batch. Use absolute remote workspace and artifact roots for
+execution. Rendering a plan with relative roots cannot establish where a
+remote job will look for its inputs.
+
+If an older filtered SLURM plan lacks `batch.local_path` or points to
+workstation storage, create a plan with a fresh `--run-id` and review the
+staged batch before submitting.
+
 Replan after any edit, including row reordering or changing line endings.
 Older manifests check only the evidence present. A count alone cannot
 detect substitutions or reordering. With neither count nor digest, the

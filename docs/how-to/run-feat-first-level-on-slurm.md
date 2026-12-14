@@ -257,6 +257,12 @@ partition, QoS, constraint, and node directives should appear only when configur
 per-job memory directives can set `compute.slurm.omit_mem_directive: true` in the relevant project or
 local target configuration.
 
+For a filtered SLURM plan, compare the TSV at `batch.local_path` with the
+copy under the local run's `hpc/stage/inputs/` directory. Use absolute
+remote roots for execution and check that `batch.path` and the command's
+`batch_manifest` both name the file under the remote run's `inputs/`.
+Replan with a fresh run ID if an older plan lacks this mapping.
+
 ## Submit and monitor
 
 ```bash

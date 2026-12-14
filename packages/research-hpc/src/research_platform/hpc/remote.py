@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 from typing import Any, Callable
 
@@ -53,7 +56,6 @@ def build_stage_plan(
     )
     run_root_path = Path(run_root)
     stage_dir = run_root_path / "hpc" / "stage"
-    stage_dir.mkdir(parents=True, exist_ok=True)
     connection = resolve_hpc_connection(
         manifest=manifest,
         profile_name=profile_name,
@@ -347,6 +349,85 @@ def _validate_workspace_package_transfers(
         )
 
 
+def _checked_batch_bytes(path: Path, digest: str) -> bytes:
+    entry = path.lstat()
+    if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+        raise ValueError("The filtered batch must be a regular file without links.")
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+        raise ValueError("Staging a filtered batch requires POSIX no-follow and nonblocking file access.")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        if not os.path.samestat(entry, os.fstat(fd)):
+            raise ValueError("The filtered batch changed while opening.")
+        data = handle.read()
+    current = path.lstat()
+    if not os.path.samestat(entry, current) or current.st_nlink != 1 or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("The filtered batch changed. Review the input and plan with a new run ID.")
+    return data
+
+
+def _stage_filtered_batch(
+    workspace_root: Path, run_root: Path, stage_dir: Path, manifest: dict[str, Any]
+) -> Path | None:
+    """Bind one remote command argument to its reviewed run-local file."""
+    batch = manifest.get("batch")
+    if not isinstance(batch, dict):
+        batch = {}
+    command = manifest.get("execution", {}).get("command", [])
+    arguments = [
+        arg.removeprefix("batch_manifest=") for arg in (command or ())
+        if isinstance(arg, str) and arg.startswith("batch_manifest=")
+    ]
+    remote_inputs = PurePosixPath(_require_remote_run_root(manifest)) / "inputs"
+    inputs = run_root.absolute() / "inputs"
+    local_inputs = inputs.relative_to(workspace_root) if inputs.is_relative_to(workspace_root) else inputs
+    # An argument alone can request a remote input. Keep generic local command-only staging intact.
+    reserved = {remote_inputs}
+    if batch:
+        reserved.add(PurePosixPath(local_inputs))
+    if not any(
+        isinstance(value, str) and value.endswith("-filtered.tsv") and PurePosixPath(value).parent in reserved
+        for value in (*arguments, batch.get("path"), batch.get("local_path"))
+    ):
+        return None
+    name = batch.get("name")
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or "\0" in name:
+        raise ValueError("Invalid filtered batch name.")
+    filename = f"{name}-filtered.tsv"
+    source = inputs / filename
+    remote = str(remote_inputs / filename)
+    digest = batch.get("source_sha256")
+    if (
+        not isinstance(batch.get("source_path"), str) or not batch["source_path"]
+        or not isinstance(batch.get("filters"), dict) or not batch["filters"]
+        or batch.get("local_path") != str(local_inputs / filename)
+        or batch.get("path") != remote
+        or not isinstance(command, list)
+        or arguments != [remote]
+        or not isinstance(digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+    ):
+        raise ValueError("Inconsistent filtered batch paths, command or digest. Plan with a new run ID.")
+
+    target = stage_dir / "inputs" / filename
+    try:
+        for directory in (run_root, source.parent, stage_dir.parent, stage_dir, target.parent):
+            if directory.is_symlink():
+                raise ValueError("The filtered batch and staging directories must not be links.")
+        data = _checked_batch_bytes(source, digest)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass  # Reuse a previous stage only after verifying its contents.
+        else:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+    except OSError as exc:
+        raise ValueError(f"Unable to stage the filtered batch. Review the run inputs. {exc}") from exc
+    return target
+
+
 def _stage_scope_payload(
     *,
     workspace_root: Path,
@@ -354,7 +435,9 @@ def _stage_scope_payload(
     manifest: dict[str, Any],
     stage_dir: Path,
 ) -> list[str]:
-    staged_files: list[str] = []
+    batch_target = _stage_filtered_batch(workspace_root, run_root, stage_dir, manifest)
+    staged_files = [str(batch_target)] if batch_target else []
+    stage_dir.mkdir(parents=True, exist_ok=True)
     run_root_resolved = run_root.resolve()
     copies = [run_root / "run-manifest.yaml"]
     execute_script = run_root / "execute.sh"
@@ -364,8 +447,12 @@ def _stage_scope_payload(
     if script_path:
         copies.append((workspace_root / script_path).resolve())
     for command_part in manifest.get("execution", {}).get("command", []):
+        if batch_target and str(command_part).startswith("batch_manifest="):
+            continue
         for candidate_text in _command_part_path_candidates(str(command_part)):
             candidate = Path(candidate_text)
+            if batch_target and candidate.is_absolute() and not candidate.is_relative_to(run_root_resolved):
+                continue
             if not candidate.is_absolute():
                 candidate = (workspace_root / candidate).resolve()
             if candidate.exists() and candidate.is_file():
@@ -384,9 +471,16 @@ def _stage_scope_payload(
         except ValueError:
             relative_path = Path(source_path.name)
         target_path = stage_dir / relative_path
+        if target_path == batch_target:
+            continue
         target_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source_path, target_path)
         staged_files.append(str(target_path))
+    if batch_target:
+        try:
+            _checked_batch_bytes(batch_target, manifest["batch"]["source_sha256"])
+        except OSError as exc:
+            raise ValueError(f"Cannot verify the staged batch. {exc}") from exc
     return staged_files
 
 

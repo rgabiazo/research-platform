@@ -1107,8 +1107,10 @@ rp hpc verify data \
 Inspect the returned remote check report; command completion alone does not
 prove data or infrastructure readiness.
 
-For SLURM-backed runs, the run-local filtered TSV is staged with the rest of the
-run bundle. The non-execute form below makes no remote call, but it can write a
+For filtered SLURM runs, `batch.local_path` identifies the workstation copy.
+`batch.path` and `batch_manifest` identify the TSV under the remote run's
+`inputs/` directory, even when artifacts live outside the workspace. Use
+absolute remote roots for execution. The non-execute form below makes no remote call, but it can write a
 reported local stage plan and status under the run root. Its local stage plan
 should show the file under `hpc/stage/inputs/`:
 
@@ -1121,8 +1123,9 @@ rp hpc stage \
 find "artifacts/runs/<run-id>/hpc/stage" -maxdepth 3 -type f
 ```
 
-If the remote job reports a missing `artifacts/runs/<run-id>/inputs/*-filtered.tsv`, the run bundle
-was not staged correctly and the job should be resubmitted after fixing staging.
+If an older filtered plan lacks `batch.local_path` or uses a workstation
+path for the job, replan under a fresh run ID. Check the local and staged TSV
+against `batch.source_sha256` and review the remote destination before submission.
 
 ### External analysis input roots
 

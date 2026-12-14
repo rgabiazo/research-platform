@@ -1052,6 +1052,52 @@ class CoreCliTests(unittest.TestCase):
             ],
         )
 
+    def test_slurm_preprocessing_batch_tracks_staged_input_outside_workspace(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        workspace = root / "workspace"
+        artifacts = root / "local-output"
+        project = self._write_bids_discovery_workspace(workspace)
+        settings = load_yaml(workspace / "WORKSPACE.yaml")
+        settings["paths"]["artifacts_root"] = str(artifacts)
+        write_yaml(workspace / "WORKSPACE.yaml", settings)
+        source = project / "manifests/batches/discovered_batch.tsv"
+        source.write_text("subject_id\tsession_id\nsub-001\tses-01\nsub-002\tses-01\n")
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("shutil.which", return_value=None))
+        for target in ("subprocess.run", "subprocess.Popen", "research_platform.core.cli.execute_stage_plan",
+                       "research_platform.core.cli.execute_submit_plan"):
+            self.enterContext(mock.patch(target, side_effect=AssertionError))
+        for run_id, filters in (("all", []), ("one", ["--subject-id", "001"])):
+            run = artifacts / "runs" / run_id
+            remote = root / "remote-output/runs" / run_id
+            shadow = remote / "inputs/discovered_batch-filtered.tsv"
+            shadow.parent.mkdir(parents=True)
+            shadow.write_text("different rows\n")
+            code, _ = self._run_cli_for_workspace(
+                ["run", "submit", "preprocess", "bids", "--run-id", run_id, *filters],
+                workspace_root=workspace, artifact_root=artifacts,
+                extra_env={"RP_REMOTE_WORKSPACE_ROOT": "/cluster/work", "RP_REMOTE_ARTIFACTS_ROOT": str(root / "remote-output")},
+            )
+            self.assertEqual(code, 0)
+            saved = load_yaml(run / "run-manifest.yaml")
+            stage = run / "hpc/stage"
+            self.assertEqual((stage / "run-manifest.yaml").read_bytes(), (run / "run-manifest.yaml").read_bytes())
+            expected = str(shadow) if filters else str(source.relative_to(workspace))
+            self.assertEqual(saved["batch"]["path"], expected)
+            self.assertIn(f"batch_manifest={expected}", saved["execution"]["command"])
+            if filters:
+                local = run / "inputs" / shadow.name
+                self.assertEqual(saved["batch"]["local_path"], str(local))
+                staged = (stage / "inputs" / shadow.name).read_bytes()
+                self.assertEqual(staged, local.read_bytes())
+                self.assertIn(b"sub-001\tses-01", staged)
+                self.assertNotIn(b"sub-002", staged)
+                self.assertEqual(hashlib.sha256(staged).hexdigest(), saved["batch"]["source_sha256"])
+            else:
+                self.assertNotIn("local_path", saved["batch"])
+                self.assertFalse((stage / "inputs").exists())
+            self.assertEqual(shadow.read_text(), "different rows\n")
+
     def test_literal_preprocessing_batch_is_bound_to_the_saved_plan(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         project = self._write_bids_discovery_workspace(root)

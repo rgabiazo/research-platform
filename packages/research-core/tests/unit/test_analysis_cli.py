@@ -1000,6 +1000,32 @@ class AnalysisCliTests(unittest.TestCase):
             self.assertEqual(sentinel.read_text(), "preserve")
             self.assertFalse((root / "artifacts/runs" / run_id / "run-manifest.yaml").exists())
 
+    def test_slurm_analysis_batch_tracks_staged_input_in_separate_remote_root(self):
+        root, _, _, batch, _ = self._scope_fixture()
+        name = "étude 007"
+        batch.with_name(f"{name}.tsv").write_bytes(batch.read_bytes())
+        for mode in ("slurm", "submit"):
+            code, _ = self._run_cli_for_workspace(
+                ["run", mode, "analysis", "bids", "--project", "project-scope", "--batch", name, "--run-id", mode],
+                workspace_root=root, artifact_root=root / "artifacts",
+                extra_env={"RP_REMOTE_ARTIFACTS_ROOT": "/cluster/scratch"},
+            )
+            self.assertEqual(code, 0)
+            run = root / "artifacts/runs" / mode
+            local = run / "inputs" / f"{name}-filtered.tsv"
+            saved = load_yaml(run / "run-manifest.yaml")
+            selected = saved["batch"]
+            expected = f"/cluster/scratch/runs/{mode}/inputs/{local.name}"
+            self.assertEqual(selected["path"], expected)
+            self.assertEqual(selected["local_path"], str(local.relative_to(root)))
+            self.assertIn(f"batch_manifest={expected}", saved["execution"]["command"])
+            self.assertIn(f"batch_manifest={expected}", (run / "submit.sbatch").read_text())
+            self.assertEqual(hashlib.sha256(local.read_bytes()).hexdigest(), selected["source_sha256"])
+            if mode == "submit":
+                stage = run / "hpc/stage"
+                self.assertEqual((stage / "inputs" / local.name).read_bytes(), local.read_bytes())
+                self.assertEqual((stage / "run-manifest.yaml").read_bytes(), (run / "run-manifest.yaml").read_bytes())
+
     def test_effective_scope_discovery_plan_slurm_and_verify(self):
         root, cli, verify, batch, config = self._scope_fixture()
         for mode in ("plan", "slurm"):
@@ -1011,7 +1037,9 @@ class AnalysisCliTests(unittest.TestCase):
             self.assertEqual(selected["source_row_count"], 12)
             self.assertEqual(selected["filters"], {"task_id": ["task-study"], "run_id": ["run-02"]})
             self.assertEqual(manifest["selection"]["run_id"], "run-02")
-            rendered = (root / selected["path"]).read_bytes()
+            if mode == "plan":
+                self.assertNotIn("local_path", selected)
+            rendered = (root / selected["local_path" if mode == "slurm" else "path"]).read_bytes()
             self.assertEqual(hashlib.sha256(rendered).hexdigest(), selected["source_sha256"])
             self.assertEqual(rendered.count(b"task-study\trun-02\t  keep  "), 3)
         self.assertEqual(cli("hpc", "verify", "data")[0], 0)

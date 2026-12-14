@@ -12426,6 +12426,7 @@ def _plan_bids_run(args: argparse.Namespace, *, context: dict[str, Any], mode: s
     bids_filter_root_value = str(PurePosixPath(output_dir_value) / "bids-filters")
     completion_marker_value = str(PurePosixPath(output_dir_value) / runtime_metadata["completion_marker_filename"])
     resources = _resolve_run_resources(context=context, workload=_run_resource_workload_key("preprocess", "bids"), mode=mode)
+    batch = _manifest_batch_block(context, slurm_run_paths=slurm_run_paths)
 
     command = [
         "snakemake",
@@ -12439,7 +12440,7 @@ def _plan_bids_run(args: argparse.Namespace, *, context: dict[str, Any], mode: s
         to_workspace_relative(profile_path, context["workspace_root"]),
         "--config",
         f"run_manifest={manifest_path_value}",
-        f"batch_manifest={to_workspace_relative(Path(context['batch']['path']), context['workspace_root'])}",
+        f"batch_manifest={batch['path']}",
         f"dataset_root={execution_paths['dataset_root']}",
         f"input_derivative_root={execution_paths['input_derivative_root']}",
         f"run_output_root={output_dir_value}",
@@ -12468,7 +12469,7 @@ def _plan_bids_run(args: argparse.Namespace, *, context: dict[str, Any], mode: s
             "root": to_workspace_relative(context["pipeline_root"], context["workspace_root"]),
             "profile": profile_name,
         },
-        "batch": _manifest_batch_block(context),
+        "batch": batch,
         "dataset": {
             "name": context["dataset"]["primary"],
             "root": execution_paths["dataset_root"],
@@ -12562,6 +12563,7 @@ def _plan_bids_analysis_run(
     command_script_value = str(PurePosixPath(output_dir_value) / runtime_metadata["command_script_filename"])
     completion_marker_value = str(PurePosixPath(output_dir_value) / runtime_metadata["completion_marker_filename"])
     resources = _resolve_run_resources(context=context, workload=_run_resource_workload_key("analysis", "bids"), mode=mode)
+    batch = _manifest_batch_block(context, slurm_run_paths=slurm_run_paths)
 
     command = [
         "snakemake",
@@ -12575,7 +12577,7 @@ def _plan_bids_analysis_run(
         to_workspace_relative(profile_path, context["workspace_root"]),
         "--config",
         f"run_manifest={manifest_path_value}",
-        f"batch_manifest={to_workspace_relative(Path(context['batch']['path']), context['workspace_root'])}",
+        f"batch_manifest={batch['path']}",
         f"dataset_root={execution_paths['dataset_root']}",
         f"input_derivative_root={execution_paths['input_derivative_root']}",
         f"run_output_root={output_dir_value}",
@@ -12604,7 +12606,7 @@ def _plan_bids_analysis_run(
             "root": to_workspace_relative(context["pipeline_root"], context["workspace_root"]),
             "profile": profile_name,
         },
-        "batch": _manifest_batch_block(context),
+        "batch": batch,
         "dataset": {
             "name": context["dataset"]["primary"],
             "root": execution_paths["dataset_root"],
@@ -12751,7 +12753,9 @@ def _bids_run_batch_filters(args: argparse.Namespace) -> dict[str, object]:
     }
 
 
-def _manifest_batch_block(context: dict[str, Any]) -> dict[str, Any]:
+def _manifest_batch_block(
+    context: dict[str, Any], *, slurm_run_paths: dict[str, str] | None
+) -> dict[str, Any]:
     batch = context["batch"]
     block: dict[str, Any] = {
         "name": batch["name"],
@@ -12763,6 +12767,9 @@ def _manifest_batch_block(context: dict[str, Any]) -> dict[str, Any]:
     if batch.get("source_path"):
         block["source_path"] = to_workspace_relative(Path(batch["source_path"]), context["workspace_root"])
         block["source_row_count"] = batch.get("source_row_count")
+        if slurm_run_paths:
+            block["local_path"] = block["path"]
+            block["path"] = str(PurePosixPath(slurm_run_paths["run_root"]) / "inputs" / Path(batch["path"]).name)
     if batch.get("filters"):
         block["filters"] = batch["filters"]
     return block

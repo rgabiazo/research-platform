@@ -214,7 +214,11 @@ rp run slurm preprocess bids \
 ```
 
 Inspect `artifacts/runs/$CHECK_ID/submit.sbatch`, the filtered batch, requested resources, and the
-generated Snakemake command before submission.
+generated Snakemake command before submission. Use `batch.local_path` to
+review the workstation copy. With absolute remote roots, `batch.path` and
+the command's `batch_manifest` should name the same file under the remote
+run's `inputs/` directory. Regenerate older filtered plans without this
+mapping under a fresh run ID.
 
 ## Submit and monitor
 

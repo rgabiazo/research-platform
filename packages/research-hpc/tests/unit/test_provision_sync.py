@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from copy import deepcopy
+import hashlib
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HPC_PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE_ROOT = Path(__file__).resolve().parents[4]
@@ -15,6 +18,165 @@ from research_platform.hpc.remote import build_pull_plan, build_stage_plan
 
 
 class ProvisionSyncTests(unittest.TestCase):
+    def _filtered_batch(self):
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch("subprocess.run", side_effect=AssertionError))
+        self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
+        run = workspace / "artifacts/runs/example"
+        local = run / "inputs/007-filtered.tsv"
+        local.parent.mkdir(parents=True)
+        local.write_bytes(b"subject_id\nsub-007\n")
+        (run / "run-manifest.yaml").write_text("run_id: example\n")
+        remote = workspace / "cluster/runs/example"
+        path = remote / "inputs" / local.name
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"wrong\n")
+        manifest = {
+            "run_id": "example",
+            "execution": {"command": ["example", f"batch_manifest={path}"]},
+            "batch": {
+                "name": "007", "source_path": "project/007.tsv", "filters": {"subject_id": ["sub-007"]},
+                "path": str(path), "local_path": str(local.relative_to(workspace)),
+                "source_sha256": hashlib.sha256(local.read_bytes()).hexdigest(),
+            },
+            "hpc": {"ssh_host": "example-hpc", "remote_run_root": str(remote)},
+        }
+
+        def stage(document):
+            return build_stage_plan(
+                workspace_root=workspace, run_root=run, manifest=document, status={}, exclude_file=None,
+            )["report"]
+
+        return stage, manifest, local, run / "hpc/stage/inputs" / local.name
+
+    def test_filtered_input_is_staged_without_probing_the_remote_path(self):
+        stage, manifest, source, target = self._filtered_batch()
+        remote = Path(manifest["batch"]["path"])
+        stat = Path.stat
+
+        def local_only(path, *args, **kwargs):
+            self.assertNotEqual(path, remote)
+            return stat(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", local_only):
+            for _ in range(2):
+                self.assertIn(str(target), stage(manifest)["staged_files"])
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+        self.assertEqual(remote.read_bytes(), b"wrong\n")
+
+    def test_filtered_input_requires_consistent_paths_command_and_digest(self):
+        stage, manifest, source, target = self._filtered_batch()
+        for key, value in (
+            ("name", "other"), ("path", "wrong"), ("local_path", "wrong"),
+            ("source_sha256", None), ("source_sha256", "0" * 64),
+        ):
+            changed = deepcopy(manifest)
+            changed["batch"][key] = value
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, "batch"):
+                stage(changed)
+        for key in ("local_path", "path", "source_sha256", "source_path", "filters"):
+            changed = deepcopy(manifest)
+            del changed["batch"][key]
+            with self.subTest(missing=key), self.assertRaisesRegex(ValueError, "batch"):
+                stage(changed)
+        command = manifest["execution"]["command"]
+        for values in ([], command * 2, ["batch_manifest=wrong"]):
+            changed = deepcopy(manifest)
+            changed["execution"]["command"] = values
+            with self.subTest(values=values), self.assertRaisesRegex(ValueError, "batch"):
+                stage(changed)
+        source.write_bytes(b"changed\n")
+        with self.assertRaisesRegex(ValueError, "batch"):
+            stage(manifest)
+        source.rename(source.with_name("missing.tsv"))
+        with self.assertRaisesRegex(ValueError, "batch"):
+            stage(manifest)
+        self.assertFalse(target.exists())
+
+    def test_filtered_input_rejects_edited_stage_on_repeat(self):
+        stage, manifest, _, target = self._filtered_batch()
+        stage(manifest)
+        target.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "batch"):
+            stage(manifest)
+        self.assertEqual(target.read_bytes(), b"changed")
+
+    def test_remote_filtered_argument_requires_batch_even_if_mapping_is_removed(self):
+        stage, manifest, _, target = self._filtered_batch()
+        for removed in (
+            ("local_path", "source_path"), ("local_path", "filters"), ("source_path", "filters"),
+            ("local_path", "source_path", "filters"), ("local_path", "source_path", "filters", "path"),
+            tuple(manifest["batch"]),
+        ):
+            changed = deepcopy(manifest)
+            for key in removed:
+                del changed["batch"][key]
+            if not changed["batch"]:
+                del changed["batch"]
+            with self.subTest(removed=removed), self.assertRaisesRegex(ValueError, "batch"):
+                stage(changed)
+        self.assertFalse(target.exists())
+
+    def test_legacy_local_filtered_argument_requires_replanning(self):
+        stage, manifest, _, target = self._filtered_batch()
+        batch = manifest["batch"]
+        batch["path"] = batch.pop("local_path")
+        manifest["execution"]["command"] = ["example", f"batch_manifest={batch['path']}"]
+        with self.assertRaisesRegex(ValueError, "batch"):
+            stage(manifest)
+        self.assertFalse(target.exists())
+
+    def test_filtered_input_in_manifest_requires_matching_command(self):
+        stage, manifest, _, target = self._filtered_batch()
+        for field in ("path", "local_path"):
+            for command in (["example"], ["example", "batch_manifest=sheet.csv"]):
+                changed = deepcopy(manifest)
+                changed["batch"] = {field: manifest["batch"][field]}
+                changed["execution"]["command"] = command
+                with self.subTest(field=field, command=command), self.assertRaisesRegex(ValueError, "batch"):
+                    stage(changed)
+        self.assertFalse(target.exists())
+
+    def test_unrelated_batch_metadata_does_not_add_a_transfer(self):
+        stage, manifest, source, target = self._filtered_batch()
+        for batch in (
+            {"local_path": str(source)}, {"source_path": "unrelated", "filters": {"x": 1}},
+            {"local_path": "sheet.csv", "filters": {"x": 1}},
+            {"local_path": "sheet.csv", "source_path": "data.csv"},
+        ):
+            manifest["batch"] = batch
+            manifest["execution"]["command"] = ["example"]
+            with self.subTest(batch=batch):
+                self.assertNotIn(str(target), stage(manifest)["staged_files"])
+        self.assertFalse(target.exists())
+
+    def test_filtered_input_rejects_linked_sources_and_destinations(self):
+        for location in ("source", "target"):
+            for kind in ("link", "parent", "hardlink"):
+                stage, manifest, source, target = self._filtered_batch()
+                path = source if location == "source" else target
+                external = source.parents[2] / "other"
+                external.mkdir()
+                sentinel = external / path.name
+                sentinel.write_bytes(source.read_bytes() if location == "source" else b"preserve")
+                original = sentinel.read_bytes()
+                if location == "source":
+                    source.rename(external / "original")
+                path.parent.parent.mkdir(parents=True, exist_ok=True)
+                if kind == "parent":
+                    if path.parent.exists():
+                        path.parent.rename(external / "previous")
+                    path.parent.symlink_to(external, target_is_directory=True)
+                else:
+                    path.parent.mkdir(exist_ok=True)
+                    if kind == "link":
+                        path.symlink_to(sentinel)
+                    else:
+                        path.hardlink_to(sentinel)
+                with self.subTest(location=location, kind=kind), self.assertRaisesRegex(ValueError, "batch"):
+                    stage(manifest)
+                self.assertEqual(sentinel.read_bytes(), original)
+
     def test_stage_plan_renders_push_commands_per_scope_with_scope_excludes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir)
