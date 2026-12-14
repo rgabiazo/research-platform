@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ast
 import builtins
+from dataclasses import replace
+from enum import Enum
 import json
 import math
 from pathlib import Path
@@ -43,7 +45,7 @@ def _row(
         cv_label=cv_label,
         feature_values=feature_values,
         feature_count=len(feature_values),
-        group_key=group_key or {"subject_id": "sub-01"},
+        group_key={"subject_id": "sub-01"} if group_key is None else group_key,
         source_row_index=index,
         voxel_index_hash=voxel_index_hash,
         noise_values=noise_values,
@@ -68,11 +70,11 @@ def _group(
     condition_ids: tuple[str, ...] | None = None,
     voxel_index_hash: str | None = None,
 ) -> PreparedMvpaPatternGroup:
-    resolved_group_key = group_key or {"subject_id": "sub-01"}
+    resolved_group_key = {"subject_id": "sub-01"} if group_key is None else group_key
     return PreparedMvpaPatternGroup(
         group_id=group_id,
         group_key=resolved_group_key,
-        group_by=("subject_id",),
+        group_by=tuple(resolved_group_key),
         rows=tuple(rows),
         cv_unit="run",
         cv_labels=_first_seen([row.cv_label for row in rows]),
@@ -907,6 +909,132 @@ def test_negative_diagonal_crossnobis_remains_valid() -> None:
     assert result.errors == ()
     assert result.distances[0].distance == pytest.approx(-1.0)
     assert result.distances[0].normalization_method == NOISE_NORMALIZATION_DIAGONAL
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"group_key": {"subject_id": "other"}}, {"cv_unit": "session"},
+        {"pattern_id": "p2"}, {"pattern_id": " p1"}, {"source_row_index": 2},
+        {"source_row_index": True}, {"cv_label": "fold-2 "}, {"condition_id": "a "},
+        {"feature_count": 2.0}, {"feature_count": 3}, {"event_count": False},
+        {"voxel_index_hash": "other"}, {"voxel_order": "other"},
+        {"mean_centering_applied": False}, {"mean_centering_scope": "other"},
+        {"feature_values": [True, 1.0]}, {"feature_values": [1.0, "1e-500"]},
+        {"feature_values": [math.inf, 1.0]}, {"feature_values": [1.0]},
+        {"group_key": {"subject_id": ["sub-01"]}}, {"source_row_index": -1},
+    ],
+)
+def test_prepared_row_identity_checked_before_manual_estimation(changes) -> None:
+    group = _valid_diagonal_group()
+    rows = [
+        replace(row, voxel_order="flat", noise_values=(1, 1), mean_centering_applied=True, mean_centering_scope="roi")
+        for row in group.rows
+    ]
+    rows[0] = replace(rows[0], **changes)
+
+    result = compute_mvpa_distances_from_prepared_groups(
+        [replace(group, rows=rows)],
+        engine_name=ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1,
+        noise_normalization_method="diagonal",
+    )
+
+    assert not result.distances
+    assert result.errors
+    assert result.qc_rows[0].level == "group"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"condition_ids": ()}, {"cv_labels": ()}, {"group_id": " g1"}, {"group_by": ()}, {"group_by": ("subject_id", "subject_id")},
+        {"group_key": {"subject_id": "other"}}, {"cv_unit": "session"},
+        {"cv_labels": ("fold-1",)}, {"cv_labels": ("fold-1", "fold-2", "fold-1")},
+        {"condition_ids": (" a", "b")}, {"condition_ids": ("a", "b", "c")},
+        {"condition_ids": ("b",)}, {"feature_count": 2.0}, {"voxel_index_hash": "other"},
+        {"group_key": {"subject_id": math.nan}}, {"cv_unit": None}, {"voxel_order": "flat "},
+    ],
+)
+def test_prepared_group_metadata_checked_before_pair_selection(changes) -> None:
+    result = compute_mvpa_distances_from_prepared_groups(
+        [replace(_valid_diagonal_group(), **changes)], condition_pairs=[("a", "b")]
+    )
+    assert result.errors
+    assert not result.distances
+    json.dumps(result.to_dict(), allow_nan=False)
+
+
+@pytest.mark.parametrize("column", ["cv_label", "condition_id"])
+def test_ambiguous_text_labels_fail_before_estimation(column: str) -> None:
+    class Unit(str, Enum):
+        ONE = "1"
+        TWO = "2"
+
+    rows = [
+        replace(row, **{column: Unit.ONE if getattr(row, column) in {"fold-1", "a"} else Unit.TWO})
+        for row in _valid_identity_group().rows
+    ]
+
+    result = compute_mvpa_distances_from_prepared_groups([_group(rows)])
+    assert not result.distances
+    assert result.errors
+
+
+def test_ambiguous_group_column_fails_even_with_matching_plain_row_keys() -> None:
+    class Column(str, Enum):
+        SUBJECT = "subject_id"
+
+    group = replace(_valid_identity_group(), group_by=(Column.SUBJECT,))
+    result = compute_mvpa_distances_from_prepared_groups([group])
+    assert not result.distances
+    assert result.errors
+
+
+def test_numpy_text_labels_remain_valid() -> None:
+    np = pytest.importorskip("numpy")
+    rows = [
+        {"run_id": np.str_(run), "condition_id": np.str_(condition), "feature_values": [value]}
+        for run in ("1", "2")
+        for condition, value in (("a", 1), ("b", 0))
+    ]
+    prepared = prepare_mvpa_pattern_row_groups(rows)
+    result = compute_mvpa_distances_from_prepared_groups(prepared.groups)
+    assert not prepared.errors and not result.errors
+    assert result.distances[0].distance == pytest.approx(1)
+    assert result.distances[0].context["cv_labels"] == ("1", "2")
+
+
+def test_empty_grouping_and_explicit_orders_preserve_distinct_repeated_observations() -> None:
+    group = _valid_identity_group()
+    rows = [replace(row, group_key={}) for row in group.rows]
+    rows.append(replace(rows[0], source_row_index=0, pattern_id="repeat", feature_values=("3", "4")))
+    rows[0] = replace(rows[0], voxel_index_hash="hash-a", mean_centering_applied=False)
+    group = replace(
+        group, group_id="custom", group_key={}, group_by=(), rows=rows,
+        condition_ids=("b", "a"), cv_labels=("fold-2", "fold-1"),
+    )
+
+    result = compute_mvpa_distances_from_prepared_groups([group])
+
+    assert result.errors == ()
+    distance, = result.distances
+    assert (distance.condition_id_a, distance.condition_id_b) == ("b", "a")
+    assert distance.distance == pytest.approx(2 * 3 + 3 * 4)
+    assert distance.observation_count == 5
+
+
+@pytest.mark.parametrize("same_key", [True, False])
+def test_conflicting_group_id_or_key_blocks_both_groups(same_key: bool) -> None:
+    group = _valid_identity_group()
+    key = {"subject_id": "sub-02"}
+    other = replace(group, group_id="alternate") if same_key else replace(
+        group, group_key=key, rows=[replace(row, group_key=key) for row in group.rows]
+    )
+    result = compute_mvpa_distances_from_prepared_groups([group, other])
+
+    assert not result.distances
+    assert result.errors
+    assert _codes(result) == {"duplicate_group_key" if same_key else "duplicate_group_id"}
 
 
 def test_multiple_groups_are_returned_in_deterministic_group_order() -> None:

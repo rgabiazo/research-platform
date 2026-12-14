@@ -143,6 +143,39 @@ for any nonpositive variance. Centering requires at least two retained
 features, even when `min_valid_voxels=1`. Prepared strict mode requires
 positive finite variances in each eligible run.
 
+## Preparing MVPA rows in Python
+
+`prepare_mvpa_pattern_row_groups` accepts mappings. Use nonblank text
+without surrounding whitespace for condition, CV and grouping labels.
+Convert numeric identifiers to text. For string enums whose printed name
+differs from their text, pass the underlying `.value`. Omit `pattern_id`
+to generate one from the source row index. A supplied ID must be valid
+and unique within its group, including alongside generated IDs.
+
+Omitting `usable` includes the row. Supply a boolean or case-insensitive
+text (`true`/`false`, `yes`/`no`, `y`/`n` or `1`/`0`). False excludes
+the row before feature validation. Invalid flags fail QC. Only rows with
+a true or omitted flag determine the default grouping columns. Explicit
+`group_by` columns still apply. The same boolean forms work for
+`mean_centering_applied`. Supply ordered finite real features
+or numeric text. Optional counts accept nonnegative integers or decimal
+digit strings. Blank count cells mean missing. If both `event_count`
+and `n_events` give counts, they must agree.
+
+When constructing `PreparedMvpaPatternGroup` directly, give each group a
+unique ID and a unique mapping of grouping columns to values. Use
+`group_by=()` and `group_key={}` for one ungrouped analysis. Each row
+needs the same key and CV unit as its group, a distinct nonnegative integer
+source index and the declared feature width. Use integers for counts.
+List all observed CV labels and condition IDs exactly once. The order
+of `condition_ids` controls pair order. Supplied voxel orders, index hashes
+and producer centering declarations must agree within a group. A scope of
+`none` means no centering.
+
+Check `errors` from preparation and distance computation before using
+results. Invalid rows or groups can leave other results available. Group
+checks cover every supplied row even when requesting a subset of pairs.
+
 ## Descriptive MVPA distance summaries
 
 In `research_platform.analysis.mvpa`, `distance_summary_rows_from_estimates`

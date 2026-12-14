@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
 import math
@@ -18,6 +18,7 @@ from .contracts import (
     PatternDataset,
     PatternObservation,
     _finite_distance,
+    _real_number,
 )
 from .native_reference import NativeReferenceDistanceEngine
 from .manual_crossnobis import (
@@ -36,6 +37,10 @@ from .row_preparation import (
     MvpaPatternRowPreparationQcRow,
     PreparedMvpaPatternGroup,
     PreparedMvpaPatternRow,
+    _clean_label,
+    _first_seen,
+    _group_consistency_qc,
+    _prepared_label,
 )
 
 
@@ -239,7 +244,11 @@ def compute_mvpa_distances_from_prepared_groups(
     diagonal_noise_groups_succeeded = 0
     diagonal_noise_groups_failed = 0
 
-    for group in sorted(group_rows, key=_group_sort_key):
+    valid_groups, identity_qc = _validated_groups(
+        group_rows, engine_name=engine_name, normalization_method=noise_normalization_method,
+    )
+    qc_rows.extend(identity_qc)
+    for group in sorted(valid_groups, key=_group_sort_key):
         diagonal_variances: tuple[float, ...] | None = None
         if (
             noise_normalization_method == NOISE_NORMALIZATION_DIAGONAL
@@ -309,6 +318,73 @@ def compute_mvpa_distances_from_prepared_groups(
     )
 
 
+def _validated_groups(
+    groups: Sequence[PreparedMvpaPatternGroup],
+    *,
+    engine_name: str,
+    normalization_method: str,
+) -> tuple[list[PreparedMvpaPatternGroup], list[PreparedMvpaDistanceQcRow]]:
+    """Check all IDs and keys first so neither side of a collision contributes."""
+    if any(not isinstance(group, PreparedMvpaPatternGroup) for group in groups):
+        raise ValueError("groups must contain PreparedMvpaPatternGroup values.")
+    ids = [_clean_label(group.group_id) for group in groups]
+    keys = [
+        frozenset(group.group_key.items())
+        if all(_clean_label(k) and _clean_label(v) for k, v in group.group_key.items())
+        else None
+        for group in groups
+    ]
+    id_counts = Counter(ids)
+    key_counts = Counter(keys)
+    valid: list[PreparedMvpaPatternGroup] = []
+    qc_rows: list[PreparedMvpaDistanceQcRow] = []
+    for index, (group, group_id, key) in enumerate(zip(groups, ids, keys)):
+        if group_id is None or key is None or _clean_label(group.cv_unit) is None:
+            qc_rows.append(_qc_row(
+                level="group", status="failed", code="invalid_prepared_group",
+                message=f"Group at position {index} requires nonblank unpadded text for group_id, group_key and cv_unit.",
+                group_id=group_id,
+            ))
+            continue
+        if id_counts[group_id] > 1 or key_counts[key] > 1:
+            field_name = "group_id" if id_counts[group_id] > 1 else "group_key"
+            qc_rows.append(_qc_row(
+                level="group", status="failed", code=f"duplicate_{field_name}",
+                message=f"Group {group_id} requires a unique {field_name}.",
+                group_id=group_id, group_key=group.group_key, cv_unit=group.cv_unit,
+            ))
+            continue
+
+        failures = _group_consistency_qc(group)
+        for failure in failures:
+            code = failure.code
+            if code == "feature_width_mismatch":
+                code = "prepared_feature_width_mismatch"
+            if code == "voxel_index_hash_mismatch" and normalization_method == NOISE_NORMALIZATION_DIAGONAL:
+                code = "diagonal_noise_voxel_hash_mismatch"
+                if engine_name == ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1:
+                    code = "manual_diagonal_noise_voxel_hash_mismatch"
+            qc_rows.append(_qc_row(
+                level="group", status="failed", code=code, message=failure.message,
+                group_id=group_id, group_key=group.group_key, cv_unit=group.cv_unit,
+            ))
+        if failures:
+            continue
+        try:
+            for row in group.rows:
+                message = f"Group {group_id} pattern {row.pattern_id!r} requires finite real feature values."
+                for value in row.feature_values:
+                    _real_number(value, message=message)
+        except ValueError as exc:
+            qc_rows.append(_qc_row(
+                level="group", status="failed", code="invalid_feature_values", message=str(exc),
+                group_id=group_id, group_key=group.group_key, cv_unit=group.cv_unit,
+            ))
+            continue
+        valid.append(group)
+    return valid, qc_rows
+
+
 def _compute_group_distances(
     group: PreparedMvpaPatternGroup,
     *,
@@ -325,23 +401,9 @@ def _compute_group_distances(
     warn_dropped_feature_fraction: float,
 ) -> tuple[tuple[PreparedMvpaDistanceRow, ...], tuple[PreparedMvpaDistanceQcRow, ...]]:
     rows = tuple(group.rows)
-    try:
-        group_condition_order = _group_condition_order(group, rows)
-    except ValueError as exc:
-        return (), (
-            _qc_row(
-                level="group",
-                status="failed",
-                code="invalid_condition_order",
-                message=f"Group {group.group_id} has invalid condition_ids: {exc}",
-                group_id=group.group_id,
-                group_key=group.group_key,
-                cv_unit=group.cv_unit,
-            ),
-        )
     selected_condition_order, allowed_pair_keys, condition_pair_ids, pair_qc_rows = _selected_condition_order(
         group,
-        condition_order=group_condition_order,
+        condition_order=group.condition_ids,
         selected_pairs=selected_pairs,
     )
     if pair_qc_rows:
@@ -1170,7 +1232,7 @@ def _mean_prepared_vectors(vectors: Sequence[Sequence[float]]) -> tuple[float, .
     sums = [0.0] * feature_count
     for vector in vectors:
         for index, value in enumerate(vector):
-            sums[index] += value
+            sums[index] += float(value)
     return tuple(value / len(vectors) for value in sums)
 
 
@@ -1349,23 +1411,6 @@ def _group_validation_qc_rows(
                     )
                 )
 
-    width_mismatches = tuple(row.pattern_id for row in rows if len(row.feature_values) != group.feature_count)
-    if width_mismatches:
-        qc_rows.append(
-            _qc_row(
-                level="group",
-                status="failed",
-                code="prepared_feature_width_mismatch",
-                message=(
-                    f"Group {group.group_id} has prepared rows whose feature width does not match "
-                    f"group.feature_count: {_joined(width_mismatches)}."
-                ),
-                group_id=group.group_id,
-                group_key=group.group_key,
-                cv_unit=group.cv_unit,
-            )
-        )
-
     return tuple(qc_rows)
 
 
@@ -1530,23 +1575,6 @@ def _ordered_estimates(
     )
 
 
-def _group_condition_order(
-    group: PreparedMvpaPatternGroup,
-    rows: Sequence[PreparedMvpaPatternRow],
-) -> tuple[str, ...]:
-    raw_order = tuple(group.condition_ids) or _first_seen(row.condition_id for row in rows)
-    condition_order = _validated_condition_order(raw_order, label=f"group {group.group_id} condition_ids")
-    known_conditions = set(condition_order)
-    missing_observed = tuple(
-        condition_id
-        for condition_id in _first_seen(row.condition_id for row in rows)
-        if condition_id not in known_conditions
-    )
-    if missing_observed:
-        raise ValueError(f"condition_ids is missing observed conditions: {_joined(missing_observed)}.")
-    return condition_order
-
-
 def _validated_condition_pairs(
     condition_pairs: Sequence[Any] | None,
 ) -> tuple[_ConditionPairSelection, ...] | None:
@@ -1561,7 +1589,9 @@ def _validated_condition_pairs(
     for index, raw_pair in enumerate(condition_pairs, start=1):
         pair_id: str | None = None
         if isinstance(raw_pair, Mapping):
-            pair_id = _optional_present_label(raw_pair.get("id") or raw_pair.get("name"))
+            raw_id = raw_pair.get("id") or raw_pair.get("name")
+            if raw_id is not None:
+                pair_id = _prepared_label(raw_id, field_name="condition_pair_id")
             raw_values = (
                 raw_pair.get("left", raw_pair.get("condition_id_a", raw_pair.get("condition_a"))),
                 raw_pair.get("right", raw_pair.get("condition_id_b", raw_pair.get("condition_b"))),
@@ -1577,8 +1607,8 @@ def _validated_condition_pairs(
                 raise ValueError(f"condition_pairs item {index} must contain exactly two condition ids.")
         if raw_values[0] is None or raw_values[1] is None:
             raise ValueError(f"condition_pairs item {index} must contain exactly two condition ids.")
-        condition_id_a = _non_empty_label(raw_values[0], field_name="condition_pairs")
-        condition_id_b = _non_empty_label(raw_values[1], field_name="condition_pairs")
+        condition_id_a = _prepared_label(raw_values[0], field_name="condition_pairs")
+        condition_id_b = _prepared_label(raw_values[1], field_name="condition_pairs")
         if condition_id_a == condition_id_b:
             raise ValueError("condition_pairs must contain two distinct condition ids per pair.")
         pair_key = frozenset((condition_id_a, condition_id_b))
@@ -1615,23 +1645,6 @@ def _validated_threshold_sweeps(value: Sequence[Mapping[str, Any]] | None) -> tu
             raise ValueError(f"threshold_sweeps item {index} min_observations must be non-negative.")
         sweeps.append(_ThresholdSweep(threshold_id, min_events=min_events, min_observations=min_observations))
     return tuple(sweeps)
-
-
-def _validated_condition_order(values: Sequence[str], *, label: str) -> tuple[str, ...]:
-    if isinstance(values, (str, bytes)):
-        raise ValueError(f"{label} must be a sequence of condition ids, not a string.")
-    resolved: list[str] = []
-    seen: set[str] = set()
-    duplicates: list[str] = []
-    for value in values:
-        condition_id = _non_empty_label(value, field_name=label)
-        if condition_id in seen and condition_id not in duplicates:
-            duplicates.append(condition_id)
-        seen.add(condition_id)
-        resolved.append(condition_id)
-    if duplicates:
-        raise ValueError(f"{label} must be unique: {_joined(duplicates)}.")
-    return tuple(resolved)
 
 
 def _validated_engine_name(engine_name: str) -> str:
@@ -1945,18 +1958,7 @@ def _feature_names(feature_count: int) -> tuple[str, ...]:
 
 
 def _group_sort_key(group: PreparedMvpaPatternGroup) -> tuple[tuple[tuple[str, str], ...], str]:
-    group_key = dict(group.group_key)
-    return (
-        tuple((str(column), str(group_key.get(column, ""))) for column in group.group_by),
-        str(group.group_id),
-    )
-
-
-def _first_seen(values: Iterable[object]) -> tuple[str, ...]:
-    ordered: OrderedDict[str, None] = OrderedDict()
-    for value in values:
-        ordered[str(value)] = None
-    return tuple(ordered)
+    return tuple((column, group.group_key[column]) for column in group.group_by), group.group_id
 
 
 def _joined(values: Iterable[object]) -> str:

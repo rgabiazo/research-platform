@@ -48,6 +48,7 @@ _PATTERN_PREPARED_ROW_COLUMNS = (
     "noise_usable",
     "noise_feature_count",
     "noise_voxel_index_hash",
+    "noise_status",
 )
 _PATTERN_ROW_COLUMNS = _PATTERN_GROUP_OUTPUT_COLUMNS + _PATTERN_PREPARED_ROW_COLUMNS
 _PATTERN_QC_COLUMNS = (

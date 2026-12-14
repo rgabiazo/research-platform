@@ -58,6 +58,7 @@ _PATTERN_ROW_HEADER = [
     "noise_usable",
     "noise_feature_count",
     "noise_voxel_index_hash",
+    "noise_status",
 ]
 _PATTERN_QC_HEADER = [
     "level",
@@ -155,6 +156,7 @@ def _pattern_result() -> MvpaPatternRowPreparationResult:
         noise_usable=True,
         noise_feature_count=2,
         noise_voxel_index_hash="hash-a",
+        noise_status="ok",
     )
     group = PreparedMvpaPatternGroup(
         group_id="g1",
@@ -316,6 +318,7 @@ def test_prepared_pattern_outputs_write_rows_qc_and_deterministic_columns(tmp_pa
     assert rows[0]["feature_values"] == "[1.0,2.5]"
     assert rows[0]["noise_values"] == "[0.25,0.5]"
     assert rows[0]["noise_usable"] == "true"
+    assert rows[0]["noise_status"] == "ok"
 
     qc_rows = _read_tsv(output_root / qc_path)
     assert len(qc_rows) == 1
@@ -552,6 +555,7 @@ def test_runtime_outputs_preserve_grouping_columns_and_condition_pair_ids(tmp_pa
     assert pattern_rows[0]["task_id"] == "task-alpha"
     assert pattern_rows[0]["mean_centering_applied"] == "true"
     assert pattern_rows[0]["event_count"] == "2"
+    assert pattern_rows[0]["noise_status"] == ""
 
     assert _header(output_root / "distances/rows.tsv") == [*_DISTANCE_HEADER, "participant_id", "task_id"]
     distance_rows = _read_tsv(output_root / "distances/rows.tsv")

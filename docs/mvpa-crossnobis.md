@@ -292,6 +292,12 @@ and [ADR-0017](decisions/ADR-0017-materialized-mvpa-pattern-tables.md).
 
 ## Distance conventions
 
+For [Python row preparation](../packages/research-analysis/README.md#preparing-mvpa-rows-in-python),
+keep pattern IDs unique within each group, including repeated observations
+in the same condition and CV unit. Check that any voxel order, index hash
+and producer centering declarations agree across the group. Review failed
+QC before interpreting results.
+
 Prepared crossnobis defaults to `native_reference` with identity normalization.
 Keep features in the same order and use independent CV units. Average repeated
 observations within each condition and unit. For a condition pair let
@@ -442,6 +448,11 @@ Those 13 source and analysis files are committed with the top-level marker:
 ```text
 manifest.json
 ```
+
+In `analysis/prepared-patterns/rows.tsv`, the optional `noise_status`
+column follows `noise_voxel_index_hash` and records the producer’s reason
+alongside `noise_usable`. Read columns by name. A blank cell or a missing
+column in an older file means the status is unknown.
 
 `analysis/prepared-distances/distances.tsv` is the runtime's RDM-ready
 pairwise-distance table. Producing a separately exported RDM table or figure
