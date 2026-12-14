@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 import re
@@ -83,7 +84,13 @@ def _format_scalar(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
-        return str(value)
+        text = str(value)
+        if isinstance(value, float) and "e" in text:
+            # The YAML readers recognize a float by its decimal point.
+            text = format(Decimal(text), "f")
+            if "." not in text:
+                text += ".0"
+        return text
     text = str(value)
     if not text:
         return '""'

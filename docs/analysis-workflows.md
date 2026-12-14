@@ -386,8 +386,9 @@ scientific output is written.
 
 In a tabular project, `models.default` accepts only `kind`,
 `feature_columns`, `learning_rate` and `iterations`. The last two are
-optional and default to 0.2 and 350. Remove any other settings before
-planning a run.
+optional and default to 0.2 and 350. Write small learning rates as unquoted
+decimals, for example `learning_rate: 0.00001`. Generated YAML plans preserve
+the numeric value when reloaded. Remove any other settings before planning a run.
 
 The public synthetic binary model uses this exact order:
 

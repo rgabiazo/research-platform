@@ -325,6 +325,29 @@ def _plan_and_execute_train(*, workspace_root: Path, artifact_root: Path, run_id
     return artifact_root / "runs" / run_id
 
 
+def test_small_decimal_learning_rate_survives_training_plan_and_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent), prepend=os.pathsep)
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    project, _, _ = _write_workspace(workspace)
+    settings = project / "config" / "models.yaml"
+    settings.write_text(
+        settings.read_text(encoding="utf-8").replace("learning_rate: 0.2", "learning_rate: 0.00001"),
+        encoding="utf-8",
+    )
+    run = artifacts / "runs" / "small-rate"
+    args = ["train", "model", "--project", "test-tabular", "--run-id", run.name]
+    for command in (["run", "plan", *args], ["run", "local", *args, "--execute"]):
+        code, output = _run_cli(command, workspace_root=workspace, artifact_root=artifacts)
+        assert code == 0, output
+    manifest = load_yaml(run / "run-manifest.yaml")
+    model = json.loads((run / "outputs" / "model.json").read_bytes())
+    assert manifest["settings"]["model"]["learning_rate"] == model["learning_rate"] == 0.00001
+    assert load_yaml(run / "status.yaml")["state"] == "succeeded"
+
+
 def test_each_command_reparses_features_once_and_rechecks_every_read(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     artifacts = workspace / "artifacts"
