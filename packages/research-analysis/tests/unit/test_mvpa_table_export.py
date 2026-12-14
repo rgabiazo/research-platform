@@ -746,3 +746,32 @@ def test_table_refuses_underflowed_distance(tmp_path: Path) -> None:
     )
     assert not result["valid"] and "distance" in str(result["errors"])
     assert not any(Path(output["path"]).exists() for output in result["outputs"].values())
+
+
+@pytest.mark.parametrize("second", ["data.tsv", "DATA.tsv", "ｄata.tsv"])
+def test_table_output_names_are_portably_distinct(tmp_path: Path, second: str) -> None:
+    config = _config(outputs={"path": "reports", "filenames": {
+        "subject_level_distances": "data.tsv", "subject_level_audit": second,
+    }})
+    for source in ("encoding_main", "recognition_main"):
+        _write_source(tmp_path, source, [{"subject_id": "1"}, {"subject_id": "2"}])
+    for execute in (False, True):
+        result = plan_or_execute_mvpa_table_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+        )
+        assert not result["valid"] and not result["executed"] and "duplicate" in str(result["errors"]).lower()
+        assert not (tmp_path / "reports").exists()
+
+
+@pytest.mark.parametrize("total,subject_rows,valid", [
+    (4, 40, False), (None, 42, False), (40, 4, False), (4, 4.0, True), (None, 4, True), (4, None, True),
+])
+def test_table_checks_each_expected_total(tmp_path: Path, total, subject_rows, valid: bool) -> None:
+    for source in ("encoding_main", "recognition_main"):
+        _write_source(tmp_path, source, [{"subject_id": "1"}, {"subject_id": "2"}])
+    config = _config(expected={"total_rows": total, "subject_level_rows": subject_rows})
+    result = plan_or_execute_mvpa_table_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"] is valid and result["executed"] is valid
+    assert all(Path(output["path"]).exists() is valid for output in result["outputs"].values())

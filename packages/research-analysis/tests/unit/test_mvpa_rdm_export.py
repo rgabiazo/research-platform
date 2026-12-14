@@ -881,3 +881,35 @@ def test_rdm_keeps_custom_group_constant_across_pairs(tmp_path: Path, varies: bo
     }
     result = _plan(tmp_path, rdm)
     assert result["valid"] is (not varies), result["errors"]
+
+
+@pytest.mark.parametrize("use_default", [True, False])
+def test_rdm_reads_selected_tables_only_and_reports_default_columns(tmp_path: Path, monkeypatch, use_default: bool) -> None:
+    from research_platform.analysis.mvpa import rdm_export
+
+    default = _write_table(tmp_path, _rows_for_two_condition())
+    selected = _write_table(tmp_path, _rows_for_two_condition(), filename="extra.tsv", columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id", "crossnobis", "extra",
+    ])
+    if not use_default:
+        default.write_text("x\tx\n")
+    reads = []
+    reader = rdm_export.read_table
+
+    def read(path, errors):
+        reads.append(path)
+        return reader(path, errors)
+
+    monkeypatch.setattr(rdm_export, "read_table", read)
+    config = _config(rdms=[
+        _two_condition_rdm(enabled=use_default),
+        _two_condition_rdm(enabled=use_default, rdm_id="again", output_basename="another"),
+        _two_condition_rdm(rdm_id="extra", input={"relative_path": str(selected.relative_to(tmp_path))},
+                           output_basename="extra"),
+    ])
+    result = plan_or_execute_mvpa_rdm_export(config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path})
+    assert result["valid"], result["errors"]
+    assert reads == ([default, selected] if use_default else [selected])
+    assert result["input_table"]["columns"] == (default.read_text().splitlines()[0].split("\t") if use_default else [])
+    assert result["input_table"]["row_count"] == (5 if use_default else 0)
+    assert result["rdms"][-1]["input_table"]["columns"][-1] == "extra"

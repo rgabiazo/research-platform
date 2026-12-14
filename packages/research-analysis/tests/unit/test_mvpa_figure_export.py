@@ -695,3 +695,11 @@ def test_pooled_precision_reaches_figure_summary(tmp_path: Path, pairs: list, ke
     assert all(isinstance(row["crossnobis"], float) for row in export["plot_data_rows"])
     assert export["plot_data_rows"][0]["pooled_mean_ratio"] == "10000000000000001/2"
     json.dumps(result, allow_nan=False)
+
+
+@pytest.mark.parametrize("alias", ["input", "input_table"])
+def test_figure_rejects_item_input_override(tmp_path: Path, alias: str) -> None:
+    _write_table(tmp_path, _rows_for_strip())
+    config = _config(figures=[_strip_figure(**{alias: {"path": "missing.tsv"}})])
+    result = plan_or_execute_mvpa_figure_export(config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path})
+    assert not result["valid"] and alias in str(result["errors"])

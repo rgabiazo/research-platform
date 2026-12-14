@@ -363,21 +363,37 @@ def _check_pooling(row: dict[str, str], label: str, errors: list[str], *, report
 
 
 def read_table(path: Path, errors: list[str], *, reported_summary: bool = False) -> tuple[list[dict[str, str]], tuple[str, ...]]:
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-        columns = tuple(reader.fieldnames or ())
-        if len(columns) != len(set(columns)):
-            errors.append(f"{path.name} has duplicate column names. Regenerate the table.")
-            return [], columns
-        rows = list(reader)
-        if any(None in row or None in row.values() for row in rows):
+    try:
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle, delimiter="\t", strict=True)
+            columns = tuple(reader.fieldnames or ())
+            if not columns or any(not name.strip() or '"' in name or "\x00" in name for name in columns):
+                errors.append(f"{path.name} requires nonempty, correctly quoted column names.")
+                return [], ()
+            if len(columns) != len(set(columns)):
+                errors.append(f"{path.name} has duplicate column names. Regenerate the table.")
+                return [], columns
+            rows = list(reader)
+    except UnicodeDecodeError:
+        errors.append(f"Cannot decode {path.name}. Save the TSV as UTF-8.")
+        return [], ()
+    except csv.Error:
+        errors.append(f"Cannot parse {path.name}. Check TSV quoting and field sizes.")
+        return [], ()
+    except OSError:
+        errors.append(f"Cannot read {path.name}. Check availability and read permissions.")
+        return [], ()
+    for number, row in enumerate(rows, start=2):
+        if None in row or None in row.values():
             errors.append(f"{path.name} contains a row with the wrong number of fields.")
             return [], columns
-        for number, row in enumerate(rows, start=2):
-            _check_row(row, f"{path.name} row {number}", errors, reported_summary=reported_summary)
-        if not reported_summary:
-            check_condition_pairs(rows, errors)
-        return rows, columns
+        if any("\x00" in value for value in row.values()):
+            errors.append(f"{path.name} row {number} contains a null character.")
+            return [], columns
+        _check_row(row, f"{path.name} row {number}", errors, reported_summary=reported_summary)
+    if not reported_summary:
+        check_condition_pairs(rows, errors)
+    return rows, columns
 
 
 def participant_id(value: Any) -> str:

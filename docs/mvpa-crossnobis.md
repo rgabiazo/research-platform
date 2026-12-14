@@ -899,8 +899,50 @@ kind. Use letters, numbers, underscores, dots or hyphens in filename
 stems. Start with a letter, number or underscore. Avoid trailing dots
 and names that differ only in case or Unicode normalization.
 Use nonempty display labels. Plans reject conflicting destinations.
-Execution checks for Matplotlib before writing publication tables if
-figures are requested. A later rendering failure can leave partial files.
+
+### Writing experimental MVPA exports
+
+For table, figure, RDM and publication exports, use a named `root_ref`
+and a relative `path`. Omit optional paths to select defaults. Replace
+blank paths, unknown template names and conflicting settings before
+rerunning. Use one spelling for each setting. If you supply both `path`
+and `relative_path`, or both `input` and `input_table`, they must agree.
+Table sources also accept `distances_path`. A source link must resolve
+within its named root. Keep output directories and filenames below the
+named root free of symbolic links.
+
+Use UTF-8 TSV inputs with unique, nonempty column names. Quote fields
+containing tabs or line breaks and double any embedded quotation marks.
+Check permissions, encoding, quoting and field sizes if a table fails to
+load. Specify one input for the whole figure export. RDMs can override
+their input individually. The RDM plan reports the default table’s
+columns and row count only when an active matrix reads it. Check each
+matrix’s `input_table` for its actual source.
+
+Skip disabled exports and remove disabled table sources before planning.
+Individual figures, RDMs and publication table families can use
+`enabled: false`. With no active outputs, `executed` stays false.
+For publication, remove `enabled` from the `tables` and `figures`
+containers, individual phase groups and RDM summary sources. List only
+the intended groups and sources, then review the FDR families. Omit
+`figures.items` for the default plots or set it to `[]` to omit those
+plots. Configure manuscript figures separately.
+
+Inspect the plan, then pass the boolean `execute=True` to write. Choose
+fresh destinations on a filesystem supporting hard links. Execution
+stages all requested files together and checks for rendering failures,
+fatal layout warnings and missing or empty files before publishing any.
+Figure and RDM manifests hash their other outputs with SHA-256.
+
+Files become visible one at a time, with manifests last. A competing
+creator keeps its file. If a link fails, the exporter attempts to remove
+its own links and reports any cleanup it cannot confirm. Check `valid`
+and `executed` before using the complete set and inspect `errors` on
+failure. If publication succeeds but staging cleanup fails, `executed`
+stays true. Check `warnings` and inspect the output directory for a
+remaining `.mvpa-` directory. Keep parent directories and published files
+stable during the operation. There is no atomic switch for the whole set, protection against
+hostile replacement or automatic recovery after a process or host crash.
 
 Regenerate pooled figures, RDMs, publication tables and adjusted values
 from original inputs if earlier exports rounded participant means before

@@ -2,18 +2,14 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-import csv
 import itertools
-import json
 import math
-import os
 from pathlib import Path
-import tempfile
 from typing import Any
 
-from research_platform.utils.hashing import file_sha256 as _sha256
 from research_platform.utils.text import optional_text as _optional_text
 
+from ._export_files import output_hashes, publish_outputs, write_manifest, write_tsv
 from ._inference import reject_inference_settings, student_summary, validate_interval
 from ._participants import (
     CONTEXT,
@@ -27,7 +23,15 @@ from ._participants import (
     read_table,
     validate_selection,
 )
-from ._path_safety import configured_path_is_unsafe, published_value_contains_local_path_reference, safe_stem, validate_targets
+from ._path_safety import (
+    export_path,
+    export_roots,
+    validate_input_settings,
+    published_value_contains_local_path_reference,
+    safe_stem,
+    validate_path_settings,
+    validate_targets,
+)
 from .contracts import _real_number
 
 
@@ -76,6 +80,8 @@ def validate_mvpa_rdm_export_document(document: Mapping[str, Any] | Any) -> list
     payload = _payload(document)
     errors: list[str] = []
     validate_selection(payload, "mvpa_rdm_export", errors, filters_allowed=False)
+    if payload.get("enabled") is False:
+        errors.append("This export is disabled. Skip this command or enable the export.")
     reject_inference_settings(payload, "mvpa_rdm_export", errors)
     rdm_set = _identifier(payload, "name", "id", "rdm_set")
     if rdm_set is None:
@@ -83,19 +89,12 @@ def validate_mvpa_rdm_export_document(document: Mapping[str, Any] | Any) -> list
     elif not _safe_label(rdm_set):
         errors.append("mvpa_rdm_export.name must be a safe label.")
 
-    raw_input = payload.get("input") or payload.get("input_table")
-    if raw_input is not None and not isinstance(raw_input, Mapping):
-        errors.append("mvpa_rdm_export.input must be a mapping when defined.")
-    elif isinstance(raw_input, Mapping):
-        _validate_input_config(raw_input, label="mvpa_rdm_export.input", errors=errors)
-
+    validate_input_settings(payload, "mvpa_rdm_export", errors)
     outputs = payload.get("outputs", {})
     if outputs is not None and not isinstance(outputs, Mapping):
         errors.append("mvpa_rdm_export.outputs must be a mapping when defined.")
     elif isinstance(outputs, Mapping):
-        path = _optional_text(outputs.get("path") or outputs.get("relative_path"))
-        if path is not None and configured_path_is_unsafe(path):
-            errors.append("mvpa_rdm_export.outputs.path must be relative and stay under its root_ref.")
+        validate_path_settings(outputs, "mvpa_rdm_export.outputs", errors)
         root_ref = _optional_text(outputs.get("root_ref"))
         if root_ref is not None and not _safe_label(root_ref):
             errors.append("mvpa_rdm_export.outputs.root_ref must be a safe label.")
@@ -123,8 +122,7 @@ def plan_or_execute_mvpa_rdm_export(
     payload = _payload(document)
     config_errors = validate_mvpa_rdm_export_document(document)
     rdm_set = _optional_text(payload.get("name") or payload.get("id") or payload.get("rdm_set")) or "mvpa_rdm_export"
-    workspace = Path(workspace_root).resolve()
-    roots = {str(key): Path(value).expanduser().resolve() for key, value in root_refs.items()}
+    roots = export_roots(root_refs, execute, config_errors)
     input_path, input_relative_path, input_errors = _input_table_path(payload, rdm_set=rdm_set, roots=roots)
     output_root, output_relative_root, output_errors = _output_root(payload, rdm_set=rdm_set, roots=roots)
     rdm_targets = {
@@ -133,16 +131,13 @@ def plan_or_execute_mvpa_rdm_export(
     }
     errors: list[str] = [*config_errors, *output_errors]
     warnings: list[str] = []
-    default_source_rows: list[dict[str, str]] = []
-    default_input_columns: tuple[str, ...] = ()
-    input_columns: tuple[str, ...] = ()
-    if not errors and not input_errors and input_path.is_file():
-        default_source_rows, default_input_columns = read_table(input_path, errors)
-        input_columns = default_input_columns
-
+    default_table: tuple[list[dict[str, str]], tuple[str, ...]] | None = None
     rdm_results: list[dict[str, Any]] = []
     if not errors:
         for rdm in _rdm_mappings(payload):
+            if not rdm.get("enabled", True):
+                rdm_results.append(_empty_rdm_result(rdm, targets=rdm_targets[_rdm_id(rdm)]))
+                continue
             rdm_input_path, rdm_input_relative_path, rdm_input_errors = _rdm_input_table_path(
                 payload,
                 rdm,
@@ -158,22 +153,22 @@ def plan_or_execute_mvpa_rdm_export(
             }
             if rdm_input_errors:
                 result = _empty_rdm_result(rdm, targets=rdm_targets[_rdm_id(rdm)], input_table=rdm_input)
-                result["status"] = "error" if result["status"] != "disabled" else "disabled"
+                result["status"] = "error"
                 result["errors"] = _unique([*result["errors"], *rdm_input_errors])
                 rdm_results.append(result)
                 errors.extend(result["errors"])
                 continue
             if not rdm_input_path.is_file():
                 result = _empty_rdm_result(rdm, targets=rdm_targets[_rdm_id(rdm)], input_table=rdm_input)
-                if result["status"] != "disabled":
-                    result["status"] = "error"
-                    result["errors"] = [f"MVPA subject-level table is missing: {rdm_input_relative_path}."]
-                    errors.extend(result["errors"])
+                result["status"] = "error"
+                result["errors"] = [f"MVPA subject-level table is missing: {rdm_input_relative_path}."]
+                errors.extend(result["errors"])
                 rdm_results.append(result)
                 continue
-            if rdm_input_path == input_path and default_source_rows:
-                source_rows = default_source_rows
-                input_columns = default_input_columns
+            if rdm_input_path == input_path:
+                if default_table is None:
+                    default_table = read_table(rdm_input_path, errors)
+                source_rows, input_columns = default_table
             else:
                 source_rows, input_columns = read_table(rdm_input_path, errors)
             rdm_input["row_count"] = len(source_rows)
@@ -194,46 +189,41 @@ def plan_or_execute_mvpa_rdm_export(
             targets = rdm_targets[_rdm_id(rdm)]
             rdm_results.append(_empty_rdm_result(rdm, targets=targets))
 
+    active = [result for result in rdm_results if result.get("status") != "disabled"]
+    groups = [result["outputs"] for result in active]
     if not errors:
-        validate_targets(
-            (target for result in rdm_results if result.get("status") != "disabled"
-             for target in result["outputs"].values()),
-            output_root, errors, execute=execute,
-        )
+        validate_targets((record for group in groups for record in group.values()), output_root, errors, execute=execute)
 
-    if execute and not errors:
+    if execute is True and active and not errors:
         try:
             plt = _load_matplotlib_pyplot()
         except ImportError as exc:
             errors.append(str(exc))
-            plt = None
-        if plt is not None:
-            for rdm_result in rdm_results:
-                if rdm_result["status"] == "disabled":
-                    continue
-                render_warnings = _render_and_write_rdm(
-                    plt,
-                    rdm_result,
-                    input_relative_path=str(_mapping(rdm_result.get("input_table")).get("relative_path") or input_relative_path),
-                    execute=execute,
-                )
-                rdm_result["layout_warnings"] = _unique([*rdm_result.get("layout_warnings", []), *render_warnings])
-                rdm_result["warnings"] = _unique([*rdm_result["warnings"], *render_warnings])
-                warnings.extend(render_warnings)
-                if rdm_result["layout_warnings"] and bool(_mapping(rdm_result["config"]).get("fail_on_layout_warning")):
-                    errors.append(f"RDM {rdm_result['rdm_id']} has layout warning(s).")
+        else:
+            def write() -> None:
+                for result in active:
+                    layout = _render_and_write_rdm(plt, result, input_relative_path=result["input_table"]["relative_path"])
+                    result["layout_warnings"] = layout
+                    result["warnings"] = _unique([*result["warnings"], *layout])
+                    warnings.extend(layout)
+                    if layout and result["config"].get("fail_on_layout_warning"):
+                        errors.append(f"RDM {result['rdm_id']} has layout warning(s).")
+                        return
+
+            publish_outputs(output_root, groups, write, errors, warnings)
 
     valid = not errors
+    executed = execute is True and valid and bool(active)
     return {
         "valid": valid,
-        "executed": bool(execute and valid),
+        "executed": executed,
         "rdm_set": rdm_set,
         "input_table": {
             "relative_path": input_relative_path,
             "path": input_path.as_posix(),
             "exists": input_path.is_file(),
-            "row_count": len(default_source_rows),
-            "columns": list(input_columns),
+            "row_count": len(default_table[0]) if default_table else 0,
+            "columns": list(default_table[1]) if default_table else [],
             "errors": input_errors,
         },
         "output_root": {
@@ -243,7 +233,7 @@ def plan_or_execute_mvpa_rdm_export(
         "rdms": [
             _public_rdm_result(
                 result,
-                executed=bool(execute and valid),
+                executed=executed,
                 input_relative_path=str(_mapping(result.get("input_table")).get("relative_path") or input_relative_path),
             )
             for result in rdm_results
@@ -286,11 +276,7 @@ def _validate_rdm_mapping(rdm: Mapping[str, Any], *, index: int, seen_ids: set[s
         errors.append(f"mvpa_rdm_export.rdms[{index}].rdm_id duplicates {rdm_id!r}.")
     if rdm_id is not None:
         seen_ids.add(rdm_id)
-    raw_input = rdm.get("input") or rdm.get("input_table")
-    if raw_input is not None and not isinstance(raw_input, Mapping):
-        errors.append(f"mvpa_rdm_export.rdms[{index}].input must be a mapping when defined.")
-    elif isinstance(raw_input, Mapping):
-        _validate_input_config(raw_input, label=f"mvpa_rdm_export.rdms[{index}].input", errors=errors)
+    validate_input_settings(rdm, f"rdms[{index}]", errors)
     kind = _optional_text(rdm.get("kind"))
     if kind not in SUPPORTED_RDM_KINDS:
         errors.append(f"mvpa_rdm_export.rdms[{index}].kind must be one of: {', '.join(SUPPORTED_RDM_KINDS)}.")
@@ -414,21 +400,6 @@ def _validate_rdm_mapping(rdm: Mapping[str, Any], *, index: int, seen_ids: set[s
     return errors
 
 
-def _validate_input_config(config: Mapping[str, Any], *, label: str, errors: list[str]) -> None:
-    path = _optional_text(config.get("path") or config.get("relative_path"))
-    if path is not None and configured_path_is_unsafe(path):
-        errors.append(f"{label}.path must be relative and stay under its root_ref.")
-    root_ref = _optional_text(config.get("root_ref"))
-    if root_ref is not None and not _safe_label(root_ref):
-        errors.append(f"{label}.root_ref must be a safe label.")
-    table_set = _optional_text(config.get("table_set"))
-    if table_set is not None and not _safe_label(table_set):
-        errors.append(f"{label}.table_set must be a safe label.")
-    filename = _optional_text(config.get("filename"))
-    if filename is not None and (configured_path_is_unsafe(filename) or "/" in filename or "\\" in filename):
-        errors.append(f"{label}.filename must be a filename, not a path.")
-
-
 def _payload(document: Mapping[str, Any]) -> Mapping[str, Any]:
     payload = document.get("mvpa_rdm_export") or document.get("mvpa_rdm_set") or document
     return payload if isinstance(payload, Mapping) else {}
@@ -442,8 +413,9 @@ def _input_config(payload: Mapping[str, Any]) -> Mapping[str, Any]:
 def _input_config_for_rdm(payload: Mapping[str, Any], rdm: Mapping[str, Any]) -> Mapping[str, Any]:
     merged = dict(_input_config(payload))
     rdm_input = _input_config(rdm)
-    if rdm_input:
-        merged.update(rdm_input)
+    if "relative_path" in rdm_input:
+        merged.pop("path", None)
+    merged.update(rdm_input)
     return merged
 
 
@@ -475,7 +447,7 @@ def _input_table_path(
     roots: Mapping[str, Path],
 ) -> tuple[Path, str, list[str]]:
     config = _input_config(payload)
-    return _input_table_path_from_config(config, payload=payload, rdm_set=rdm_set, roots=roots, label="mvpa_rdm_export.input")
+    return _input_table_path_from_config(config, payload=payload, rdm_set=rdm_set, roots=roots)
 
 
 def _rdm_input_table_path(
@@ -486,8 +458,7 @@ def _rdm_input_table_path(
     roots: Mapping[str, Path],
 ) -> tuple[Path, str, list[str]]:
     config = _input_config_for_rdm(payload, rdm)
-    label = f"mvpa_rdm_export.rdms.{_rdm_id(rdm)}.input"
-    return _input_table_path_from_config(config, payload=payload, rdm_set=rdm_set, roots=roots, label=label)
+    return _input_table_path_from_config(config, payload=payload, rdm_set=rdm_set, roots=roots)
 
 
 def _input_table_path_from_config(
@@ -496,7 +467,6 @@ def _input_table_path_from_config(
     payload: Mapping[str, Any],
     rdm_set: str,
     roots: Mapping[str, Path],
-    label: str,
 ) -> tuple[Path, str, list[str]]:
     root_ref = _optional_text(config.get("root_ref")) or "artifact_root"
     table_set = _optional_text(config.get("table_set")) or rdm_set
@@ -505,23 +475,10 @@ def _input_table_path_from_config(
     filename = _optional_text(config.get("filename")) or default_filename
     relative_template = _optional_text(config.get("path") or config.get("relative_path")) or DEFAULT_INPUT_RELATIVE_PATH
     errors: list[str] = []
-    if root_ref not in roots:
-        errors.append(f"{label}.root_ref {root_ref!r} is not a known root_ref.")
-        root = Path(".").resolve()
-    else:
-        root = roots[root_ref]
-    if configured_path_is_unsafe(relative_template):
-        errors.append(f"{label}.path must be relative and stay under its root_ref.")
-        relative_path = DEFAULT_INPUT_RELATIVE_PATH.format(table_set=table_set, filename=filename)
-    else:
-        relative_path = _render_template(
-            relative_template,
-            rdm_set=rdm_set,
-            table_set=table_set,
-            filename=filename,
-            filename_prefix=filename_prefix,
-        )
-    return (root / relative_path).resolve(), relative_path, errors
+    relative = _render_template(
+        relative_template, rdm_set=rdm_set, table_set=table_set, filename=filename, filename_prefix=filename_prefix,
+    )
+    return export_path(roots.get(root_ref), relative, errors), relative, errors
 
 
 def _output_root(
@@ -534,20 +491,8 @@ def _output_root(
     root_ref = _optional_text(outputs.get("root_ref")) or "artifact_root"
     relative_template = _optional_text(outputs.get("path") or outputs.get("relative_path")) or DEFAULT_OUTPUT_RELATIVE_PATH
     errors: list[str] = []
-    if root_ref not in roots:
-        errors.append(f"mvpa_rdm_export.outputs.root_ref {root_ref!r} is not a known root_ref.")
-        root = Path(".").resolve()
-    else:
-        root = roots[root_ref]
-    if configured_path_is_unsafe(relative_template):
-        errors.append("mvpa_rdm_export.outputs.path must be relative and stay under its root_ref.")
-        relative_path = DEFAULT_OUTPUT_RELATIVE_PATH.format(rdm_set=rdm_set)
-    else:
-        relative_path = _render_template(relative_template, rdm_set=rdm_set)
-    destination = (root / relative_path).resolve()
-    if not destination.is_relative_to(root):
-        errors.append("The output directory resolves outside root_ref.")
-    return destination, relative_path, errors
+    relative = _render_template(relative_template, rdm_set=rdm_set)
+    return export_path(roots.get(root_ref), relative, errors, output=True), relative, errors
 
 
 def _rdm_targets(
@@ -584,19 +529,6 @@ def _prepare_rdm(
     targets: Mapping[str, Mapping[str, Any]],
     input_table: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    if not bool(rdm.get("enabled", True)):
-        return _rdm_result(
-            rdm,
-            targets=targets,
-            input_table=input_table,
-            status="disabled",
-            matrix_rows=[],
-            long_rows=[],
-            subject_pair_rows=[],
-            summary_rows=[],
-            warnings=[],
-            errors=[],
-        )
     rdm_id = _rdm_id(rdm)
     warnings: list[str] = []
     errors: list[str] = []
@@ -828,30 +760,29 @@ def _render_and_write_rdm(
     rdm_result: dict[str, Any],
     *,
     input_relative_path: str,
-    execute: bool,
 ) -> list[str]:
     rdm = rdm_result["config"]
     targets = rdm_result["outputs"]
     fig, ax, annotations = _draw_rdm_heatmap(plt, rdm, matrix_rows=rdm_result["matrix_rows"], long_rows=rdm_result["long_rows"])
-    layout_warnings = _layout_warnings(fig, ax, annotations=annotations, rdm=rdm)
-    dpi = int(_number_or_default(rdm.get("dpi"), 300))
-    matrix_columns = _matrix_columns(rdm_result["matrix_rows"])
     try:
+        layout_warnings = _layout_warnings(fig, ax, annotations=annotations, rdm=rdm)
+        dpi = int(_number_or_default(rdm.get("dpi"), 300))
+        matrix_columns = _matrix_columns(rdm_result["matrix_rows"])
         for output_format in _output_formats(rdm):
             target = Path(targets[f"figure_{output_format}"]["path"])
-            target.parent.mkdir(parents=True, exist_ok=True)
             fig.savefig(target, format=output_format, dpi=dpi)
-        _write_tsv_atomic(Path(targets["matrix_tsv"]["path"]), rdm_result["matrix_rows"], matrix_columns)
-        _write_tsv_atomic(Path(targets["long_tsv"]["path"]), rdm_result["long_rows"], LONG_COLUMNS)
-        _write_tsv_atomic(Path(targets["subject_pairs_tsv"]["path"]), rdm_result["subject_pair_rows"], SUBJECT_PAIR_COLUMNS)
-        _write_tsv_atomic(Path(targets["summary_tsv"]["path"]), rdm_result["summary_rows"], LONG_COLUMNS)
+        write_tsv(Path(targets["matrix_tsv"]["path"]), rdm_result["matrix_rows"], matrix_columns)
+        write_tsv(Path(targets["long_tsv"]["path"]), rdm_result["long_rows"], LONG_COLUMNS)
+        write_tsv(Path(targets["subject_pairs_tsv"]["path"]), rdm_result["subject_pair_rows"], SUBJECT_PAIR_COLUMNS)
+        write_tsv(Path(targets["summary_tsv"]["path"]), rdm_result["summary_rows"], LONG_COLUMNS)
         manifest = _rdm_manifest(
             rdm_result,
             input_relative_path=input_relative_path,
             layout_warnings=layout_warnings,
-            executed=execute,
+            executed=True,
         )
-        _write_text_atomic(Path(targets["manifest_json"]["path"]), json.dumps(_json_safe(manifest), indent=2, sort_keys=True) + "\n")
+        write_manifest(Path(targets["manifest_json"]["path"]), manifest)
+        rdm_result["manifest"] = manifest
     finally:
         plt.close(fig)
     return layout_warnings
@@ -1012,11 +943,13 @@ def _empty_rdm_result(
 def _public_rdm_result(result: Mapping[str, Any], *, executed: bool, input_relative_path: str) -> dict[str, Any]:
     public = {key: value for key, value in result.items() if key not in {"config"}}
     output_status = "disabled" if result["status"] == "disabled" else ("written" if executed else "planned")
+    if executed and result["status"] != "disabled":
+        public["status"] = "written"
     public["outputs"] = {
         key: {**dict(value), "status": output_status, "executed": bool(executed and result["status"] != "disabled")}
         for key, value in result["outputs"].items()
     }
-    public["manifest"] = _rdm_manifest(
+    public["manifest"] = result["manifest"] if executed and "manifest" in result else _rdm_manifest(
         result,
         input_relative_path=input_relative_path,
         layout_warnings=result.get("layout_warnings", []),
@@ -1036,22 +969,17 @@ def _rdm_manifest(
         key: {"relative_path": value["relative_path"], "filename": value["filename"]}
         for key, value in rdm_result["outputs"].items()
     }
-    output_hashes = {
-        key: _sha256(Path(value["path"]))
-        for key, value in rdm_result["outputs"].items()
-        if executed and Path(value["path"]).is_file()
-    }
     conditions = _condition_records(_mapping(rdm_result.get("config")))
     return {
         "schema_version": "research_platform.analysis.mvpa.rdm_export.v1",
         "rdm_id": rdm_result["rdm_id"],
         "kind": rdm_result["kind"],
         "enabled": rdm_result["enabled"],
-        "status": rdm_result["status"],
+        "status": "written" if executed else rdm_result["status"],
         "executed": executed,
         "input_table_relpath": input_relative_path,
         "outputs": outputs,
-        "output_hashes": output_hashes,
+        "output_hashes": output_hashes(rdm_result["outputs"]) if executed else {},
         "row_counts": rdm_result["row_counts"],
         "condition_count": len(conditions),
         "conditions": list(conditions.values()),
@@ -1060,7 +988,7 @@ def _rdm_manifest(
         "symmetric": _mapping(rdm_result.get("config")).get("symmetric", True),
         "strict_all_pairs": bool(_mapping(rdm_result.get("config")).get("strict_all_pairs", True)),
         "aggregation_within_participant_only": True,
-        "matrix_columns": _matrix_columns(rdm_result["matrix_rows"]),
+        "matrix_columns": list(_matrix_columns(rdm_result["matrix_rows"])),
         "long_columns": list(LONG_COLUMNS),
         "subject_pair_columns": list(SUBJECT_PAIR_COLUMNS),
         "summary_columns": list(LONG_COLUMNS),
@@ -1109,25 +1037,6 @@ def _load_matplotlib_pyplot() -> Any:
     import matplotlib.pyplot as plt
 
     return plt
-
-
-def _write_tsv_atomic(path: Path, rows: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="", dir=path.parent, delete=False) as handle:
-        tmp_path = Path(handle.name)
-        writer = csv.DictWriter(handle, fieldnames=list(columns), delimiter="\t", lineterminator="\n", extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({column: _format_cell(row.get(column)) for column in columns})
-    os.replace(tmp_path, path)
-
-
-def _write_text_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
-        tmp_path = Path(handle.name)
-        handle.write(text)
-    os.replace(tmp_path, path)
 
 
 def _output_formats(rdm: Mapping[str, Any]) -> tuple[str, ...]:
@@ -1265,34 +1174,6 @@ def _render_template(template: str, **values: str) -> str:
     for key, value in values.items():
         rendered = rendered.replace("{" + key + "}", value)
     return rendered
-
-
-def _format_cell(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            return ""
-        if value.is_integer():
-            return f"{value:.1f}"
-        return format(value, ".17g")
-    return str(value)
-
-
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, Path):
-        return value.as_posix()
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            return None
-        return value
-    if isinstance(value, (str, int, bool)) or value is None:
-        return value
-    return str(value)
 
 
 def _unique(values: Sequence[str]) -> list[str]:

@@ -2,18 +2,14 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-import csv
-import json
 import math
-import os
 from pathlib import Path
 import random
-import tempfile
 from typing import Any
 
-from research_platform.utils.hashing import file_sha256 as _sha256
 from research_platform.utils.text import optional_text as _optional_text
 
+from ._export_files import output_hashes, publish_outputs, write_manifest, write_tsv
 from ._inference import error_lengths, format_mean_interval, reject_inference_settings, student_summary, validate_interval
 from ._participants import (
     CONTEXT,
@@ -27,7 +23,15 @@ from ._participants import (
     read_table,
     validate_selection,
 )
-from ._path_safety import configured_path_is_unsafe, published_value_contains_local_path_reference, safe_stem, validate_targets
+from ._path_safety import (
+    export_path,
+    export_roots,
+    validate_input_settings,
+    published_value_contains_local_path_reference,
+    safe_stem,
+    validate_path_settings,
+    validate_targets,
+)
 
 
 SUPPORTED_FIGURE_KINDS = ("strip_mean_ci", "category_distribution_mean_ci")
@@ -70,6 +74,8 @@ def validate_mvpa_figure_export_document(document: Mapping[str, Any] | Any) -> l
     payload = _payload(document)
     errors: list[str] = []
     validate_selection(payload, "mvpa_figure_export", errors, filters_allowed=False)
+    if payload.get("enabled") is False:
+        errors.append("This export is disabled. Skip this command or enable the export.")
     reject_inference_settings(payload, "mvpa_figure_export", errors)
     figure_set = _optional_text(payload.get("name") or payload.get("id") or payload.get("figure_set"))
     if figure_set is None:
@@ -77,24 +83,12 @@ def validate_mvpa_figure_export_document(document: Mapping[str, Any] | Any) -> l
     elif not _safe_label(figure_set):
         errors.append("mvpa_figure_export.name must be a safe label.")
 
-    input_config = _input_config(payload)
-    if input_config and not isinstance(input_config, Mapping):
-        errors.append("mvpa_figure_export.input must be a mapping when defined.")
-    elif isinstance(input_config, Mapping):
-        path = _optional_text(input_config.get("path") or input_config.get("relative_path"))
-        if path is not None and configured_path_is_unsafe(path):
-            errors.append("mvpa_figure_export.input.path must be relative and stay under its root_ref.")
-        root_ref = _optional_text(input_config.get("root_ref"))
-        if root_ref is not None and not _safe_label(root_ref):
-            errors.append("mvpa_figure_export.input.root_ref must be a safe label.")
-
+    validate_input_settings(payload, "mvpa_figure_export", errors)
     outputs = payload.get("outputs", {})
     if outputs is not None and not isinstance(outputs, Mapping):
         errors.append("mvpa_figure_export.outputs must be a mapping when defined.")
     elif isinstance(outputs, Mapping):
-        path = _optional_text(outputs.get("path") or outputs.get("relative_path"))
-        if path is not None and configured_path_is_unsafe(path):
-            errors.append("mvpa_figure_export.outputs.path must be relative and stay under its root_ref.")
+        validate_path_settings(outputs, "mvpa_figure_export.outputs", errors)
         root_ref = _optional_text(outputs.get("root_ref"))
         if root_ref is not None and not _safe_label(root_ref):
             errors.append("mvpa_figure_export.outputs.root_ref must be a safe label.")
@@ -108,6 +102,8 @@ def validate_mvpa_figure_export_document(document: Mapping[str, Any] | Any) -> l
             if not isinstance(figure, Mapping):
                 errors.append(f"mvpa_figure_export.figures[{index}] must be a mapping.")
                 continue
+            if "input" in figure or "input_table" in figure:
+                errors.append(f"Remove figures[{index}].input or input_table. Set one input on the figure export.")
             validate_selection(figure, f"figures[{index}]", errors)
             validate_interval(figure, f"figures[{index}]", errors)
             if "statistics" in figure or "fdr_by" in figure:
@@ -181,9 +177,7 @@ def plan_or_execute_mvpa_figure_export(
     payload = _payload(document)
     config_errors = validate_mvpa_figure_export_document(document)
     figure_set = _optional_text(payload.get("name") or payload.get("id") or payload.get("figure_set")) or "mvpa_figure_export"
-    workspace = Path(workspace_root).resolve()
-    roots = {str(key): Path(value).expanduser().resolve() for key, value in root_refs.items()}
-    artifact_root = roots.get("artifact_root") or roots.get("artifacts_root") or workspace / "artifacts"
+    roots = export_roots(root_refs, execute, config_errors)
     input_path, input_relative_path, input_errors = _input_table_path(payload, figure_set=figure_set, roots=roots)
     output_root, output_relative_root, output_errors = _output_root(payload, figure_set=figure_set, roots=roots)
     figure_targets = {
@@ -194,7 +188,7 @@ def plan_or_execute_mvpa_figure_export(
     warnings: list[str] = []
     source_rows: list[dict[str, str]] = []
     input_columns: tuple[str, ...] = ()
-    if not errors:
+    if not errors and any(item.get("enabled", True) for item in _figure_mappings(payload)):
         if not input_path.is_file():
             errors.append(f"MVPA subject-level table is missing: {input_relative_path}.")
         else:
@@ -218,39 +212,34 @@ def plan_or_execute_mvpa_figure_export(
             targets = figure_targets[_figure_id(figure)]
             figure_results.append(_empty_figure_result(figure, targets=targets))
 
+    active = [result for result in figure_results if result["config"].get("enabled", True)]
+    groups = [result["outputs"] for result in active]
     if not errors:
-        validate_targets(
-            (target for result in figure_results if result.get("status") != "disabled"
-             for target in result["outputs"].values()),
-            output_root, errors, execute=execute,
-        )
+        validate_targets((record for group in groups for record in group.values()), output_root, errors, execute=execute)
 
-    if execute and not errors:
+    if execute is True and active and not errors:
         try:
             plt = _load_matplotlib_pyplot()
         except ImportError as exc:
             errors.append(str(exc))
-            plt = None
-        if plt is not None:
-            for figure_result in figure_results:
-                render_warnings = _render_and_write_figure(
-                    plt,
-                    figure_result,
-                    input_relative_path=input_relative_path,
-                    execute=execute,
-                )
-                figure_result["layout_warnings"] = _unique(
-                    [*figure_result.get("layout_warnings", []), *render_warnings]
-                )
-                figure_result["warnings"] = _unique([*figure_result["warnings"], *render_warnings])
-                warnings.extend(render_warnings)
-                if figure_result["layout_warnings"] and bool(_mapping(figure_result["config"]).get("fail_on_layout_warning")):
-                    errors.append(f"Figure {figure_result['figure_id']} has layout warning(s).")
+        else:
+            def write() -> None:
+                for result in active:
+                    layout = _render_and_write_figure(plt, result, input_relative_path=input_relative_path)
+                    result["layout_warnings"] = layout
+                    result["warnings"] = _unique([*result["warnings"], *layout])
+                    warnings.extend(layout)
+                    if layout and result["config"].get("fail_on_layout_warning"):
+                        errors.append(f"Figure {result['figure_id']} has layout warning(s).")
+                        return
+
+            publish_outputs(output_root, groups, write, errors, warnings)
 
     valid = not errors
+    executed = execute is True and valid and bool(active)
     return {
         "valid": valid,
-        "executed": bool(execute and valid),
+        "executed": executed,
         "figure_set": figure_set,
         "input_table": {
             "relative_path": input_relative_path,
@@ -264,7 +253,7 @@ def plan_or_execute_mvpa_figure_export(
             "path": output_root.as_posix(),
         },
         "figures": [
-            _public_figure_result(result, executed=bool(execute and valid), input_relative_path=input_relative_path)
+            _public_figure_result(result, executed=executed, input_relative_path=input_relative_path)
             for result in figure_results
         ],
         "figure_count": len(figure_results),
@@ -305,23 +294,10 @@ def _input_table_path(
     filename = _optional_text(config.get("filename")) or default_filename
     relative_template = _optional_text(config.get("path") or config.get("relative_path")) or DEFAULT_INPUT_RELATIVE_PATH
     errors: list[str] = []
-    if root_ref not in roots:
-        errors.append(f"mvpa_figure_export.input.root_ref {root_ref!r} is not a known root_ref.")
-        root = Path(".").resolve()
-    else:
-        root = roots[root_ref]
-    if configured_path_is_unsafe(relative_template):
-        errors.append("mvpa_figure_export.input.path must be relative and stay under its root_ref.")
-        relative_path = DEFAULT_INPUT_RELATIVE_PATH.format(table_set=table_set, filename=filename)
-    else:
-        relative_path = _render_template(
-            relative_template,
-            figure_set=figure_set,
-            table_set=table_set,
-            filename=filename,
-            filename_prefix=filename_prefix,
-        )
-    return (root / relative_path).resolve(), relative_path, errors
+    relative = _render_template(
+        relative_template, figure_set=figure_set, table_set=table_set, filename=filename, filename_prefix=filename_prefix,
+    )
+    return export_path(roots.get(root_ref), relative, errors), relative, errors
 
 
 def _output_root(
@@ -334,20 +310,8 @@ def _output_root(
     root_ref = _optional_text(outputs.get("root_ref")) or "artifact_root"
     relative_template = _optional_text(outputs.get("path") or outputs.get("relative_path")) or DEFAULT_OUTPUT_RELATIVE_PATH
     errors: list[str] = []
-    if root_ref not in roots:
-        errors.append(f"mvpa_figure_export.outputs.root_ref {root_ref!r} is not a known root_ref.")
-        root = Path(".").resolve()
-    else:
-        root = roots[root_ref]
-    if configured_path_is_unsafe(relative_template):
-        errors.append("mvpa_figure_export.outputs.path must be relative and stay under its root_ref.")
-        relative_path = DEFAULT_OUTPUT_RELATIVE_PATH.format(figure_set=figure_set)
-    else:
-        relative_path = _render_template(relative_template, figure_set=figure_set)
-    destination = (root / relative_path).resolve()
-    if not destination.is_relative_to(root):
-        errors.append("The output directory resolves outside root_ref.")
-    return destination, relative_path, errors
+    relative = _render_template(relative_template, figure_set=figure_set)
+    return export_path(roots.get(root_ref), relative, errors, output=True), relative, errors
 
 
 def _figure_targets(
@@ -381,6 +345,8 @@ def _prepare_figure(
     input_columns: Sequence[str],
     targets: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
+    if not figure.get("enabled", True):
+        return _empty_figure_result(figure, targets=targets)
     figure_id = _figure_id(figure)
     kind = str(figure["kind"])
     x_column = str(figure["x"])
@@ -527,29 +493,28 @@ def _render_and_write_figure(
     figure_result: dict[str, Any],
     *,
     input_relative_path: str,
-    execute: bool,
 ) -> list[str]:
     figure = figure_result["config"]
     targets = figure_result["outputs"]
     plot_rows = figure_result["plot_data_rows"]
     summary_rows = figure_result["summary_rows"]
     fig, ax, annotations = _draw_matplotlib_figure(plt, figure, plot_rows=plot_rows, summary_rows=summary_rows)
-    layout_warnings = _layout_warnings(fig, ax, annotations=annotations, figure=figure)
-    dpi = int(_number_or_default(figure.get("dpi"), 300))
     try:
+        layout_warnings = _layout_warnings(fig, ax, annotations=annotations, figure=figure)
+        dpi = int(_number_or_default(figure.get("dpi"), 300))
         for output_format in _output_formats(figure):
             target = Path(targets[f"figure_{output_format}"]["path"])
-            target.parent.mkdir(parents=True, exist_ok=True)
             fig.savefig(target, format=output_format, dpi=dpi)
-        _write_tsv_atomic(Path(targets["plot_data_tsv"]["path"]), plot_rows, PLOT_DATA_COLUMNS)
-        _write_tsv_atomic(Path(targets["summary_tsv"]["path"]), summary_rows, SUMMARY_COLUMNS)
+        write_tsv(Path(targets["plot_data_tsv"]["path"]), plot_rows, PLOT_DATA_COLUMNS)
+        write_tsv(Path(targets["summary_tsv"]["path"]), summary_rows, SUMMARY_COLUMNS)
         manifest = _figure_manifest(
             figure_result,
             input_relative_path=input_relative_path,
             layout_warnings=layout_warnings,
-            executed=execute,
+            executed=True,
         )
-        _write_text_atomic(Path(targets["manifest_json"]["path"]), json.dumps(_json_safe(manifest), indent=2, sort_keys=True) + "\n")
+        write_manifest(Path(targets["manifest_json"]["path"]), manifest)
+        figure_result["manifest"] = manifest
     finally:
         plt.close(fig)
     return layout_warnings
@@ -682,11 +647,6 @@ def _figure_manifest(
         key: {"relative_path": value["relative_path"], "filename": value["filename"]}
         for key, value in figure_result["outputs"].items()
     }
-    output_hashes = {
-        key: _sha256(Path(value["path"]))
-        for key, value in figure_result["outputs"].items()
-        if executed and Path(value["path"]).is_file()
-    }
     return {
         "schema_version": "research_platform.analysis.mvpa.figure_export.v1",
         "figure_id": figure_result["figure_id"],
@@ -694,7 +654,7 @@ def _figure_manifest(
         "executed": executed,
         "input_table_relpath": input_relative_path,
         "outputs": outputs,
-        "output_hashes": output_hashes,
+        "output_hashes": output_hashes(figure_result["outputs"]) if executed else {},
         "row_counts": {
             "plot_data": len(figure_result["plot_data_rows"]),
             "summary": len(figure_result["summary_rows"]),
@@ -768,11 +728,14 @@ def _public_figure_result(result: Mapping[str, Any], *, executed: bool, input_re
         for key, value in result.items()
         if key not in {"config"}
     }
+    enabled = result["config"].get("enabled", True)
+    executed = executed and enabled
+    status = "disabled" if not enabled else ("written" if executed else "planned")
     public["outputs"] = {
-        key: {**dict(value), "status": "written" if executed else "planned", "executed": executed}
+        key: {**dict(value), "status": status, "executed": executed}
         for key, value in result["outputs"].items()
     }
-    public["manifest"] = _figure_manifest(
+    public["manifest"] = result["manifest"] if executed and "manifest" in result else _figure_manifest(
         result,
         input_relative_path=input_relative_path,
         layout_warnings=result.get("layout_warnings", []),
@@ -792,25 +755,6 @@ def _json_targets(targets: Mapping[str, Mapping[str, Any]], *, executed: bool) -
         }
         for key, target in targets.items()
     }
-
-
-def _write_tsv_atomic(path: Path, rows: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="", dir=path.parent, delete=False) as handle:
-        tmp_path = Path(handle.name)
-        writer = csv.DictWriter(handle, fieldnames=list(columns), delimiter="\t", lineterminator="\n", extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({column: _format_cell(row.get(column)) for column in columns})
-    os.replace(tmp_path, path)
-
-
-def _write_text_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
-        tmp_path = Path(handle.name)
-        handle.write(text)
-    os.replace(tmp_path, path)
 
 
 def _output_formats(figure: Mapping[str, Any]) -> tuple[str, ...]:
@@ -892,32 +836,6 @@ def _render_template(template: str, **values: str) -> str:
     for key, value in values.items():
         rendered = rendered.replace("{" + key + "}", value)
     return rendered
-
-
-def _format_cell(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, float):
-        if value.is_integer():
-            return f"{value:.1f}"
-        return format(value, ".17g")
-    return str(value)
-
-
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, Path):
-        return value.as_posix()
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            return None
-        return value
-    if isinstance(value, (str, int, bool)) or value is None:
-        return value
-    return str(value)
 
 
 def _unique(values: Sequence[str]) -> list[str]:

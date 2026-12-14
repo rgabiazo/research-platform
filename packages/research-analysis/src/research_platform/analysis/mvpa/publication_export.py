@@ -19,6 +19,7 @@ from research_platform.utils.text import optional_text as _optional_text
 
 from .._numeric import integer_weights
 from .._signflip import sign_flip
+from ._export_files import ExportError, publish_outputs
 from ._inference import (
     STUDENT_METHOD,
     check_reported_student,
@@ -48,7 +49,14 @@ from ._participants import (
     read_table,
     validate_selection,
 )
-from ._path_safety import configured_path_is_unsafe, published_text_contains_local_path_reference, safe_stem, validate_targets
+from ._path_safety import (
+    export_path,
+    export_roots,
+    published_text_contains_local_path_reference,
+    safe_stem,
+    validate_path_settings,
+    validate_targets,
+)
 
 
 DEFAULT_OUTPUT_RELATIVE_PATH = ".research-platform/mvpa/reports/{publication_set}/publication"
@@ -355,6 +363,8 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
     payload = _payload(document)
     errors: list[str] = []
     validate_selection(payload, "mvpa_publication_export", errors, filters_allowed=False)
+    if payload.get("enabled") is False:
+        errors.append("This export is disabled. Skip this command or enable the export.")
     validate_interval(payload, "mvpa_publication_export", errors, fixed=True)
     _validate_statistics(payload, errors)
     if "fdr_by" in payload:
@@ -369,7 +379,7 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
         errors.append("mvpa_publication_export.inputs must be a mapping.")
     else:
         for key in ("subject_level_table", "audit_table"):
-            _validate_relative_path_value(_mapping(inputs.get(key)).get("path"), f"mvpa_publication_export.inputs.{key}.path", errors)
+            validate_path_settings(_mapping(inputs.get(key)), f"inputs.{key}", errors, required=True)
             root_ref = _optional_text(_mapping(inputs.get(key)).get("root_ref"))
             if root_ref is not None and not _safe_label(root_ref):
                 errors.append(f"mvpa_publication_export.inputs.{key}.root_ref must be a safe label.")
@@ -377,15 +387,20 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
     if outputs is not None and not isinstance(outputs, Mapping):
         errors.append("mvpa_publication_export.outputs must be a mapping when defined.")
     elif isinstance(outputs, Mapping):
-        path = _optional_text(outputs.get("path") or outputs.get("relative_path"))
-        if path is not None and configured_path_is_unsafe(path):
-            errors.append("mvpa_publication_export.outputs.path must be relative and stay under root_ref.")
+        validate_path_settings(outputs, "mvpa_publication_export.outputs", errors)
         root_ref = _optional_text(outputs.get("root_ref"))
         if root_ref is not None and not _safe_label(root_ref):
             errors.append("mvpa_publication_export.outputs.root_ref must be a safe label.")
     for name, labels in _mapping(payload.get("labels")).items():
         if isinstance(labels, Mapping) and any(not _optional_text(value) for value in labels.values()):
             errors.append(f"Publication {name} requires nonempty display labels.")
+    for section in ("tables", "figures"):
+        settings = payload.get(section, {})
+        if not isinstance(settings, Mapping):
+            errors.append(f"Publication {section} must be a mapping.")
+        elif "enabled" in settings:
+            errors.append(f"Remove {section}.enabled. Enable individual table families or figures instead.")
+
     tables = _mapping(payload.get("tables"))
     reject_inference_settings(tables, "tables", errors)
     for table in ("roi_group_inference", "phase_pooled_group_inference", "rdm_group_summary"):
@@ -404,17 +419,29 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
             reject_inference_settings(config, table, errors)
         for group in _sequence(config.get("groups")):
             if isinstance(group, Mapping):
+                if "enabled" in group:
+                    errors.append(f"Remove {table}.groups[].enabled. List only intended groups and review FDR families.")
                 validate_selection(group, f"{table}.groups", errors, filters_allowed=False)
                 reject_inference_settings(group, f"{table}.groups", errors)
         for source in _sequence(config.get("sources")):
             if isinstance(source, Mapping):
+                if "enabled" in source:
+                    errors.append(f"Remove {table}.sources[].enabled. List only the intended sources.")
                 validate_selection(source, f"{table}.sources", errors, filters_allowed=False)
+                if table == "rdm_group_summary" and config.get("enabled", True):
+                    validate_path_settings(source, f"{table}.sources", errors, required=True)
                 if "statistics" in source or "fdr_by" in source:
                     errors.append(f"{table}.sources does not support statistics or fdr_by.")
     figures = _mapping(payload.get("figures"))
     reject_inference_settings(figures, "figures", errors)
-    for figure in _sequence(figures.get("items")):
-        if isinstance(figure, Mapping):
+    items = figures.get("items", ())
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes, bytearray)):
+        errors.append("Use a list of mappings for figures.items, or [] to omit regular plots.")
+    else:
+        for figure in items:
+            if not isinstance(figure, Mapping):
+                errors.append("Each figures.items entry must be a mapping.")
+                continue
             validate_selection(figure, "publication figure", errors)
             _validate_plot_settings(figure, errors)
     for key in ("manuscript_primary_main", "manuscript_primary_figures"):
@@ -443,7 +470,7 @@ def plan_or_execute_mvpa_publication_export(
     payload = _payload(document)
     config_errors = validate_mvpa_publication_export_document(document)
     publication_set = _optional_text(payload.get("name") or payload.get("id") or payload.get("publication_set")) or "mvpa_publication"
-    roots = {str(key): Path(value).expanduser().resolve() for key, value in root_refs.items()}
+    roots = export_roots(root_refs, execute, config_errors)
     output_root, output_relroot, output_errors = _output_root(payload, publication_set=publication_set, roots=roots)
     inputs = _mapping(payload.get("inputs"))
     subject_path, subject_relpath, subject_errors = _configured_path(
@@ -545,39 +572,41 @@ def plan_or_execute_mvpa_publication_export(
         errors.extend(manuscript_result["errors"])
         warnings.extend(manuscript_result["warnings"])
 
-    output_records = [
-        *(output for family in (roi_result, phase_result, rdm_result) if family["enabled"]
-          for output in family["outputs"].values()),
-        *(output for figure in figure_results for output in figure["outputs"].values()),
-        *(manuscript_result["companion_outputs"].values() if manuscript_result.get("enabled", True) else []),
-        *(output for figure in manuscript_result["figures"] for output in figure["outputs"].values() if manuscript_result.get("enabled", True)),
-    ]
     plots = [*figure_results, *manuscript_result["figures"]]
+    groups = [family["outputs"] for family in (roi_result, phase_result, rdm_result) if family["enabled"]]
+    groups.extend(figure["outputs"] for figure in plots)
+    if manuscript_result["enabled"]:
+        groups.append(manuscript_result["companion_outputs"])
+    output_records = [record for group in groups for record in group.values()]
     identifiers = [_optional_text(figure["figure_id"]) for figure in plots]
     if None in identifiers or len(set(identifiers)) != len(identifiers):
         errors.append("Use distinct, nonempty figure_id values for publication figures.")
     if not errors:
         validate_targets(output_records, output_root, errors, execute=execute)
     plt = None
-    if execute and plots and not errors:
+    if execute is True and plots and not errors:
         try:
             plt = _load_matplotlib_pyplot()
         except ImportError as exc:
             errors.append(str(exc))
-    if execute and not errors:
-        for family in (roi_result, phase_result):
-            if family["enabled"]:
-                _write_family_outputs(family)
-        if rdm_result["enabled"]:
-            _write_rdm_outputs(rdm_result)
-        _write_figures(figure_results, plt)
-        manuscript_result = _write_manuscript_primary_outputs(manuscript_result, plt)
-        errors.extend(manuscript_result["errors"])
-        warnings.extend(manuscript_result["warnings"])
+    if execute is True and not errors:
+        def write() -> None:
+            for family in (roi_result, phase_result):
+                if family["enabled"]:
+                    _write_family_outputs(family)
+            if rdm_result["enabled"]:
+                _write_rdm_outputs(rdm_result)
+            _write_figures(figure_results, plt)
+            manuscript_result.update(_write_manuscript_primary_outputs(manuscript_result, plt))
+            errors.extend(manuscript_result["errors"])
+            warnings.extend(manuscript_result["warnings"])
+
+        publish_outputs(output_root, groups, write, errors, warnings)
     valid = not errors
+    executed = execute is True and valid and bool(output_records)
     return {
         "valid": valid,
-        "executed": bool(execute and valid),
+        "executed": executed,
         "publication_set": publication_set,
         "output_root": {"relative_path": output_relroot, "path": output_root.as_posix()},
         "input_tables": {
@@ -1347,7 +1376,7 @@ def _write_manuscript_primary_outputs(result: Mapping[str, Any], plt: Any) -> di
         try:
             layout_warnings = _render_manuscript_figure(plt, figure)
         except Exception as exc:
-            figure_errors.append(f"Manuscript-primary figure {figure.get('figure_id')} failed to render: {exc}")
+            figure_errors.append(f"Manuscript-primary figure {figure.get('figure_id')} failed to render ({type(exc).__name__}).")
         manifest = dict(_mapping(figure.get("manifest")))
         manifest["layout_warnings"] = layout_warnings
         manifest["layout_warning_count"] = len(layout_warnings)
@@ -1363,19 +1392,8 @@ def _write_manuscript_primary_outputs(result: Mapping[str, Any], plt: Any) -> di
         written_figures.append(figure)
     updated["figures"] = written_figures
     updated["warnings"] = _unique([warning for figure in written_figures for warning in figure.get("warnings", [])])
-    updated["errors"] = _unique([*list(updated.get("errors", [])), *write_errors, *_missing_manuscript_figure_output_errors(written_figures)])
+    updated["errors"] = _unique([*list(updated.get("errors", [])), *write_errors])
     return updated
-
-
-def _missing_manuscript_figure_output_errors(figures: Sequence[Mapping[str, Any]]) -> list[str]:
-    errors: list[str] = []
-    for figure in figures:
-        figure_id = str(figure.get("figure_id") or "unknown")
-        for output in _mapping(figure.get("outputs")).values():
-            path = Path(str(_mapping(output).get("path", "")))
-            if not path.is_file():
-                errors.append(f"Manuscript-primary figure {figure_id} did not write expected output: {path.name}.")
-    return errors
 
 
 def _manuscript_phase_subject_rows(
@@ -2210,32 +2228,14 @@ def _output_root(payload: Mapping[str, Any], *, publication_set: str, roots: Map
     root_ref = _optional_text(outputs.get("root_ref")) or "artifact_root"
     relative = _optional_text(outputs.get("path") or outputs.get("relative_path")) or DEFAULT_OUTPUT_RELATIVE_PATH.format(publication_set=publication_set)
     errors: list[str] = []
-    if root_ref not in roots:
-        errors.append(f"MVPA publication export output root_ref {root_ref!r} is not known.")
-        root = Path(".")
-    else:
-        root = roots[root_ref]
-    if configured_path_is_unsafe(relative):
-        errors.append("MVPA publication export output path must be relative.")
-    path = (root / relative).resolve()
-    try:
-        path.relative_to(root)
-    except ValueError:
-        errors.append(f"MVPA publication export output path resolves outside root_ref {root_ref!r}.")
-    return path, relative, errors
+    return export_path(roots.get(root_ref), relative, errors, output=True), relative, errors
 
 
 def _configured_path(config: Mapping[str, Any], *, roots: Mapping[str, Path], default_root_ref: str) -> tuple[Path, str, list[str]]:
     root_ref = _optional_text(config.get("root_ref")) or default_root_ref
     relative = _optional_text(config.get("path") or config.get("relative_path")) or ""
     errors: list[str] = []
-    root = roots.get(root_ref)
-    if root is None:
-        errors.append(f"MVPA publication root_ref {root_ref!r} is not known.")
-        root = Path(".")
-    if configured_path_is_unsafe(relative):
-        errors.append("MVPA publication paths must be relative.")
-    return (root / relative).resolve(), relative, errors
+    return export_path(roots.get(root_ref), relative, errors), relative, errors
 
 
 def _entity_prefix(*, session_id: str, task_id: str, run_id: str, direction: str) -> str:
@@ -2261,7 +2261,7 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
 
 def _write_text_atomic(path: Path, content: str) -> None:
     if path.suffix in {".tsv", ".json", ".md"} and published_text_contains_local_path_reference(content):
-        raise RuntimeError(f"Published text output contains a local absolute path marker: {path.name}")
+        raise ExportError(f"Published text output contains a local absolute path marker: {path.name}")
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path: Path | None = None
     try:
@@ -2292,14 +2292,6 @@ def _load_matplotlib_pyplot() -> Any:
     except ImportError as exc:
         raise ImportError("MVPA publication figure exports require matplotlib. Install it locally with: uv add matplotlib or run with: uv run --with matplotlib ...") from exc
     return plt
-
-
-def _validate_relative_path_value(value: Any, label: str, errors: list[str]) -> None:
-    text = _optional_text(value)
-    if text is None:
-        errors.append(f"{label} must be defined.")
-    elif configured_path_is_unsafe(text):
-        errors.append(f"{label} must be relative and stay under its source root.")
 
 
 def _safe_label(value: str) -> bool:

@@ -374,8 +374,14 @@ for valid groups.
 
 ## Experimental MVPA exports
 
-Check `valid` and `errors` in the plan before writing exports. Preserve
-subject labels exactly, including leading zeros. Regenerate paired distance
+Check `valid` and `errors` in the plan before writing exports. Pass a
+boolean `execute=True` only with fresh destinations on a filesystem
+supporting hard links. Wait for both `valid` and `executed` before using
+the files. Review `warnings` for incomplete staging cleanup even after
+successful publication. See [writing experimental exports](../../docs/mvpa-crossnobis.md#writing-experimental-mvpa-exports)
+for input selection, path aliases and visibility limits.
+
+Preserve subject labels exactly, including leading zeros. Regenerate paired distance
 and audit tables if an older export padded numeric IDs. Publication requires
 a one-to-one join before selecting rows. Use original unpooled distances.
 Table A retains supplied condition pairs and source labels. The audit

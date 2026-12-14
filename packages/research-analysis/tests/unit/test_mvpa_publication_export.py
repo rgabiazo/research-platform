@@ -699,13 +699,11 @@ def test_local_file_uri_is_rejected_before_publication_destination_creation(
     assert isinstance(roi_labels, dict)
     roi_labels["RoiA"] = "file:///home/alice/example.tsv"
 
-    with pytest.raises(RuntimeError, match="local absolute path marker"):
-        plan_or_execute_mvpa_publication_export(
-            config,
-            workspace_root=tmp_path,
-            root_refs={"artifact_root": artifact_root},
-            execute=True,
-        )
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": artifact_root}, execute=True,
+    )
+    assert not result["valid"] and not result["executed"]
+    assert "local absolute path marker" in str(result["errors"])
 
     output_root = artifact_root / ".research-platform" / "mvpa" / "reports" / "baseline_crossnobis" / "publication"
     forbidden_destination = (
@@ -830,14 +828,14 @@ def test_manuscript_subset_preserves_global_order_labels_and_fdr(tmp_path: Path,
         if row["phase_id"] == "encoding" and row["roi_label"] not in subset and row["participant_id"] == "sub-001":
             row["crossnobis"] = "-1"
     _write_tsv(path, rows)
-    writer = MagicMock(side_effect=lambda result, plt: result)
+    renderer = MagicMock(side_effect=_fake_publication_render)
     monkeypatch.setattr(publication_export, "_load_matplotlib_pyplot", MagicMock())
-    monkeypatch.setattr(publication_export, "_write_manuscript_primary_outputs", writer)
+    monkeypatch.setattr(publication_export, "_render_manuscript_figure", renderer)
     result = plan_or_execute_mvpa_publication_export(
         config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
     )
     assert result["valid"], result["errors"]
-    phase, forest, encoding, recognition = writer.call_args.args[0]["figures"]
+    phase, forest, encoding, recognition = [call.args[1] for call in renderer.call_args_list]
     assert phase["summary_rows"][0]["phase_display_label"] == "Study"
     assert [row["roi_label"] for row in recognition["summary_rows"]] == manuscript["recognition_roi_order"]
     assert [row["roi_label"] for row in forest["summary_rows"]] == manuscript["roi_order"]
@@ -1084,13 +1082,14 @@ def test_publication_violin_keeps_variants_separate(tmp_path: Path, monkeypatch:
     from research_platform.analysis.mvpa import publication_export
 
     _write_sources(tmp_path)
-    plots = []
+    renderer = MagicMock(side_effect=_fake_publication_render)
     monkeypatch.setattr(publication_export, "_load_matplotlib_pyplot", MagicMock())
-    monkeypatch.setattr(publication_export, "_write_figures", lambda figures, plt: plots.extend(figures))
+    monkeypatch.setattr(publication_export, "_render_publication_figure", renderer)
     result = plan_or_execute_mvpa_publication_export(
         _config(), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
     )
     assert result["valid"], result["errors"]
+    plots = [call.args[1] for call in renderer.call_args_list]
     phase = next(plot for plot in plots if plot["kind"] == "phase_pooled_violin_dot")
     for summary in phase["summary_rows"]:
         category = summary["cell_label"]
@@ -1736,3 +1735,109 @@ def test_pooled_precision_monte_carlo_keeps_rational_weights() -> None:
         count += abs(total) >= observed
     assert count == 16
     assert sign_flip(near_ties, seed=13, iterations=200).exceedances == count
+
+
+@pytest.mark.parametrize("failure", ["missing", "crash", "layout", "execute", "symlink", "conflict"])
+def test_publication_failure_leaves_no_partial_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    from research_platform.analysis.mvpa import publication_export
+
+    root = tmp_path / "inside"
+    config = _toy_publication_style_config()["mvpa_publication_export"]
+    _write_toy_publication_style_sources(root)
+    source = config["inputs"]["subject_level_table"]
+    if failure == "symlink":
+        path = root / source["path"]
+        path.rename(tmp_path / "source.tsv")
+        path.symlink_to(tmp_path / "source.tsv")
+        monkeypatch.setattr(publication_export, "read_table", lambda *a, **kw: pytest.fail("read unsafe source"))
+    elif failure == "conflict":
+        source["relative_path"] = "another.tsv"
+
+    def render(plt, figure):
+        if failure == "crash":
+            raise RuntimeError("renderer failed")
+        if failure != "missing":
+            _fake_publication_render(plt, figure)
+        return ["outside"] if failure == "layout" else []
+
+    monkeypatch.setattr(publication_export, "_load_matplotlib_pyplot", object)
+    monkeypatch.setattr(publication_export, "_render_manuscript_figure", render)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=root, root_refs={"artifact_root": root}, execute="false" if failure == "execute" else True,
+    )
+    assert not result["valid"] and not result["executed"] and result["errors"]
+    assert not any(path.is_file() for path in (root / config["outputs"]["path"]).rglob("*"))
+
+
+def _fake_publication_render(plt, figure):
+    for key, output in figure["outputs"].items():
+        if key.startswith("figure_"):
+            Path(output["path"]).write_bytes(b"synthetic")
+    return []
+
+
+def test_publication_rolls_back_link_failure_after_data_and_before_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    _write_sources(tmp_path)
+    config = _config_without_figures()["mvpa_publication_export"]
+    link = os.link
+    linked = []
+
+    def fail_manifest(source, destination):
+        if destination.suffix == ".json":
+            raise OSError("out of space")
+        link(source, destination)
+        linked.append(destination)
+
+    monkeypatch.setattr(os, "link", fail_manifest)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert not result["valid"] and not result["executed"] and result["errors"]
+    assert set(linked) == {Path(out["path"]) for out in result["outputs"].values() if out["filename"].endswith(".tsv")}
+    assert not any(path.is_file() for path in (tmp_path / config["outputs"]["path"]).rglob("*"))
+
+
+@pytest.mark.parametrize("level", ["set", "families"])
+def test_disabled_publication_reports_no_execution(tmp_path: Path, level: str) -> None:
+    _write_sources(tmp_path)
+    config = _config_without_figures()["mvpa_publication_export"]
+    if level == "set":
+        config["enabled"] = False
+    else:
+        for table in config["tables"].values():
+            table["enabled"] = False
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert not result["executed"] and not (tmp_path / config["outputs"]["path"]).exists()
+
+
+@pytest.mark.parametrize("problem", ["source", "group", "tables", "figures", "items", "item", "bad_table"])
+def test_publication_rejects_ignored_selections_and_bad_inputs(tmp_path: Path, problem: str, monkeypatch) -> None:
+    from research_platform.analysis.mvpa import publication_export
+
+    _write_sources(tmp_path)
+    config = _config_without_figures()["mvpa_publication_export"]
+    if problem == "source":
+        config["tables"]["rdm_group_summary"]["sources"][0]["enabled"] = False
+    elif problem == "group":
+        config["tables"]["phase_pooled_group_inference"]["groups"][0]["enabled"] = False
+    elif problem in ("tables", "figures"):
+        config[problem]["enabled"] = False
+    elif problem == "bad_table":
+        (tmp_path / config["inputs"]["audit_table"]["path"]).write_bytes(b"\xff")
+    else:
+        config["figures"]["items"] = "off" if problem == "items" else ["off"]
+    loader = MagicMock()
+    monkeypatch.setattr(publication_export, "_load_matplotlib_pyplot", loader)
+    for execute in (False, True):
+        result = plan_or_execute_mvpa_publication_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+        )
+        assert not result["valid"] and not result["executed"] and result["errors"]
+        assert not (tmp_path / config["outputs"]["path"]).exists()
+    loader.assert_not_called()
