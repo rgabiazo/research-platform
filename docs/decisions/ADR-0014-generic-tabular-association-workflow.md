@@ -124,6 +124,38 @@ pandas, or Polars sources into a no-write `source_rows_by_id` mapping for the
 `research-analysis` functions above without importing `research-analysis` or
 auto-detecting dataframe objects.
 
+## Correction identity
+
+An association and correction must share a unique, same-named identifier
+(`result_row_id`, `pair_id`, `row_id`, `association_id` or `result_id`). Reuse requires
+distinct family or method IDs that disambiguate both sides. Each correction
+may serve at most one association. Row positions and indices record
+provenance only. Workflow overrides cannot reconcile conflicting association
+and correction identities.
+
+Shared identifiers, method, family, source, variable, covariate and statistic
+labels must agree, including aliases. For supplied model results this includes
+model, plan, result kind, term, comparison, contrast, grouping and cluster
+identities. Shared estimates and all available raw p-values must agree
+numerically after matching, including fields named by `p_value_field` on
+either side. The association supplies the published raw p-value. Publication
+never generates a p-value or recalculates correction.
+
+Supplied model results retain their original identifier fields through
+normalization. For example, `row_id` remains separate from `result_row_id`.
+Normalization stores a declared custom raw p-value in `p_value` and retains
+its original field name. Multiplicity carries a supplied effect size for
+comparison without estimating one.
+
+Multiplicity results carry original family counts and an order-independent
+SHA-256 `family_digest` over the correction rows, including identifiers,
+analysis metadata, p-values and q-values. Keep the full result for every
+displayed family, even when selecting fewer hypotheses for display. Missing,
+mixed, failed or changed corrections invalidate the handoff. The digest
+detects accidental changes and provides no authentication. External rows
+without producer evidence require exact one-to-one coverage. Their original
+family membership and adjustment arithmetic remain the supplier's responsibility.
+
 ## Dataframe backend policy
 
 - Records and mapping rows are the canonical runtime input. Association

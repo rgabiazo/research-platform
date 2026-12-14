@@ -212,6 +212,57 @@ def test_benjamini_hochberg_q_values_and_metadata_propagation_without_mutating_r
     json.dumps(payload, sort_keys=True, allow_nan=False)
 
 
+def test_producer_preserves_identifier_names_and_binds_the_complete_family() -> None:
+    ids = ("result_row_id", "pair_id", "row_id", "association_id")
+    rows = [
+        {key: "same-text", "family_id": "family-alpha", "p_value": p}
+        for key, p in zip(ids, (0.01, 0.02, 0.03, 0.04))
+    ]
+    result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=rows)
+    reversed_result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=rows[::-1])
+    for output in (result.input_rows, result.result_rows):
+        for original, supplied in zip(rows, output):
+            assert all(original.get(key) == supplied[key] for key in ids)
+    digests = {row["family_digest"] for row in (*result.result_rows, *reversed_result.result_rows)}
+    assert len(digests) == 1 and None not in digests
+
+
+@pytest.mark.parametrize("change", [
+    {"comparison_family_id": "family-beta"},
+    {"workflow_id": "workflow-beta"},
+    {"method": "spearman", "method_name": "pearson"},
+    {"method_id": "method-alpha", "method_kind": "regression"},
+    {"method_id": "method-alpha", "method_name": "spearman"},
+    {"method_id": "method-beta"},
+    {"method_id": "unknown"},
+    {"status": "error"},
+])
+def test_producer_rejects_conflicting_inputs_before_adjustment(change) -> None:
+    row = {"pair_id": "A", "family_id": "family-alpha", "p_value": 0.01}
+    result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=[row | change])
+    assert not result.valid
+    assert result.workflow_validation_rows[0]["code"] == "invalid_association_identity"
+    assert not result.result_rows
+
+
+def test_producer_rejects_inconsistent_declared_p_values() -> None:
+    row = {
+        "result_row_id": "A", "family_id": "family-alpha",
+        "p_value_field": "raw_p", "raw_p": 0.60, "p_value": 0.01,
+    }
+    result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=[row])
+    assert not result.valid
+    assert not result.result_rows
+
+
+def test_producer_rejects_duplicate_pairs_in_the_same_scope() -> None:
+    row = {"pair_id": "A", "family_id": "family-alpha", "p_value": 0.01}
+    result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=[row, dict(row, p_value=0.03)])
+    assert not result.valid
+    assert result.workflow_validation_rows[0]["code"] == "duplicate_identity"
+    assert not result.result_rows
+
+
 def test_multiple_families_are_adjusted_independently_and_tied_p_values_keep_input_order() -> None:
     rows = [
         {"result_row_id": "result-alpha", "family_id": "family-alpha", "p_value": 0.02},
@@ -395,7 +446,6 @@ def test_result_rows_are_tsv_safe_and_omit_generation_model_interval_and_publica
         "confidence_interval",
         "ci_low",
         "ci_high",
-        "effect_size",
         "bootstrap",
         "permutation",
         "model_parameter_count",
@@ -430,6 +480,12 @@ def test_result_rows_are_tsv_safe_and_omit_generation_model_interval_and_publica
         code="benjamini_hochberg_adjusted",
     ).to_tsv_row()
 
+    # A supplied estimate can identify a stale correction. Multiplicity never generates one.
+    assert all(item["effect_size"] is None for item in payload["result_rows"])
+    supplied = run_tabular_association_multiplicity(
+        _workflow_doc(), result_rows=[dict(row, effect_size=-0.50)]
+    )
+    assert supplied.result_rows[0]["effect_size"] == -0.50
     assert forbidden_fields.isdisjoint(row)
     assert all(forbidden_fields.isdisjoint(result_row) for result_row in payload["result_rows"])
     assert all(isinstance(value, str) for value in tsv_row.values())

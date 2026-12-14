@@ -1313,6 +1313,8 @@ def _json_safe_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _json_safe(value: Any) -> Any:
+    if value is None or type(value) in (str, int, bool) or (type(value) is float and math.isfinite(value)):
+        return value
     if is_dataclass(value):
         return _json_safe_dataclass(value)
     if isinstance(value, Path):

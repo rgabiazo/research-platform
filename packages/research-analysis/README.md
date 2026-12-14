@@ -96,6 +96,31 @@ prepared vectors and local crossnobis. It is not evidence for real-data
 analysis, image extraction, HPC execution, publication rendering, or a
 supported RDM-export workflow.
 
+## Publishing adjusted association rows
+
+Give each hypothesis a stable text identifier before running
+`run_tabular_association_multiplicity`. Keep the same field on both sides of
+the handoff. `pair_id`, `result_row_id`, `row_id`, `association_id` and
+`result_id` are distinct. Rerun correction from the original identified
+rows if an older table relies on row order, `input_row_index` or a `pair_id`
+copied into `result_row_id`. Regenerate older producer tables with family
+counts but no `family_digest` the same way. For older normalized model results
+that merged identifiers, normalize the original supplied rows again first.
+Equal p-values cannot identify a hypothesis.
+
+Pass the complete, unchanged `result_rows` for each displayed family as
+`multiplicity_rows` to `plan_tabular_association_publication_tables` or
+`build_tabular_association_publication_tables`. You can reorder either input
+or display a subset of associations. The original family determines the
+q-values. For external corrections without family evidence, supply exactly
+one correction per displayed association. Omit `multiplicity_rows` or pass
+`None` for raw results only. An empty list leaves a nonempty table unmatched.
+
+Check `valid` before using a handoff. On a mismatch the handoff withholds
+all corrections. Use `qc_table_rows` and manifest errors to locate the
+first conflict. See the [association decision](../../docs/decisions/ADR-0014-generic-tabular-association-workflow.md#correction-identity)
+for matching and family checks.
+
 ## Evidence
 
 Tabular and statistics behaviour is exercised by:

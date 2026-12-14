@@ -25,6 +25,7 @@ from research_platform.analysis.tabular_associations import (
     ModelVarianceComponentResultRow,
     PlannedComparisonSpec,
     RandomEffectTermSpec,
+    build_tabular_association_publication_tables,
     normalize_tabular_association_model_result_rows,
     plan_tabular_association_model_results,
     run_tabular_association_multiplicity,
@@ -77,7 +78,7 @@ def _model_result_row(**updates: object) -> dict[str, object]:
     return row
 
 
-def _workflow_doc() -> dict[str, object]:
+def _workflow_doc(method: str = "mixed_model") -> dict[str, object]:
     return {
         "workflow_id": "workflow-alpha",
         "sources": [
@@ -89,6 +90,8 @@ def _workflow_doc() -> dict[str, object]:
                         {"column_name": "participant-alpha", "value_type": "categorical"},
                         {"column_name": "outcome-alpha", "value_type": "numeric"},
                         {"column_name": "predictor-alpha", "value_type": "numeric"},
+                        {"column_name": "covariate-alpha", "value_type": "numeric"},
+                        {"column_name": "visit", "value_type": "categorical"},
                     ],
                 },
             }
@@ -97,12 +100,22 @@ def _workflow_doc() -> dict[str, object]:
         "predictors": [
             {"variable_id": "predictor-alpha", "source_id": "source-alpha", "column_name": "predictor-alpha"}
         ],
+        "covariates": [
+            {"variable_id": "covariate-alpha", "source_id": "source-alpha", "column_name": "covariate-alpha"}
+        ],
+        "repeated_measures": {
+            "source_id": "source-alpha",
+            "subject_id_column": "participant-alpha",
+            "timepoint_column": "visit",
+            "unit_columns": ["participant-alpha", "visit"],
+        },
         "methods": [
             {
                 "method_id": "method-alpha",
-                "method": "pearson",
+                "method": method,
                 "outcome_ids": ["outcome-alpha"],
                 "predictor_ids": ["predictor-alpha"],
+                "covariate_ids": ["covariate-alpha"],
                 "family_id": "family-alpha",
             }
         ],
@@ -219,6 +232,14 @@ def test_malformed_numeric_p_q_and_interval_fields_emit_qc_errors() -> None:
     json.dumps(payload, sort_keys=True, allow_nan=False)
 
 
+@pytest.mark.parametrize("field", ["p_value", "q_value"])
+def test_oversized_supplied_probabilities_are_reported_as_errors(field) -> None:
+    row = _model_result_row(**{field: 10**500})
+    result = validate_tabular_association_model_result_rows([row])
+    assert not result.valid
+    assert result.invalid_row_count == 1
+
+
 def test_missing_identifiers_unsupported_kinds_and_malformed_fields_emit_qc_errors() -> None:
     payload = validate_tabular_association_model_result_rows(
         [
@@ -288,6 +309,91 @@ def test_normalized_rows_are_multiplicity_compatible_without_contract_q_values()
     assert contract["model_fitting_performed"] is False
     json.dumps(contract, sort_keys=True, allow_nan=False)
     json.dumps(multiplicity, sort_keys=True, allow_nan=False)
+    publication = build_tabular_association_publication_tables(rows[::-1], multiplicity_rows=multiplicity["result_rows"])
+    assert publication.valid, publication.errors
+    assert [row["result_id"] for row in publication.association_machine_rows] == ["result-beta", "result-alpha"]
+    assert [row["q_value"] for row in publication.association_machine_rows] == pytest.approx([0.04, 0.02])
+
+
+def test_supplied_model_must_agree_with_declared_method() -> None:
+    rows = normalize_tabular_association_model_result_rows([_model_result_row()]).model_result_rows
+    result = run_tabular_association_multiplicity(_workflow_doc("pearson"), result_rows=rows)
+    assert not result.valid
+    assert "declared method" in result.errors[0]
+
+
+@pytest.mark.parametrize("field", [
+    "result_id", "model_id", "model_plan_id", "result_kind", "term_id", "comparison_id",
+    "contrast_id", "grouping_id", "cluster_id", "term_label", "coefficient", "effect_size",
+])
+def test_supplied_result_identity_survives_multiplicity_and_blocks_stale_publication(field) -> None:
+    source = _model_result_row(
+        result_row_id=None, comparison_id="cmp", contrast_id="contrast", grouping_id="group", cluster_id="cluster"
+    )
+    rows = normalize_tabular_association_model_result_rows([source]).model_result_rows
+    result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=rows)
+    assert result.valid, result.errors
+    assert result.result_rows[0][field] == source[field]
+    publication = build_tabular_association_publication_tables(rows, multiplicity_rows=result.result_rows)
+    assert publication.valid
+    assert publication.association_table_rows[0]["multiplicity_match_field"] == "result_id"
+    replacements = {"coefficient": -0.25, "effect_size": -0.50}
+    changed = dict(rows[0], **{field: replacements.get(field, "different")})
+    stale = build_tabular_association_publication_tables([changed], multiplicity_rows=result.result_rows)
+    assert not stale.valid
+    assert stale.association_machine_rows[0]["q_value"] is None
+
+
+@pytest.mark.parametrize("key", ["row_id", "pair_id", "association_id"])
+def test_model_normalization_keeps_only_the_supplied_identifier_namespace(key) -> None:
+    source = _model_result_row(result_row_id=None, result_id=None, **{key: "identifier"})
+    contract = normalize_tabular_association_model_result_rows([source])
+    assert contract.valid, contract.errors
+    result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=contract.model_result_rows)
+    publication = build_tabular_association_publication_tables([source], multiplicity_rows=result.result_rows)
+    assert publication.valid
+    assert publication.association_table_rows[0]["multiplicity_match_field"] == key
+    assert result.result_rows[0]["result_row_id"] is None
+    alias = _model_result_row(result_row_id="identifier", result_id=None)
+    stale = build_tabular_association_publication_tables([alias], multiplicity_rows=result.result_rows)
+    assert not stale.valid
+    assert stale.association_machine_rows[0]["q_value"] is None
+
+
+def test_model_normalization_preserves_secondary_ids_and_declared_raw_p() -> None:
+    source = _model_result_row(
+        row_id="row", pair_id="pair", association_id="association", raw_p=0.01, p_value=None, p_value_field="raw_p",
+        comparison_family_id="family-alpha", family_id=None, covariate_id="covariate-alpha",
+        outcome_source_id="source-alpha", predictor_source_id="source-alpha",
+    )
+    contract = normalize_tabular_association_model_result_rows([source])
+    assert contract.valid, contract.errors
+    row = contract.model_result_rows[0]
+    assert row["p_value"] == 0.01
+    assert row["family_id"] == "family-alpha"
+    result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=[row])
+    assert result.valid
+    assert result.result_rows[0]["p_value_field"] == "raw_p"
+    good = build_tabular_association_publication_tables([source], multiplicity_rows=result.result_rows)
+    assert good.valid
+    assert good.association_machine_rows[0]["q_value"] == 0.01
+    for key in ("row_id", "pair_id", "association_id", "outcome_source_id", "predictor_source_id", "raw_p"):
+        changed = source | {key: 0.60 if key == "raw_p" else "different"}
+        stale = build_tabular_association_publication_tables([changed], multiplicity_rows=result.result_rows)
+        assert not stale.valid
+        assert stale.association_machine_rows[0]["q_value"] is None
+
+
+@pytest.mark.parametrize("change", [
+    {"comparison_family_id": "family-beta"}, {"method": "pearson"}, {"covariate_id": "other"},
+    {"status": "error"}, {"valid": False}, {"executed": False}, {"plan_only": True},
+    {"p_value_field": "raw_p", "raw_p": 0.60}, {"p_value_field": []}, {"pair_id": {"malformed": True}},
+])
+def test_model_normalization_rejects_conflicts_before_discarding_fields(change) -> None:
+    contract = normalize_tabular_association_model_result_rows([_model_result_row() | change])
+    assert not contract.valid
+    assert contract.errors
+    assert not contract.model_result_rows
 
 
 def test_model_result_contracts_omit_model_objects_residuals_diagnostics_and_write_nothing(tmp_path: Path) -> None:
