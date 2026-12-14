@@ -11,7 +11,9 @@ from typing import Any, Mapping
 
 from research_platform.utils.text import optional_text as _optional_text
 
+from ....core.manifests import filter_manifest_rows, normalize_filter_values, read_manifest_table
 from ....core.runtime_plan import execute_runtime_plan_steps
+from ..._bold import RUN_FIELDS
 from ...events.files import inspect_numeric_event_file
 from .models import (
     FeatFirstLevelPlan,
@@ -30,6 +32,7 @@ from ..common import (
     build_fsl_headless_env,
     collect_fsl_bind_roots,
     infer_nvols_and_tr,
+    normalize_entity_label,
     resolve_fsl_container_runtime_image,
     resolve_fsl_runtime_backend,
 )
@@ -54,7 +57,7 @@ def build_runtime_plan(
     output_desc = _resolve_output_desc(output_config.get("desc"))
 
     batch_path = _resolve_manifest_path(workspace_root, manifest["batch"]["path"])
-    batch_rows = _read_batch_rows(batch_path)
+    batch_rows = _read_batch_rows(batch_path, manifest, stage_config)
     dataset_root = _resolve_manifest_path(workspace_root, manifest["dataset"]["root"])
     resolution_context = dict(analysis_block)
     resolution_context["analysis_inputs"] = analysis_block.get("inputs", {})
@@ -333,11 +336,44 @@ def _resolve_manifest_path(workspace_root: str | Path, value: Any) -> Path:
     return (Path(workspace_root).resolve() / candidate).resolve()
 
 
-def _read_batch_rows(path: Path) -> list[dict[str, str]]:
-    import csv
+def _read_batch_rows(
+    path: Path, manifest: Mapping[str, Any], stage: Mapping[str, Any]
+) -> list[dict[str, str]]:
+    try:
+        table = read_manifest_table(
+            path, strict_rows=True, required_columns=tuple(RUN_FIELDS.values()), required_values=("subject_id",)
+        )
+    except OSError as exc:
+        raise ValueError(f"Cannot read FEAT batch {path}. Check the staged inputs and replan.") from exc
+    batch = manifest["batch"]
+    if "source_sha256" in batch and table.source_sha256 != batch["source_sha256"]:
+        raise ValueError(f"FEAT batch SHA-256 digest changed: {path}. Review the batch and replan.")
+    if not table.rows:
+        raise ValueError(f"FEAT batch is empty: {path}")
+    if "row_count" in batch and (type(batch["row_count"]) is not int or batch["row_count"] != len(table.rows)):
+        raise ValueError(f"FEAT batch row_count does not match {path}. Review the batch and replan.")
 
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        return [{key: str(value or "").strip() for key, value in row.items()} for row in csv.DictReader(handle, delimiter="\t")]
+    selection = manifest.get("selection", {})
+    filters = batch.get("filters", {})
+    for label, block in (("selection", selection), ("batch.filters", filters)):
+        if not isinstance(block, Mapping) or not set(block).issubset(RUN_FIELDS.values()):
+            raise ValueError(f"Invalid FEAT {label}. Expected subject_id, session_id, task_id or run_id selectors.")
+
+    selectors = {}
+    normalizers = {}
+    for prefix, key in RUN_FIELDS.items():
+        normalize = lambda value, prefix=prefix: normalize_entity_label(value, prefix=prefix) or ""
+        requested = {normalize(value) for value in normalize_filter_values(selection.get(key))}
+        filtered = {normalize(value) for value in normalize_filter_values(filters.get(key))}
+        if requested and filtered and requested != filtered:
+            raise ValueError(f"Conflicting FEAT {key} in selection and batch.filters. Replan with matching selectors.")
+        selectors[key] = sorted(requested or filtered) or normalize_filter_values(stage.get(key))
+        normalizers[key] = normalize
+
+    rows = filter_manifest_rows(table.rows, selectors, normalizers=normalizers, require_all_values=True)
+    if ("source_sha256" in batch or filters) and len(rows) != len(table.rows):
+        raise ValueError("FEAT batch contains rows outside the saved selection. Review the batch and replan.")
+    return rows
 
 
 def _runtime_environment(manifest: Mapping[str, Any]) -> dict[str, str]:

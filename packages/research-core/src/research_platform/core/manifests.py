@@ -23,7 +23,13 @@ class ManifestTable:
     source_sha256: str
 
 
-def read_manifest_table(path: str | Path) -> ManifestTable:
+def read_manifest_table(
+    path: str | Path,
+    *,
+    strict_rows: bool = False,
+    required_columns: Sequence[str] = (),
+    required_values: Sequence[str] = (),
+) -> ManifestTable:
     """Read a UTF-8 TSV without expanding or rewriting stored cell values."""
 
     file_path = Path(path)
@@ -34,15 +40,29 @@ def read_manifest_table(path: str | Path) -> ManifestTable:
         raise ValueError(f"Manifest must be UTF-8 text: {file_path}") from exc
 
     handle = StringIO(text, newline="")
-    reader = csv.DictReader(handle, delimiter="\t")
-    fieldnames = tuple(reader.fieldnames or ())
-    _validate_manifest_columns(fieldnames)
-
+    reader = csv.reader(handle, delimiter="\t", strict=strict_rows)
     rows: list[dict[str, str]] = []
-    for row_index, row in enumerate(reader, start=2):
-        if None in row:
-            raise ValueError(f"Manifest row {row_index} contains more values than its header.")
-        rows.append({column: row.get(column) or "" for column in fieldnames})
+    try:
+        fieldnames = tuple(next(reader, ()))
+        _validate_manifest_columns(fieldnames)
+        for column in (*required_columns, *required_values):
+            if column not in fieldnames:
+                raise ValueError(f"Manifest requires column {column!r}: {file_path}. Check the headers or regenerate the batch.")
+        for row_index, values in enumerate(reader, start=2):
+            if not values and not strict_rows:
+                continue
+            if len(values) > len(fieldnames):
+                raise ValueError(f"Manifest row {row_index} contains more values than its header.")
+            if strict_rows and len(values) != len(fieldnames):
+                raise ValueError(f"Manifest row {row_index} has missing cells. Use explicit empty fields.")
+            row = dict.fromkeys(fieldnames, "")
+            row.update(zip(fieldnames, values))
+            for column in required_values:
+                if not row[column].strip():
+                    raise ValueError(f"Manifest row {row_index} requires a nonempty {column}.")
+            rows.append(row)
+    except csv.Error as exc:
+        raise ValueError(f"Malformed TSV near line {reader.line_num}: {file_path} ({exc})") from exc
     return ManifestTable(
         columns=fieldnames,
         rows=tuple(rows),
@@ -125,6 +145,7 @@ def filter_manifest_rows(
     filters: Mapping[str, object],
     *,
     normalizers: Mapping[str, Normalizer] | None = None,
+    require_all_values: bool = False,
 ) -> list[dict[str, str]]:
     """Filter rows with OR-within-column and AND-across-columns semantics."""
 
@@ -133,11 +154,31 @@ def filter_manifest_rows(
         return [dict(row) for row in rows]
 
     normalizers = normalizers or {}
-    return [
-        dict(row)
-        for row in rows
-        if manifest_row_matches(row, active_filters, normalizers=normalizers)
-    ]
+    if not require_all_values:
+        return [
+            dict(row)
+            for row in rows
+            if manifest_row_matches(row, active_filters, normalizers=normalizers)
+        ]
+
+    # Check every requested value against the rows that survive *all* filters.
+    normalize = {key: normalizers.get(key, normalize_manifest_identity) for key in active_filters}
+    wanted = {key: {normalize[key](value) for value in values} for key, values in active_filters.items()}
+    missing = {key: values.copy() for key, values in wanted.items()}
+    selected = []
+    for row in rows:
+        labels = {key: normalize[key](str(row.get(key, ""))) for key in wanted}
+        if any(label and label not in wanted[key] for key, label in labels.items()):
+            continue
+        for key, label in labels.items():
+            if not label:
+                raise ValueError(f"Blank {key} cannot be matched safely. Rediscover the batch with explicit labels.")
+            missing[key].discard(label)
+        selected.append(dict(row))
+    for key, unmatched in missing.items():
+        if unmatched:
+            raise ValueError(f"No matching batch rows for {key}: {', '.join(sorted(unmatched))}. Check selectors.")
+    return selected
 
 
 def manifest_row_matches(

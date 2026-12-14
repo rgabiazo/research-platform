@@ -862,11 +862,18 @@ with registration, motion correction, slice timing, BET, normalization, and smoo
 
 #### Choose one input per run
 
-Batch discovery checks BOLD files only. A row identifies a subject, optional
-session, task and optional run. Use the labels exactly as written, including
-case, plus signs and zero padding. If a selector is blank, it can select
-several distinct runs. Avoid duplicate or overlapping rows. Runtime planning
-requires a BOLD match for every row.
+Batch discovery checks BOLD files only. A FEAT batch TSV requires all four
+headers `subject_id`, `session_id`, `task_id` and `run_id`. Additional metadata
+columns are preserved. Use the labels exactly as written, including case,
+plus signs and zero padding. Every row needs a subject. A blank session,
+task or run cell can select several distinct runs when that field has no
+active selector. Avoid duplicate or overlapping rows.
+
+For older batches, correct misspelled headers or rediscover the batch and
+review the rows before replanning. Use explicit empty cells only for
+intentional broad selections. Rediscover with explicit labels before
+filtering on a blank field. Runtime planning requires a BOLD match for
+every selected row.
 
 All configured patterns contribute matches. A run must have one regular
 `_bold.nii` or `_bold.nii.gz` file across those patterns. Narrow
@@ -1019,32 +1026,66 @@ output names.
 
 #### Subject filters
 
-BIDS run commands can filter an existing batch manifest without creating a separate project-level
-subset TSV:
+Discovery, analysis planning and data verification choose each subject,
+session, task and run selector independently. A command-line value overrides
+the first-level stage setting, which overrides the dataset default. A list
+of subjects matches any listed subject. Each selected row must also match
+the other active fields. Every requested label must occur in the resulting
+rows. Supply multiple subjects together or repeat `--subject-id`. Repeating
+a session, task or BIDS run option requires the exact same value each time.
+Conflicting values stop the command. Omit an unused option instead of
+supplying an empty value.
+
+Use `--session-id` during discovery or verification. For run commands,
+configure `analysis.stages.first_level.session_id` or use a batch scoped
+to that session and check the configured defaults.
+
+In an analysis run command, `--run-id` names the workflow run and
+`--row-run-id` selects the BIDS acquisition run. For example, select
+run 02 of the study task for two subjects from an existing batch.
 
 ```bash
 rp run plan analysis bids \
   --project project-demo-bids-feat \
   --stage first_level \
   --batch feat_first_level \
-  --subject-id 001
+  --subject-id 001 002 \
+  --task-id study \
+  --row-run-id 02 \
+  --run-id study-pair
 ```
 
 For BIDS rows, shorthand labels such as `001` are matched the same way as full labels such as
 `sub-001`. The filtered batch is written under the run directory, and the run manifest records the
 source batch, source row count, filtered row count, and normalized filters. This keeps the original
-project batch unchanged while preserving exactly what was submitted.
+project batch unchanged.
 
-The same selector is available for HPC data verification. This remotely
-read-only command immediately contacts the configured host over SSH; it is not
-a local doctor or plan command and may require host-key acceptance,
-authentication, or MFA:
+With no active selectors, the plan uses the original project TSV. In either
+case `batch.source_sha256` covers the bytes of the TSV named by `batch.path`.
+FEAT checks this digest and the row count before building its runtime plan.
+Replan under a new workflow run ID after any batch edit, including row
+reordering. Older manifests without the digest cannot detect same-size
+changes. Replan those runs to bind the TSV. The digest does not cover images
+or timing and confound files.
+
+For `rp batch discover analysis bids` and `rp hpc verify data`, use `--run-id`
+for the BIDS run label. In a project with both workflows, use
+`--workflow analysis` for a custom or shared verification batch. Without
+a workflow or batch, distinct defaults select preprocessing. An explicitly
+named verification batch must exist and contain rows. Analysis verification
+and selected-only sync use the configured default stage and its model.
+A separate run's stage and model overrides do not carry over. Verification
+resolves the batch, selectors and local inputs before contacting the host
+over SSH. It may require host-key acceptance, authentication or MFA.
 
 ```bash
 rp hpc verify data \
+  --workflow analysis \
   --project project-demo-bids-feat \
   --batch feat_first_level \
-  --subject-id 001 \
+  --subject-id 001 002 \
+  --task-id study \
+  --run-id 02 \
   --profile <profile> \
   --role login
 ```

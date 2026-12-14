@@ -30,7 +30,7 @@ analysis:
   stages:
     first_level:
       tool: feat
-      default_batch: fmripost_aroma_subject_sessions
+      default_batch: feat_first_level
       model_ref: task_glm
       validation:
         require_confounds: false

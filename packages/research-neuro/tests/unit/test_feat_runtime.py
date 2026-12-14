@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 import sys
 import tempfile
@@ -106,6 +107,80 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 )
             self.assertEqual(design.read_text(), "original")
             self.assertFalse(plan.exists())
+
+    def test_saved_selection_and_batch_integrity_checked_before_planning(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir) / "workspace"
+            manifest, plan, script = _build_manifest(workspace_root=root, mode="local", runtime_profile={})
+            batch = root / manifest["batch"]["path"]
+            original = batch.read_text()
+            with mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)) as infer:
+                for overrides in (
+                    {"selection": {"subject_id": ["001", "002"]}},
+                    {"selection": {"task_id": "study"}},
+                    {"batch": manifest["batch"] | {"filters": {"run_id": ["02"]}}},
+                    {"batch": manifest["batch"] | {"row_count": 2}},
+                    {"analysis": manifest["analysis"] | {"stage_config": {"run_id": "02"}}},
+                    {"selection": {"subject_id": "001"}, "batch": manifest["batch"] | {"filters": {"subject_id": ["002"]}}},
+                ):
+                    with self.subTest(overrides=overrides.keys()), self.assertRaises(ValueError):
+                        build_runtime_plan(
+                            manifest=manifest | overrides, workspace_root=str(root),
+                            plan_path=str(plan), command_script_path=str(script)
+                        )
+                    self.assertFalse(plan.parent.exists())
+
+                for malformed in (
+                    original.replace("run_id", "task_id"), original.replace("sub-001", ""),
+                    original.replace("run_id", "rnu_id"), original.replace("session_id", "ses"),
+                    original.replace("task_id", "task"),
+                    original.replace("\trun-01", ""), original.replace("run-01", "run-01\textra"),
+                    original.replace("run-01", '"run-01'), original.splitlines()[0] + "\n", "",
+                ):
+                    batch.write_text(malformed)
+                    with self.subTest(batch=malformed), self.assertRaises(ValueError):
+                        build_runtime_plan(
+                            manifest=manifest, workspace_root=str(root),
+                            plan_path=str(plan), command_script_path=str(script)
+                        )
+                    self.assertFalse(plan.parent.exists())
+                infer.assert_not_called()
+
+    def test_rendered_batch_digest_binds_order_and_contents(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir) / "workspace"
+            manifest, plan, script = _build_manifest(workspace_root=root, mode="local", runtime_profile={})
+            batch = root / manifest["batch"]["path"]
+            header, first = batch.read_text().splitlines()
+            second = first.replace("001", "002")
+            batch.write_text(f"{header}\n{first}\n{second}\n")
+            manifest["batch"].update(source_sha256=sha256(batch.read_bytes()).hexdigest(), row_count=2)
+            for rows in ((second, first), (first, second.replace("002", "003"))):
+                batch.write_text("\n".join((header, *rows)) + "\n")
+                with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, "digest|SHA-256"):
+                    build_runtime_plan(
+                        manifest=manifest, workspace_root=str(root), plan_path=str(plan), command_script_path=str(script)
+                    )
+                self.assertFalse(plan.parent.exists())
+
+    def test_legacy_selection_overrides_stage_and_preserves_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir) / "workspace"
+            manifest, plan, script = _build_manifest(workspace_root=root, mode="local", runtime_profile={})
+            batch = root / manifest["batch"]["path"]
+            header, row = batch.read_text().splitlines()
+            batch.write_text(f"{header}\tnote\n{row}\tkeep\n{row.replace('001', '002')}\tother\n")
+            manifest["selection"] = {"subject_id": "001"}
+            manifest["analysis"]["stage_config"]["subject_id"] = "002"
+            with (
+                mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)),
+                mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "mock")),
+            ):
+                result = build_runtime_plan(
+                    manifest=manifest, workspace_root=str(root), plan_path=str(plan), command_script_path=str(script)
+                )
+            self.assertEqual(len(result["steps"]), 1)
+            self.assertEqual(result["steps"][0]["row"]["note"], "keep")
 
     def test_bad_selection_or_target_collision_fails_before_writes(self):
         with tempfile.TemporaryDirectory() as tmp_dir:

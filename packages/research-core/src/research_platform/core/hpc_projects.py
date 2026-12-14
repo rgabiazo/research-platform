@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from inspect import signature
 import os
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -56,7 +57,88 @@ def build_workspace_hpc_context(project_name: str | None = None) -> dict[str, An
     }
 
 
-def build_project_hpc_context(project_name: str) -> dict[str, Any]:
+def _batch_workflow(bundle: dict[str, Any], requested: str, batch: str | None) -> str | None:
+    """Resolve a BIDS workflow by declaration, without inferring it from file contents."""
+    preprocessing = bundle.get("preprocessing", {}).get("preprocessing", {})
+    analysis = bundle.get("analysis", {}).get("analysis", {})
+    defaults = {}
+    if preprocessing:
+        batch_name = preprocessing.get("default_batch")
+        if batch_name is not None and (not isinstance(batch_name, str) or not batch_name.strip()):
+            raise ValueError("Set preprocessing.default_batch to a batch name in config/preprocessing.yaml.")
+        defaults["preprocess"] = batch_name
+        if requested == "preprocess" and batch in (None, defaults["preprocess"]):
+            return "preprocess"
+    if analysis:
+        settings = analysis.get("defaults")
+        stages = analysis.get("stages")
+        if not isinstance(settings, dict) or not isinstance(settings.get("stage"), str):
+            raise ValueError("Set analysis.defaults.stage in config/analysis.yaml.")
+        name = settings["stage"].strip()
+        stage = stages.get(name) if isinstance(stages, dict) else None
+        batch_name = stage.get("default_batch") if isinstance(stage, dict) else None
+        if not isinstance(batch_name, str) or not batch_name.strip():
+            raise ValueError(f"Define analysis.stages.{name}.default_batch in config/analysis.yaml.")
+        defaults["analysis"] = batch_name
+
+    matches = [name for name, default in defaults.items() if batch and batch == default]
+    if requested != "auto":
+        if requested not in defaults:
+            raise ValueError(f"This project does not define workflow {requested!r}.")
+        if matches and requested not in matches:
+            raise ValueError(f"Batch {batch!r} belongs to workflow {matches[0]!r}. Check --workflow.")
+        return requested
+    if len(defaults) <= 1:
+        return next(iter(defaults), None)
+    if len(matches) == 1:
+        return matches[0]
+    if batch is None and defaults["preprocess"] and defaults["preprocess"] != defaults["analysis"]:
+        return "preprocess"
+    raise ValueError("Ambiguous BIDS batch. Choose --workflow preprocess or --workflow analysis.")
+
+
+def _validate_selected_analysis(context: dict[str, Any], tool: str, adapter: Any) -> None:
+    if context["analysis_stage_name"] != "first_level":
+        raise ValueError("Set analysis.defaults.stage to first_level for BIDS analysis.")
+    if not isinstance(context["analysis_stage"].get("validation", {}), dict):
+        raise ValueError("Define analysis.stages.first_level.validation as a mapping in config/analysis.yaml.")
+    analysis = context["analysis"]
+    defaults = analysis["defaults"]
+    if adapter is None:
+        raise ValueError(f"Unknown analysis tool {tool!r}. Check analysis.tools in config/analysis.yaml.")
+    if not isinstance(analysis["tools"].get(str(defaults.get("tool", ""))), dict):
+        raise ValueError("Select an existing analysis.defaults.tool in config/analysis.yaml.")
+    if not isinstance(context["analysis_models"].get(str(defaults.get("model_ref", ""))), dict):
+        raise ValueError("Select an existing analysis.defaults.model_ref in config/analysis.yaml.")
+    inputs = context["analysis_inputs"]
+    if not isinstance(inputs, dict) or not inputs:
+        raise ValueError("Define analysis.inputs in config/analysis.yaml.")
+    for key, config in inputs.items():
+        if not isinstance(config, dict):
+            raise ValueError(f"Define analysis.inputs.{key} as a mapping in config/analysis.yaml.")
+    if adapter.tool_name() != tool:
+        raise ValueError(f"Check analysis.tools.{tool}.adapter. It declares tool {adapter.tool_name()!r}.")
+    # Preprocessing adapters have the same method names without analysis context.
+    try:
+        signature(adapter.discover_batch_rows).bind_partial(context=context)
+        signature(adapter.expected_remote_input_files).bind_partial(context=context)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Set analysis.tools.{tool}.adapter to a BIDS analysis adapter.") from exc
+    model_ref = context["analysis_model_ref"]
+    model = context["analysis_model"]
+    if not isinstance(model, dict) or not model:
+        raise ValueError(f"Check analysis model_ref {model_ref!r} and the model in config/analysis/models.")
+    validate_model = getattr(adapter, "validate_model_document", None)
+    if callable(validate_model):
+        errors = validate_model(model_name=model_ref, document={"model": model})
+        if errors:
+            raise ValueError(f"Invalid analysis model {model_ref!r}: " + " ".join(errors))
+
+
+def build_project_hpc_context(
+    project_name: str, *, workflow: str | None = None, batch_name: str | None = None
+) -> dict[str, Any]:
+    """Use workflow="auto" for batch operations. Unscoped calls retain all project roots."""
     hpc_target = apply_hpc_target_defaults(project_name=project_name)
     record = load_project_record(project_name)
     hpc_target = record.get("hpc_target") or hpc_target
@@ -92,7 +174,18 @@ def build_project_hpc_context(project_name: str) -> dict[str, Any]:
 
     if project_has_structured_config(project_root):
         bundle = load_project_bundle(project_name, workspace_root)
+        for key in ("preprocessing", "analysis"):
+            document = bundle.get(key, {})
+            if not isinstance(document, dict) or not isinstance(document.get(key, {}), dict):
+                raise ValueError(f"config/{key}.yaml must define a {key} mapping.")
         slice_name = project_slice(bundle)
+        if (workflow is not None or batch_name is not None) and slice_name == "bids":
+            selected = _batch_workflow(bundle, workflow or "auto", batch_name)
+            context["bids_workflow"] = selected
+            if selected == "preprocess":
+                bundle = bundle | {"analysis": {}, "analysis_models": {}}
+            elif selected == "analysis":
+                bundle = bundle | {"preprocessing": {}}
         compute_config = bundle["compute"].get("compute", {})
         context.update(
             {
@@ -105,7 +198,6 @@ def build_project_hpc_context(project_name: str) -> dict[str, Any]:
                 "analysis_models": bundle.get("analysis_models", {}).get("models", {}),
                 "models": bundle.get("models", {}).get("models", {}),
                 "hpc_target": bundle.get("hpc_target") or hpc_target,
-                "validation_errors": validate_project_bundle(bundle, root=workspace_root),
             }
         )
         if slice_name == "bids":
@@ -129,6 +221,8 @@ def build_project_hpc_context(project_name: str) -> dict[str, Any]:
                 try:
                     tool_adapter = load_bids_tool_adapter(context["preprocessing"])
                 except ValueError as exc:
+                    if workflow == "preprocess" or batch_name:
+                        raise
                     validation_errors.append(str(exc))
                 else:
                     requires_input_derivative = tool_adapter.requires_input_derivative()
@@ -149,15 +243,18 @@ def build_project_hpc_context(project_name: str) -> dict[str, Any]:
                     if analysis_model_ref
                     else {}
                 )
-                defaults = context["analysis"].get("defaults", {})
                 tools = context["analysis"].get("tools", {})
-                default_tool_name = str(defaults.get("tool", "")).strip()
-                tool_entry = tools.get(default_tool_name)
+                default_tool_name = str(analysis_stage.get("tool") or analysis_defaults.get("tool", "")).strip()
+                tool_entry = tools.get(default_tool_name) if isinstance(tools, dict) else None
                 if isinstance(tool_entry, dict):
                     try:
                         tool_adapter = load_bids_analysis_tool_adapter(tool_entry)
                     except ValueError as exc:
+                        if context.get("bids_workflow") == "analysis":
+                            raise
                         validation_errors.append(str(exc))
+                if context.get("bids_workflow") == "analysis":
+                    _validate_selected_analysis(context, default_tool_name, tool_adapter)
             if context["analysis"]:
                 requires_input_derivative = True
             if requires_input_derivative:
@@ -224,6 +321,15 @@ def build_project_hpc_context(project_name: str) -> dict[str, Any]:
                     tabular_context["data_roots"].append(_root_spec("canonical-features-root", canonical_features_root))
 
             context.update(tabular_context)
+
+        # Check the selected adapter before project validation invokes its hooks.
+        context["validation_errors"] = [
+            *validate_project_bundle(bundle, root=workspace_root),
+            *context["validation_errors"],
+        ]
+
+    if workflow not in (None, "auto") and context.get("slice") != "bids":
+        raise ValueError("--workflow is available only for BIDS projects.")
 
     declared_data_roots, declaration_errors = resolve_project_hpc_data_root_declarations(
         project_config,

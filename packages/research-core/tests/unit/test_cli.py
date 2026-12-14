@@ -46,6 +46,7 @@ from research_platform.core.cli import (
     _snakemake_resource_args,
     main,
 )
+from research_platform.core.manifests import read_manifest_table
 from research_platform.core.config import (
     load_project_bundle,
     load_yaml,
@@ -1023,6 +1024,16 @@ class CoreCliTests(unittest.TestCase):
             errors = validate_project_bundle(bundle, root=workspace_root)
 
         self.assertEqual(errors, [])
+
+    def test_public_pilot_feat_batch_keeps_preprocessing_subject_sessions(self):
+        project = WORKSPACE_ROOT / "project/project-pilot-bids"
+        analysis = load_yaml(project / "config/analysis.yaml", resolve_env=False)["analysis"]
+        name = analysis["stages"]["first_level"]["default_batch"]
+        batches = project / "manifests/batches"
+        feat = core_cli._read_analysis_table(batches / f"{name}.tsv")
+        preprocess = read_manifest_table(batches / "fmripost_aroma_subject_sessions.tsv")
+        self.assertEqual(preprocess.columns, ("subject_id", "session_id"))
+        self.assertEqual(feat.rows, tuple(row | {"task_id": "task-study", "run_id": "run-01"} for row in preprocess.rows))
 
     def test_batch_show_reads_tsv_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

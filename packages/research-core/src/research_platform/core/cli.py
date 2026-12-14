@@ -116,6 +116,7 @@ from .hpc_projects import (
     default_notebook_launch_path,
     notebook_launch_target,
 )
+from . import manifests
 from .manifests import filter_manifest_rows, normalize_filter_values
 from .paths import dataset_path, ensure_dir, pipeline_path, project_path, run_path, to_workspace_relative, workspace_paths
 from .publish_back import build_publish_back_plan, build_publish_back_scaffold
@@ -413,7 +414,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Batch name without .tsv. Defaults to analysis.stages.<stage>.default_batch.",
     )
     batch_discover_analysis_bids.add_argument("--stage", default=None, help="Analysis stage. Defaults to analysis.defaults.stage.")
-    _add_bids_selector_args(batch_discover_analysis_bids)
+    _add_bids_selector_args(batch_discover_analysis_bids, strict=True)
     batch_discover_analysis_bids.set_defaults(handler=_handle_batch_discover_analysis_bids)
 
     analysis_parser = subparsers.add_parser("analysis", help="Manage analysis configuration and lifecycle commands.")
@@ -916,8 +917,8 @@ def _build_parser() -> argparse.ArgumentParser:
         analysis_parser = action_subparsers.add_parser("analysis", help="Analysis workflows.")
         analysis_targets = analysis_parser.add_subparsers(dest="run_target", required=True)
         analysis_bids = analysis_targets.add_parser("bids", help="Minimal BIDS analysis slice.")
-        _add_run_common_args(analysis_bids, mode=mode)
-        _add_bids_run_filter_args(analysis_bids)
+        _add_run_common_args(analysis_bids, mode=mode, analysis_bids=True)
+        _add_bids_run_filter_args(analysis_bids, strict=True)
         analysis_bids.add_argument("--stage", default=None, help="Analysis stage. Defaults to analysis.defaults.stage.")
         analysis_bids.add_argument("--model", default=None, help="Analysis model ref override.")
         analysis_bids.add_argument("--input-run", default=None, help="Upstream run id for future higher-level analysis stages.")
@@ -1189,12 +1190,27 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _add_run_common_args(parser: argparse.ArgumentParser, *, mode: str) -> None:
+class _BidsSelector(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        labels = values if isinstance(values, list) else [values]
+        if any(not value.strip() for value in labels):
+            raise argparse.ArgumentError(self, "provide a nonempty BIDS label")
+        previous = getattr(namespace, self.dest, None)
+        if self.dest == "subject_id":
+            setattr(namespace, self.dest, [*(previous or []), *labels])
+        elif previous is not None and previous != values:
+            raise argparse.ArgumentError(self, "specify a single BIDS label")
+        else:
+            setattr(namespace, self.dest, values)
+
+
+def _add_run_common_args(parser: argparse.ArgumentParser, *, mode: str, analysis_bids: bool = False) -> None:
+    action = _BidsSelector if analysis_bids else "store"
     parser.add_argument("--project", default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
     parser.add_argument("--batch", default=None, help="Batch name without .tsv.")
-    parser.add_argument("--run-id", default=None, help="Explicit run id. Defaults to a timestamped id.")
-    parser.add_argument("--task-id", default=None, help="Optional task label for task-scoped preprocessing runs.")
-    parser.add_argument("--row-run-id", dest="row_run_id", default=None, help="Optional run label selector for BIDS preprocessing rows.")
+    parser.add_argument("--run-id", default=None, help="Workflow run ID (default: timestamp). For a BIDS run label use --row-run-id.")
+    parser.add_argument("--task-id", action=action, default=None, help="Optional BIDS task label for preprocessing or analysis.")
+    parser.add_argument("--row-run-id", dest="row_run_id", action=action, default=None, help="BIDS run label to select, e.g. 02 or run-02. Preserve zero padding.")
     authorization = parser.add_mutually_exclusive_group()
     authorization.add_argument("--dry-run", action="store_true", help="Mark the run manifest as dry-run and keep the command plan-only.")
     if mode == "local":
@@ -1211,10 +1227,11 @@ def _add_run_common_args(parser: argparse.ArgumentParser, *, mode: str) -> None:
         )
 
 
-def _add_bids_run_filter_args(parser: argparse.ArgumentParser) -> None:
+def _add_bids_run_filter_args(parser: argparse.ArgumentParser, *, strict: bool = False) -> None:
     parser.add_argument(
         "--subject-id",
         nargs="+",
+        action=_BidsSelector if strict else "store",
         default=None,
         help="Optional BIDS subject selector(s), e.g. sub-001 or 001.",
     )
@@ -1225,16 +1242,12 @@ def _add_analysis_model_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--tool", default=None, help="Analysis tool name. Defaults to analysis.defaults.tool when configured.")
 
 
-def _add_bids_selector_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--subject-id",
-        nargs="+",
-        default=None,
-        help="Optional subject selector(s), e.g. sub-001 or 001.",
-    )
-    parser.add_argument("--session-id", default=None, help="Optional session selector.")
-    parser.add_argument("--task-id", default=None, help="Optional task selector.")
-    parser.add_argument("--run-id", dest="selector_run_id", default=None, help="Optional run selector.")
+def _add_bids_selector_args(parser: argparse.ArgumentParser, *, strict: bool = False) -> None:
+    action = _BidsSelector if strict else "store"
+    _add_bids_run_filter_args(parser, strict=strict)
+    parser.add_argument("--session-id", action=action, default=None, help="Optional session selector.")
+    parser.add_argument("--task-id", action=action, default=None, help="Optional task selector.")
+    parser.add_argument("--run-id", dest="selector_run_id", action=action, default=None, help="BIDS run label, e.g. 02 or run-02.")
 
 
 def _handle_setup(args: argparse.Namespace) -> int:
@@ -1611,19 +1624,12 @@ def _handle_batch_discover_analysis_bids(args: argparse.Namespace) -> int:
     if context["slice"] != "bids":
         raise SystemExit(json.dumps({"error": f"Project {context['project']['name']} does not use the BIDS slice."}, indent=2))
 
-    selectors = _bids_selector_values(args)
-    rows = context["tool_adapter"].discover_batch_rows(
-        derivative_root=str(context["input_derivative_root"]),
-        selectors=_single_value_bids_selectors(selectors),
-        context=context,
-    )
-    rows = _filter_bids_rows(rows, selectors)
-    if not rows:
-        raise SystemExit(json.dumps({"error": "No matching derivative-backed rows were discovered."}, indent=2))
-
+    selectors = _resolve_analysis_selection(_bids_selector_values(args), context)
+    rows = _discover_analysis_rows(context, selectors)
     batch_name = args.batch or context["analysis_stage"]["default_batch"]
     batch_path = context["project_root"] / "manifests" / "batches" / f"{batch_name}.tsv"
     _write_batch_manifest(batch_path, rows)
+    _read_analysis_table(batch_path, expected_rows=rows)
     print(
         json.dumps(
             {
@@ -5394,16 +5400,35 @@ def _handle_hpc_sync_project(args: argparse.Namespace) -> int:
     return _execute_sync_actions(actions)
 
 
+def _hpc_batch_context(project_name: str, args: argparse.Namespace) -> dict[str, Any]:
+    try:
+        return build_project_hpc_context(
+            project_name,
+            workflow=getattr(args, "workflow", None) or "auto",
+            batch_name=_normalize_optional_cli_value(getattr(args, "batch", None)),
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
 def _handle_hpc_sync_data(args: argparse.Namespace) -> int:
     project_name = _resolve_project_name(args.project)
-    project_context = build_project_hpc_context(project_name)
+    if getattr(args, "selected_only", False):
+        project_context = _hpc_batch_context(project_name, args)
+        try:
+            plan = _build_selected_data_sync_plan(
+                project_name=project_name, project_context=project_context, batch_name=args.batch
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+    else:
+        if getattr(args, "workflow", None) or getattr(args, "batch", None):
+            raise SystemExit("To limit data sync by --batch or --workflow, use --selected-only with --batch.")
+        project_context = build_project_hpc_context(project_name)
+        plan = build_project_data_sync_plan(context=project_context)
     profile, config_path, role = _load_hpc_profile(args)
     remote_workspace_root = _require_remote_workspace_root(project_context)
     mode = _hpc_profile_mode(role)
-    if getattr(args, "selected_only", False):
-        plan = _build_selected_data_sync_plan(project_name=project_name, project_context=project_context, batch_name=args.batch)
-    else:
-        plan = build_project_data_sync_plan(context=project_context)
     actions = _build_sync_plan_actions(
         plan=plan,
         workspace_root=Path(project_context["workspace_root"]),
@@ -5418,6 +5443,8 @@ def _handle_hpc_sync_data(args: argparse.Namespace) -> int:
         profile=profile,
         config_path=config_path,
     )
+    if project_context.get("bids_workflow"):
+        lines.insert(1, f"Workflow: {project_context['bids_workflow']}")
     print("\n".join(lines))
     if not getattr(args, "execute", False):
         return 0
@@ -5485,14 +5512,18 @@ def _build_selected_data_sync_plan(
 
 def _handle_hpc_verify_data(args: argparse.Namespace) -> int:
     project_name = _resolve_project_name(args.project)
-    project_context = build_project_hpc_context(project_name)
+    project_context = _hpc_batch_context(project_name, args)
 
-    verification_plan = _build_hpc_data_verification_plan(
-        project_name=project_name,
-        project_context=project_context,
-        batch_name=getattr(args, "batch", None),
-        selectors=_bids_selector_values(args),
-    )
+    try:
+        verification_plan = _build_hpc_data_verification_plan(
+            project_name=project_name,
+            project_context=project_context,
+            batch_name=getattr(args, "batch", None),
+            selectors=_bids_selector_values(args),
+            require_rows=bool(getattr(args, "workflow", None)),
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     remote_report: dict[str, Any] = {}
     if verification_plan["paths"]:
@@ -6753,8 +6784,6 @@ def _resolve_analysis_bundle_for_cli(
     bundle_name: str,
     document: dict[str, Any],
 ) -> Any:
-    from .manifests import read_manifest_table
-
     cohorts_document: dict[str, Any] = {"cohorts": {}}
     cohorts_path = Path(context["cohorts_path"])
     if _analysis_bundle_selected_cohort_name(document) is not None and cohorts_path.exists():
@@ -6768,7 +6797,7 @@ def _resolve_analysis_bundle_for_cli(
         batch_path = Path(context["batches_dir"]) / f"{selected_batch_name}.tsv"
         if batch_path.exists():
             try:
-                batch_tables[selected_batch_name] = read_manifest_table(batch_path)
+                batch_tables[selected_batch_name] = manifests.read_manifest_table(batch_path)
             except (OSError, ValueError):
                 expected_path = to_workspace_relative(batch_path, context["workspace_root"])
                 raise SystemExit(
@@ -9014,9 +9043,17 @@ def _add_hpc_sync_project_args(parser: argparse.ArgumentParser) -> None:
     authorization.add_argument("--execute", action="store_true", help="Create remote targets and run rsync.")
 
 
-def _add_hpc_sync_data_args(parser: argparse.ArgumentParser) -> None:
+def _add_hpc_batch_args(parser: argparse.ArgumentParser) -> None:
     _add_project_hpc_args(parser)
-    parser.add_argument("--batch", default=None, help="Optional batch name for selected-only sync planning.")
+    parser.add_argument(
+        "--workflow", choices=("preprocess", "analysis"), action=_BidsSelector,
+        help="Choose the BIDS workflow for a custom or shared batch. Data sync also requires --selected-only.",
+    )
+    parser.add_argument("--batch", action=_BidsSelector, default=None, help="Batch name without .tsv.")
+
+
+def _add_hpc_sync_data_args(parser: argparse.ArgumentParser) -> None:
+    _add_hpc_batch_args(parser)
     parser.add_argument(
         "--selected-only",
         action="store_true",
@@ -9028,9 +9065,8 @@ def _add_hpc_sync_data_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_hpc_verify_data_args(parser: argparse.ArgumentParser) -> None:
-    _add_project_hpc_args(parser)
-    parser.add_argument("--batch", default=None, help="Batch name without .tsv.")
-    _add_bids_selector_args(parser)
+    _add_hpc_batch_args(parser)
+    _add_bids_selector_args(parser, strict=True)
 
 
 def _add_hpc_container_prepare_args(parser: argparse.ArgumentParser) -> None:
@@ -9465,6 +9501,8 @@ def _render_hpc_data_verification_report(summary: dict[str, Any]) -> list[str]:
         if config_path:
             lines.append(f"SSH config: {config_path}")
 
+    if summary.get("workflow"):
+        lines.append(f"Workflow: {summary['workflow']}")
     if summary.get("row_source"):
         lines.append(f"Row source: {summary['row_source']}")
     if summary.get("batch_name"):
@@ -10460,6 +10498,7 @@ def _build_hpc_data_verification_plan(
     project_context: dict[str, Any],
     batch_name: str | None,
     selectors: dict[str, object],
+    require_rows: bool = False,
 ) -> dict[str, Any]:
     remote_roots = _hpc_data_verification_roots(project_context)
     verification_rows: list[dict[str, Any]] = []
@@ -10493,6 +10532,7 @@ def _build_hpc_data_verification_plan(
                 project_context=project_context,
                 batch_path=batch_path,
                 selectors=selectors,
+                explicit_batch=bool(batch_name),
             )
             unresolved_rows: list[str] = []
             for row in selected_rows:
@@ -10518,6 +10558,8 @@ def _build_hpc_data_verification_plan(
                         "expected_paths": expected_paths,
                     }
                 )
+            if unresolved_rows and project_context.get("analysis"):
+                raise ValueError("Unresolved analysis inputs for " + ", ".join(unresolved_rows))
             if unresolved_rows:
                 issues.append(
                     "Skipped Layer B rows because adapter-specific inputs could not be resolved: "
@@ -10534,6 +10576,11 @@ def _build_hpc_data_verification_plan(
                 else []
             )
 
+    if layer_b_note and project_context.get("slice") == "bids" and (
+        require_rows or batch_name or (project_context.get("analysis") and _resolve_analysis_selection(selectors, project_context))
+    ):
+        raise ValueError(f"Cannot verify the selected BIDS rows: {layer_b_note}.")
+
     paths = _dedupe_text_values(
         [root["path"] for root in remote_roots]
         + [path for row in verification_rows for path in row["expected_paths"]]
@@ -10541,6 +10588,7 @@ def _build_hpc_data_verification_plan(
     )
     return {
         "project": project_name,
+        "workflow": project_context.get("bids_workflow"),
         "batch_name": resolved_batch_name or "",
         "batch_path": str(batch_path) if batch_path is not None else "",
         "remote_roots": remote_roots,
@@ -10578,7 +10626,18 @@ def _resolve_hpc_data_verification_rows(
     project_context: dict[str, Any],
     batch_path: Path | None,
     selectors: dict[str, object],
+    explicit_batch: bool = False,
 ) -> tuple[list[dict[str, str]], str, str]:
+    if project_context.get("analysis"):
+        effective = _resolve_analysis_selection(selectors, project_context)
+        if batch_path is not None and batch_path.exists():
+            rows = list(_read_analysis_table(batch_path).rows)
+            if rows:
+                return _filter_bids_rows(rows, effective, require_all_values=True), "batch manifest", ""
+        if explicit_batch:
+            raise SystemExit(f"Analysis batch is missing or empty: {batch_path}. Discover the requested batch first.")
+        return _discover_analysis_rows(project_context, effective), "adapter discovery", ""
+
     batch_rows = _read_tsv(batch_path) if batch_path is not None and batch_path.exists() else []
     if batch_rows:
         selected_rows = _filter_bids_rows(batch_rows, selectors)
@@ -10586,10 +10645,11 @@ def _resolve_hpc_data_verification_rows(
             return selected_rows, "batch manifest", ""
         return [], "batch manifest", "no batch rows matched the requested selectors"
 
+    if explicit_batch:
+        raise SystemExit(f"Preprocessing batch is missing or empty: {batch_path}. Discover the requested batch first.")
     discovered_rows = project_context["tool_adapter"].discover_batch_rows(
         derivative_root=str(project_context["input_derivative_root"]),
         selectors=_single_value_bids_selectors(selectors),
-        **({"context": project_context} if project_context.get("analysis") else {}),
     )
     selected_rows = _filter_bids_rows(discovered_rows, selectors)
     if selected_rows:
@@ -10605,13 +10665,20 @@ def _single_value_bids_selectors(selectors: dict[str, object]) -> dict[str, str 
     return single_value_selectors
 
 
-def _filter_bids_rows(rows: list[dict[str, str]], selectors: dict[str, object]) -> list[dict[str, str]]:
+def _filter_bids_rows(
+    rows: list[dict[str, str]], selectors: dict[str, object], *, require_all_values: bool = False
+) -> list[dict[str, str]]:
     normalizers = {
         "subject_id": lambda value: _normalize_bids_selector_label(value, prefix="sub") or "",
         "session_id": lambda value: _normalize_bids_selector_label(value, prefix="ses") or "",
         "task_id": lambda value: _normalize_bids_selector_label(value, prefix="task") or "",
         "run_id": lambda value: _normalize_bids_selector_label(value, prefix="run") or "",
     }
+    if require_all_values:
+        try:
+            return filter_manifest_rows(rows, selectors, normalizers=normalizers, require_all_values=True)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
     available_selectors = {
         key: value
         for key, value in selectors.items()
@@ -10714,6 +10781,7 @@ def _summarize_hpc_data_verification(
     ]
     return {
         "project": verification_plan["project"],
+        "workflow": verification_plan.get("workflow"),
         "batch_name": verification_plan["batch_name"],
         "row_source": verification_plan["row_source"],
         "layer_b_note": verification_plan["layer_b_note"],
@@ -11046,6 +11114,7 @@ def _build_analysis_context(
     model_ref: str | None = None,
     allow_missing_batch: bool = False,
     require_default_batch: bool = True,
+    expected_batch_rows: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     bundle, resolved_root = _load_bundle(project_name)
     errors = validate_project_bundle(bundle, root=resolved_root, require_default_batch=require_default_batch)
@@ -11083,7 +11152,10 @@ def _build_analysis_context(
 
     selected_batch = batch_name or str(stage_config["default_batch"])
     batch_path = Path(bundle["project_root"]) / "manifests" / "batches" / f"{selected_batch}.tsv"
-    rows = _read_tsv(batch_path) if batch_path.exists() else []
+    table = None
+    if not allow_missing_batch:
+        table = _read_analysis_table(batch_path, expected_rows=expected_batch_rows)
+    rows = list(table.rows) if table else []
     if not rows and not allow_missing_batch:
         raise SystemExit(json.dumps({"valid": False, "errors": [f"Batch manifest is empty: {batch_path}"]}, indent=2))
 
@@ -11111,6 +11183,7 @@ def _build_analysis_context(
         "runtime_profile": runtime_profile,
         "hpc_target": bundle.get("hpc_target"),
         "batch": {
+            "source_sha256": table.source_sha256 if table else None,
             "name": selected_batch,
             "path": str(batch_path),
             "row_count": len(rows),
@@ -11983,6 +12056,7 @@ def _submit_analysis_bids_run(args: argparse.Namespace) -> int:
     _validate_analysis_run_cli_overrides(args)
     project_name = _resolve_project_name(args.project)
     discovery_report: dict[str, Any] | None = None
+    discovered_rows = None
     if getattr(args, "discover", False):
         discovery_context = _build_analysis_context(
             project_name,
@@ -11992,12 +12066,13 @@ def _submit_analysis_bids_run(args: argparse.Namespace) -> int:
             allow_missing_batch=True,
             require_default_batch=False,
         )
-        discovery_report = _discover_analysis_bids_batch_for_submit(args, context=discovery_context)
+        discovery_report, discovered_rows = _discover_analysis_bids_batch_for_submit(args, context=discovery_context)
     context = _build_analysis_context(
         project_name,
         batch_name=args.batch,
         stage_name=getattr(args, "stage", None),
         model_ref=getattr(args, "model", None),
+        expected_batch_rows=discovered_rows,
     )
     run_id = args.run_id if args.run_id is not None else _default_run_id("submit", "analysis", "bids")
     submit_args = argparse.Namespace(**vars(args))
@@ -12428,14 +12503,16 @@ def _plan_bids_analysis_run(
     if mode == "slurm":
         _ensure_analysis_slurm_external_roots(context)
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "analysis", "bids")
+    selection = _resolve_analysis_selection(_bids_run_batch_filters(args), context)
+    selected_rows = _filter_bids_rows(context["batch"]["rows"], selection, require_all_values=True)
     run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _prepare_run_dirs(context, run_id)
-    context = _context_with_filtered_bids_batch(context=context, args=args, run_root_path=run_root_path)
+    if any(selection.values()):
+        context = _render_filtered_bids_batch(context, run_root_path, selected_rows, selection)
     profile_name = context["analysis"]["local_profile"] if mode in {"plan", "local"} else context["analysis"]["slurm_profile"]
     profile_path = context["pipeline_root"] / "profiles" / profile_name
     snakefile_path = context["pipeline_root"] / "workflow" / "Snakefile"
     pipeline_defaults_path = context["pipeline_root"] / "config" / "defaults.yaml"
     runtime_metadata = _resolve_bids_runtime_metadata(context=context, output_dir=output_dir)
-    selection = _resolve_analysis_selection(args, context)
     execution_paths = _resolve_bids_execution_paths(context=context, mode=mode)
     slurm_run_paths = _resolve_slurm_run_paths(context=context, run_id=run_id) if mode == "slurm" else None
     work_dir_value = slurm_run_paths["work_dir"] if slurm_run_paths else to_workspace_relative(work_dir, context["workspace_root"])
@@ -12598,6 +12675,12 @@ def _context_with_filtered_bids_batch(
             )
         )
 
+    return _render_filtered_bids_batch(context, run_root_path, selected_rows, filters)
+
+
+def _render_filtered_bids_batch(
+    context: dict[str, Any], run_root_path: Path, selected_rows: list[dict[str, str]], filters: dict[str, object]
+) -> dict[str, Any]:
     filtered_batch_path = ensure_dir(run_root_path / "inputs") / f"{context['batch']['name']}-filtered.tsv"
     _write_batch_manifest(
         filtered_batch_path,
@@ -12619,6 +12702,9 @@ def _context_with_filtered_bids_batch(
             "filters": _normalized_bids_filter_manifest(filters),
         }
     )
+    if "source_sha256" in original_batch:
+        rendered = _read_analysis_table(filtered_batch_path, expected_rows=selected_rows)
+        updated_batch["source_sha256"] = rendered.source_sha256
     updated_context["batch"] = updated_batch
     return updated_context
 
@@ -12638,6 +12724,8 @@ def _manifest_batch_block(context: dict[str, Any]) -> dict[str, Any]:
         "path": to_workspace_relative(Path(batch["path"]), context["workspace_root"]),
         "row_count": batch["row_count"],
     }
+    if batch.get("source_sha256"):
+        block["source_sha256"] = batch["source_sha256"]
     if batch.get("source_path"):
         block["source_path"] = to_workspace_relative(Path(batch["source_path"]), context["workspace_root"])
         block["source_row_count"] = batch.get("source_row_count")
@@ -15374,28 +15462,56 @@ def _resolve_bids_selection(args: argparse.Namespace, context: dict[str, Any]) -
     }
 
 
-def _resolve_analysis_selection(args: argparse.Namespace, context: dict[str, Any]) -> dict[str, str | None]:
-    return {
-        "task_id": _first_nonempty(
-            getattr(args, "task_id", None),
-            context["analysis_stage"].get("task_id"),
-            context["dataset"].get("task_id"),
-            context["dataset"].get("task"),
-        ),
-        "run_id": _first_nonempty(
-            getattr(args, "row_run_id", None),
-            context["analysis_stage"].get("run_id"),
-            context["dataset"].get("run_id"),
-        ),
-        "session_id": _first_nonempty(
-            context["analysis_stage"].get("session_id"),
-            context["dataset"].get("session_id"),
-        ),
-        "subject_id": _first_nonempty(
-            context["analysis_stage"].get("subject_id"),
-            context["dataset"].get("subject_id"),
-        ),
-    }
+def _read_analysis_table(
+    path: Path, *, expected_rows: list[dict[str, str]] | None = None
+) -> manifests.ManifestTable:
+    try:
+        table = manifests.read_manifest_table(
+            path, strict_rows=True, required_columns=_BIDS_BATCH_COLUMNS, required_values=("subject_id",)
+        )
+    except (ValueError, OSError) as exc:
+        raise SystemExit(f"Invalid analysis batch {path}: {exc}") from exc
+    if expected_rows is not None:
+        columns = tuple(dict.fromkeys((*_BIDS_BATCH_COLUMNS, *expected_rows[0])))
+        if table.columns != columns or list(table.rows) != expected_rows:
+            raise SystemExit(f"Analysis batch changed while planning: {path}. Review the rows and replan.")
+    return table
+
+
+def _resolve_analysis_selection(
+    overrides: dict[str, object], context: dict[str, Any]
+) -> dict[str, object]:
+    stage = context.get("analysis_stage", {})
+    dataset = context.get("dataset", {})
+    filters = {}
+    for key in ("subject_id", "session_id", "task_id", "run_id"):
+        filters[key] = (
+            normalize_filter_values(overrides.get(key))
+            or normalize_filter_values(stage.get(key))
+            or normalize_filter_values(dataset.get(key))
+            or (normalize_filter_values(dataset.get("task")) if key == "task_id" else ())
+        )
+    selection = {}
+    for key, values in _normalized_bids_filter_manifest(filters).items():
+        labels = list(dict.fromkeys(values))
+        selection[key] = labels[0] if len(labels) == 1 else labels
+    return selection
+
+
+def _discover_analysis_rows(
+    context: dict[str, Any], selectors: dict[str, object]
+) -> list[dict[str, str]]:
+    try:
+        rows = context["tool_adapter"].discover_batch_rows(
+            derivative_root=str(context["input_derivative_root"]),
+            selectors=_single_value_bids_selectors(selectors),
+            context=context | {"analysis_selectors": selectors},
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    if not rows:
+        raise SystemExit(f"No matching derivative-backed rows were discovered for {selectors}. Check the input patterns.")
+    return _filter_bids_rows(rows, selectors, require_all_values=True)
 
 
 def _bids_selector_values(args: argparse.Namespace) -> dict[str, object]:
@@ -15426,16 +15542,11 @@ def _discover_bids_batch_for_submit(args: argparse.Namespace, *, context: dict[s
     }
 
 
-def _discover_analysis_bids_batch_for_submit(args: argparse.Namespace, *, context: dict[str, Any]) -> dict[str, Any]:
-    rows = context["tool_adapter"].discover_batch_rows(
-        derivative_root=str(context["input_derivative_root"]),
-        selectors=_resolve_analysis_selection(args, context),
-        context=context,
-    )
-    rows = _filter_bids_rows(rows, _bids_run_batch_filters(args))
-    if not rows:
-        raise SystemExit(json.dumps({"error": "No matching derivative-backed rows were discovered."}, indent=2))
-
+def _discover_analysis_bids_batch_for_submit(
+    args: argparse.Namespace, *, context: dict[str, Any]
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    selectors = _resolve_analysis_selection(_bids_run_batch_filters(args), context)
+    rows = _discover_analysis_rows(context, selectors)
     batch_name = context["batch"]["name"]
     batch_path = Path(context["batch"]["path"])
     _write_batch_manifest(batch_path, rows)
@@ -15443,7 +15554,7 @@ def _discover_analysis_bids_batch_for_submit(args: argparse.Namespace, *, contex
         "batch_name": batch_name,
         "batch_path": to_workspace_relative(batch_path, context["workspace_root"]),
         "row_count": len(rows),
-    }
+    }, rows
 
 
 def _manifest_hpc_connection_hint(args: argparse.Namespace) -> dict[str, str] | None:
@@ -15659,6 +15770,9 @@ def _render_analysis_bids_submit_summary(
     return lines
 
 
+_BIDS_BATCH_COLUMNS = ("subject_id", "session_id", "task_id", "run_id")
+
+
 def _write_batch_manifest(
     path: Path,
     rows: list[dict[str, str]],
@@ -15671,7 +15785,7 @@ def _write_batch_manifest(
         path,
         rows,
         columns=columns,
-        preferred_columns=("subject_id", "session_id", "task_id", "run_id"),
+        preferred_columns=_BIDS_BATCH_COLUMNS,
     )
 
 
@@ -15684,11 +15798,9 @@ def _first_nonempty(*values: Any) -> str | None:
 
 
 def _read_tsv(path: Path) -> list[dict[str, str]]:
-    from .manifests import read_manifest_table
-
     return [
         {key: resolve_env_value(value) or "" for key, value in row.items()}
-        for row in read_manifest_table(path).rows
+        for row in manifests.read_manifest_table(path).rows
     ]
 
 

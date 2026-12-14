@@ -106,15 +106,6 @@ After the overlay exists, repeat offline validation with its target override:
 rp hpc validate --target target-a --project "$PROJECT"
 ```
 
-Only after offline validation, the following **SSH-active** readiness check
-immediately loads the configured profile and contacts its host. It may prompt
-for host-key acceptance, authentication, or MFA, and has only mocked repository
-evidence:
-
-```bash
-rp hpc doctor --project "$PROJECT"
-```
-
 ## Validate and discover
 
 ```bash
@@ -130,7 +121,14 @@ rp batch discover analysis bids \
 
 Review the selected manifest before planning or syncing data. Discovery
 checks BOLD images. Use the local preflight below to check timing files
-and confounds for the selected runs.
+and confounds for the selected runs. Command-line selectors override
+first-level stage defaults and then dataset defaults for each field. Use
+`--run-id 01` for a BIDS run during discovery or verification. On `rp run`
+commands, select it with `--row-run-id 01` and reserve `--run-id` for the
+workflow run name. Use `--session-id` for discovery and verification. For
+run commands, configure `analysis.stages.first_level.session_id` or use a
+session-specific batch and check the defaults. Keep the same selectors
+through planning and submission.
 
 ## Run a local preflight
 
@@ -145,6 +143,7 @@ rp run plan analysis bids \
   --model "$MODEL" \
   --batch "$BATCH" \
   --subject-id "$SUBJECT" \
+  --task-id "$TASK" \
   --output-desc modelA \
   --run-id "$PLAN_RUN_ID"
 
@@ -156,6 +155,10 @@ python pipelines/analysis-bids/scripts/run_bids_analysis.py \
 When available, `feat_model` checks each design in a temporary directory
 before the planner writes its FSF. The plan records skipped checks when
 the tool is unavailable.
+
+The run manifest records the SHA-256 digest of the selected TSV. If
+the batch changes, or an older plan lacks `batch.source_sha256`, review
+the rows and create a new plan with a fresh workflow run ID.
 
 Inspect the filtered batch and a representative synthetic FSF:
 
@@ -174,10 +177,31 @@ registration settings before syncing.
 
 ## Sync and verify remote inputs
 
+Use `--workflow analysis` to identify a custom FEAT batch in a project
+that also runs preprocessing. Sync and verification use the configured
+default stage and model. Overrides from a separate run command do not
+carry over. The `--subject-id` and `--task-id` flags on verification below
+do not limit the preceding sync. To transfer a smaller selection, discover
+a separate batch first and set `BATCH` to its name.
+
+Review the workflow and file list. Selected sync includes only files
+mapped under the derivative root. Check separately
+that external timing and confound files are present at their configured
+remote locations.
+
+Only after offline validation, the following **SSH-active** readiness check
+immediately loads the configured profile and contacts its host. It may prompt
+for host-key acceptance, authentication, or MFA, and has only mocked repository
+evidence:
+
+```bash
+rp hpc doctor --project "$PROJECT"
+```
+
 ```bash
 rp hpc sync workspace
 rp hpc sync project --project "$PROJECT"
-rp hpc sync data --project "$PROJECT" --batch "$BATCH" --selected-only
+rp hpc sync data --project "$PROJECT" --workflow analysis --batch "$BATCH" --selected-only
 ```
 
 Review every rendered source, destination, exclusion, and local plan path. Then repeat the same commands
@@ -186,19 +210,20 @@ with explicit execution authorization:
 ```bash
 rp hpc sync workspace --execute
 rp hpc sync project --project "$PROJECT" --execute
-rp hpc sync data --project "$PROJECT" --batch "$BATCH" --selected-only --execute
+rp hpc sync data --project "$PROJECT" --workflow analysis --batch "$BATCH" --selected-only --execute
 ```
 
 The non-execute forms may write reported local plans, manifests, or status
 files. They do not validate credentials or remote infrastructure. The
 `--execute` forms cross the external rsync/SSH boundary.
 
-**SSH-active read-only verification:** this command immediately connects to
-the configured host and checks remote paths. It modifies no remote data, but
-still requires credentials, connectivity, and the external site:
+**SSH-active read-only verification** validates the selected local batch
+and inputs before connecting to check remote paths. It requires credentials,
+connectivity and the external site. It modifies no remote data.
 
 ```bash
 rp hpc verify data \
+  --workflow analysis \
   --project "$PROJECT" \
   --batch "$BATCH" \
   --subject-id "$SUBJECT" \
@@ -218,6 +243,7 @@ rp run slurm analysis bids \
   --model "$MODEL" \
   --batch "$BATCH" \
   --subject-id "$SUBJECT" \
+  --task-id "$TASK" \
   --output-desc modelA \
   --run-id "$CHECK_ID"
 
@@ -240,6 +266,7 @@ rp run submit analysis bids \
   --model "$MODEL" \
   --batch "$BATCH" \
   --subject-id "$SUBJECT" \
+  --task-id "$TASK" \
   --output-desc modelA \
   --run-id "$RUN_ID"
 ```
@@ -254,6 +281,7 @@ rp run submit analysis bids \
   --model "$MODEL" \
   --batch "$BATCH" \
   --subject-id "$SUBJECT" \
+  --task-id "$TASK" \
   --output-desc modelA \
   --run-id "$RUN_ID" \
   --execute

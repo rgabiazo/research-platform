@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 import re
 from typing import Any
 
+from ....core.manifests import normalize_filter_values
 from ..._bold import IMAGE_ENTITIES, RUN_FIELDS, parse_bold_entities, validate_run_identity
 from ..common import normalize_entity_label, render_path_pattern, resolve_reference_path
 
@@ -34,7 +35,7 @@ def discover_batch_rows(
     context: dict[str, Any],
 ) -> list[dict[str, str]]:
     images = _select_bold(Path(derivative_root).resolve(), [selectors], context, discovery=True)
-    return [image.row for image in images]
+    return [image.row for _, image in images]
 
 
 def resolve_first_level_inputs(
@@ -47,9 +48,9 @@ def resolve_first_level_inputs(
     root = Path(derivative_root).resolve()
     images = _select_bold(root, batch_rows, context)
     specs = _auxiliary_specs(context, workspace_root)
-    assignments = {_file_key(image.path): (image.base, "BOLD", set()) for image in images}
+    assignments = {_file_key(image.path): (image.base, "BOLD", set()) for _, image in images}
     resolved = []
-    for image in images:
+    for index, image in images:
         confounds = None
         timings = {}
         values = {
@@ -82,7 +83,7 @@ def resolve_first_level_inputs(
                 timings[spec.ev] = path
 
         resolved.append({
-            "row": image.row,
+            "row": batch_rows[index] | image.row,
             "entities": image.entities,
             "bids_base": image.base,
             "bold_path": image.path,
@@ -198,13 +199,17 @@ def _comparison_label(label: str) -> str:
     return label.casefold()
 
 
-def _may_be_selected(path: Path, selectors: list[dict[str, str]]) -> bool:
+def _may_be_selected(
+    path: Path, selectors: list[dict[str, str]], multiple: dict[str, set[str]]
+) -> bool:
     """Use available identity hints to scope errors in malformed matches."""
     hints: dict[str, set[str]] = defaultdict(set)
     for token in (*path.parent.parts, *path.name.split(".", 1)[0].split("_")):
         key, _, label = token.partition("-")
         if key in RUN_FIELDS and re.fullmatch("[A-Za-z0-9+]+", label):
             hints[RUN_FIELDS[key]].add(_comparison_label(token))
+    if any(key in hints and hints[key].isdisjoint(values) for key, values in multiple.items()):
+        return False
     return any(
         all(key not in hints or _comparison_label(value) in hints[key] for key, value in row.items())
         for row in selectors
@@ -236,7 +241,7 @@ def _select_bold(
     context: dict[str, Any],
     *,
     discovery: bool = False,
-) -> list[_Bold]:
+) -> list[tuple[int, _Bold]]:
     patterns = _string_list(context.get("analysis_inputs", {}).get("bold", {}).get("patterns"))
     values = {"derivative_root": glob.escape(str(root)), "subject_dir": "sub-*", "session_dir": "ses-*", "bids_base": "*"}
     matches: set[Path] = set()
@@ -248,6 +253,17 @@ def _select_bold(
             if denoised is None:
                 denoised = set()
             denoised.update(paths)
+
+    # The adapter's scalar selectors omit multi-value fields. Check the full
+    # sets before ambiguity checks without enumerating label combinations.
+    multiple = {}
+    if discovery:
+        for prefix, field in RUN_FIELDS.items():
+            labels = normalize_filter_values(context.get("analysis_selectors", {}).get(field))
+            if len(labels) > 1:
+                multiple[field] = {
+                    _comparison_label(normalize_entity_label(label, prefix=prefix) or "") for label in labels
+                }
 
     # Index requested selectors by the fields they constrain. Each candidate
     # needs at most sixteen lookups, even for a large fully specified batch.
@@ -276,7 +292,7 @@ def _select_bold(
                 raise ValueError(f"Incompatible BOLD alias: {path} -> {target}")
         except ValueError as exc:
             if any(
-                _may_be_selected(item.relative_to(root) if item.is_relative_to(root) else item, selectors)
+                _may_be_selected(item.relative_to(root) if item.is_relative_to(root) else item, selectors, multiple)
                 for item in {path, target}
             ):
                 raise ValueError(f"{exc}. Check BOLD patterns and run labels.") from exc
@@ -284,6 +300,8 @@ def _select_bold(
         image = _Bold(target, entities)
         row = image.row
         identity = {key: _comparison_label(value) for key, value in row.items()}
+        if any(identity[key] not in values for key, values in multiple.items()):
+            continue
         owners = [
             lookup[key] for fields, lookup in requests.items()
             if (key := tuple(identity[field] for field in fields)) in lookup
@@ -329,7 +347,7 @@ def _select_bold(
                     f"Expected denoised BOLD for {image.base}, found {image.path}. "
                     "Remove fallback patterns or configure preproc-only patterns explicitly."
                 )
-    return [image for group in selected for image in group]
+    return [(index, image) for index, group in enumerate(selected) for image in group]
 
 
 def _select_auxiliary(

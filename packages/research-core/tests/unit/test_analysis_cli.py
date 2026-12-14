@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stdout
+import hashlib
 import io
 import json
 import os
@@ -675,6 +676,442 @@ class AnalysisCliTests(unittest.TestCase):
         self.assertEqual(compute_bundle["slurm"]["remote_artifacts_root"], "/remote/scratch/shared-artifacts")
         self.assertNotIn("modules", compute_bundle["tool_profiles"]["fsl"]["slurm"])
         self.assertNotIn("pre_activate_commands", compute_bundle["tool_profiles"]["fsl"]["slurm"])
+
+    def _scope_fixture(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("subprocess.run", side_effect=AssertionError("unexpected subprocess")))
+        self.enterContext(mock.patch("shutil.which", return_value=None))
+        verify = self.enterContext(mock.patch("research_platform.core.cli.verify_remote_paths"))
+        verify.side_effect = lambda **kwargs: {
+            "paths": [{"path": path, "exists": True} for path in kwargs["paths"]], "returncode": 0
+        }
+        self._write_analysis_workspace(root)
+        project = root / "project" / "project-scope"
+        study = root / "study"
+        study.mkdir()
+        derivative = root / "derivative"
+        derivative.mkdir()
+
+        def cli(*args):
+            return self._run_cli_for_workspace(
+                [*args, "--project", project.name], workspace_root=root, artifact_root=root / "artifacts"
+            )
+
+        cli(
+            "project", "init", "bids-analysis", "--tool", "feat", "--task-id", "study",
+            "--study-root", str(study), "--derivative-root", str(derivative),
+            "--remote-study-root", "/remote/study", "--remote-derivative-root", "/remote/derivative",
+        )
+        config = project / "config" / "analysis.yaml"
+        document = load_yaml(config)
+        document["analysis"]["stages"]["first_level"]["run_id"] = "02"
+        document["analysis"]["inputs"]["evs"]["root"] = str(derivative)
+        write_yaml(config, document)
+        batch = project / "manifests/batches/feat_first_level.tsv"
+        lines = ["subject_id\tsession_id\ttask_id\trun_id\tlabel"]
+        for subject in ("007", "009", "010"):
+            func = derivative / f"sub-{subject}" / "func"
+            func.mkdir(parents=True)
+            for task in ("study", "rest"):
+                for run in ("01", "02"):
+                    base = f"sub-{subject}_task-{task}_run-{run}"
+                    (func / f"{base}_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz").touch()
+                    for ev in ("condition_a", "condition_b", "button_press"):
+                        (func / f"{base}_desc-{ev}_events.txt").write_text("0 1 1\n")
+                    lines.append(f"sub-{subject}\t\ttask-{task}\trun-{run}\t  keep  ")
+        batch.write_text("\n".join(lines) + "\n")
+        return root, cli, verify, batch, config
+
+    def _mixed_scope(self):
+        root, cli, verify, batch, config = self._scope_fixture()
+        preprocessing = {
+            "slice": "bids", "pipeline": "preprocess-bids", "default_batch": "sessions",
+            "tool": "fmripost_aroma", "input_derivative": "fmriprep",
+            "tool_adapter": "research_platform.neuro.fmripost_aroma.adapter:FmripostAromaAdapter",
+        }
+        write_yaml(config.with_name("preprocessing.yaml"), {"preprocessing": preprocessing})
+        batch.with_name("sessions.tsv").write_text("subject_id\tsession_id\nsub-007\t\n")
+        batch.with_name("custom.tsv").write_bytes(batch.read_bytes())
+        self.enterContext(mock.patch("research_platform.core.cli._load_hpc_profile", return_value=(mock.Mock(), root, "login")))
+        actions = self.enterContext(mock.patch("research_platform.core.cli._build_sync_plan_actions", return_value=[]))
+        return root, cli, verify, batch, config, actions
+
+    def test_batch_workflow_verify_and_sync_select_matching_adapter(self):
+        root, cli, verify, batch, _, actions = self._mixed_scope()
+        for name, workflow, expected in ((None, "preprocess", 4), ("sessions", "preprocess", 4), (batch.stem, "analysis", 3)):
+            args = ("--batch", name) if name else ()
+            with self.subTest(batch=name):
+                code, output = cli("hpc", "verify", "data", *args)
+                self.assertEqual(code, 0)
+                self.assertIn(f"Workflow: {workflow}", output)
+                paths = verify.call_args.kwargs["paths"]
+                self.assertEqual(sum(path.endswith(".nii.gz") for path in paths), expected)
+                self.assertEqual(sum(path.endswith("_events.txt") for path in paths), 9 if workflow == "analysis" else 0)
+                if name:
+                    _, output = cli("hpc", "sync", "data", "--selected-only", *args)
+                    self.assertIn(f"Workflow: {workflow}", output)
+                    entries = actions.call_args.kwargs["plan"]["entries"]
+                    self.assertEqual(sum(entry["destination"].endswith(".nii.gz") for entry in entries), expected)
+                    self.assertEqual(len(entries), 12 if workflow == "analysis" else 4)
+
+    def test_batch_workflow_ambiguous_or_conflicting_names_stop_before_io(self):
+        _, cli, verify, batch, config, actions = self._mixed_scope()
+        commands = (("hpc", "verify", "data"), ("hpc", "sync", "data", "--selected-only"))
+        for command in commands:
+            for args in (
+                ("--batch", "custom"), ("--batch", "sessions", "--workflow", "analysis"),
+                ("--batch", batch.stem, "--workflow", "preprocess"),
+            ):
+                with self.subTest(command=command, args=args), self.assertRaisesRegex(SystemExit, "workflow"):
+                    cli(*command, *args)
+        for args in (("--workflow", "analysis"), ("--batch", "custom")):
+            with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "selected-only"):
+                cli("hpc", "sync", "data", *args)
+        for args in (("--workflow", "preprocess", "--workflow", "analysis"), ("--batch", " ")):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                cli("hpc", "verify", "data", *args)
+        verify.assert_not_called()
+        actions.assert_not_called()
+        for command in commands:
+            for workflow in ("analysis", "preprocess"):
+                _, output = cli(*command, "--batch", "custom", "--workflow", workflow)
+                self.assertIn(f"Workflow: {workflow}", output)
+        document = load_yaml(config)
+        document["analysis"]["stages"]["first_level"]["default_batch"] = "sessions"
+        write_yaml(config, document)
+        with self.assertRaisesRegex(SystemExit, "workflow"):
+            cli("hpc", "verify", "data", "--batch", "sessions")
+        self.assertIn("Workflow: preprocess", cli("hpc", "verify", "data", "--workflow", "preprocess")[1])
+
+    def test_batch_workflow_keeps_raw_preprocessing_and_derivative_analysis_separate(self):
+        root, cli, verify, batch, config, actions = self._mixed_scope()
+        preprocessing = config.with_name("preprocessing.yaml")
+        document = load_yaml(preprocessing)
+        document["preprocessing"].update(
+            tool="deepprep", tool_adapter="research_platform.neuro.deepprep.adapter:DeepPrepAdapter",
+        )
+        write_yaml(preprocessing, document)
+        raw = root / "study/sub-007/func/sub-007_task-study_run-02_bold.nii.gz"
+        raw.parent.mkdir(parents=True)
+        raw.touch()
+        cli("hpc", "verify", "data")
+        raw_paths = verify.call_args.kwargs["paths"]
+        self.assertIn("/remote/study/sub-007/func/" + raw.name, raw_paths)
+        self.assertNotIn("/remote/derivative", raw_paths)
+        cli("hpc", "sync", "data", "--selected-only", "--batch", "sessions")
+        self.assertEqual([entry["source"] for entry in actions.call_args.kwargs["plan"]["entries"]], [str(raw)])
+        _, report = cli("hpc", "verify", "data", "--workflow", "analysis")
+        self.assertIn(f"Batch: {batch.stem}", report)
+        self.assertIn("/remote/derivative", verify.call_args.kwargs["paths"])
+        self.assertNotIn("/remote/study/sub-007/func/" + raw.name, verify.call_args.kwargs["paths"])
+
+    def test_batch_workflow_rejects_invalid_analysis_before_sync_or_verification(self):
+        _, cli, verify, batch, config, actions = self._mixed_scope()
+        original = config.read_bytes()
+        model = config.parent / "analysis/models/task_glm.yaml"
+        # Leave tool resolution with no selector that could independently require row checks.
+        for field, value, error in (
+            ("stages.first_level.model_ref", "undefined", "model"),
+            ("defaults.model_ref", "undefined", "model"),
+            ("stages.first_level.tool", "undefined", "tool"),
+            ("stages.first_level.tool", "fmripost_aroma", "adapter"),
+            ("defaults.tool", "undefined", "tool"),
+            ("tools.feat.adapter", "invalid", "adapter"),
+            ("tools.feat.adapter", "research_platform.neuro.fmripost_aroma.adapter:FmripostAromaAdapter", "adapter"),
+            ("stages.first_level", None, "stage"),
+            ("stages.first_level", {}, "stage"),
+            ("defaults.stage", "not_first", "first_level"),
+            ("stages", None, "stages"),
+            ("defaults", None, "defaults"),
+            ("tools", None, "tools"),
+            ("stages.first_level.validation", None, "validation"),
+            ("inputs", None, "inputs"),
+            ("inputs.evs", None, "evs"),
+            ("model.ev_order", [], "ev_order"),
+        ):
+            config.write_bytes(original)
+            path = model if field.startswith("model.") else config
+            document = load_yaml(path)
+            target = document.get("analysis", document)
+            if "tool" in field:
+                stage = target["stages"]["first_level"]
+                stage.pop("task_id")
+                stage.pop("run_id")
+                target["tools"]["fmripost_aroma"] = {
+                    "adapter": "research_platform.neuro.fmripost_aroma.adapter:FmripostAromaAdapter"
+                }
+            if field == "defaults.stage":
+                target["stages"][value] = target["stages"].pop("first_level")
+            *parents, key = field.split(".")
+            for parent in parents:
+                target = target[parent]
+            target[key] = value
+            write_yaml(path, document)
+            for command in (
+                ("verify", "data", "--workflow", "analysis"),
+                ("verify", "data", "--batch", batch.stem),
+                ("sync", "data", "--selected-only", "--workflow", "analysis", "--batch", batch.stem),
+            ):
+                with self.subTest(field=field, value=value, command=command), self.assertRaisesRegex(SystemExit, error):
+                    cli("hpc", *command)
+        verify.assert_not_called()
+        actions.assert_not_called()
+
+    def test_batch_workflow_unrelated_null_analysis_stage_does_not_break_preprocessing(self):
+        _, cli, verify, _, config, _ = self._mixed_scope()
+        document = load_yaml(config)
+        document["analysis"]["stages"]["first_level"] = None
+        write_yaml(config, document)
+        _, output = cli("hpc", "verify", "data", "--workflow", "preprocess", "--batch", "sessions")
+        self.assertIn("Workflow: preprocess", output)
+        self.assertEqual(sum(path.endswith(".nii.gz") for path in verify.call_args.kwargs["paths"]), 4)
+
+    def test_batch_workflow_explicit_workflow_needs_more_than_roots(self):
+        _, cli, verify, _, config, _ = self._mixed_scope()
+        preprocessing = config.with_name("preprocessing.yaml")
+        document = load_yaml(preprocessing)
+        del document["preprocessing"]["tool_adapter"]
+        write_yaml(preprocessing, document)
+        with self.assertRaisesRegex(SystemExit, "adapter"):
+            cli("hpc", "verify", "data", "--workflow", "preprocess")
+        verify.assert_not_called()
+        _, report = cli("hpc", "verify", "data")
+        self.assertIn("Rows checked: 0", report)
+        verify.assert_called_once()
+
+    def test_batch_workflow_explicit_preprocessing_batch_must_exist_and_have_rows(self):
+        _, cli, verify, batch, config, actions = self._mixed_scope()
+        config.unlink()
+        for name in ("missing", "empty"):
+            if name == "empty":
+                batch.with_name("empty.tsv").write_text("subject_id\tsession_id\n")
+            for command in (("hpc", "verify", "data"), ("hpc", "sync", "data", "--selected-only")):
+                with self.subTest(command=command, name=name), self.assertRaisesRegex(SystemExit, "missing or empty"):
+                    cli(*command, "--batch", name)
+        verify.assert_not_called()
+        actions.assert_not_called()
+
+    def test_effective_scope_discovery_plan_slurm_and_verify(self):
+        root, cli, verify, batch, config = self._scope_fixture()
+        for mode in ("plan", "slurm"):
+            code, _ = cli("run", mode, "analysis", "bids", "--run-id", mode)
+            self.assertEqual(code, 0)
+            manifest = load_yaml(root / "artifacts/runs" / mode / "run-manifest.yaml")
+            selected = manifest["batch"]
+            self.assertEqual(selected["row_count"], 3)
+            self.assertEqual(selected["source_row_count"], 12)
+            self.assertEqual(selected["filters"], {"task_id": ["task-study"], "run_id": ["run-02"]})
+            self.assertEqual(manifest["selection"]["run_id"], "run-02")
+            rendered = (root / selected["path"]).read_bytes()
+            self.assertEqual(hashlib.sha256(rendered).hexdigest(), selected["source_sha256"])
+            self.assertEqual(rendered.count(b"task-study\trun-02\t  keep  "), 3)
+        self.assertEqual(cli("hpc", "verify", "data")[0], 0)
+        images = [name for name in verify.call_args.kwargs["paths"] if name.endswith(".nii.gz")]
+        self.assertEqual(len(images), 3)
+        self.assertTrue(all("task-study_run-02" in name for name in images))
+        self.assertEqual(cli("batch", "discover", "analysis", "bids", "--batch", "selected")[0], 0)
+        self.assertEqual(batch.with_name("selected.tsv").read_text().count("task-study\trun-02"), 3)
+        self.assertEqual(cli("run", "submit", "analysis", "bids", "--discover", "--run-id", "submit")[0], 0)
+        self.assertEqual(batch.read_text().count("task-study\trun-02"), 3)
+
+    def test_effective_scope_saved_plan_rechecks_batch_before_fsf_generation(self):
+        from research_platform.neuro.fsl.feat.runtime import build_runtime_plan
+
+        root, cli, _, _, _ = self._scope_fixture()
+        cli("run", "plan", "analysis", "bids", "--subject-id", "007", "009", "--run-id", "pair")
+        manifest = load_yaml(root / "artifacts/runs/pair/run-manifest.yaml")
+        args = dict(
+            manifest=manifest, workspace_root=str(root), plan_path=str(root / manifest["outputs"]["runtime_plan"]),
+            command_script_path=str(root / manifest["outputs"]["command_script"]),
+        )
+        with mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)):
+            result = build_runtime_plan(**args)
+        self.assertEqual([step["row"]["subject_id"] for step in result["steps"]], ["sub-007", "sub-009"])
+        self.assertTrue(all(step["row"]["label"] == "  keep  " for step in result["steps"]))
+        batch = root / manifest["batch"]["path"]
+        batch.write_text(batch.read_text().replace("sub-007", "sub-010"))
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            build_runtime_plan(**args)
+
+    def test_effective_scope_subject_and_run_flags_override_stage_and_dataset(self):
+        root, cli, verify, batch, config = self._scope_fixture()
+        document = load_yaml(config)
+        stage = document["analysis"]["stages"]["first_level"]
+        stage.update(subject_id="010")
+        stage.pop("run_id")
+        write_yaml(config, document)
+        dataset = config.with_name("dataset.yaml")
+        document = load_yaml(dataset)
+        document["dataset"].update(task_id="rest", run_id="02")
+        write_yaml(dataset, document)
+        subjects = ("--subject-id", "007", "sub-009")
+        cli("run", "plan", "analysis", "bids", *subjects, "--run-id", "fallback")
+        saved = load_yaml(root / "artifacts/runs/fallback/run-manifest.yaml")
+        self.assertEqual(saved["selection"]["subject_id"], ["sub-007", "sub-009"])
+        self.assertEqual((root / saved["batch"]["path"]).read_text().count("task-study\trun-02"), 2)
+        cli("run", "plan", "analysis", "bids", *subjects, "--task-id", "rest", "--row-run-id", "01", "--run-id", "flags")
+        saved = load_yaml(root / "artifacts/runs/flags/run-manifest.yaml")
+        self.assertEqual((root / saved["batch"]["path"]).read_text().count("task-rest\trun-01"), 2)
+        cli("hpc", "verify", "data", *subjects, "--task-id", "rest", "--run-id", "01")
+        images = [name for name in verify.call_args.kwargs["paths"] if name.endswith(".nii.gz")]
+        self.assertEqual(len(images), 2)
+        self.assertTrue(all("task-rest_run-01" in name for name in images))
+
+    def test_effective_scope_multi_subject_discovery_ignores_unselected_conflicts(self):
+        root, cli, verify, batch, _ = self._scope_fixture()
+        image = next((root / "derivative/sub-010").rglob("*_task-study_run-02_*.nii.gz"))
+        image.with_name(image.name.replace("_run-", "_acq-B_run-")).touch()
+        subjects = ("--subject-id", "007", "009")
+        cli("batch", "discover", "analysis", "bids", "--batch", "pair", *subjects)
+        self.assertEqual(batch.with_name("pair.tsv").read_text().count("task-study\trun-02"), 2)
+        cli("run", "submit", "analysis", "bids", "--discover", *subjects, "--run-id", "pair")
+        self.assertEqual(batch.read_text().count("task-study\trun-02"), 2)
+        with self.assertRaises(SystemExit):
+            cli("batch", "discover", "analysis", "bids", "--subject-id", "010")
+        verify.assert_not_called()
+
+    def test_effective_scope_missing_local_image_aborts_verification(self):
+        root, cli, verify, _, _ = self._scope_fixture()
+        next((root / "derivative/sub-007").rglob("*_task-study_run-02_*.nii.gz")).unlink()
+        with self.assertRaisesRegex(SystemExit, "sub-007"):
+            cli("hpc", "verify", "data")
+        verify.assert_not_called()
+
+    def test_effective_scope_unfiltered_batch_keeps_source_path_and_digest(self):
+        root, cli, verify, batch, config = self._scope_fixture()
+        document = load_yaml(config)
+        stage = document["analysis"]["stages"]["first_level"]
+        stage.pop("task_id")
+        stage.pop("run_id")
+        write_yaml(config, document)
+        cli("run", "plan", "analysis", "bids", "--run-id", "all")
+        saved = load_yaml(root / "artifacts/runs/all/run-manifest.yaml")
+        self.assertEqual(root / saved["batch"]["path"], batch)
+        self.assertEqual(saved["batch"]["source_sha256"], hashlib.sha256(batch.read_bytes()).hexdigest())
+        self.assertEqual(saved["selection"], {})
+        self.assertEqual(saved["batch"]["row_count"], 12)
+
+    def test_effective_scope_discovery_rejects_changed_rows_before_planning(self):
+        root, cli, _, batch, config = self._scope_fixture()
+        document = load_yaml(config)
+        document["analysis"]["stages"]["first_level"].pop("run_id")
+        write_yaml(config, document)
+        write = Path.write_bytes
+        for operation in ("discover", "submit"):
+            for change in ("truncate", "replace", "reorder", "columns"):
+                name = f"{operation}-{change}"
+
+                def alter(path, data):
+                    if path == batch.with_name(f"{name}.tsv"):
+                        lines = data.splitlines(keepends=True)
+                        self.assertEqual(len(lines), 7)
+                        if change == "truncate":
+                            data = b"".join(lines[:-1])
+                        elif change == "replace":
+                            data = data.replace(b"sub-007", b"sub-500")
+                        elif change == "columns":
+                            data = b"".join(b"\t".join(reversed(line.rstrip(b"\n").split(b"\t"))) + b"\n" for line in lines)
+                        else:
+                            data = b"".join([lines[0], *reversed(lines[1:])])
+                    return write(path, data)
+
+                with self.subTest(name=name), mock.patch.object(Path, "write_bytes", alter), self.assertRaisesRegex(
+                    SystemExit, "changed"
+                ):
+                    if operation == "discover":
+                        cli("batch", "discover", "analysis", "bids", "--batch", name)
+                    else:
+                        cli("run", "submit", "analysis", "bids", "--discover", "--batch", name, "--run-id", name)
+                self.assertFalse((root / "artifacts/runs" / name / "run-manifest.yaml").exists())
+
+    def test_effective_scope_rejects_changed_filtered_bytes_before_binding(self):
+        root, cli, _, _, _ = self._scope_fixture()
+        write = Path.write_bytes
+
+        def substitute(path, data):
+            if path.name.endswith("-filtered.tsv"):
+                data = data.replace(b"sub-007", b"sub-010")
+            return write(path, data)
+
+        with mock.patch.object(Path, "write_bytes", substitute), self.assertRaisesRegex(SystemExit, "changed"):
+            cli("run", "plan", "analysis", "bids", "--run-id", "swap")
+        self.assertFalse((root / "artifacts/runs/swap/run-manifest.yaml").exists())
+
+    def test_effective_scope_repeated_and_empty_selectors(self):
+        root, cli, verify, batch, _ = self._scope_fixture()
+        repeated = ("--subject-id", "007", "--subject-id", "009", "sub-007")
+        cli("run", "plan", "analysis", "bids", *repeated, "--task-id", "study", "--task-id", "study", "--run-id", "repeated")
+        saved = load_yaml(root / "artifacts/runs/repeated/run-manifest.yaml")
+        self.assertEqual(saved["batch"]["filters"]["subject_id"], ["sub-007", "sub-009"])
+        cli("batch", "discover", "analysis", "bids", "--batch", "selected", *repeated)
+        self.assertEqual(len(batch.with_name("selected.tsv").read_text().splitlines()), 3)
+        cli("hpc", "verify", "data", *repeated)
+        self.assertEqual(sum(path.endswith(".nii.gz") for path in verify.call_args.kwargs["paths"]), 2)
+
+    def test_effective_scope_rejects_blank_or_conflicting_selector_flags(self):
+        _, cli, verify, _, _ = self._scope_fixture()
+        for command, options in (
+            (("run", "plan", "analysis", "bids"), ("--subject-id", "")),
+            (("run", "plan", "analysis", "bids"), ("--row-run-id", "01", "--row-run-id", "02")),
+            (("run", "plan", "analysis", "bids"), ("--task-id", "rest", "--task-id", "study")),
+            (("hpc", "verify", "data"), ("--session-id", " ")),
+            (("hpc", "verify", "data"), ("--run-id", "01", "--run-id", "02")),
+            (("batch", "discover", "analysis", "bids"), ("--subject-id", "007", " ")),
+        ):
+            with self.subTest(options=options), self.assertRaises(SystemExit):
+                cli(*command, *options)
+        verify.assert_not_called()
+
+    def test_effective_scope_multiple_configured_runs_exclude_unselected_ambiguity(self):
+        root, cli, _, batch, config = self._scope_fixture()
+        document = load_yaml(config)
+        document["analysis"]["stages"]["first_level"]["run_id"] = ["01", "02"]
+        write_yaml(config, document)
+        image = next((root / "derivative/sub-007").rglob("*_task-study_run-02_*.nii.gz"))
+        for variant in ("run-03", "acq-B_run-03"):
+            image.with_name(image.name.replace("run-02", variant)).touch()
+        cli("batch", "discover", "analysis", "bids", "--batch", "pair")
+        self.assertEqual(len(batch.with_name("pair.tsv").read_text().splitlines()), 7)
+
+    def test_effective_scope_requires_canonical_headers_even_without_run_filter(self):
+        root, cli, verify, batch, config = self._scope_fixture()
+        document = load_yaml(config)
+        document["analysis"]["stages"]["first_level"].pop("run_id")
+        write_yaml(config, document)
+        for name in ("rnu_id", "run", "RUN_ID"):
+            batch.write_text(f"subject_id\tsession_id\ttask_id\t{name}\n007\t\tstudy\t01\n")
+            with self.subTest(name=name), self.assertRaisesRegex(SystemExit, "run_id"):
+                cli("run", "plan", "analysis", "bids", "--run-id", name)
+            with self.subTest(name=name), self.assertRaisesRegex(SystemExit, "run_id"):
+                cli("hpc", "verify", "data")
+        verify.assert_not_called()
+        batch.write_text("subject_id\tsession_id\ttask_id\trun_id\n007\t\tstudy\t\n")
+        cli("hpc", "verify", "data")
+        self.assertEqual(sum(path.endswith(".nii.gz") for path in verify.call_args.kwargs["paths"]), 2)
+
+    def test_effective_scope_rejects_partial_and_blank_batches(self):
+        root, cli, verify, batch, _ = self._scope_fixture()
+        for args in (("--subject-id", "007", "999"), ("--task-id", "absent"), ("--run-id", "2")):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                cli("hpc", "verify", "data", *args)
+        with self.assertRaises(SystemExit):
+            cli("batch", "discover", "analysis", "bids", "--subject-id", "007", "999")
+        with self.assertRaises(SystemExit):
+            cli("run", "plan", "analysis", "bids", "--subject-id", "007", "999", "--run-id", "partial")
+        header = "subject_id\tsession_id\ttask_id\trun_id\n"
+        for index, body in enumerate((
+            "", "007\t\tstudy\t\n", "007\t\tstudy\t02\n009\t\tstudy\t\n",
+            "007\t\tstudy\t02\n009\t\tstudy\n", "007\t\tstudy\t02\n\t\trest\t01\n",
+        )):
+            batch.write_text(header + body)
+            with self.subTest(index=index), self.assertRaises(SystemExit):
+                cli("hpc", "verify", "data", "--batch", batch.stem)
+            with self.subTest(index=index), self.assertRaises(SystemExit):
+                cli("run", "plan", "analysis", "bids", "--run-id", f"bad-{index}")
+        with self.assertRaises(SystemExit):
+            cli("hpc", "verify", "data", "--batch", "nonexistent")
+        verify.assert_not_called()
 
     def test_batch_discover_and_plan_analysis_bids(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

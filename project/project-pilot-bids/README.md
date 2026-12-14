@@ -11,7 +11,12 @@ This is the smallest checked-in BIDS/HPC planning overlay. It includes:
 - an `analysis-bids` first-level FEAT configuration whose execution is also
   external-runtime;
 - a placeholder `deepprep-bold` derivative reference; and
-- one tiny synthetic batch manifest with invented identifiers.
+- separate synthetic planning batches with invented identifiers.
+
+Preprocessing uses `manifests/batches/fmripost_aroma_subject_sessions.tsv`.
+First-level FEAT uses `manifests/batches/feat_first_level.tsv`, which adds
+`task-study` and `run-01` to the same subject and session pairs. Both
+manifests illustrate planning only.
 
 Plans and local manifests from this workflow may be written under `artifacts/runs/`,
 not under canonical derivatives. DeepPrep, fMRIPost-AROMA, FEAT, and remote

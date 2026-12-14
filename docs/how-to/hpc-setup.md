@@ -41,8 +41,8 @@ The workspace CLI stays orchestration-only:
 - `rp hpc doctor` (immediate SSH connectivity check)
 - `rp hpc sync workspace [--profile <profile>] [--role <role>] [--config <path>]`
 - `rp hpc sync project --project <project> [--profile <profile>] [--role <role>] [--config <path>]`
-- `rp hpc sync data --project <project> [--profile <profile>] [--role <role>] [--config <path>]`
-- `rp hpc verify data --project <project> [--batch <batch>] [--subject-id <subject>] [--session-id <session>] [--task-id <task>] [--run-id <row-run-id>] [--profile <profile>] [--role <role>] [--config <path>]` (immediately checks configured remote paths over SSH)
+- `rp hpc sync data --project <project> [--selected-only --batch <batch> [--workflow <workflow>]] [--profile <profile>] [--role <role>] [--config <path>]`
+- `rp hpc verify data --project <project> [--batch <batch>] [--workflow <workflow>] [--subject-id <subject>] [--session-id <session>] [--task-id <task>] [--run-id <row-run-id>] [--profile <profile>] [--role <role>] [--config <path>]` (checks remote paths over SSH after local resolution)
 - `rp hpc stage --run-id <run_id> [--profile <profile>] [--role <role>] [--config <path>]`
 - `rp hpc stage --run-id <run_id> --execute [--profile <profile>] [--role <role>] [--config <path>]`
 - `rp hpc status --run-id <run_id>`
@@ -83,8 +83,8 @@ rp --help
   connectivity. Host-key acceptance, interactive authentication, or MFA may
   be required. The command has mocked boundary coverage, not live-cluster
   validation.
-- `rp hpc verify data` is remotely read-only but immediately checks configured
-  remote paths over SSH when verification paths exist.
+- `rp hpc verify data` resolves local selections before checking remote paths
+  over SSH. It reads remote data without changing it.
 - `rp hpc status` without `--live` reads recorded local manifest/status state
   only. `--live` immediately uses SSH for one `squeue` query; it never runs
   `sacct`, and `not-found-or-completed` is ambiguous rather than success.
@@ -110,7 +110,7 @@ Operational notes:
 - `rp hpc bootstrap --run-id <run_id>` writes an opt-in remote bootstrap plan when the SLURM compute config declares `compute.slurm.bootstrap.enabled: true`.
 - `rp hpc bootstrap --run-id <run_id> --execute` explicitly runs that bootstrap plan over SSH; it is never run automatically.
 - Explicit bootstrap resolves `hpc.connection` first and falls back to legacy `hpc.ssh_host` only when no profile metadata is present.
-- `rp hpc verify data` is remotely read-only, not local-only: when verification paths exist it immediately uses SSH to check configured remote roots and, for adapter-backed BIDS projects, the exact expected remote input files for selected or discovered rows. It requires credentials and reachability even though it has no `--execute` flag.
+- `rp hpc verify data` uses SSH to check remote roots and expected input files after resolving local rows. It requires credentials and reachability even though it has no `--execute` flag.
 - Generic non-BIDS or adapter-less projects can opt into Layer A remote-root checks by declaring `project.yaml` `hpc.data_roots` entries with `local_path` and `remote_root`.
 - `analysis bids` projects can also declare `analysis.external_input_roots` and reference them from `analysis.inputs.*.root_ref`; those roots are merged into the same generic `data_roots` model used by `rp hpc sync data`, `rp hpc verify data`, and SLURM run staging.
 - Local validation remains lenient when an analysis external root's `remote_root` env var is unset, but `rp run slurm analysis bids` and `rp run submit analysis bids` fail early if a selected external analysis root outside the workspace has no remote destination.
@@ -139,7 +139,30 @@ Operational notes:
 - Apptainer-backed preprocessing runs materialize shared container images through a one-time workflow-managed prep step before subject-level fan-out.
 - Publish-back remains planning-only in this pass.
 
-Beginner onboarding example:
+### Choose a BIDS workflow for a batch
+
+Verification and selected-only sync use the project's BIDS workflow.
+If a project configures both preprocessing and analysis, these rules apply.
+
+- A named batch matching exactly one workflow's default selects that workflow.
+- With neither `--batch` nor `--workflow`, verification uses preprocessing
+  only when a preprocessing default is configured and distinct from the
+  analysis default.
+- For a custom batch, shared default or other ambiguity, specify
+  `--workflow preprocess` or `--workflow analysis`. A batch declared only
+  for the other workflow cannot be selected this way.
+
+Explicit batches must exist and contain rows. Analysis uses the default
+stage and its configured model, including a stage-specific model reference.
+A run's command-line overrides do not carry over to these commands.
+
+For data sync, both `--workflow` and `--batch` require `--selected-only`,
+and selected-only sync requires an explicit `--batch`. Add `--selected-only`
+to older sync commands that supplied only a batch. With no selection
+options, data sync uses all configured, enabled sync roots. Review the
+workflow, sources and destinations before authorizing a transfer.
+
+### Beginner onboarding example
 
 ```bash
 env PATH="/tmp/research-platform-venv/bin:$PATH" \
