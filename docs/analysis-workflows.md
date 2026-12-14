@@ -191,7 +191,16 @@ provenance, row contracts, finite values, confinement, and source stability.
 It then writes the transaction manifest, flushes the staged tree, and uses a
 supported atomic no-replace directory rename to publish the absent `outputs/`
 directory. It never replaces or merges with an existing final directory.
-`state: succeeded` is durable only after promotion.
+After the rename, Core checks the directory identity and full inventory
+again, verifies the files against the sealed manifest and compares the
+manifest's exact bytes by SHA-256. A mismatch leaves the output tree and
+execution claim in place for inspection, with the run still marked `running`.
+
+On success, Core saves `transaction_manifest_sha256` with `state: succeeded`
+in `status.yaml`. After releasing the claim, the local CLI prints one JSON
+result. Its `outputs` mapping gives the absolute final path for each logical
+output, and `transaction_manifest` gives the manifest path. Producer diagnostics
+on standard error remain visible.
 
 The exact committed inventories are:
 
@@ -231,15 +240,16 @@ owned by the current process, record `failed`, leave final `outputs/` absent,
 and release the owned claim after durable status. A foreign directory introduced
 at the destination remains untouched.
 
-An interruption, cleanup failure, uncertain promotion, or terminal-status
-write failure is deliberately fail-closed. Recovery paths and the execution
-claim remain evidence; do not delete or adopt them. If promotion completed but
-the success-status write failed, the committed output tree remains and the last
-confirmed durable state is `running`. If replacement occurred, `status.yaml`
-may already read `succeeded`, but its durability is uncertain; the retained
-claim causes evaluation to reject the source. This contract does not
-claim power-loss rollback and provides no resume, retry, force, replacement,
-automatic recovery, output adoption, or stale-claim deletion.
+After an interruption or cleanup failure, preserve the reported recovery
+paths and any remaining claim. Once promotion may have occurred, an
+interruption leaves the existing status intact. If the success write was
+interrupted, `status.yaml` may show `running` or `succeeded`. A remaining
+claim blocks evaluation in either case. There is no power-loss rollback,
+automatic recovery, resume, retry, output adoption, or stale-claim deletion.
+
+If printing the result fails after claim release, the CLI returns a nonzero
+exit code and reports the final output directory on standard error. The
+successful status, manifest digest and committed files remain intact.
 
 #### Verified training inputs for evaluation
 
@@ -251,6 +261,18 @@ size, and SHA-256 in its valid transaction manifest. Planned, running, failed,
 submitted, remote-only, legacy, malformed, wrong-project, wrong-batch, claimed,
 extra-file, missing-file, symlinked, escaped, or modified sources are rejected
 before the evaluation root is created.
+
+For `rp run plan` and `rp run local` evaluation, the current project input
+table must match the original training table byte for byte. Restore the
+original table or train again with a new run ID if it changed. Evaluation
+uses the saved model and predictor list even if the model configuration
+has since changed.
+
+The training transaction manifest must still match the SHA-256 recorded
+in the training run's `status.yaml`. If the digest is missing or differs,
+preserve the run and retrain with a new run ID. These local checks assume
+the run's control files are trusted. They cannot authenticate a replacement
+of both the output tree and its status record.
 
 The evaluation plan binds the upstream plan identity, the SHA-256 of the source
 transaction manifest, every attested output record, and the expected split,

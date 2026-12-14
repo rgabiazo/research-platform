@@ -12906,6 +12906,17 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
     tool: dict[str, str]
     input_run_block: dict[str, Any] | None = None
 
+    source_table = Path(context["feature_table_path"])
+    if input_run is not None and mode in {"plan", "local"}:
+        source_table_sha256 = _stable_regular_file_sha256(source_table, label="Tabular input table")
+        if source_table_sha256 != input_run["manifest"]["source_digests"].get("input_table_sha256"):
+            raise RunLifecycleError(
+                "The current input table differs from the training source. "
+                "Restore the original table or train again with a new run id."
+            )
+    else:
+        source_table_sha256 = _file_sha256(source_table)
+
     if args.run_action == "evaluate":
         assert input_run is not None
         source_target_column = predictor_contract["target_column"]
@@ -12979,7 +12990,6 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
             )
     else:
         feature_table_value = to_workspace_relative(context["feature_table_path"], context["workspace_root"])
-        source_table_sha256 = _file_sha256(Path(context["feature_table_path"]))
         table_integrity_args = [] if slurm_run_paths else ["--expected-table-sha256", source_table_sha256]
         commands = [
             [
@@ -13107,7 +13117,7 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
         "tool": tool,
         "source_digests": {
             "batch_sha256": _file_sha256(Path(context["batch"]["path"])),
-            "input_table_sha256": _file_sha256(Path(context["feature_table_path"])),
+            "input_table_sha256": source_table_sha256,
         },
         "settings": {
             "preprocessing": {
@@ -14012,17 +14022,20 @@ def _write_tabular_terminal_status(
     run_id: str,
     state: str,
     mode: str,
+    transaction_manifest_sha256: str | None = None,
 ) -> None:
-    _write_tabular_status_atomic(
-        run_root_path=run_root_path,
-        status={
-            "run_id": run_id,
-            "state": state,
-            "last_updated": _timestamp(),
-            "job_id": "",
-            "mode": mode,
-        },
-    )
+    status = {
+        "run_id": run_id,
+        "state": state,
+        "last_updated": _timestamp(),
+        "job_id": "",
+        "mode": mode,
+    }
+    if state == "succeeded":
+        if transaction_manifest_sha256 is None:
+            raise RunLifecycleError("A successful tabular run requires a verified transaction manifest.")
+        status["transaction_manifest_sha256"] = transaction_manifest_sha256
+    _write_tabular_status_atomic(run_root_path=run_root_path, status=status)
 
 
 def _transaction_json(
@@ -14448,6 +14461,7 @@ def _finalize_tabular_run(
             allow_claim=False,
         )
 
+    final_root = run_root_path / TABULAR_FINAL_OUTPUT_DIRECTORY
     claim = acquire_execution_claim(context["paths"]["artifacts_root"], run_id)
     staging: TabularOwnedStaging | None = None
     running_persisted = False
@@ -14569,6 +14583,7 @@ def _finalize_tabular_run(
                 cwd=context["workspace_root"],
                 env=execution_environment,
                 input=reviewed_execute_script,
+                stdout=subprocess.DEVNULL,
                 check=False,
             )
         except OSError as exc:
@@ -14606,7 +14621,7 @@ def _finalize_tabular_run(
             expected_identity=run_root_identity,
             label="Tabular run root",
         )
-        validate_sealed_tabular_transaction(
+        _, sealed_digest = validate_sealed_tabular_transaction(
             staging,
             outputs=transaction_specs,
             expected_manifest=transaction_manifest,
@@ -14619,26 +14634,36 @@ def _finalize_tabular_run(
             expected_identity=run_root_identity,
             label="Tabular run root",
         )
-        promote_tabular_staging_no_replace(
-            staging,
-            run_root_path / TABULAR_FINAL_OUTPUT_DIRECTORY,
-        )
+        promote_tabular_staging_no_replace(staging, final_root)
         promotion_committed = True
+        promoted = TabularOwnedStaging(path=final_root, device=staging.device, inode=staging.inode)
         staging = None
+        _require_unchanged_real_directory(
+            run_root_path, expected_identity=run_root_identity, label="Tabular run root",
+        )
+        _, promoted_digest = validate_sealed_tabular_transaction(
+            promoted,
+            outputs=transaction_specs,
+            expected_manifest=transaction_manifest,
+            _tsv_memo=tsv_memo,
+        )
+        if promoted_digest != sealed_digest:
+            raise TabularOutputTransactionError("The transaction manifest changed during promotion.")
+        _require_unchanged_real_directory(
+            run_root_path, expected_identity=run_root_identity, label="Tabular run root",
+        )
         try:
             _write_tabular_terminal_status(
                 run_root_path=run_root_path,
                 run_id=run_id,
                 state="succeeded",
                 mode="local",
+                transaction_manifest_sha256=promoted_digest,
             )
+        except KeyboardInterrupt:
+            raise
         except BaseException as exc:
-            status_detail = (
-                "status.yaml may already read 'succeeded', but its durability is uncertain"
-                if isinstance(exc, _TabularStatusPersistenceError) and exc.replacement_committed
-                else "the last confirmed durable state is 'running'"
-            )
-            recovery_paths = [str(run_root_path / TABULAR_FINAL_OUTPUT_DIRECTORY)]
+            recovery_paths = [str(final_root)]
             if isinstance(exc, _TabularStatusPersistenceError) and exc.recovery_path is not None:
                 recovery_paths.append(str(exc.recovery_path))
             print(
@@ -14650,15 +14675,15 @@ def _finalize_tabular_run(
                         ),
                         "run_id": run_id,
                         "claim": str(claim.path),
-                        "recovery_path": str(run_root_path / TABULAR_FINAL_OUTPUT_DIRECTORY),
+                        "recovery_path": str(final_root),
                         "recovery_paths": recovery_paths,
                         "detail": str(exc),
-                        "status_detail": status_detail,
+                        "status_detail": "Inspect status.yaml. Durability of the success record is uncertain.",
                     },
                     indent=2,
                 )
             )
-            return 1
+            return 130 if isinstance(exc.__cause__, KeyboardInterrupt) else 1
         try:
             claim.release()
         except RunLifecycleError as exc:
@@ -14674,25 +14699,24 @@ def _finalize_tabular_run(
                 )
             )
             return 1
-        if not quiet:
-            print(
-                json.dumps(
-                    {
-                        "run_id": run_id,
-                        "manifest": str(run_root_path / "run-manifest.yaml"),
-                        "transaction_manifest": str(
-                            run_root_path / TABULAR_FINAL_OUTPUT_DIRECTORY / "transaction-manifest.json"
-                        ),
-                        "return_code": 0,
-                    },
-                    indent=2,
-                )
-            )
-        return 0
     except KeyboardInterrupt as exc:
+        # A rename or claim removal can finish before its Python flag is set.
+        remaining: list[Path] = []
         status_error: str | None = None
         try:
-            if run_root_path.is_dir() and not run_root_path.is_symlink():
+            paths = [claim.path, final_root]
+            if staging is not None:
+                paths.append(staging.path)
+            remaining = [path for path in paths if path_entry_exists(path)]
+            if (
+                running_persisted
+                and not promotion_committed
+                and final_root not in remaining
+                and (staging is None or staging.path in remaining)
+            ):
+                _require_unchanged_real_directory(
+                    run_root_path, expected_identity=run_root_identity, label="Tabular run root",
+                )
                 _write_tabular_terminal_status(
                     run_root_path=run_root_path,
                     run_id=run_id,
@@ -14701,17 +14725,12 @@ def _finalize_tabular_run(
                 )
         except BaseException as write_error:
             status_error = str(write_error)
-        recovery_paths = [str(claim.path)]
-        if staging is not None:
-            recovery_paths.append(str(staging.path))
-        if promotion_committed:
-            recovery_paths.append(str(run_root_path / TABULAR_FINAL_OUTPUT_DIRECTORY))
         print(
             json.dumps(
                 {
-                    "error": "Run interrupted; the execution claim and recovery evidence are retained.",
+                    "error": "Run interrupted. Inspect status.yaml and preserve the listed recovery paths.",
                     "run_id": run_id,
-                    "recovery_paths": recovery_paths,
+                    "recovery_paths": [str(path) for path in remaining],
                     "status_error": status_error,
                     "detail": str(exc),
                 },
@@ -14747,7 +14766,7 @@ def _finalize_tabular_run(
                     indent=2,
                 )
             )
-            return 1
+            return 130 if isinstance(exc.__cause__, KeyboardInterrupt) else 1
 
         if (
             isinstance(exc, _TabularStatusPersistenceError)
@@ -14852,6 +14871,28 @@ def _finalize_tabular_run(
             return 1
         print(json.dumps({"error": str(exc), "run_id": run_id}, indent=2))
         return 1
+
+    if not quiet:
+        try:
+            print(
+                json.dumps(
+                    {
+                        "run_id": run_id,
+                        "manifest": str(run_root_path / "run-manifest.yaml"),
+                        "transaction_manifest": str(final_root / "transaction-manifest.json"),
+                        "outputs": {
+                            spec.logical_name: str(final_root / spec.relative_path) for spec in transaction_specs
+                        },
+                        "return_code": 0,
+                    },
+                    indent=2,
+                ),
+                flush=True,
+            )
+        except (OSError, ValueError, KeyboardInterrupt) as exc:
+            sys.stderr.write(f"Run {run_id!r} succeeded but its result could not be printed. Inspect {final_root}.\n")
+            return 130 if isinstance(exc, KeyboardInterrupt) else 1
+    return 0
 
 
 def _finalize_run(
@@ -15049,6 +15090,11 @@ def _load_tabular_input_run(
             expected_plan_identity=compact_plan_identity,
             _tsv_memo=tsv_memo,
         )
+        if status.get("transaction_manifest_sha256") != transaction_digest:
+            raise RunLifecycleError(
+                f"The status of training run {run_id!r} has no matching transaction manifest digest. "
+                "Preserve the run and train again with a new run id."
+            )
         _require_unchanged_real_directory(
             run_root_path,
             expected_identity=run_root_identity,

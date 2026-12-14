@@ -793,7 +793,7 @@ def promote_staging_no_replace(staging: OwnedStaging, final_root: str | Path) ->
         )
     try:
         _fsync_directory(final.parent)
-    except OSError as exc:
+    except (OSError, KeyboardInterrupt) as exc:
         raise TabularOutputTransactionError(
             "Tabular outputs were promoted but parent-directory durability is uncertain.",
             recovery_path=final,

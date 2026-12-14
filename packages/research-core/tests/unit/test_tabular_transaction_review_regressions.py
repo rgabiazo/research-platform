@@ -25,7 +25,7 @@ sys.path.insert(0, str(HPC_PACKAGE_ROOT / "src"))
 from research_platform.core import cli as core_cli
 from research_platform.core.cli import main
 from research_platform.core.config import load_yaml, write_yaml
-from research_platform.core.run_lifecycle import build_plan_identity
+from research_platform.core.run_lifecycle import ExecutionClaim, build_plan_identity
 import research_platform.core.tabular_output_transaction as transaction
 
 
@@ -345,10 +345,125 @@ def test_each_command_reparses_features_once_and_rechecks_every_read(tmp_path: P
         assert code == 0, output
         assert parse.call_count == 3
     reads = [call for call in read.call_args_list if call.args[1] == "features.tsv"]
-    assert len(reads) == 15
+    assert len(reads) == 16
     assert all(call.kwargs["expected_root_identity"] for call in reads)
     for run in (training, artifacts / "runs" / "evaluation"):
-        assert load_yaml(run / "status.yaml")["state"] == "succeeded"
+        status = load_yaml(run / "status.yaml")
+        assert status["state"] == "succeeded"
+        receipt = (run / "outputs" / "transaction-manifest.json").read_bytes()
+        assert status["transaction_manifest_sha256"] == hashlib.sha256(receipt).hexdigest()
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_local_success_reports_only_final_paths_after_claim_release(tmp_path: Path, quiet: bool) -> None:
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    _write_workspace(workspace)
+    run = artifacts / "runs" / "local-result"
+    plan = core_cli._plan_tabular_run
+
+    def request(*args, **kwargs):
+        return plan(*args, **kwargs, quiet=quiet)
+
+    with (
+        mock.patch.object(core_cli, "_plan_tabular_run", side_effect=request),
+        mock.patch.object(core_cli.shutil, "which", return_value="/bin/bash"),
+        mock.patch.object(core_cli.subprocess, "run", side_effect=_mocked_success) as process,
+    ):
+        code, output = _run_cli(
+            _preprocess_args(run.name, execute=True), workspace_root=workspace, artifact_root=artifacts,
+        )
+    assert code == 0, output
+    assert process.call_args.kwargs.get("stdout") == subprocess.DEVNULL
+    assert process.call_args.kwargs.get("stderr") is None
+    assert not (run.parent / f".{run.name}.claim").exists()
+    if quiet:
+        assert output == ""
+    else:
+        result = json.loads(output)
+        assert ".staging" not in output
+        assert result["transaction_manifest"] == str(run / "outputs" / "transaction-manifest.json")
+        assert result["outputs"] == {
+            "features_table": str(run / "outputs" / "features.tsv"),
+            "prep_plan": str(run / "outputs" / "prep.json"),
+            "split_manifest": str(run / "outputs" / "split.json"),
+        }
+        assert all(Path(path).is_file() for path in result["outputs"].values())
+
+
+@pytest.mark.parametrize("change", ["file", "receipt", "extra", "directory"])
+def test_changed_promotion_keeps_the_claim_and_recovery_evidence(tmp_path: Path, change: str) -> None:
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    _write_workspace(workspace)
+    run = artifacts / "runs" / "changed-promotion"
+    promote = core_cli.promote_tabular_staging_no_replace
+
+    def promote_then_change(staging, final: Path) -> Path:
+        promote(staging, final)
+        if change == "directory":
+            original = final.rename(tmp_path / "original")
+            final.mkdir()
+            for path in original.iterdir():
+                (final / path.name).write_bytes(path.read_bytes())
+        elif change == "extra":
+            (final / "extra.txt").touch()
+        else:
+            path = final / ("prep.json" if change == "file" else "transaction-manifest.json")
+            path.write_bytes(path.read_bytes() + b"\n")
+        return final
+
+    with (
+        mock.patch.object(core_cli.shutil, "which", return_value="/bin/bash"),
+        mock.patch.object(core_cli.subprocess, "run", side_effect=_mocked_success),
+        mock.patch.object(core_cli, "promote_tabular_staging_no_replace", side_effect=promote_then_change),
+    ):
+        code, output = _run_cli(
+            _preprocess_args(run.name, execute=True), workspace_root=workspace, artifact_root=artifacts,
+        )
+    assert code == 1, output
+    result = json.loads(output)
+    assert result["recovery_path"] == str(run / "outputs")
+    assert (run / "outputs" / "transaction-manifest.json").is_file()
+    assert (run.parent / f".{run.name}.claim").is_dir()
+    assert load_yaml(run / "status.yaml")["state"] == "running"
+
+
+@pytest.mark.parametrize("change", ["missing_digest", "receipt", "model", "table", "empty_table"])
+@pytest.mark.parametrize("mode", ["plan", "local"])
+def test_evaluation_requires_original_training_receipt_and_table(tmp_path: Path, mode: str, change: str) -> None:
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    _, _, table = _write_workspace(workspace)
+    source = _plan_and_execute_train(workspace_root=workspace, artifact_root=artifacts, run_id="source")
+    receipt = source / "outputs" / "transaction-manifest.json"
+    if change == "missing_digest":
+        status = load_yaml(source / "status.yaml")
+        status.pop("transaction_manifest_sha256", None)
+        write_yaml(source / "status.yaml", status)
+    elif change == "receipt":
+        receipt.write_bytes(receipt.read_bytes() + b"\n")
+    elif change == "model":
+        model = source / "outputs" / "model.json"
+        data = model.read_bytes() + b"\n"
+        model.write_bytes(data)
+        manifest = json.loads(receipt.read_bytes())
+        record = next(item for item in manifest["outputs"] if item["logical_name"] == "model")
+        record.update(byte_size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        receipt.write_text(json.dumps(manifest), encoding="utf-8")
+    else:
+        table.write_bytes(table.read_bytes().replace(b"record-001", b"record-005") if change == "table" else b"")
+    args = ["run", mode, "evaluate", "model", "--project", "test-tabular",
+            "--input-run", source.name, "--run-id", "evaluation"]
+    if mode == "local":
+        args.append("--execute")
+    with mock.patch.object(core_cli.subprocess, "run", side_effect=_mocked_success) as process:
+        code, output = _run_cli(args, workspace_root=workspace, artifact_root=artifacts)
+    assert code != 0, output
+    assert "training" in output.lower()
+    process.assert_not_called()
+    assert not (source.parent / "evaluation").exists()
+    assert not (source.parent / ".evaluation.claim").exists()
 
 
 @pytest.mark.parametrize("number", ["1e-900", "-4.2E-900", "1e900"])
@@ -404,6 +519,9 @@ def _reattest_source_run(run_root: Path, mutate: Callable[[dict[str, object]], N
         encoding="utf-8",
         newline="\n",
     )
+    status = load_yaml(run_root / "status.yaml")
+    status["transaction_manifest_sha256"] = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+    write_yaml(run_root / "status.yaml", status)
 
 
 def test_staged_scientific_output_hard_link_is_rejected_without_touching_source(
@@ -870,9 +988,10 @@ def test_source_mutation_after_sealed_validation_is_rechecked_before_promotion(
     )[0] == 0
     original_validator = core_cli.validate_sealed_tabular_transaction
 
-    def validate_then_mutate(*args: object, **kwargs: object) -> None:
-        original_validator(*args, **kwargs)
+    def validate_then_mutate(*args: object, **kwargs: object):
+        result = original_validator(*args, **kwargs)
         table_path.write_bytes(table_path.read_bytes() + b"record-005\t5\t0\n")
+        return result
 
     with mock.patch.object(
         core_cli,
@@ -941,6 +1060,108 @@ def test_staging_creation_cleanup_failure_reports_recovery_path_and_retains_clai
     assert (artifact_root / "runs" / f".{run_id}.claim").is_dir()
     assert not (run_root / "outputs").exists()
     process_mock.assert_not_called()
+
+
+@pytest.mark.parametrize("point", [
+    "rename", "parent_flush", "promotion_return", "final_check", "status_replace", "status_return",
+    "before_release", "removed", "released",
+])
+def test_interrupt_after_rename_preserves_status_and_reports_existing_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, point: str,
+) -> None:
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    _write_workspace(workspace)
+    run = artifacts / "runs" / "interrupted"
+    claim = run.parent / f".{run.name}.claim"
+    outputs = run / "outputs"
+
+    def interrupt_after(owner, name, condition):
+        original = getattr(owner, name)
+
+        def interrupted(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if condition(*args, **kwargs):
+                raise KeyboardInterrupt
+            return result
+
+        monkeypatch.setattr(owner, name, interrupted)
+
+    if point == "rename":
+        interrupt_after(transaction, "_atomic_no_replace_directory", lambda *_: True)
+    elif point == "parent_flush":
+        interrupt_after(transaction, "_fsync_directory", lambda path: path == run and outputs.exists())
+    elif point == "promotion_return":
+        interrupt_after(core_cli, "promote_tabular_staging_no_replace", lambda *_: True)
+    elif point == "final_check":
+        interrupt_after(core_cli, "validate_sealed_tabular_transaction", lambda stage, **_: stage.path == outputs)
+    elif point == "status_replace":
+        interrupt_after(os, "replace", lambda _, dest: dest == run / "status.yaml" and outputs.exists())
+    elif point == "status_return":
+        interrupt_after(core_cli, "_write_tabular_terminal_status", lambda **kw: kw["state"] == "succeeded")
+    elif point == "before_release":
+        monkeypatch.setattr(ExecutionClaim, "release", mock.Mock(side_effect=KeyboardInterrupt))
+    elif point == "removed":
+        interrupt_after(Path, "rmdir", lambda path: path == claim)
+    else:
+        interrupt_after(ExecutionClaim, "release", lambda *_: True)
+
+    with mock.patch.object(core_cli.shutil, "which", return_value="/bin/bash"), mock.patch.object(
+        core_cli.subprocess, "run", side_effect=_mocked_success,
+    ):
+        code, output = _run_cli(
+            _preprocess_args(run.name, execute=True), workspace_root=workspace, artifact_root=artifacts,
+        )
+
+    assert code == 130, output
+    status = load_yaml(run / "status.yaml")
+    if point in {"rename", "parent_flush", "promotion_return", "final_check"}:
+        assert status["state"] == "running"
+    else:
+        assert status["state"] == "succeeded"
+        digest = hashlib.sha256((outputs / "transaction-manifest.json").read_bytes()).hexdigest()
+        assert status["transaction_manifest_sha256"] == digest
+    assert claim.is_dir() == (point not in {"removed", "released"})
+    assert str(outputs) in output
+    assert (str(claim) in output) == claim.is_dir()
+    assert ".staging" not in output
+    assert "last confirmed durable state" not in output
+
+
+@pytest.mark.parametrize("failure,expected_code", [(BrokenPipeError, 1), (KeyboardInterrupt, 130)])
+def test_result_delivery_failure_does_not_change_committed_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    failure: type[BaseException], expected_code: int,
+) -> None:
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    _write_workspace(workspace)
+    run = artifacts / "runs" / "undelivered"
+    writes = 0
+
+    def fail_delivery(*args, **kwargs):
+        nonlocal writes
+        if kwargs.get("file") is sys.stderr:
+            return print(*args, **kwargs)
+        writes += 1
+        if writes == 1:
+            raise failure
+
+    monkeypatch.setattr(core_cli, "print", fail_delivery, raising=False)
+    with mock.patch.object(core_cli.shutil, "which", return_value="/bin/bash"), mock.patch.object(
+        core_cli.subprocess, "run", side_effect=_mocked_success,
+    ):
+        code, output = _run_cli(
+            _preprocess_args(run.name, execute=True), workspace_root=workspace, artifact_root=artifacts,
+        )
+    assert code == expected_code
+    assert writes == 1 and output == ""
+    assert str(run / "outputs") in capsys.readouterr().err
+    assert not (run.parent / f".{run.name}.claim").exists()
+    status = load_yaml(run / "status.yaml")
+    assert status["state"] == "succeeded"
+    receipt = (run / "outputs" / "transaction-manifest.json").read_bytes()
+    assert status["transaction_manifest_sha256"] == hashlib.sha256(receipt).hexdigest()
 
 
 @pytest.mark.parametrize(
@@ -1177,7 +1398,9 @@ def test_oversized_integer_correlation_fails_without_publication(tmp_path: Path)
     assert not (run.parent / f".{run.name}.claim").exists()
 
 
-def test_real_local_configured_analysis_commits_one_attested_report(tmp_path: Path) -> None:
+def test_real_local_configured_analysis_commits_one_attested_report(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
     workspace_root = tmp_path / "workspace"
     artifact_root = workspace_root / "artifacts"
     _write_workspace(workspace_root)
@@ -1204,6 +1427,8 @@ def test_real_local_configured_analysis_commits_one_attested_report(tmp_path: Pa
     run_root = artifact_root / "runs" / run_id
     output_root = run_root / "outputs"
     assert code == 0, output
+    assert capfd.readouterr().out == ""
+    assert json.loads(output)["outputs"] == {"analysis_report": str(output_root / "feature-correlation.json")}
     assert {path.name for path in output_root.iterdir()} == {
         "feature-correlation.json",
         "transaction-manifest.json",

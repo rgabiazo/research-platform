@@ -97,6 +97,13 @@ this exact output set beneath the run:
 - `outputs/features.tsv`;
 - `outputs/transaction-manifest.json`.
 
+After the atomic rename, Core verifies the final directory and files again
+before recording `succeeded` and `transaction_manifest_sha256` in `status.yaml`.
+The local CLI reports the absolute final paths by logical name in `outputs`.
+Local evaluation requires the original project input table and a training
+manifest matching the digest in the training status. Preserve older training
+runs without this digest and train again under a new run ID.
+
 The manifest records byte sizes and TSV row counts as integers. Each local
 verification reads and hashes the files again. Within one command, Core can
 reuse only the column names and row count of a successfully parsed TSV with

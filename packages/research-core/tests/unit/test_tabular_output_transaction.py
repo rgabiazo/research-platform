@@ -629,9 +629,11 @@ def test_atomic_promotion_collision_preserves_concurrent_destination(
     assert staging.path.is_dir()
 
 
+@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
 def test_post_promotion_fsync_failure_reports_committed_recovery_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    failure: type[BaseException],
 ) -> None:
     run_root = tmp_path / "run-a"
     run_root.mkdir()
@@ -641,7 +643,7 @@ def test_post_promotion_fsync_failure_reports_committed_recovery_path(
 
     def fail_parent_flush(path: Path) -> None:
         if path == run_root:
-            raise OSError("injected parent fsync failure")
+            raise failure("injected parent fsync failure")
         real_fsync_directory(path)
 
     monkeypatch.setattr(transaction, "_fsync_directory", fail_parent_flush)
