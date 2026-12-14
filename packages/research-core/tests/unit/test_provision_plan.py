@@ -400,6 +400,37 @@ class ProvisionPlanTests(unittest.TestCase):
         self.assertIn("ops/sync/rsync/exclude.project-overlay.txt", project_entry["exclude_files"])
         self.assertNotIn("ops/sync/rsync/exclude.common.txt", project_entry["exclude_files"])
 
+    def test_tabular_project_sync_plans_package_sources_without_feature_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            targets_config = Path(tmp_dir) / "targets.yaml"
+            targets_config.write_text("targets: {}\n", encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "RESEARCH_PLATFORM_ROOT": str(WORKSPACE_ROOT),
+                    "RESEARCH_HPC_TARGETS_CONFIG": str(targets_config),
+                },
+                clear=True,
+            ):
+                context = build_project_hpc_context("project-pilot-tabular")
+                plan = build_project_sync_plan(context=context)
+
+        self.assertEqual(plan["kind"], "project-sync-plan")
+        self.assertEqual(
+            [entry["source"] for entry in plan["entries"]],
+            [
+                "WORKSPACE.yaml",
+                "project/project-pilot-tabular",
+                "ops",
+                "packages/research-core",
+                "packages/research-hpc",
+                "packages/research-utils",
+                "packages/research-analysis",
+                "packages/research-ml",
+            ],
+        )
+        self.assertTrue(all(entry["sync_scope"] == "project" for entry in plan["entries"]))
+
 
 if __name__ == "__main__":
     unittest.main()
