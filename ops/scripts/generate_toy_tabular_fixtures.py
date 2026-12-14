@@ -21,6 +21,7 @@ import sys
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CANONICAL_COLUMNS = (
     "record_id",
+    "level_id",
     "feature_a",
     "feature_b",
     "feature_c",
@@ -32,6 +33,7 @@ CANONICAL_COLUMNS = (
 )
 CORE_COLUMNS = (
     "record_id",
+    "level_id",
     "feature_a",
     "feature_b",
     "feature_c",
@@ -85,6 +87,7 @@ def _synthetic_records() -> list[dict[str, str]]:
             records.append(
                 {
                     "record_id": f"record-{row_number:03d}",
+                    "level_id": f"level-{level:02d}",
                     "feature_a": _number(feature_a),
                     "feature_b": _number(feature_b),
                     "feature_c": _number(feature_c),

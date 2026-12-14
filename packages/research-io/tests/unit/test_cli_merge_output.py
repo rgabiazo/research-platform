@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import json
 import os
 from pathlib import Path
@@ -53,6 +54,7 @@ def test_merge_cli_supports_output_materialization(tmp_path: Path) -> None:
     rows = output_path.read_text(encoding="utf-8").splitlines()
     assert rows[0].split("\t") == [
         "record_id",
+        "level_id",
         "feature_a",
         "feature_b",
         "feature_c",
@@ -64,6 +66,15 @@ def test_merge_cli_supports_output_materialization(tmp_path: Path) -> None:
     ]
     assert len(rows) == 25
     assert output_path.read_bytes() == (FEATURES_ROOT / "toy_features.tsv").read_bytes()
+    records = list(csv.DictReader(rows, delimiter="\t"))
+    with SOURCE_TABLE.open(encoding="utf-8", newline="") as source:
+        assert records == list(csv.DictReader(source))
+    assert len({row["record_id"] for row in records}) == 24
+    for level, (first, second) in enumerate(zip(records[::2], records[1::2], strict=True), start=1):
+        assert first["level_id"] == second["level_id"] == f"level-{level:02d}"
+        assert (first["binary_target"], second["binary_target"]) == ("0", "1")
+        for name in ("measure_x", "measure_y", "feature_d", "continuous_target"):
+            assert first[name] == second[name]
 
 
 def test_toy_observations_support_csv_preview_and_inspection() -> None:
@@ -121,6 +132,7 @@ def test_toy_observations_support_csv_preview_and_inspection() -> None:
         "feature_b",
         "feature_c",
         "feature_d",
+        "level_id",
         "measure_x",
         "measure_y",
         "record_id",
