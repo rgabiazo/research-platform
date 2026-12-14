@@ -126,22 +126,26 @@ def regression_kind(model: dict[str, Any]) -> str:
     return kind
 
 
+def regression_seed(random_state: int) -> int:
+    seed = integer(random_state, "random_state")
+    if not 0 <= seed < 2**32:
+        raise ValueError("random_state must be between 0 and 2**32 - 1.")
+    return seed
+
+
 def elastic_net_settings(
     alpha: float, l1_ratio: float, max_iter: int, random_state: int
 ) -> tuple[float, float, int, int]:
     penalty = finite_float(alpha, "alpha")
     ratio = finite_float(l1_ratio, "l1_ratio")
     steps = integer(max_iter, "max_iter")
-    seed = integer(random_state, "random_state")
     if penalty <= 0:
         raise ValueError("ElasticNet requires positive alpha. For no penalty, use an explicit OLS estimator.")
     if not 0 <= ratio <= 1:
         raise ValueError("l1_ratio must be between 0 and 1 inclusive.")
     if steps < 1:
         raise ValueError("max_iter must be positive.")
-    if not 0 <= seed < 2**32:
-        raise ValueError("random_state must be between 0 and 2**32 - 1.")
-    return penalty, ratio, steps, seed
+    return penalty, ratio, steps, regression_seed(random_state)
 
 
 def validate_regression_metrics(metrics: dict[str, Any], *, allow_legacy: bool) -> None:
@@ -153,6 +157,8 @@ def validate_regression_metrics(metrics: dict[str, Any], *, allow_legacy: bool) 
     r2 = metrics["r2"]
     legacy = allow_legacy and "mae" not in metrics and "r2_reason" not in metrics
     if legacy or r2 is not None:
+        if count < 2:
+            raise ValueError("Defined training R² requires at least two rows.")
         if finite_float(r2, "r2") > 1:
             raise ValueError("Training R² must be at most 1.")
     if legacy:
@@ -164,5 +170,5 @@ def validate_regression_metrics(metrics: dict[str, Any], *, allow_legacy: bool) 
         expected = "insufficient_rows" if count == 1 else "constant_target"
         if not isinstance(reason, str) or reason != expected:
             raise ValueError("Undefined training R² requires a consistent reason.")
-    elif count < 2 or reason is not None:
-        raise ValueError("Defined training R² requires multiple rows and a null r2_reason.")
+    elif reason is not None:
+        raise ValueError("Defined training R² requires a null r2_reason.")

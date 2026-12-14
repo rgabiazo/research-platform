@@ -4,10 +4,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ._regression import predict_elastic_net
+from ._regression import predict_elastic_net, regression_targets
 from ._validation import binary_targets, regression_kind, table_reference
+from ._xgboost import predict_xgboost
 from .metrics import _RegressionSample
-from .train import _predict_probabilities, predict_regression
+from .train import _predict_probabilities
 
 
 def evaluate_logistic_regression(
@@ -132,10 +133,13 @@ def evaluate_xgboost_regression(
 ) -> dict[str, Any]:
     if regression_kind(model) != "xgboost_regression":
         raise ValueError("Expected a fitted xgboost_regression model.")
-    if not feature_rows:
+    if not isinstance(target_column, str) or target_column != model.get("target_column"):
+        raise ValueError("Evaluation target_column must match the fitted target.")
+    if not isinstance(feature_rows, (list, tuple)) or not feature_rows:
         raise ValueError("Evaluation requires at least one row.")
+    targets = regression_targets(targets, len(feature_rows)).tolist()
     return _evaluate_regression_predictions(
-        predictions=[predict_regression(row=row, model=model) for row in feature_rows],
+        predictions=predict_xgboost(feature_rows, model),
         targets=targets,
         model=model,
         target_column=target_column,

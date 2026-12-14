@@ -1,8 +1,6 @@
 
 from __future__ import annotations
 
-import base64
-import importlib
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -19,6 +17,7 @@ from ._validation import (
     validate_columns,
     validate_logistic_model,
 )
+from ._xgboost import fit_booster, predict_xgboost, xgboost_settings
 from .metrics import _RegressionSample
 
 if TYPE_CHECKING:
@@ -191,35 +190,24 @@ def fit_xgboost_regression(
     colsample_bytree: float = 1.0,
     random_state: int = 23,
 ) -> dict[str, Any]:
-    if not feature_rows:
-        raise ValueError("Training requires at least one row.")
-
-    xgboost = _require_xgboost()
-    design_matrix = _design_matrix(feature_rows=feature_rows, feature_columns=feature_columns)
-    estimator = xgboost.XGBRegressor(
-        objective="reg:squarederror",
-        learning_rate=learning_rate,
-        n_estimators=n_estimators,
-        max_depth=max_depth,
-        subsample=subsample,
-        colsample_bytree=colsample_bytree,
-        random_state=random_state,
-    )
-    estimator.fit(design_matrix, targets)
-    predictions = [float(value) for value in estimator.predict(design_matrix)]
-    booster_bytes = estimator.get_booster().save_raw()
-    return {
-        "kind": "xgboost_regression",
-        "table_path": str(Path(table_path)),
-        "target_column": target_column,
-        "feature_columns": feature_columns,
+    reference = table_reference(table_path)
+    columns = validate_columns(feature_columns, target_column)
+    settings = xgboost_settings({
         "learning_rate": learning_rate,
         "n_estimators": n_estimators,
         "max_depth": max_depth,
         "subsample": subsample,
         "colsample_bytree": colsample_bytree,
         "random_state": random_state,
-        "booster": base64.b64encode(booster_bytes).decode("ascii"),
+    })
+    booster, predictions = fit_booster(feature_rows, targets, columns, settings)
+    return {
+        "kind": "xgboost_regression",
+        "table_path": reference,
+        "target_column": target_column,
+        "feature_columns": columns,
+        **settings,
+        "booster": booster,
         "training_metrics": _regression_training_metrics(targets=targets, predictions=predictions),
     }
 
@@ -227,31 +215,10 @@ def fit_xgboost_regression(
 def predict_regression(*, row: dict[str, float], model: dict[str, Any]) -> float:
     if regression_kind(model) == "elastic_net_regression":
         return predict_elastic_net([row], model)[0]
-    if model["kind"] == "xgboost_regression":
-        xgboost = _require_xgboost()
-        booster = xgboost.Booster()
-        booster.load_model(bytearray(base64.b64decode(model["booster"])))
-        features = [[float(row[column]) for column in model["feature_columns"]]]
-        matrix = xgboost.DMatrix(features, feature_names=list(model["feature_columns"]))
-        prediction = booster.predict(matrix)
-        return float(prediction[0])
-    raise ValueError(f"Unsupported regression model kind {model['kind']!r}.")
-
-
-def _design_matrix(*, feature_rows: list[dict[str, float]], feature_columns: list[str]) -> list[list[float]]:
-    return [[float(row[column]) for column in feature_columns] for row in feature_rows]
+    return predict_xgboost([row], model)[0]
 
 
 def _regression_training_metrics(
     *, targets: list[float], predictions: list[float]
 ) -> dict[str, float | int | str | None]:
     return {**_RegressionSample(targets, predictions).scores(), "train_count": len(targets)}
-
-
-def _require_xgboost() -> Any:
-    try:
-        return importlib.import_module("xgboost")
-    except ModuleNotFoundError as exc:
-        raise RuntimeError(
-            "XGBoost regression requires the optional xgboost dependency. Install research-ml[xgboost] or xgboost."
-        ) from exc

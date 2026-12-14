@@ -25,6 +25,15 @@ if TYPE_CHECKING:
 _COORDINATES = {"coordinate_system", "feature_offsets", "target_offset", "shifted_intercept"}
 
 
+def regression_targets(targets: list[float], count: int) -> np.ndarray:
+    import numpy as np
+
+    _check_vector(targets, "targets")
+    if len(targets) != count:
+        raise ValueError("Supply one target per feature row.")
+    return np.asarray([finite_float(value, "Target") for value in targets])
+
+
 def _raw_intercept(offsets: list[float], weights: list[float], target: float, shifted: float) -> Fraction:
     # Retain every product and both intercept terms for rows subject to cancellation.
     value = Fraction(target) + Fraction(shifted)
@@ -52,10 +61,7 @@ def fit_elastic_terms(
 ) -> tuple[dict[str, Any], list[float]]:
     import numpy as np
 
-    _check_vector(targets, "targets")
-    if len(targets) != len(matrix):
-        raise ValueError("Supply one target per feature row.")
-    y = np.asarray([finite_float(value, "Target") for value in targets])
+    y = regression_targets(targets, len(matrix))
 
     # Translate one-sided ranges toward zero without changing units or the penalty.
     offsets = np.clip(0.0, matrix.min(axis=0), matrix.max(axis=0))

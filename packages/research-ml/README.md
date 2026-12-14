@@ -43,9 +43,20 @@ Install the coordinated workspace through the repository
 `scikit-learn>=1.4,<2`. The optional `xgboost` extra adds
 `xgboost>=2,<3`.
 
-The optional XGBoost code path does not broaden the checked-in public example:
-the unit evidence verifies clear failure when the dependency is absent, while
-the primary continuous-target example uses ElasticNet.
+The primary continuous-target example uses ElasticNet. The optional XGBoost
+adapter fits a squared-error regressor. Supply positive integer boosting rounds,
+nonnegative integer depth, and a learning rate and sampling fractions in
+`(0, 1]`. Feature names must exclude `[`, `]`, `<` and NUL. Training labels
+and predictors use float32. Distinct values can round to the same number.
+The adapter rejects overflow, nonzero inputs that round to zero and training
+columns that lose all variation. Center or rescale using training data only.
+
+The adapter saves the booster in UBJ format and reloads it for training
+scores, checking that the fitted column names survive. Each evaluation loads
+one booster and scores the batch in the declared
+column order. It checks the objective, number of rounds, feature count and
+stored feature names when present. Older boosters without names rely on the
+wrapper's column order.
 
 ## Tested metrics example
 
@@ -90,7 +101,8 @@ Pass nonempty, aligned sequences of finite real values exactly representable
 as float64. Scores use exact integer sums and round only the final ratio.
 Rescale the data if the requested score overflows or a nonzero value rounds
 to zero. R² can be negative. With one row or constant targets, R² is undefined
-even for perfect predictions. Training and evaluation report a null `r2` with
+even for perfect predictions. Older models reporting a numeric training R²
+for one row are rejected. Training and evaluation report a null `r2` with
 `r2_reason` and retain MAE and MSE.
 
 `bootstrap_r2_confidence_interval` assumes independent rows. Each draw samples
@@ -133,6 +145,9 @@ check does not bound error across training iterations.
   undefined scores, paired resampling and percentile ranks.
 - [`test_regression.py`](tests/unit/test_regression.py) covers synthetic
   ElasticNet fit and evaluation, score reporting and the missing-XGBoost error.
+- [`test_xgboost.py`](tests/unit/test_xgboost.py) checks batch scoring and
+  validation with a simulated backend. A model round trip runs when the
+  optional dependency is installed.
 - [`research-analysis/test_tabular_cli.py`](../research-analysis/tests/unit/test_tabular_cli.py)
   exercises the package through synthetic logistic-classification and
   ElasticNet-regression lifecycles.
