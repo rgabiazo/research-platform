@@ -380,9 +380,21 @@ split is appropriate.
 Keep the table in its original order and use the same target throughout.
 Reserve `split_set` for the generated train and test labels. For a
 stratified split, both sets must contain every class or bin.
-If a split is incomplete or the table changes, recreate the split and
-rerun the downstream steps. Row counts and indices alone cannot detect a
-reordered table.
+Moving the source file preserves its identity. Changing a cell, even in
+an unused column, or reordering rows or columns requires a fresh split
+and new downstream outputs. Recreate older splits without table and split
+digests and refit their plans.
+
+Use `prep apply` with the matching `--split` to generate labeled features.
+Omit `--split` to transform a compatible new table without assigning it
+training or test labels.
+
+Pass the same `--plan` when training on prepared features. Omit it only
+when training directly on the original table used to create the split.
+Training checks the plan references, predictor order and split labels.
+It cannot verify that the plan produced the transformed values.
+Evaluation requires the exact training table and split. Retrain older
+models that lack input digests.
 
 ```bash
 python -m research_platform.io.cli merge \
@@ -413,6 +425,7 @@ python -m research_platform.analysis.cli prep apply \
 
 python -m research_platform.analysis.cli model train \
   --table artifacts/tabular-example/features.tsv \
+  --plan artifacts/tabular-example/prep.json \
   --split artifacts/tabular-example/split.json \
   --target-column binary_target \
   --feature-columns feature_a feature_b feature_c measure_x measure_y feature_d \
@@ -451,6 +464,7 @@ python -m research_platform.analysis.cli prep apply \
 
 python -m research_platform.analysis.cli regression train \
   --table artifacts/tabular-example/regression-features.tsv \
+  --plan artifacts/tabular-example/regression-prep.json \
   --split artifacts/tabular-example/regression-split.json \
   --target-column continuous_target \
   --feature-columns feature_a feature_b feature_c measure_x measure_y feature_d \
@@ -465,10 +479,10 @@ python -m research_platform.analysis.cli regression evaluate \
   --output artifacts/tabular-example/regression-evaluation.json
 ```
 
-The package-level analysis CLI retains predictor inference when
-`--feature-columns` is omitted for backward compatibility with direct callers.
-That compatibility behavior is not the public `rp` bring-your-own-data
-contract; public `rp` runs require the reviewed YAML list above.
+When `--feature-columns` is omitted, the package CLI infers numeric
+predictors for raw inputs and uses the plan's ordered predictors for
+prepared training inputs. Public `rp` runs require the reviewed YAML
+list above.
 
 Stage separation is enforced at the `rp` layer:
 

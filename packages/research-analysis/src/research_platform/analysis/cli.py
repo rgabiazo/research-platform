@@ -3,14 +3,15 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Iterator
 from typing import Any, Callable, TypeVar
 
 from research_platform.ml.evaluate import evaluate_logistic_regression, evaluate_regression_model
 from research_platform.ml.train import fit_logistic_regression, fit_regression_model
 
 from ._tabular import infer_numeric_feature_columns, numeric_value, read_json, read_rows, write_json, write_rows
-from .prep import apply_standardization_plan, fit_standardization_plan
-from .splits import _validate_split, create_split_manifest, load_split_manifest, write_split_manifest
+from .prep import _fit_validated_plan, _model_inputs, apply_standardization_plan
+from .splits import create_split_manifest, load_split_manifest, write_split_manifest
 from .statistics import anova_report, correlation_report, linear_model_report, mixed_effects_report, summary_table_report
 
 
@@ -69,7 +70,7 @@ def _build_parser() -> argparse.ArgumentParser:
     model = subparsers.add_parser("model", help="Model operations.")
     model_subparsers = model.add_subparsers(dest="model_command", required=True)
     model_train = model_subparsers.add_parser("train", help="Train a logistic regression model.")
-    model_train.add_argument("--table", required=True, help="Preprocessed feature table path.")
+    model_train.add_argument("--table", required=True, help="Original or prepared feature table path.")
     model_train.add_argument("--split", required=True, help="Split manifest path.")
     model_train.add_argument("--expected-table-sha256", help="Optional expected SHA-256 of the exact table bytes.")
     model_train.add_argument("--expected-split-sha256", help="Optional expected SHA-256 of the exact split bytes.")
@@ -86,7 +87,7 @@ def _build_parser() -> argparse.ArgumentParser:
     model_train.set_defaults(handler=_run_model_train)
 
     model_evaluate = model_subparsers.add_parser("evaluate", help="Evaluate a logistic regression model.")
-    model_evaluate.add_argument("--table", required=True, help="Preprocessed feature table path.")
+    model_evaluate.add_argument("--table", required=True, help="Exact feature table used for training.")
     model_evaluate.add_argument("--split", required=True, help="Split manifest path.")
     model_evaluate.add_argument("--target-column", required=True, help="Binary target column.")
     model_evaluate.add_argument("--model", required=True, help="Trained model manifest path.")
@@ -100,7 +101,7 @@ def _build_parser() -> argparse.ArgumentParser:
     regression_subparsers = regression.add_subparsers(dest="regression_command", required=True)
 
     regression_train = regression_subparsers.add_parser("train", help="Train a regression model.")
-    regression_train.add_argument("--table", required=True, help="Preprocessed feature table path.")
+    regression_train.add_argument("--table", required=True, help="Original or prepared feature table path.")
     regression_train.add_argument("--split", required=True, help="Split manifest path.")
     regression_train.add_argument("--expected-table-sha256", help="Optional expected SHA-256 of the exact table bytes.")
     regression_train.add_argument("--expected-split-sha256", help="Optional expected SHA-256 of the exact split bytes.")
@@ -133,8 +134,12 @@ def _build_parser() -> argparse.ArgumentParser:
     regression_train.add_argument("--output", required=True, help="Output regression model manifest path.")
     regression_train.set_defaults(handler=_run_regression_train)
 
+    for training in (model_train, regression_train):
+        training.add_argument("--plan", help="Required for prepared tables. Omit for the original split source.")
+        training.add_argument("--expected-plan-sha256", help="Optional expected SHA-256 of the exact plan bytes.")
+
     regression_evaluate = regression_subparsers.add_parser("evaluate", help="Evaluate a regression model.")
-    regression_evaluate.add_argument("--table", required=True, help="Preprocessed feature table path.")
+    regression_evaluate.add_argument("--table", required=True, help="Exact feature table used for training.")
     regression_evaluate.add_argument("--split", required=True, help="Split manifest path.")
     regression_evaluate.add_argument("--target-column", required=True, help="Continuous target column.")
     regression_evaluate.add_argument("--model", required=True, help="Trained model manifest path.")
@@ -217,39 +222,55 @@ def _run_split_create(args: argparse.Namespace) -> int:
     return 0
 
 
-def _training_inputs(args: argparse.Namespace) -> tuple[list[dict[str, str]], dict[str, Any], list[str]]:
+def _training_inputs(
+    args: argparse.Namespace,
+) -> tuple[list[dict[str, str]], Iterator[str], list[str], dict[str, str]]:
+    if args.expected_plan_sha256 is not None and args.plan is None:
+        raise ValueError("--expected-plan-sha256 requires --plan.")
     fieldnames, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
-    split = load_split_manifest(
-        args.split, expected_sha256=args.expected_split_sha256, rows=rows, target_column=args.target_column
-    )
+    split = read_json(args.split, expected_sha256=args.expected_split_sha256)
+    plan = read_json(args.plan, expected_sha256=args.expected_plan_sha256) if args.plan is not None else None
+    labels, identity = _model_inputs(rows, split, args.target_column, plan=plan)
+    requested = args.feature_columns
+    if plan is not None:
+        planned = plan.get("feature_columns")
+        if not isinstance(planned, list) or not planned or (requested is not None and requested != planned):
+            raise ValueError("Training predictors and their order must match the preprocessing plan.")
+        requested = planned
     columns = infer_numeric_feature_columns(
         rows=rows,
         fieldnames=fieldnames,
         target_column=args.target_column,
-        feature_columns=args.feature_columns,
+        feature_columns=requested,
     )
-    return rows, split, columns
+    return rows, labels, columns, identity
 
 
-def _evaluation_model(args: argparse.Namespace) -> dict[str, Any]:
+def _evaluation_inputs(args: argparse.Namespace) -> tuple[list[dict[str, str]], Iterator[str], dict[str, Any]]:
+    _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
+    split = read_json(args.split, expected_sha256=args.expected_split_sha256)
     model = read_json(args.model, expected_sha256=args.expected_model_sha256)
-    if not isinstance(model, dict) or model.get("target_column") != args.target_column:
+    if model.get("target_column") != args.target_column:
         raise ValueError("Model target_column must match --target-column.")
-    return model
+    labels, _ = _model_inputs(rows, split, args.target_column, model=model)
+    return rows, labels, model
 
 
 def _run_prep_fit(args: argparse.Namespace) -> int:
     try:
-        rows, split_manifest, feature_columns = _training_inputs(args)
-        plan = fit_standardization_plan(
-            rows=rows,
-            feature_columns=feature_columns,
-            target_column=args.target_column,
-            split_manifest=split_manifest,
-            table_path=args.table,
+        fieldnames, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
+        split = load_split_manifest(
+            args.split, expected_sha256=args.expected_split_sha256, rows=rows, target_column=args.target_column
         )
+        columns = infer_numeric_feature_columns(
+            rows=rows,
+            fieldnames=fieldnames,
+            feature_columns=args.feature_columns,
+            target_column=args.target_column,
+        )
+        plan = _fit_validated_plan(rows, columns, split, args.table)
         write_json(args.output, plan)
-        print(json.dumps({"written": args.output, "feature_count": len(feature_columns)}, indent=2))
+        print(json.dumps({"written": args.output, "feature_count": len(plan["feature_columns"])}, indent=2))
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -258,10 +279,12 @@ def _run_prep_fit(args: argparse.Namespace) -> int:
 
 def _run_prep_apply(args: argparse.Namespace) -> int:
     try:
+        if args.expected_split_sha256 is not None and args.split is None:
+            raise ValueError("--expected-split-sha256 requires --split.")
         fieldnames, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
         plan = read_json(args.plan, expected_sha256=args.expected_plan_sha256)
         split_manifest = (
-            load_split_manifest(args.split, expected_sha256=args.expected_split_sha256) if args.split is not None else None
+            read_json(args.split, expected_sha256=args.expected_split_sha256) if args.split is not None else None
         )
         output_fields, output_rows = apply_standardization_plan(
             rows=rows,
@@ -281,10 +304,10 @@ def _run_model_train(args: argparse.Namespace) -> int:
     try:
         if args.kind != "logistic_regression":
             raise ValueError("Only logistic_regression is supported in this slice.")
-        rows, split_manifest, feature_columns = _training_inputs(args)
+        rows, labels, feature_columns, identity = _training_inputs(args)
         feature_rows, targets = _numeric_split_rows(
             rows=rows,
-            split_manifest=split_manifest,
+            labels=labels,
             split_name="train",
             feature_columns=feature_columns,
             target_column=args.target_column,
@@ -298,6 +321,7 @@ def _run_model_train(args: argparse.Namespace) -> int:
             iterations=args.iterations,
             table_path=args.table_reference if args.table_reference is not None else args.table,
         )
+        model.update(identity)
         write_json(args.output, model)
         print(json.dumps({"written": args.output, "feature_count": len(feature_columns)}, indent=2))
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
@@ -308,12 +332,10 @@ def _run_model_train(args: argparse.Namespace) -> int:
 
 def _run_model_evaluate(args: argparse.Namespace) -> int:
     try:
-        _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
-        split_manifest = load_split_manifest(args.split, expected_sha256=args.expected_split_sha256)
-        model = _evaluation_model(args)
+        rows, labels, model = _evaluation_inputs(args)
         feature_rows, targets = _numeric_split_rows(
             rows=rows,
-            split_manifest=split_manifest,
+            labels=labels,
             split_name="test",
             feature_columns=list(model["feature_columns"]),
             target_column=args.target_column,
@@ -335,10 +357,10 @@ def _run_model_evaluate(args: argparse.Namespace) -> int:
 
 def _run_regression_train(args: argparse.Namespace) -> int:
     try:
-        rows, split_manifest, feature_columns = _training_inputs(args)
+        rows, labels, feature_columns, identity = _training_inputs(args)
         feature_rows, targets = _typed_numeric_split_rows(
             rows=rows,
-            split_manifest=split_manifest,
+            labels=labels,
             split_name="train",
             feature_columns=feature_columns,
             target_column=args.target_column,
@@ -361,6 +383,7 @@ def _run_regression_train(args: argparse.Namespace) -> int:
             subsample=args.subsample,
             colsample_bytree=args.colsample_bytree,
         )
+        model.update(identity)
         write_json(args.output, model)
         print(
             json.dumps(
@@ -376,12 +399,10 @@ def _run_regression_train(args: argparse.Namespace) -> int:
 
 def _run_regression_evaluate(args: argparse.Namespace) -> int:
     try:
-        _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
-        split_manifest = load_split_manifest(args.split, expected_sha256=args.expected_split_sha256)
-        model = _evaluation_model(args)
+        rows, labels, model = _evaluation_inputs(args)
         feature_rows, targets = _typed_numeric_split_rows(
             rows=rows,
-            split_manifest=split_manifest,
+            labels=labels,
             split_name="test",
             feature_columns=list(model["feature_columns"]),
             target_column=args.target_column,
@@ -482,14 +503,14 @@ def main(argv: list[str] | None = None) -> int:
 def _numeric_split_rows(
     *,
     rows: list[dict[str, str]],
-    split_manifest: dict[str, Any],
+    labels: Iterator[str],
     split_name: str,
     feature_columns: list[str],
     target_column: str,
 ) -> tuple[list[dict[str, float]], list[int]]:
     return _typed_numeric_split_rows(
         rows=rows,
-        split_manifest=split_manifest,
+        labels=labels,
         split_name=split_name,
         feature_columns=feature_columns,
         target_column=target_column,
@@ -500,13 +521,12 @@ def _numeric_split_rows(
 def _typed_numeric_split_rows(
     *,
     rows: list[dict[str, str]],
-    split_manifest: dict[str, Any],
+    labels: Iterator[str],
     split_name: str,
     feature_columns: list[str],
     target_column: str,
     target_parser: Callable[[float], TargetValue],
 ) -> tuple[list[dict[str, float]], list[TargetValue]]:
-    labels = _validate_split(split_manifest, rows=rows, target_column=target_column)
     numeric_rows: list[dict[str, float]] = []
     targets: list[TargetValue] = []
     for index, (row, label) in enumerate(zip(rows, labels, strict=True)):

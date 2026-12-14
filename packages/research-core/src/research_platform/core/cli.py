@@ -13048,6 +13048,8 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
                     "train",
                     "--table",
                     features_path_value,
+                    "--plan",
+                    prep_path_value,
                     "--split",
                     split_path_value,
                     "--target-column",

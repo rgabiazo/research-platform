@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from research_platform.analysis import _identity
 from research_platform.analysis.prep import apply_standardization_plan, fit_standardization_plan
 from research_platform.analysis.splits import (
     create_split_manifest,
@@ -80,7 +81,7 @@ def test_every_strategy_requires_observed_targets(strategy: str, bad_row: dict[s
         )
 
 
-@pytest.mark.parametrize("value", ["NaN", "-inf", "1e400", "sensitive-value"])
+@pytest.mark.parametrize("value", ["NaN", "-inf", "1e400", "-1e-500", "sensitive-value"])
 def test_binned_targets_require_finite_values_without_echoing_cells(value: str) -> None:
     with pytest.raises(ValueError, match="row 2") as error:
         _create(["1", value, "2", "3"], split_strategy="stratified_binned", stratify_bin_count=2)
@@ -160,6 +161,10 @@ def test_consumers_require_each_stratum_in_both_sets(values: str, strategy: str)
     }
     if strategy == "stratified_binned":
         split["stratify_bin_count"] = 2
+    split.update(
+        schema_version=1, table_sha256=_identity.table_sha256(rows), seed=23, test_fraction=0.5, table_path="table.tsv"
+    )
+    split["split_sha256"] = _identity.split_sha256(split)
     with pytest.raises(ValueError, match="split"):
         split_membership(split, rows=rows, target_column="target")
     with pytest.raises(ValueError, match="split"):
@@ -174,9 +179,8 @@ def test_consumers_require_each_stratum_in_both_sets(values: str, strategy: str)
 
 
 @pytest.mark.parametrize("strategy", ["stratified_binary", "stratified_binned"])
-def test_consumers_accept_stratum_coverage_independent_of_seed(strategy: str) -> None:
-    split = _create(list("0101"), split_strategy=strategy, stratify_bin_count=2)
-    split.update(train_rows=[0, 1], test_rows=[2, 3])
+def test_consumers_accept_each_stratum_on_both_sides(strategy: str) -> None:
+    split = _create(list("0101"), split_strategy=strategy, stratify_bin_count=2, seed=1)
     rows = [{"target": value} for value in "0101"]
     assert split_membership(split, rows=rows, target_column="target") == {
         0: "train", 1: "train", 2: "test", 3: "test",
@@ -290,3 +294,99 @@ def test_load_split_manifest_backfills_legacy_strategy(tmp_path: Path) -> None:
     manifest = load_split_manifest(manifest_path)
 
     assert manifest["split_strategy"] == "stratified_binary"
+    assert split_membership(manifest)[3] == "test"
+    with pytest.raises(ValueError, match="ecreate"):
+        split_membership(manifest, rows=[{"target": v} for v in "0101"], target_column="target")
+
+
+def _bound_split(rows: list[dict[str, str]], path: str = "source.tsv") -> dict[str, Any]:
+    return create_split_manifest(
+        rows=rows, target_column="target", table_path=path, test_fraction=0.5, seed=23,
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"id": 123}, {"id": None}, {"id": False}, {"new": ""}, {"split_set": "train"},
+        {" ": "x"}, {"target": 0},
+    ],
+)
+def test_raw_table_requires_consistent_ordered_text_cells(change: dict[str, Any]) -> None:
+    rows = [{"target": v, "id": "001"} for v in "0011"]
+    rows[1].update(change)
+    with pytest.raises(ValueError):
+        _bound_split(rows)
+
+
+@pytest.mark.parametrize("mutation", ["row_order", "header_order", "one_header", "unused", "target", "empty"])
+def test_source_identity_checks_all_cells_and_order_before_prep(mutation: str) -> None:
+    rows = [{"target": v, "x": "1", "id": f"00{i}", "unused": ""} for i, v in enumerate("0011")]
+    split = _bound_split(rows)
+    plan = fit_standardization_plan(
+        rows=rows, feature_columns=["x"], target_column="target", split_manifest=split, table_path="moved.tsv"
+    )
+    if mutation == "row_order":
+        rows[0], rows[1] = rows[1], rows[0]
+    elif mutation == "header_order":
+        rows = [dict(reversed(row.items())) for row in rows]
+    elif mutation == "one_header":
+        rows[1] = dict(reversed(rows[1].items()))
+    elif mutation == "target":
+        for row in rows:
+            row["target"] = "1" if row["target"] == "0" else "0"
+    else:
+        rows[0]["unused"] = "changed" if mutation == "unused" else " "
+    with pytest.raises(ValueError):
+        fit_standardization_plan(
+            rows=rows, feature_columns=["x"], target_column="target", split_manifest=split, table_path="source.tsv"
+        )
+    with pytest.raises(ValueError):
+        apply_standardization_plan(rows=rows, fieldnames=list(rows[0]), plan=plan, split_manifest=split)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"seed": 0}, {"test_fraction": 0.1}, {"target_column": "alternate"},
+        {"schema_version": True}, {"schema_version": 2}, {"extra": "x"},
+        {"split_strategy": "random"}, {"table_sha256": "f" * 64}, {"split_sha256": None},
+        {"train_rows": [2, 1]}, {"test_rows": [3, 0]},
+    ],
+)
+def test_valid_shape_with_tampered_settings_or_identity_is_rejected(
+    tmp_path: Path, change: dict[str, Any]
+) -> None:
+    manifest = {**_create(list("0011")), **change}
+    with pytest.raises(ValueError):
+        split_membership(manifest)
+    path = tmp_path / "split.json"
+    with pytest.raises(ValueError):
+        write_split_manifest(path, manifest)
+    assert not path.exists()
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_split_manifest(path)
+
+
+@pytest.mark.parametrize("missing", ["table_sha256", "split_sha256", "schema_version", "seed", "split_strategy"])
+def test_partial_binding_cannot_be_inspected_as_legacy(missing: str) -> None:
+    split = _create(list("0011"))
+    split.pop(missing, None)
+    with pytest.raises(ValueError):
+        split_membership(split)
+
+
+def test_binding_is_independent_of_location_but_plan_requires_matching_split() -> None:
+    rows = [{"x": str(i), "target": value} for i, value in enumerate("0011")]
+    split = _bound_split(rows)
+    moved = _bound_split(rows, "new/location.csv")
+    assert moved == {**split, "table_path": "new/location.csv"}
+    plan = fit_standardization_plan(
+        rows=rows, feature_columns=["x"], target_column="target", split_manifest=split, table_path="table.tsv"
+    )
+    other = create_split_manifest(rows=rows, target_column="target", table_path="table.tsv", seed=1, test_fraction=0.5)
+    with pytest.raises(ValueError, match="Refit"):
+        apply_standardization_plan(rows=rows, fieldnames=["x", "target"], plan=plan, split_manifest=other)
+    with pytest.raises(ValueError, match="header"):
+        apply_standardization_plan(rows=rows, fieldnames=["target", "x"], plan=plan, split_manifest=moved)

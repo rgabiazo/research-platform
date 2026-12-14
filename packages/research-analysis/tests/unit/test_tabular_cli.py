@@ -10,7 +10,8 @@ import sys
 
 import pytest
 
-from research_platform.analysis._tabular import infer_numeric_feature_columns
+from research_platform.analysis._tabular import infer_numeric_feature_columns, read_rows
+from research_platform.analysis.splits import create_split_manifest, write_split_manifest
 
 
 ANALYSIS_PACKAGE_ROOT = Path(__file__).resolve().parents[2]
@@ -63,31 +64,17 @@ def _write_feature_contract_inputs(tmp_path: Path) -> tuple[Path, Path]:
     input_dir.mkdir()
     table_path = input_dir / "features.tsv"
     table_path.write_text(
-        "record_id\tfeature_a\tfeature_b\ttarget\talternate_outcome\tsplit_set\n"
-        "row-001\t1.0\t2.0\t0\t10.0\ttrain\n"
-        "row-002\t3.0\t4.0\t1\t20.0\ttest\n",
+        "record_id\tfeature_a\tfeature_b\ttarget\talternate_outcome\n"
+        "row-001\t1.0\t2.0\t0\t10.0\n"
+        "row-002\t3.0\t4.0\t1\t20.0\n",
         encoding="utf-8",
     )
     split_path = input_dir / "split.json"
-    split_path.write_text(
-        json.dumps(
-            {
-                "kind": "tabular_split",
-                "table_path": str(table_path),
-                "target_column": "target",
-                "row_count": 2,
-                "seed": 23,
-                "test_fraction": 0.5,
-                "split_strategy": "random",
-                "train_rows": [0],
-                "test_rows": [1],
-            },
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
+    _, rows = read_rows(table_path)
+    split = create_split_manifest(
+        rows=rows, target_column="target", table_path=table_path, test_fraction=0.5, seed=23, split_strategy="random",
     )
+    write_split_manifest(split_path, split)
     return table_path, split_path
 
 
@@ -267,6 +254,8 @@ def test_tabular_cli_full_path(tmp_path: Path) -> None:
             "train",
             "--table",
             str(features_path),
+            "--plan",
+            str(prep_path),
             "--split",
             str(split_path),
             "--target-column",
@@ -397,6 +386,8 @@ def test_regression_cli_full_path(tmp_path: Path) -> None:
             "train",
             "--table",
             str(features_path),
+            "--plan",
+            str(prep_path),
             "--split",
             str(split_path),
             "--target-column",

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import tempfile
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from threading import Barrier
 from typing import Any, TextIO
@@ -15,72 +16,218 @@ import pytest
 
 from research_platform.analysis import _tabular
 from research_platform.analysis.cli import main
-from research_platform.analysis.splits import write_split_manifest
+from research_platform.analysis.prep import fit_standardization_plan
+from research_platform.analysis.splits import create_split_manifest, write_split_manifest
 
 
 BAD_DIGEST = "0" * 64
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a,a\n1,2\n", "a, \n1,2\n", "a,b\n1\n", "a,b\n1,2,3\n", "a,b\n\n",
+        'a,b\n"unfinished,2\n', 'a,b\n"invalid"junk,2\n', "a,b\n ,\n",
+    ],
+)
+def test_table_reader_rejects_ambiguous_input(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "bad.csv"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError) as error:
+        _tabular.read_rows(path)
+    assert str(path) in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[]", "null", '{"v":1,"v":1}', '{"nested":[{"v":1,"v":2}]}',
+        '{"v":NaN}', '{"v":Infinity}', '{"v":-1e999}', '{"v":1e-999}',
+    ],
+)
+def test_document_reader_requires_unique_keys_and_representable_numbers(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "bad.json"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError) as error:
+        _tabular.read_json(path)
+    assert str(path) in str(error.value)
+
+
+def test_stale_raw_table_is_rejected_by_model_train_and_evaluate(tmp_path: Path) -> None:
+    inputs = _write_inputs(tmp_path)
+    inputs["table"].write_text("x\ttarget\n-1\t0\n-2\t0\n1\t1\n2\t1\n", encoding="utf-8")
+    for action in ("train", "evaluate"):
+        output = tmp_path / f"{action}.json"
+        extra = ["--model", str(inputs["model"])] if action == "evaluate" else ["--feature-columns", "x"]
+        assert main([
+            "model", action, "--table", str(inputs["table"]), "--target-column", "target",
+            "--split", str(inputs["split"]), *extra, "--output", str(output),
+        ]) == 1
+        assert not output.exists()
+
+
+def test_logical_digest_uses_ordered_text_across_table_encodings(tmp_path: Path) -> None:
+    rows = [
+        {"id": f"00000{2**70 + i}", "note": 'é\t"line"\r\n二' if i else "", "target": value}
+        for i, value in enumerate("0011")
+    ]
+    records = [list(rows[0]), *(list(row.values()) for row in rows)]
+    lines = "".join(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n" for record in records)
+    expected = hashlib.sha256(b"research-platform:tabular-table:v1\n" + lines.encode()).hexdigest()
+    digests = set()
+    for suffix in ("csv", "tsv", "txt"):
+        path = tmp_path / f"source.{suffix}"
+        _tabular.write_rows(path, fieldnames=list(rows[0]), rows=rows)
+        names, parsed = _tabular.read_rows(path, expected_sha256=_sha256(path))
+        assert names == list(rows[0]) and parsed == rows
+        split = create_split_manifest(
+            rows=parsed, target_column="target", table_path=path, test_fraction=0.5, seed=23,
+        )
+        assert split["table_sha256"] == expected
+        digests.add(split["split_sha256"])
+    assert len(digests) == 1
+
+
+def test_standalone_apply_accepts_new_rows_without_labels_or_split_digest(tmp_path: Path) -> None:
+    inputs = _write_inputs(tmp_path)
+    inputs["table"].write_text("x\n8\n", encoding="utf-8")
+    output = tmp_path / "new.tsv"
+    args = ["prep", "apply", "--table", str(inputs["table"]), "--plan", str(inputs["plan"]), "--output", str(output)]
+    assert main([*args, "--expected-split-sha256", _sha256(inputs["split"])]) == 1
+    assert not output.exists()
+    assert main(args) == 0
+    assert _tabular.read_rows(output)[0] == ["x"]
+
+
+def _prepare_table(tmp_path: Path, inputs: dict[str, Path]) -> Path:
+    features = tmp_path / "prepared.tsv"
+    assert main([
+        "prep", "apply", "--table", str(inputs["table"]), "--plan", str(inputs["plan"]),
+        "--split", str(inputs["split"]), "--output", str(features),
+    ]) == 0
+    return features
+
+
+def test_model_training_checks_each_generated_label(tmp_path: Path) -> None:
+    inputs = _write_inputs(tmp_path)
+    features = _prepare_table(tmp_path, inputs)
+    output = tmp_path / "trained.json"
+    args = [
+        "model", "train", "--table", str(features), "--split", str(inputs["split"]),
+        "--plan", str(inputs["plan"]), "--expected-plan-sha256", _sha256(inputs["plan"]),
+        "--target-column", "target", "--feature-columns", "x", "--iterations", "2",
+    ]
+    assert main([*args, "--output", str(output)]) == 0
+    features.write_bytes(features.read_bytes().replace(b"test", b"train", 1))
+    rejected = tmp_path / "rejected.json"
+    assert main([*args, "--output", str(rejected)]) == 1
+    assert not rejected.exists()
+
+
+@pytest.mark.parametrize("command", ["model", "regression"])
+@pytest.mark.parametrize("action", ["train", "evaluate"])
+def test_matching_labels_do_not_authorize_altered_raw_table(tmp_path: Path, command: str, action: str) -> None:
+    inputs = _write_inputs(tmp_path)
+    features = _prepare_table(tmp_path, inputs)
+    names, rows = _tabular.read_rows(features)
+    rows[0]["x"] = "999"
+    altered = tmp_path / "altered.tsv"
+    _tabular.write_rows(altered, fieldnames=names, rows=rows)
+    output = tmp_path / "result.json"
+    extra = ["--model", str(inputs["model"])] if action == "evaluate" else ["--feature-columns", "x"]
+    assert main([
+        command, action, "--table", str(altered), "--split", str(inputs["split"]),
+        "--target-column", "target", *extra, "--output", str(output),
+    ]) == 1
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("command", ["model", "regression"])
+@pytest.mark.parametrize("issue", ["missing", "extra_digest", "wrong_digest", "kind", "columns", "target", "split"])
+def test_prepared_training_requires_matching_plan(tmp_path: Path, command: str, issue: str) -> None:
+    inputs = _write_inputs(tmp_path)
+    features = _prepare_table(tmp_path, inputs)
+    output = tmp_path / "result.json"
+    extra = [] if issue in {"missing", "extra_digest"} else ["--plan", str(inputs["plan"])]
+    if issue in {"extra_digest", "wrong_digest"}:
+        extra.extend(["--expected-plan-sha256", BAD_DIGEST])
+    change = {
+        "kind": {"kind": "wrong"}, "columns": {"feature_columns": ["other"]},
+        "target": {"target_column": "other"}, "split": {"split_sha256": BAD_DIGEST},
+    }.get(issue)
+    if change:
+        plan = {**_tabular.read_json(inputs["plan"]), **change}
+        inputs["plan"].write_text(json.dumps(plan), encoding="utf-8")
+    assert main([
+        command, "train", "--table", str(features), "--split", str(inputs["split"]),
+        "--target-column", "target", "--feature-columns", "x", *extra, "--output", str(output),
+    ]) == 1
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("command", ["model", "regression"])
+def test_evaluation_requires_exact_prepared_input_and_training_split(tmp_path: Path, command: str) -> None:
+    inputs = _write_inputs(tmp_path)
+    features = _prepare_table(tmp_path, inputs)
+    model = tmp_path / "trained.json"
+    split = inputs["split"]
+    assert main([
+        command, "train", "--table", str(features), "--plan", str(inputs["plan"]),
+        "--split", str(split), "--target-column", "target", "--output", str(model),
+    ]) == 0
+    trained = _tabular.read_json(model)
+    assert trained["split_sha256"] == _tabular.read_json(split)["split_sha256"]
+    assert trained["input_table_sha256"] != _tabular.read_json(split)["table_sha256"]
+
+    def evaluate(table: Path, output: Path) -> int:
+        return main([
+            command, "evaluate", "--table", str(table), "--split", str(split),
+            "--target-column", "target", "--model", str(model), "--output", str(output),
+        ])
+
+    assert evaluate(features, tmp_path / "ok.json") == 0
+    rejected = tmp_path / "failed.json"
+    assert evaluate(inputs["table"], rejected) == 1
+    original = features.read_bytes()
+    features.write_bytes(original.replace(b"\n", b"\n8", 1))
+    assert evaluate(features, rejected) == 1
+    features.write_bytes(original)
+    _, rows = _tabular.read_rows(inputs["table"])
+    other = create_split_manifest(rows=rows, target_column="target", table_path="table.tsv", seed=7, test_fraction=0.5)
+    assert other["train_rows"] == _tabular.read_json(split)["train_rows"]
+    split.write_text(json.dumps(other), encoding="utf-8")
+    assert evaluate(features, rejected) == 1
+    assert not rejected.exists()
 
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _train_raw(table: Path, split: Path, model: Path) -> None:
+    with redirect_stdout(io.StringIO()):
+        assert main([
+            "model", "train", "--table", str(table), "--split", str(split), "--target-column", "target",
+            "--feature-columns", "x", "--iterations", "2", "--output", str(model),
+        ]) == 0
+
+
 def _write_inputs(tmp_path: Path) -> dict[str, Path]:
     table = tmp_path / "features.tsv"
     table.write_text("x\ttarget\n-2\t0\n-1\t0\n1\t1\n2\t1\n", encoding="utf-8")
     split = tmp_path / "split.json"
-    split.write_text(
-        json.dumps(
-            {
-                "kind": "tabular_split",
-                "table_path": "inputs/features.tsv",
-                "target_column": "target",
-                "row_count": 4,
-                "seed": 23,
-                "test_fraction": 0.5,
-                "split_strategy": "stratified_binary",
-                "train_rows": [0, 3],
-                "test_rows": [1, 2],
-            },
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
+    _, rows = _tabular.read_rows(table)
+    manifest = create_split_manifest(
+        rows=rows, target_column="target", table_path="inputs/features.tsv", test_fraction=0.5, seed=23,
     )
+    write_split_manifest(split, manifest)
     plan = tmp_path / "prep.json"
-    plan.write_text(
-        json.dumps(
-            {
-                "kind": "standardize_numeric",
-                "table_path": "inputs/features.tsv",
-                "target_column": "target",
-                "feature_columns": ["x"],
-                "statistics": {"x": {"mean": 0.0, "std": 1.0}},
-            },
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
+    fitted = fit_standardization_plan(
+        rows=rows, feature_columns=["x"], target_column="target", split_manifest=manifest, table_path="inputs/features.tsv",
     )
+    _tabular.write_json(plan, fitted)
     model = tmp_path / "model.json"
-    model.write_text(
-        json.dumps(
-            {
-                "kind": "logistic_regression",
-                "table_path": "outputs/features.tsv",
-                "target_column": "target",
-                "feature_columns": ["x"],
-                "intercept": 0.0,
-                "weights": {"x": 1.0},
-            },
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    _train_raw(table, split, model)
     return {"table": table, "split": split, "plan": plan, "model": model}
 
 
@@ -226,9 +373,16 @@ def test_cli_rejects_invalid_target_without_echoing_cell(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], value: str
 ) -> None:
     inputs = _write_inputs(tmp_path)
-    split = {**_tabular.read_json(inputs["split"]), "split_strategy": "random"}
-    inputs["split"].write_text(json.dumps(split), encoding="utf-8")
     inputs["table"].write_text(f"x\ttarget\n-2\t0\n-1\t{value}\n1\t1\n2\t1\n", encoding="utf-8")
+    if value:
+        _, rows = _tabular.read_rows(inputs["table"])
+        split = create_split_manifest(
+            rows=rows, target_column="target", table_path=inputs["table"], test_fraction=0.5, seed=2,
+            split_strategy="random",
+        )
+        inputs["split"].write_text(json.dumps(split), encoding="utf-8")
+        inputs["model"] = tmp_path / "random-model.json"
+        _train_raw(inputs["table"], inputs["split"], inputs["model"])
     output = tmp_path / "result.json"
     result = main([
         "model", "evaluate", "--table", str(inputs["table"]), "--target-column", "target",

@@ -5,14 +5,18 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import re
 import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, TextIO
+
+from ._identity import validate_header
 
 
 _SHA256_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
@@ -89,12 +93,20 @@ def read_input_bytes(path: str | Path, *, expected_sha256: str | None = None) ->
 
 
 def _rows_from_bytes(payload: bytes, *, path: str | Path) -> tuple[list[str], list[dict[str, str]]]:
-    table_path = Path(path)
-    text = payload.decode("utf-8")
-    reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=infer_delimiter(table_path))
-    if reader.fieldnames is None:
-        raise ValueError(f"Input table {table_path} is missing a header row.")
-    return list(reader.fieldnames), [dict(row) for row in reader]
+    delimiter = infer_delimiter(path)
+    rows = []
+    with io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8", newline="") as stream:
+        reader = csv.reader(stream, delimiter=delimiter, strict=True)
+        try:
+            names = next(reader, [])
+            validate_header(names)
+            for number, values in enumerate(reader, 1):
+                if len(values) != len(names) or not any(value.strip() for value in values):
+                    raise ValueError(f"Blank row or incorrect number of fields at data row {number}.")
+                rows.append(dict(zip(names, values, strict=True)))
+        except (csv.Error, ValueError) as exc:
+            raise ValueError(f"Invalid input table {path}. {exc}") from exc
+    return names, rows
 
 
 def read_rows(
@@ -163,9 +175,37 @@ def write_rows(path: str | Path, *, fieldnames: list[str], rows: list[dict[str, 
     return table_path
 
 
+def finite_float(text: str) -> float:
+    """Reject overflow and nonzero values lost to underflow."""
+
+    value = float(text)
+    try:
+        if math.isfinite(value) and (value != 0 or Decimal(text).is_zero()):
+            return value
+    except InvalidOperation:
+        pass
+    raise ValueError("Expected a finite number within floating-point range.")
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON object keys are not allowed.")
+    return result
+
+
 def read_json(path: str | Path, *, expected_sha256: str | None = None) -> dict[str, Any]:
     payload = read_input_bytes(path, expected_sha256=expected_sha256)
-    return json.loads(payload.decode("utf-8"))
+    try:
+        result = json.loads(
+            payload.decode("utf-8"), object_pairs_hook=_unique_object,
+            parse_float=finite_float, parse_constant=finite_float,
+        )
+        if not isinstance(result, dict):
+            raise ValueError("Expected a JSON object.")
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"Invalid JSON input {path}. {exc}") from exc
+    return result
 
 
 def write_json(path: str | Path, payload: dict[str, Any]) -> Path:

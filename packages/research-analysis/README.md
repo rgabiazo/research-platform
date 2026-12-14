@@ -109,9 +109,10 @@ preprocessing plan, model and evaluation. Every row needs an observed,
 nonblank target. The generated column `split_set` is reserved for train
 and test labels. When given rows, the validator also checks that both
 sets contain every declared class or rank bin.
-The loader treats a missing legacy `split_strategy` as
-`stratified_binary`. Recreate malformed splits and rerun dependent steps.
-These checks cannot establish row identity or independence between rows.
+
+You can inspect older manifests without supplying rows. The loader treats
+a missing legacy `split_strategy` as `stratified_binary`. Recreate unbound
+splits, refit their plans and rerun dependent steps before analyzing data.
 
 Split creation shuffles with the integer seed (default 23). The requested
 test fraction (default 0.25) must be strictly between zero and one. Each
@@ -122,6 +123,42 @@ two classes with at least two rows each. Binned splitting ranks finite
 targets in ascending order, preserving input order for ties, then assigns
 equal-width rank intervals to at least two bins (default five). Each bin
 needs at least two rows.
+
+### Table and split identity
+
+Version 1 uses SHA-256 over compact UTF-8 JSON with sorted object keys,
+literal Unicode and no spaces between fields. Each record ends in LF.
+
+- `table_sha256` starts with `research-platform:tabular-table:v1` and LF,
+  followed by a JSON array of column names and one array of text cells
+  per row in their original order. This includes IDs, blank cells and
+  unused columns. Preserve exact text, including whitespace and leading
+  zeros. Python callers must supply ordered dictionaries with matching
+  keys and text values.
+- `split_sha256` starts with `research-platform:tabular-split:v1` and LF,
+  followed by the manifest object excluding `table_path` and
+  `split_sha256`. The object includes `schema_version` (1), `kind`,
+  `table_sha256`, row count, target, split settings and ordered index lists.
+
+Relocation or conversion between CSV and tab-delimited files preserves
+identity when the parsed table stays identical. An optional expected file
+SHA-256 checks the exact bytes before parsing. These checks detect changes
+but cannot authenticate a manifest or guarantee independent observations.
+
+When applying a plan with a split, both digests must match. Without a
+split, application accepts compatible new rows and produces no labels.
+
+For `model train` and `regression train`, omit `--plan` for the exact
+original table. Supply `--plan` for prepared tables with a final
+`split_set` column. Optionally verify the plan file with
+`--expected-plan-sha256`. Training checks the plan's target, source,
+split and predictor order, plus the table's labels and stratum coverage.
+It cannot verify that the plan produced the transformed feature values.
+
+Models record `split_sha256` and `input_table_sha256`. The latter uses
+the same table digest format, including labels for prepared inputs.
+Evaluation requires the same split and ordered input table used in
+training. Retrain models that lack these digests.
 
 ### MVPA inputs and outputs
 

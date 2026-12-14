@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import math
 import random
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from ._tabular import read_json, write_json
+from ._identity import SCHEMA_VERSION, split_sha256, table_sha256, validate_binding
+from ._tabular import finite_float, read_json, write_json
 
 
 _SPLIT_NAMES = ("train", "test")
@@ -47,11 +47,9 @@ def _validate_targets(rows: list[dict[str, str]], target_column: str, *, binned:
             raise ValueError(f"Split target is missing or blank at row {number}. Check the target column.")
         if binned:
             try:
-                finite = math.isfinite(float(value))
+                finite_float(value)
             except (TypeError, ValueError, OverflowError):
-                finite = False
-            if not finite:
-                raise ValueError(f"Binned split target must be a finite number at row {number}.")
+                raise ValueError(f"Binned split target must be a finite number in range at row {number}.") from None
 
 
 def create_split_manifest(
@@ -76,6 +74,8 @@ def create_split_manifest(
     }
     _validate_settings(manifest)
     _validate_targets(rows, target_column, binned=split_strategy == "stratified_binned")
+    manifest["schema_version"] = SCHEMA_VERSION
+    manifest["table_sha256"] = table_sha256(rows)
     if split_strategy != "stratified_binned":
         del manifest["stratify_bin_count"]
 
@@ -97,7 +97,8 @@ def create_split_manifest(
     train_rows.sort()
     test_rows.sort()
     manifest.update(train_rows=train_rows, test_rows=test_rows)
-    _validate_split(manifest)
+    _partition(manifest)
+    manifest["split_sha256"] = split_sha256(manifest)
     return manifest
 
 
@@ -141,7 +142,7 @@ def load_split_manifest(
     """Load a checked partition. Supply rows and target_column together to check a table."""
 
     manifest = read_json(path, expected_sha256=expected_sha256)
-    _validate_split(manifest, rows=rows, target_column=target_column)
+    _validate_split(manifest, rows=rows, target_column=target_column, allow_legacy=rows is None)
     manifest.setdefault("split_strategy", "stratified_binary")
     return manifest
 
@@ -154,25 +155,12 @@ def split_membership(
 ) -> dict[int, str]:
     """Validate a complete partition, optionally against rows and their target column."""
 
-    _validate_split(split_manifest, rows=rows, target_column=target_column)
+    _validate_split(split_manifest, rows=rows, target_column=target_column, allow_legacy=rows is None)
     return {index: name for name in _SPLIT_NAMES for index in split_manifest[f"{name}_rows"]}
 
 
-def _validate_split(
-    split_manifest: dict[str, Any],
-    *,
-    rows: list[dict[str, str]] | None = None,
-    target_column: str | None = None,
-) -> Iterator[str]:
-    """Check the full partition immediately and return labels in table order."""
-
-    _validate_settings(split_manifest)
+def _partition(split_manifest: dict[str, Any]) -> bytearray:
     count = split_manifest["row_count"]
-    if rows is not None and count != len(rows):
-        raise ValueError("Split row_count differs from the input table. Recreate the split for this table.")
-    if (rows is not None or target_column is not None) and target_column != split_manifest["target_column"]:
-        raise ValueError("Split target_column must match the requested or planned target column.")
-
     for name in _SPLIT_NAMES:
         indices = split_manifest.get(f"{name}_rows")
         if not isinstance(indices, list) or not indices:
@@ -189,7 +177,27 @@ def _validate_split(
             if membership[index]:
                 raise ValueError("Split rows must be unique within and across train and test sets.")
             membership[index] = code
+    return membership
 
+
+def _validate_split(
+    split_manifest: dict[str, Any],
+    *,
+    rows: list[dict[str, str]] | None = None,
+    target_column: str | None = None,
+    allow_legacy: bool = False,
+    prepared: bool = False,
+) -> Iterator[str]:
+    """Check the full partition immediately and return labels in table order."""
+
+    _validate_settings(split_manifest)
+    if rows is not None and split_manifest["row_count"] != len(rows):
+        raise ValueError("Split row_count differs from the input table. Recreate the split for this table.")
+    if (rows is not None or target_column is not None) and target_column != split_manifest["target_column"]:
+        raise ValueError("Split target_column must match the requested or planned target column.")
+
+    membership = _partition(split_manifest)
+    validate_binding(split_manifest, allow_legacy=allow_legacy and rows is None)
     if rows is not None:
         strategy = split_manifest.get("split_strategy", "stratified_binary")
         target = split_manifest["target_column"]
@@ -200,4 +208,10 @@ def _validate_split(
                 strata[membership[index]].add(stratum)
             if strata[1] != strata[2]:
                 raise ValueError("Each split stratum must occur in both train and test. Recreate the split.")
+        if prepared:
+            for row, code in zip(rows, membership, strict=True):
+                if row.get("split_set") != _SPLIT_NAMES[code - 1]:
+                    raise ValueError("Prepared split_set labels differ from the split. Regenerate the features.")
+        elif table_sha256(rows) != split_manifest["table_sha256"]:
+            raise ValueError("Source table differs from the split. Recreate the split for this table.")
     return (_SPLIT_NAMES[code - 1] for code in membership)
