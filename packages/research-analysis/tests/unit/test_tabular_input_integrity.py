@@ -3,12 +3,19 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Barrier
+from typing import Any, TextIO
 
 import pytest
 
 from research_platform.analysis import _tabular
 from research_platform.analysis.cli import main
+from research_platform.analysis.splits import write_split_manifest
 
 
 BAD_DIGEST = "0" * 64
@@ -75,6 +82,160 @@ def _write_inputs(tmp_path: Path) -> dict[str, Path]:
         encoding="utf-8",
     )
     return {"table": table, "split": split, "plan": plan, "model": model}
+
+
+@pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])
+@pytest.mark.parametrize("command", ["split", "prep", "stats"])
+def test_cli_preserves_input_when_output_aliases_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str, alias: str
+) -> None:
+    inputs = _write_inputs(tmp_path)
+    table = inputs["table"]
+    original = table.read_bytes()
+    arguments = {
+        "split": ["split", "create", "--target-column", "target"],
+        "prep": ["prep", "apply", "--plan", str(inputs["plan"])],
+        "stats": ["stats", "summary_table", "--column", "x"],
+    }[command]
+    output = table if alias == "same" else tmp_path / "result.tsv"
+    if alias == "symlink":
+        output.symlink_to(table)
+    elif alias == "hardlink":
+        output.hardlink_to(table)
+    before = output.lstat()
+
+    result = main([*arguments, "--table", str(table), "--output", str(output)])
+
+    assert table.read_bytes() == original
+    assert output.lstat().st_ino == before.st_ino
+    assert result == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert str(output) in captured.err and "new path" in captured.err
+
+
+@pytest.mark.parametrize("kind", ["file", "directory", "dangling", "fifo"])
+def test_split_writer_requires_unused_name(tmp_path: Path, kind: str) -> None:
+    output = tmp_path / "split.json"
+    if kind == "directory":
+        output.mkdir()
+    elif kind == "dangling":
+        output.symlink_to(tmp_path / "missing")
+    elif kind == "fifo":
+        os.mkfifo(output)
+    else:
+        output.write_bytes(b"keep")
+    before = output.lstat()
+    # A reader keeps a regressed writer from blocking indefinitely on the pipe.
+    reader = os.open(output, os.O_RDONLY | os.O_NONBLOCK) if kind == "fifo" else None
+    try:
+        with pytest.raises(FileExistsError, match="new path"):
+            write_split_manifest(output, {"kind": "tabular_split"})
+    finally:
+        if reader is not None:
+            os.close(reader)
+    assert output.lstat().st_ino == before.st_ino
+    assert list(tmp_path.iterdir()) == [output]
+    if kind == "file":
+        assert output.read_bytes() == b"keep"
+
+
+def test_contending_writers_publish_one_complete_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    output = tmp_path / "result.json"
+    link = os.link
+    ready = Barrier(2, timeout=5)
+
+    def compete(source: Path, destination: Path) -> None:
+        assert Path(source).parent == output.parent
+        ready.wait()
+        link(source, destination)
+
+    def publish(value: int) -> int | None:
+        try:
+            _tabular.write_json(output, {"value": value})
+        except FileExistsError:
+            return None
+        return value
+
+    monkeypatch.setattr(os, "link", compete)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(publish, [1, 2]))
+    assert results.count(None) == 1
+    results.remove(None)
+    assert _tabular.read_json(output) == {"value": results[0]}
+    assert list(tmp_path.iterdir()) == [output]
+    assert output.stat().st_nlink == 1
+    assert output.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_nonfinite_json_leaves_no_output(tmp_path: Path, value: float) -> None:
+    with pytest.raises(ValueError):
+        _tabular.write_json(tmp_path / "result.json", {"values": [1, value]})
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("name", ["bad.dat", "result.tsv"])
+def test_invalid_suffix_or_encoding_leaves_no_partial_table(tmp_path: Path, name: str) -> None:
+    with pytest.raises(ValueError):
+        _tabular.write_rows(tmp_path / name, fieldnames=["x"], rows=[{"x": "first"}, {"x": "\ud800"}])
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("suffix,delimiter", [(".csv", ","), (".TSV", "\t"), (".txt", "\t")])
+def test_table_format_uses_requested_name(tmp_path: Path, suffix: str, delimiter: str) -> None:
+    output = tmp_path / "new" / f"table{suffix}"
+    assert _tabular.write_rows(output, fieldnames=["a", "b"], rows=[{"a": 1, "b": 2}]) == output
+    assert output.read_bytes() == f"a{delimiter}b\r\n1{delimiter}2\r\n".encode()
+    assert list(output.parent.iterdir()) == [output]
+
+
+def test_cli_reports_unsupported_links_without_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    table = _write_inputs(tmp_path)["table"]
+    output = tmp_path / "out" / "report.json"
+
+    def unsupported(*args: object) -> None:
+        raise OSError("operation unsupported")
+
+    monkeypatch.setattr(os, "link", unsupported)
+    result = main(["stats", "summary_table", "--table", str(table), "--column", "x", "--output", str(output)])
+    assert result == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert str(output) in captured.err and "hard links" in captured.err
+    assert not list(output.parent.iterdir())
+
+
+def test_close_error_prevents_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    output = tmp_path / "result.json"
+    temporary_file = tempfile.NamedTemporaryFile
+
+    @contextmanager
+    def fail_on_close(**kwargs: Any) -> Iterator[TextIO]:
+        with temporary_file(**kwargs) as handle:
+            yield handle
+        raise OSError("close failed")
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", fail_on_close)
+    with pytest.raises(OSError, match="close failed") as error:
+        _tabular.write_json(output, {"result": 3})
+    assert str(output) in str(error.value)
+    assert not list(tmp_path.iterdir())
+
+
+def test_cleanup_failure_identifies_published_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    output = tmp_path / "result.json"
+
+    def denied(path: Path, **kwargs: object) -> None:
+        raise PermissionError("cleanup denied")
+
+    monkeypatch.setattr(Path, "unlink", denied)
+    with pytest.raises(OSError, match="Published") as error:
+        _tabular.write_json(output, {"result": 3})
+    assert str(output) in str(error.value)
+    assert _tabular.read_json(output) == {"result": 3}
 
 
 def test_verified_table_is_parsed_from_the_exact_hashed_bytes(
@@ -337,7 +498,7 @@ def test_training_reads_staged_table_but_records_portable_table_reference(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     inputs = _write_inputs(tmp_path)
-    output = tmp_path / "model.json"
+    output = tmp_path / "trained.json"
 
     result = main(
         [
@@ -369,7 +530,7 @@ def test_training_without_table_reference_preserves_existing_provenance(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     inputs = _write_inputs(tmp_path)
-    output = tmp_path / "model.json"
+    output = tmp_path / "trained.json"
 
     result = main(
         [

@@ -8,8 +8,11 @@ import json
 import os
 import re
 import stat
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 
 _SHA256_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
@@ -103,11 +106,57 @@ def read_rows(
     return _rows_from_bytes(payload, path=path)
 
 
+@contextmanager
+def _new_output(path: Path, *, newline: str | None = None) -> Iterator[TextIO]:
+    """Publish a closed file only if the destination name is still free."""
+
+    collision = f"Output {path} already exists. Choose a new path."
+    if os.path.lexists(path):
+        raise FileExistsError(collision)
+
+    temporary: Path | None = None
+    published = False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline=newline,
+            delete=False,
+            dir=path.parent.resolve(strict=True),
+            prefix=".analysis-",
+        ) as handle:
+            temporary = Path(handle.name)
+            yield handle
+    except OSError as exc:
+        raise OSError(f"Cannot write output {path}. Check directory access and free space. {exc}") from exc
+    except (ValueError, csv.Error) as exc:
+        raise ValueError(f"Cannot encode output {path}. {exc}") from exc
+    else:
+        # Linking also guards against a writer arriving after the initial check.
+        try:
+            os.link(temporary, path)
+        except FileExistsError as exc:
+            raise FileExistsError(collision) from exc
+        except OSError as exc:
+            raise OSError(
+                f"Cannot publish output {path}. Use a writable filesystem that supports hard links. {exc}"
+            ) from exc
+        published = True
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as exc:
+                status = "Published" if published else "Failed to publish"
+                raise OSError(f"{status} {path}. Could not remove temporary file {temporary}. {exc}") from exc
+
+
 def write_rows(path: str | Path, *, fieldnames: list[str], rows: list[dict[str, Any]]) -> Path:
     table_path = Path(path)
-    table_path.parent.mkdir(parents=True, exist_ok=True)
-    with table_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter=infer_delimiter(table_path))
+    delimiter = infer_delimiter(table_path)
+    with _new_output(table_path, newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter=delimiter)
         writer.writeheader()
         for row in rows:
             writer.writerow({name: row.get(name, "") for name in fieldnames})
@@ -121,8 +170,9 @@ def read_json(path: str | Path, *, expected_sha256: str | None = None) -> dict[s
 
 def write_json(path: str | Path, payload: dict[str, Any]) -> Path:
     json_path = Path(path)
-    json_path.parent.mkdir(parents=True, exist_ok=True)
-    json_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with _new_output(json_path) as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True, allow_nan=False)
+        handle.write("\n")
     return json_path
 
 

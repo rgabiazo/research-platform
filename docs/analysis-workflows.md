@@ -360,7 +360,16 @@ models:
 
 ### Package-level commands
 
-Package-local commands take every input explicitly:
+Start with an unused `artifacts/tabular-example/` folder. The IO merge
+writes a new input table there for both examples. For a rerun, change the
+folder name throughout the commands, including the merge.
+
+Each Analysis `--output` requires a new path. Existing files, directories
+and links (even dangling symlinks) are refused. Use a stable, writable
+directory on a filesystem that supports hard links. Analysis publishes
+one complete file at a time, with owner-only permissions on POSIX systems.
+Earlier files remain if a later command fails. Use the `rp` workflow above
+for local run transactions.
 
 ```bash
 python -m research_platform.io.cli merge \
@@ -369,22 +378,22 @@ python -m research_platform.io.cli merge \
   --on record_id \
   --format tsv \
   --backend polars \
-  --output datasets/ds-derivatives-example/derivatives/features/project-pilot-tabular/toy_features.tsv
+  --output artifacts/tabular-example/input.tsv
 
 python -m research_platform.analysis.cli split create \
-  --table datasets/ds-derivatives-example/derivatives/features/project-pilot-tabular/toy_features.tsv \
+  --table artifacts/tabular-example/input.tsv \
   --target-column binary_target \
   --output artifacts/tabular-example/split.json
 
 python -m research_platform.analysis.cli prep fit \
-  --table datasets/ds-derivatives-example/derivatives/features/project-pilot-tabular/toy_features.tsv \
+  --table artifacts/tabular-example/input.tsv \
   --split artifacts/tabular-example/split.json \
   --target-column binary_target \
   --feature-columns feature_a feature_b feature_c measure_x measure_y feature_d \
   --output artifacts/tabular-example/prep.json
 
 python -m research_platform.analysis.cli prep apply \
-  --table datasets/ds-derivatives-example/derivatives/features/project-pilot-tabular/toy_features.tsv \
+  --table artifacts/tabular-example/input.tsv \
   --plan artifacts/tabular-example/prep.json \
   --split artifacts/tabular-example/split.json \
   --output artifacts/tabular-example/features.tsv
@@ -404,25 +413,25 @@ python -m research_platform.analysis.cli model evaluate \
   --output artifacts/tabular-example/evaluation.json
 ```
 
-Regression commands are additive and do not replace the logistic path:
+For regression, reuse the merged input table from the first command.
 
 ```bash
 python -m research_platform.analysis.cli split create \
-  --table datasets/ds-derivatives-example/derivatives/features/project-pilot-tabular/toy_features.tsv \
+  --table artifacts/tabular-example/input.tsv \
   --target-column continuous_target \
   --strategy stratified_binned \
   --stratify-bin-count 4 \
   --output artifacts/tabular-example/regression-split.json
 
 python -m research_platform.analysis.cli prep fit \
-  --table datasets/ds-derivatives-example/derivatives/features/project-pilot-tabular/toy_features.tsv \
+  --table artifacts/tabular-example/input.tsv \
   --split artifacts/tabular-example/regression-split.json \
   --target-column continuous_target \
   --feature-columns feature_a feature_b feature_c measure_x measure_y feature_d \
   --output artifacts/tabular-example/regression-prep.json
 
 python -m research_platform.analysis.cli prep apply \
-  --table datasets/ds-derivatives-example/derivatives/features/project-pilot-tabular/toy_features.tsv \
+  --table artifacts/tabular-example/input.tsv \
   --plan artifacts/tabular-example/regression-prep.json \
   --split artifacts/tabular-example/regression-split.json \
   --output artifacts/tabular-example/regression-features.tsv

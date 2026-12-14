@@ -86,6 +86,20 @@ split and preprocessing manifests, transformed tables, model/evaluation
 documents delegated through `research-ml`, statistics rows, QC and provenance
 rows, and publication-table-compatible handoffs.
 
+The tabular CLI and `write_split_manifest` require an unused output path.
+If a script reused a filename, choose a fresh name or run directory for
+each invocation. Existing files and links, including input aliases and
+dangling symlinks, are preserved. JSON output rejects NaN and infinities.
+
+Use a trusted, stable directory on a filesystem that supports hard links.
+Analysis writes a private temporary file in that directory, closes it,
+then creates the requested name with a hard link. The output retains
+owner-only permissions on POSIX systems to protect research data. If
+linking fails, choose a compatible destination. If cleanup fails after
+publication, check the reported output and temporary paths before retrying.
+This applies to one file at a time. Local `rp` runs manage their own
+multi-file transactions.
+
 MVPA inputs are already prepared numeric pattern vectors with explicit
 condition, grouping, and cross-validation labels and optional noise values.
 Outputs are package-owned distance estimates, long-form distance rows,
