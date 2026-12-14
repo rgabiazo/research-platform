@@ -97,6 +97,16 @@ this exact output set beneath the run:
 - `outputs/features.tsv`;
 - `outputs/transaction-manifest.json`.
 
+The manifest records byte sizes and TSV row counts as integers. Each local
+verification reads and hashes the files again. Within one command, Core can
+reuse only the column names and row count of a successfully parsed TSV with
+the same SHA-256 digest, byte length and parser limits. It checks the expected
+header each time and reparses JSON files on every check.
+
+JSON files and JSON arrays or objects in TSV cells reject duplicate keys,
+non-finite numbers and nonzero numbers that round to zero. Plain TSV text
+such as a numeric-looking identifier remains text.
+
 Existing, completed, failed, changed, or malformed run identities are preserved,
 not overwritten or resumed. Generated run material remains noncanonical under
 `artifacts/`; canonical publication requires a separate workflow-specific

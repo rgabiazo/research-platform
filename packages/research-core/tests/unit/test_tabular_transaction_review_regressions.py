@@ -325,6 +325,66 @@ def _plan_and_execute_train(*, workspace_root: Path, artifact_root: Path, run_id
     return artifact_root / "runs" / run_id
 
 
+def test_each_command_reparses_features_once_and_rechecks_every_read(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    _write_workspace(workspace)
+    options = dict(workspace_root=workspace, artifact_root=artifacts)
+    evaluation = ["evaluate", "model", "--project", "test-tabular", "--input-run", "training", "--run-id", "evaluation"]
+    with (
+        mock.patch.object(transaction, "_validate_tsv_bytes", wraps=transaction._validate_tsv_bytes) as parse,
+        mock.patch.object(transaction, "read_owned_regular_file", wraps=transaction.read_owned_regular_file) as read,
+        mock.patch.object(core_cli.shutil, "which", return_value="/bin/bash"),
+        mock.patch.object(core_cli.subprocess, "run", side_effect=_mocked_success),
+    ):
+        training = _plan_and_execute_train(run_id="training", **options)
+        assert parse.call_count == 1
+        assert _run_cli(["run", "plan", *evaluation], **options)[0] == 0
+        assert parse.call_count == 2
+        code, output = _run_cli(["run", "local", *evaluation, "--execute"], **options)
+        assert code == 0, output
+        assert parse.call_count == 3
+    reads = [call for call in read.call_args_list if call.args[1] == "features.tsv"]
+    assert len(reads) == 15
+    assert all(call.kwargs["expected_root_identity"] for call in reads)
+    for run in (training, artifacts / "runs" / "evaluation"):
+        assert load_yaml(run / "status.yaml")["state"] == "succeeded"
+
+
+@pytest.mark.parametrize("number", ["1e-900", "-4.2E-900", "1e900"])
+def test_analysis_report_reader_rejects_unrepresentable_numbers(number: str) -> None:
+    with pytest.raises(transaction.TabularOutputTransactionError, match="JSON"):
+        core_cli._transaction_json_bytes(f'{{"r":{number}}}'.encode(), label="report.json")
+
+
+@pytest.mark.parametrize("filename,payload", [
+    ("features.tsv", b'value\n"unclosed'),
+    ("prep.json", b'{"value":1e-900}'),
+])
+def test_invalid_staged_output_fails_without_publication(tmp_path: Path, filename: str, payload: bytes) -> None:
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    _write_workspace(workspace)
+    run = artifacts / "runs" / "invalid-output"
+
+    def stage(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[list[str]]:
+        (_write_mock_outputs(kwargs) / filename).write_bytes(payload)
+        return subprocess.CompletedProcess(command, 0)
+
+    with mock.patch.object(core_cli.shutil, "which", return_value="/bin/bash"), mock.patch.object(
+        core_cli.subprocess, "run", side_effect=stage,
+    ):
+        code, output = _run_cli(
+            _preprocess_args(run.name, execute=True), workspace_root=workspace, artifact_root=artifacts,
+        )
+    assert code != 0
+    assert filename.split(".")[-1].upper() in output
+    assert load_yaml(run / "status.yaml")["state"] == "failed"
+    assert not (run / "outputs").exists()
+    assert not tuple(run.glob(".outputs.*.staging"))
+    assert not (run.parent / f".{run.name}.claim").exists()
+
+
 def _reattest_source_run(run_root: Path, mutate: Callable[[dict[str, object]], None]) -> None:
     manifest = load_yaml(run_root / "run-manifest.yaml")
     mutate(manifest)
@@ -1084,6 +1144,39 @@ def test_slurm_evaluation_keeps_legacy_plan_only_contract(tmp_path: Path) -> Non
     assert "--expected-model-sha256" not in reviewed_script
 
 
+def test_oversized_integer_correlation_fails_without_publication(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    _, _, table = _write_workspace(workspace)
+    run = artifacts / "runs" / "invalid-correlation"
+
+    def stage(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[list[str]]:
+        environment = kwargs["env"]
+        assert isinstance(environment, dict)
+        path = Path(environment["RP_TABULAR_OUTPUT_ROOT"]) / "feature-correlation.json"
+        report = {
+            "kind": "correlation", "method": "pearson", "n": 4, "r": 10**400,
+            "table": table.relative_to(workspace).as_posix(), "x": "feature_a", "y": "binary_target",
+        }
+        path.write_text(json.dumps(report), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0)
+
+    with mock.patch.object(core_cli.shutil, "which", return_value="/bin/bash"), mock.patch.object(
+        core_cli.subprocess, "run", side_effect=stage,
+    ):
+        code, output = _run_cli(
+            ["run", "local", "analysis", "tabular", "--project", "test-tabular",
+             "--analysis", "feature-correlation", "--run-id", run.name, "--execute"],
+            workspace_root=workspace, artifact_root=artifacts,
+        )
+    assert code != 0
+    assert "Correlation output has an invalid result contract" in output
+    assert load_yaml(run / "status.yaml")["state"] == "failed"
+    assert not (run / "outputs").exists()
+    assert not tuple(run.glob(".outputs.*.staging"))
+    assert not (run.parent / f".{run.name}.claim").exists()
+
+
 def test_real_local_configured_analysis_commits_one_attested_report(tmp_path: Path) -> None:
     workspace_root = tmp_path / "workspace"
     artifact_root = workspace_root / "artifacts"
@@ -1239,8 +1332,8 @@ def test_publication_reproduces_evaluation_from_reviewed_bytes(
             return data.replace(b"\r\n", b"\n") if change == "features.tsv" else data + b"\n"
         return data
 
-    def changed_transaction(context, run_id):
-        current = load(context, run_id)
+    def changed_transaction(context, run_id, *, tsv_memo):
+        current = load(context, run_id, tsv_memo=tsv_memo)
         monkeypatch.setattr(core_cli, "_load_tabular_input_run", load)
         current["transaction_manifest_sha256"] = "f" * 64
         return current

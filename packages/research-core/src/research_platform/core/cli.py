@@ -135,6 +135,8 @@ from .tabular_output_transaction import (
     OutputSpec as TabularOutputSpec,
     OwnedStaging as TabularOwnedStaging,
     TabularOutputTransactionError,
+    _TsvParseMemo,
+    _validate_json_bytes as _validate_tabular_json_bytes,
     atomic_no_replace_support_error as tabular_atomic_no_replace_support_error,
     build_transaction_plan as build_tabular_transaction_plan,
     cleanup_owned_staging as cleanup_tabular_staging,
@@ -12870,9 +12872,10 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
 
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, args.run_action, args.run_target)
     input_run: dict[str, Any] | None = None
+    tsv_memo = _TsvParseMemo()
     if args.run_action == "evaluate":
         input_run = (
-            _load_tabular_input_run(context, getattr(args, "input_run"))
+            _load_tabular_input_run(context, getattr(args, "input_run"), tsv_memo=tsv_memo)
             if mode in {"plan", "local"}
             else _load_legacy_tabular_input_run(context, getattr(args, "input_run"))
         )
@@ -13160,6 +13163,7 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
     )
     return _finalize_tabular_run(
         context=context,
+        tsv_memo=tsv_memo,
         run_root_path=run_root_path,
         manifest=manifest,
         execute_script=execute_script,
@@ -13267,6 +13271,7 @@ def _plan_tabular_analysis_run(
     )
     return _finalize_tabular_run(
         context=context,
+        tsv_memo=_TsvParseMemo(),
         run_root_path=run_root_path,
         manifest=manifest,
         execute_script=execute_script,
@@ -14036,11 +14041,8 @@ def _transaction_json(
 
 def _transaction_json_bytes(data: bytes, *, label: str) -> dict[str, Any]:
     try:
-        value = json.loads(
-            data.decode("utf-8"),
-            parse_constant=lambda constant: (_ for _ in ()).throw(ValueError(f"non-finite {constant}")),
-        )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        value = _validate_tabular_json_bytes(data)
+    except TabularOutputTransactionError as exc:
         raise TabularOutputTransactionError(f"Tabular output {label!r} is not strict JSON.") from exc
     if not isinstance(value, dict):
         raise TabularOutputTransactionError(f"Tabular output {label!r} must contain a JSON object.")
@@ -14048,7 +14050,12 @@ def _transaction_json_bytes(data: bytes, *, label: str) -> dict[str, Any]:
 
 
 def _is_finite_json_number(value: Any) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _is_nonnegative_json_integer(value: Any) -> bool:
@@ -14176,8 +14183,9 @@ def _confirm_tabular_scientific_records(
     staging: TabularOwnedStaging,
     specs: tuple[TabularOutputSpec, ...],
     expected: tuple[TabularOutputRecord, ...],
+    tsv_memo: _TsvParseMemo,
 ) -> tuple[TabularOutputRecord, ...]:
-    observed = validate_tabular_staged_outputs(staging, specs)
+    observed = validate_tabular_staged_outputs(staging, specs, _tsv_memo=tsv_memo)
     if observed != expected:
         raise TabularOutputTransactionError(
             "Staged tabular output bytes changed during cross-contract validation."
@@ -14188,13 +14196,14 @@ def _confirm_tabular_scientific_records(
 def _validate_tabular_scientific_contract(
     *,
     context: dict[str, Any],
+    tsv_memo: _TsvParseMemo,
     staging: TabularOwnedStaging,
     manifest: dict[str, Any],
     specs: tuple[TabularOutputSpec, ...],
 ) -> tuple[TabularOutputRecord, ...]:
     """Check scientific outputs against the reviewed inputs before publication."""
 
-    validated_records = validate_tabular_staged_outputs(staging, specs)
+    validated_records = validate_tabular_staged_outputs(staging, specs, _tsv_memo=tsv_memo)
     digests = {record.relative_path: record.sha256 for record in validated_records}
     checked: dict[str, bytes] = {}
     for spec in specs:
@@ -14241,6 +14250,7 @@ def _validate_tabular_scientific_contract(
             staging=staging,
             specs=specs,
             expected=validated_records,
+            tsv_memo=tsv_memo,
         )
 
     predictor = manifest.get("predictor_contract")
@@ -14257,7 +14267,7 @@ def _validate_tabular_scientific_contract(
         raise TabularOutputTransactionError("Tabular predictor provenance is invalid.")
 
     if workflow == {"action": "evaluate", "target": "model"}:
-        source = _revalidate_tabular_evaluation_input(context=context, manifest=manifest)
+        source = _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
         if source is None:
             raise TabularOutputTransactionError("Evaluation input-run provenance is incomplete.")
         consumed = source["consumed"]
@@ -14287,6 +14297,7 @@ def _validate_tabular_scientific_contract(
             staging=staging,
             specs=specs,
             expected=validated_records,
+            tsv_memo=tsv_memo,
         )
 
     source_reference = manifest.get("dataset", {}).get("feature_table")
@@ -14343,12 +14354,14 @@ def _validate_tabular_scientific_contract(
         staging=staging,
         specs=specs,
         expected=validated_records,
+        tsv_memo=tsv_memo,
     )
 
 
 def _finalize_tabular_run(
     *,
     context: dict[str, Any],
+    tsv_memo: _TsvParseMemo,
     run_root_path: Path,
     manifest: dict[str, Any],
     execute_script: bytes,
@@ -14425,7 +14438,7 @@ def _finalize_tabular_run(
     # Fail before claiming or creating a direct-execution run whenever current
     # configuration-owned inputs no longer match the reviewed request.
     _revalidate_tabular_source_inputs(context=context, manifest=manifest)
-    _revalidate_tabular_evaluation_input(context=context, manifest=manifest)
+    _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
     if exists:
         _inspect_tabular_reviewed_plan(
             context=context,
@@ -14498,7 +14511,7 @@ def _finalize_tabular_run(
 
         # Close the claim/check race before announcing that computation began.
         _revalidate_tabular_source_inputs(context=context, manifest=manifest)
-        _revalidate_tabular_evaluation_input(context=context, manifest=manifest)
+        _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
         _require_unchanged_real_directory(
             run_root_path,
             expected_identity=run_root_identity,
@@ -14536,7 +14549,7 @@ def _finalize_tabular_run(
         execution_environment = dict(os.environ)
         execution_environment[_TABULAR_OUTPUT_ROOT_VARIABLE] = str(staging.path)
         _revalidate_tabular_source_inputs(context=context, manifest=manifest)
-        _revalidate_tabular_evaluation_input(context=context, manifest=manifest)
+        _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
         _require_unchanged_real_directory(
             run_root_path,
             expected_identity=run_root_identity,
@@ -14567,12 +14580,13 @@ def _finalize_tabular_run(
 
         validated_records = _validate_tabular_scientific_contract(
             context=context,
+            tsv_memo=tsv_memo,
             staging=staging,
             manifest=manifest,
             specs=transaction_specs,
         )
         _revalidate_tabular_source_inputs(context=context, manifest=manifest)
-        _revalidate_tabular_evaluation_input(context=context, manifest=manifest)
+        _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
         plan_identity = manifest["plan_identity"]
         transaction_manifest = seal_tabular_staged_transaction(
             staging,
@@ -14583,9 +14597,10 @@ def _finalize_tabular_run(
             plan_identity_schema=str(plan_identity["schema_version"]),
             plan_identity_sha256=str(plan_identity["sha256"]),
             expected_records=validated_records,
+            _tsv_memo=tsv_memo,
         )
         _revalidate_tabular_source_inputs(context=context, manifest=manifest)
-        _revalidate_tabular_evaluation_input(context=context, manifest=manifest)
+        _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
         _require_unchanged_real_directory(
             run_root_path,
             expected_identity=run_root_identity,
@@ -14595,9 +14610,10 @@ def _finalize_tabular_run(
             staging,
             outputs=transaction_specs,
             expected_manifest=transaction_manifest,
+            _tsv_memo=tsv_memo,
         )
         _revalidate_tabular_source_inputs(context=context, manifest=manifest)
-        _revalidate_tabular_evaluation_input(context=context, manifest=manifest)
+        _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
         _require_unchanged_real_directory(
             run_root_path,
             expected_identity=run_root_identity,
@@ -14924,7 +14940,9 @@ def _load_legacy_tabular_input_run(context: dict[str, Any], run_id: str) -> dict
     return {"run_id": run_id, "run_root": run_root_path, "manifest": manifest}
 
 
-def _load_tabular_input_run(context: dict[str, Any], run_id: str) -> dict[str, Any]:
+def _load_tabular_input_run(
+    context: dict[str, Any], run_id: str, *, tsv_memo: _TsvParseMemo,
+) -> dict[str, Any]:
     run_root_path = run_path(context["paths"]["artifacts_root"], run_id)
     try:
         _require_real_directory(run_root_path, run_id=run_id, label="input run root")
@@ -15029,6 +15047,7 @@ def _load_tabular_input_run(context: dict[str, Any], run_id: str) -> dict[str, A
             expected_workflow_action="train",
             expected_workflow_target="model",
             expected_plan_identity=compact_plan_identity,
+            _tsv_memo=tsv_memo,
         )
         _require_unchanged_real_directory(
             run_root_path,
@@ -15118,14 +15137,14 @@ def _stable_regular_file_sha256(path: Path, *, label: str) -> str:
 
 
 def _revalidate_tabular_evaluation_input(
-    *, context: dict[str, Any], manifest: dict[str, Any],
+    *, context: dict[str, Any], manifest: dict[str, Any], tsv_memo: _TsvParseMemo,
 ) -> dict[str, Any] | None:
     if manifest.get("workflow") != {"action": "evaluate", "target": "model"}:
         return
     stored = manifest.get("input_run")
     if not isinstance(stored, dict) or not isinstance(stored.get("run_id"), str):
         raise RunLifecycleError("The evaluation plan has no complete input-run attestation.")
-    current = _load_tabular_input_run(context, stored["run_id"])
+    current = _load_tabular_input_run(context, stored["run_id"], tsv_memo=tsv_memo)
     predictor = _tabular_input_predictor_contract(run_id=current["run_id"], manifest=current["manifest"])
     expected = _tabular_evaluation_input_block(input_run=current, predictor_contract=predictor)
     if stored != expected:
