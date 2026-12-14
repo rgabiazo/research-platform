@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import csv
 from dataclasses import dataclass
 from copy import deepcopy
@@ -71,6 +72,7 @@ from research_platform.hpc.slurm import (
 from .bootstrap import build_bootstrap_manifest
 from .compute import resolve_resource_plan
 from .config import (
+    ConfigurationParseError,
     ProjectOverlayNotFoundError,
     WorkspaceRootNotFoundError,
     apply_hpc_target_defaults,
@@ -227,19 +229,20 @@ def main(argv: list[str] | None = None) -> int:
         if generic_project_name is not None
         else parser.parse_args(command_args)
     )
-    if command_args[:2] not in (["hpc", "setup"], ["hpc", "validate"]):
-        try:
-            load_local_hpc_env_defaults()
-            apply_hpc_target_defaults(project_name=None)
-        except WorkspaceRootNotFoundError:
-            pass
     try:
+        if command_args[:2] not in (["hpc", "setup"], ["hpc", "validate"]):
+            with suppress(WorkspaceRootNotFoundError):
+                load_local_hpc_env_defaults()
+                apply_hpc_target_defaults(project_name=None)
         return getattr(args, "handler")(args)
-    except WorkspaceRootNotFoundError as exc:
+    except (WorkspaceRootNotFoundError, ProjectOverlayNotFoundError) as exc:
         raise SystemExit(str(exc)) from exc
-    except ProjectOverlayNotFoundError as exc:
-        raise SystemExit(str(exc)) from exc
-    except (RunLifecycleError, TabularOutputTransactionError, _TabularStatusPersistenceError) as exc:
+    except (
+        ConfigurationParseError,
+        RunLifecycleError,
+        TabularOutputTransactionError,
+        _TabularStatusPersistenceError,
+    ) as exc:
         raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
 
 

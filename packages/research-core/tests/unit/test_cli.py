@@ -266,6 +266,64 @@ def _write_mock_tabular_scientific_outputs(execution_kwargs: object) -> Path:
     return run_root
 
 
+class YamlConfigurationTests(unittest.TestCase):
+    def test_duplicate_keys_fail_within_each_mapping(self) -> None:
+        for text in (
+            "engine: first\nengine: first",
+            "parent:\n  value:\n  # comment\n  value : other",
+            "pairs:\n  -\n    left: first\n    left: second",
+            "threshold_sweeps: []\nthreshold_sweeps:\n  -\n    min_events: 1",
+            '{"id":"first","id":"second"}',
+            r'[{"pairs":[{"left":"first","l\u0065ft":"second"}]}]',
+        ):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "Duplicate"):
+                parse_yaml(text, resolve_env=False)
+
+    def test_nonfinite_and_underflowed_numbers_fail(self) -> None:
+        documents = [f'[{{"value":{token}}}]' for token in ("Infinity", "-Infinity", "NaN", "1e500", "-1e-500")]
+        documents.extend([
+            "value: " + "9" * 500 + ".0",
+            "values:\n  - 0." + "0" * 500 + "1",
+            "value: -0." + "0" * 500 + "\u0661",
+        ])
+        for text in documents:
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "number"):
+                parse_yaml(text)
+
+    def test_sibling_keys_and_representable_numbers_survive_loading(self) -> None:
+        small = "0." + "0" * 323 + "5"
+        documents = (
+            f'rows:\n  -\n    id: 9007199254740993\n    value: {small}'
+            '\n  -\n    id: "${LABEL}"\n    value: -0.0\nquoted: "NaN"',
+            '{"rows":[{"id":9007199254740993,"value":5e-324},{"id":"${LABEL}","value":-0e-500}],"quoted":"NaN"}',
+        )
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"LABEL": "second"}, clear=True):
+            path = Path(directory) / "settings.yaml"
+            for text in documents:
+                path.write_text(text, encoding="utf-8")
+                document = load_yaml(path)
+                self.assertEqual(document["rows"][0], {"id": 9007199254740993, "value": 5e-324})
+                self.assertIs(type(document["rows"][0]["id"]), int)
+                self.assertEqual(document["rows"][1], {"id": "second", "value": 0.0})
+                self.assertEqual(document["quoted"], "NaN")
+                self.assertEqual(load_yaml(path, resolve_env=False)["rows"][1]["id"], "${LABEL}")
+        self.assertEqual(parse_yaml("value: 1e-500"), {"value": "1e-500"})
+
+    def test_duplicate_configuration_at_startup_does_not_expose_values(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_yaml(root / "WORKSPACE.yaml", {})
+            path = root / "defaults.yaml"
+            path.write_text("targets: {}\ntargets: hidden-value\n", encoding="utf-8")
+            env = {"RESEARCH_PLATFORM_ROOT": directory, "RP_HPC_TARGETS_CONFIG": str(path)}
+            with mock.patch.dict(os.environ, env, clear=True), self.assertRaises(SystemExit) as error:
+                main(["analysis", "mvpa", "list", "--project", "sample"])
+            message = json.loads(str(error.exception))["error"]
+            self.assertIn("Duplicate", message)
+            self.assertNotIn("hidden-value", message)
+            self.assertNotIn(directory, message)
+
+
 class CoreCliTests(unittest.TestCase):
     def _run_cli(self, args: list[str], artifact_root: Path, extra_env: dict[str, str] | None = None) -> tuple[int, str]:
         env = {

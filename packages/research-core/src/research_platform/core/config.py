@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 from typing import Any
 import json
+import math
 import os
 import re
 
@@ -80,6 +81,10 @@ _HPC_TARGET_SLURM_DIRECTIVE_FIELDS = (
 )
 _PLACEHOLDER_PATTERN = re.compile(r"(<[^>\s]+>|\$\{[A-Za-z_][A-Za-z0-9_]*[^}]*\})")
 _TABULAR_RESERVED_FEATURE_COLUMNS = frozenset({"split_set"})
+
+
+class ConfigurationParseError(ValueError):
+    """A configuration error that can be reported without exposing source text."""
 
 
 class WorkspaceRootNotFoundError(FileNotFoundError):
@@ -466,10 +471,37 @@ def load_yaml(path: str | Path, *, resolve_env: bool = True) -> Any:
     return parse_yaml(file_path.read_text(encoding="utf-8"), resolve_env=resolve_env)
 
 
+def _unique_json_mapping(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    mapping = {}
+    for index, (key, value) in enumerate(pairs, start=1):
+        if key in mapping:
+            raise ConfigurationParseError(
+                f"Duplicate key at entry {index} of a JSON object. Define each key only once per object."
+            )
+        mapping[key] = value
+    return mapping
+
+
+def _configuration_float(token: str) -> float:
+    number = float(token)
+    if not math.isfinite(number):
+        raise ConfigurationParseError("Configuration number is outside the finite floating-point range.")
+    if number == 0.0:
+        mantissa = token.lower().partition("e")[0]
+        if any(char.isdecimal() and int(char) != 0 for char in mantissa):
+            raise ConfigurationParseError("Configuration number is too small to represent without rounding to zero.")
+    return number
+
+
 def parse_yaml(text: str, *, resolve_env: bool = True) -> Any:
     stripped = text.strip()
     if stripped.startswith(("{", "[")):
-        value = json.loads(stripped)
+        value = json.loads(
+            stripped,
+            object_pairs_hook=_unique_json_mapping,
+            parse_float=_configuration_float,
+            parse_constant=_configuration_float,
+        )
         return _resolve_env_in_data(value) if resolve_env else value
     lines = text.splitlines()
     value, index = _parse_block(lines, 0, 0, resolve_env=resolve_env)
@@ -1497,6 +1529,10 @@ def _parse_mapping(lines: list[str], index: int, indent: int, *, resolve_env: bo
 
         key, raw_value = stripped.split(":", 1)
         key = key.strip()
+        if key in mapping:
+            raise ConfigurationParseError(
+                f"Duplicate key at YAML line {index + 1}. Define each key only once per mapping."
+            )
         raw_value = raw_value.strip()
         index += 1
         if raw_value:
@@ -1566,7 +1602,7 @@ def _parse_scalar(value: str, *, resolve_env: bool) -> Any:
     if re.fullmatch(r"-?\d+", value):
         return int(value)
     if re.fullmatch(r"-?\d+\.\d+", value):
-        return float(value)
+        return _configuration_float(value)
 
     return _resolve_env(value) if resolve_env else value
 

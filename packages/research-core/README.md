@@ -38,6 +38,14 @@ The direct `research-hpc` dependency supports CLI composition. It does not make
 the complete remote lifecycle supported. `research-core` also depends on
 `research-utils` for text helpers and YAML writing.
 
+## Configuration files
+
+Core reads an indented YAML subset and JSON-style documents. Define each
+key once per mapping, even when repeating the same value. Separate list
+items can reuse a key. Floating-point numbers must be finite and nonzero
+values must remain nonzero after conversion. Use decimal notation in
+indented YAML, where exponent notation is read as text.
+
 ## Source-checkout use
 
 Follow the repository [quickstart](../../docs/onboarding/quickstart.md) to build

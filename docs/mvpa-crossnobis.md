@@ -292,8 +292,10 @@ and [ADR-0017](decisions/ADR-0017-materialized-mvpa-pattern-tables.md).
 
 ## Configuring comparisons and thresholds
 
-Use one spelling per setting in `mvpa_set`. If you supply aliases or repeat
-a setting in two supported locations, the declarations must agree. Write
+Define each key once per YAML mapping or JSON object. For example, put
+multiple event thresholds in one `threshold_sweeps` list. Each entry can
+have its own `min_events` value. If you supply aliases or repeat a setting
+in two supported locations, the declarations must agree. Write
 IDs without surrounding whitespace. For example, `left` and `condition_a`
 must identify the same condition. Give each unordered pair once. Keep
 pair and sweep IDs unique within their respective lists, including
