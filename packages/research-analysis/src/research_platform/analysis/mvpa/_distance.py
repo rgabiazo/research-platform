@@ -1,0 +1,131 @@
+"""Native distances on aligned vectors of binary64 observations or exact cell means."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from fractions import Fraction
+import math
+import sys
+
+
+Vector = Sequence[float | Fraction]
+_RANGE_ERROR = "Distance is outside the finite float range. Rescale the features or variances."
+
+
+def _aligned(values: Vector) -> tuple[list[int], int]:
+    """Put observations on one exact scale before subtracting large, close values."""
+    ratios = [value.as_integer_ratio() for value in values]
+    scale = math.lcm(*(denominator for _, denominator in ratios))
+    return [n * (scale // d) for n, d in ratios], scale
+
+
+def _ratio(numerator: int, denominator: int) -> float:
+    try:
+        result = numerator / denominator
+    except OverflowError as exc:
+        raise ValueError(_RANGE_ERROR) from exc
+    if result == 0 and numerator:
+        raise ValueError(_RANGE_ERROR)
+    return result
+
+
+def mean_vector(vectors: Sequence[Vector]) -> Vector:
+    if len(vectors) == 1:
+        return vectors[0]
+    result = []
+    for column in zip(*vectors, strict=True):
+        weights, scale = _aligned(column)
+        result.append(Fraction(sum(weights), scale * len(vectors)))
+    return tuple(result)
+
+
+def crossnobis(
+    left: Sequence[Vector],
+    right: Sequence[Vector],
+    variances: Sequence[float] | None,
+) -> float:
+    """Average ordered cross-unit products for each feature, then sum features."""
+    count = len(left)
+    contributions = []
+    for index, column in enumerate(zip(*left, *right, strict=True)):
+        weights, scale = _aligned(column)
+        # Two times the sum over earlier units equals the ordered off-diagonal sum.
+        prior = products = 0
+        for i in range(count):
+            delta = weights[i] - weights[i + count]
+            products += prior * delta
+            prior += delta
+        numerator, denominator = 2 * products, scale * scale * count * (count - 1)
+        if variances is not None:
+            n, d = variances[index].as_integer_ratio()
+            numerator *= d
+            denominator *= n
+        contributions.append((numerator, denominator))
+
+    if variances is None:
+        common = math.lcm(*(d for _, d in contributions))
+        return _ratio(sum(n * (common // d) for n, d in contributions), common)
+    return _diagonal_sum(contributions)
+
+
+def _diagonal_sum(contributions: Sequence[tuple[int, int]]) -> float:
+    # Bound total truncation error below half the smallest subnormal without
+    # multiplying unrelated variance denominators.
+    bits = sys.float_info.mant_dig - sys.float_info.min_exp + 1 + len(contributions).bit_length()
+    scale = 1 << bits
+    lower = error = 0
+    for n, d in contributions:
+        quotient, remainder = divmod(n << bits, d)
+        lower += quotient
+        error += bool(remainder)
+    if not error:
+        return _ratio(lower, scale)
+
+    upper = lower + error
+    try:
+        rounded = lower / scale
+        if rounded == upper / scale:
+            if rounded:
+                return rounded
+            if lower >= 0 or upper <= 0:
+                raise ValueError(_RANGE_ERROR)
+    except OverflowError:
+        pass
+
+    # Resolve rounding boundaries and possible exact zero by pairwise addition.
+    terms = [Fraction(n, d) for n, d in contributions if n]
+    while len(terms) > 1:
+        terms = [sum(terms[i:i + 2]) for i in range(0, len(terms), 2)]
+    return _ratio(terms[0].numerator, terms[0].denominator)
+
+
+def euclidean(left: Vector, right: Vector) -> float:
+    differences = []
+    for column in zip(left, right, strict=True):
+        (a, b), scale = _aligned(column)
+        differences.append(_ratio(a - b, scale))
+    distance = math.hypot(*differences)
+    if not math.isfinite(distance):
+        raise ValueError(_RANGE_ERROR)
+    return distance
+
+
+def _centered(vector: Vector) -> list[int]:
+    weights, _ = _aligned(vector)
+    total = sum(weights)
+    return [len(weights) * value - total for value in weights]
+
+
+def correlation(left: Vector, right: Vector) -> float:
+    # Pearson r is invariant to each vector's positive integer scale.
+    a, b = _centered(left), _centered(right)
+    norm_squared = sum(x * x for x in a) * sum(y * y for y in b)
+    if not norm_squared:
+        raise ValueError("Correlation distance is undefined for constant condition mean vectors.")
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    magnitude = math.sqrt((dot * dot) / norm_squared)
+    if dot <= 0:
+        return 1 + magnitude
+    # (1 - r²) / (1 + r) preserves near-perfect positive correlations.
+    n, d = (1 + magnitude).as_integer_ratio()
+    return _ratio((norm_squared - dot * dot) * d, norm_squared * n)

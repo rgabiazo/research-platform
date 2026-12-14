@@ -114,6 +114,19 @@ When overriding `DistanceRequest` defaults, pass `CrossValidationSpec` and
 `NoiseNormalization` objects. By default each CV unit needs all conditions.
 Use `CrossValidationSpec(require_balanced_units=False)` to let native
 crossnobis use only complete units for each condition pair.
+Check `estimate.context["cv_labels"]` for the contributing units in
+first-seen order. Each pair needs at least two units and must meet
+`minimum_units`. Supply `condition_order` to control pair order.
+
+`compute_mvpa_distances_from_prepared_groups` defaults to `native_reference`.
+The optional `rsatoolbox` engine requires explicit selection and balanced
+units. Both sum over aligned features. The manual estimator centers each
+normalized run difference and divides by retained feature count. See
+[distance conventions](../../docs/mvpa-crossnobis.md#distance-conventions).
+
+Direct native Euclidean distance and correlation distance (one minus
+Pearson's r) compare condition means. Each available unit for a condition
+gets equal weight. Correlation is undefined for a constant mean vector.
 
 Pass feature names and condition order as sequences. Keep `pattern_id`,
 `condition_id` and `cv_unit` out of `feature_columns`. Supply integer counts,

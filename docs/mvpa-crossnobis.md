@@ -290,6 +290,35 @@ analyses, users must generate and independently review their own ROI-final
 vectors and metadata. See the [producer reference](materialized-pattern-table-v1.md)
 and [ADR-0017](decisions/ADR-0017-materialized-mvpa-pattern-tables.md).
 
+## Distance conventions
+
+Prepared crossnobis defaults to `native_reference` with identity normalization.
+Keep features in the same order and use independent CV units. Average repeated
+observations within each condition and unit. For a condition pair let
+`d[u, f]` be the difference between its two cell means for unit `u` and
+feature `f`. For each pair of distinct units `u, v`, sum
+`d[u, f] * d[v, f] / variance[f]` over features. Average those sums with
+equal weight over all unordered unit pairs. Identity uses variance one.
+Diagonal normalization uses one positive finite variance per feature.
+Negative distances are valid. The engine adds no centering.
+
+Crossnobis needs at least two units with both conditions and must meet the
+configured minimum. The default requires every condition in every unit.
+The [direct Python API](../packages/research-analysis/README.md#direct-mvpa-distance-inputs)
+also permits pairwise matching in native crossnobis. Check `cv_labels`
+in each estimate's context before comparing pairs with different coverage.
+The materialized CLI workflow requires balanced coverage.
+
+Explicitly selecting `rsatoolbox` requires the optional dependencies and
+balanced units. Its adapter multiplies the external channel average by
+feature count to recover the feature sum. A missing or failing dependency
+produces an error without switching engines.
+
+The separate `manual_diagonal_crossnobis_v1` estimator pools variance across
+valid runs, normalizes and then centers each run's difference across retained
+features. It divides each run-pair dot product by the retained feature count.
+Keep these estimates separate when summarizing results.
+
 ## Readiness and compute-before-write
 
 Doctor reports stable checks for configuration and filename identity, bundle
