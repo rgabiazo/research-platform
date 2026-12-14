@@ -177,6 +177,37 @@ observations within each condition and CV unit. They also retain exact
 variance means. The optional `rsatoolbox` adapter passes these means as
 floating-point values.
 
+In `compute_mvpa_distances_from_prepared_groups`, the default
+`require_balanced_condition_cv=None` requires all selected conditions in
+each selected unit for native and `rsatoolbox` distances. Manual diagonal
+matches units separately for each pair. Set `True` for balanced coverage
+or `False` for pairwise matching with native or manual diagonal. Each
+pair must meet `minimum_cv_units` (at least two). Use `condition_pairs`
+to request distinct unordered pairs. Results follow `condition_ids` order.
+
+Each entry in `threshold_sweeps` adds a simultaneous constraint. Supply
+nonnegative integer minima or decimal digit strings. Use unique threshold
+and pair IDs. Omitted threshold IDs default to `threshold-1`, `threshold-2`
+and so on by position. Sweeps accept `id`, `min_events` and
+`min_observations`, with aliases `name`, `min_events_per_condition` and
+`min_observations_per_condition`. Aliases must agree. A `min_events` rule
+requires a known count even at zero. Both entry points remove failing
+rows before pooling. At distance computation, `min_observations`
+counts each condition's remaining rows in units shared by the pair.
+Repeated measurements contribute to the count and share a cell mean.
+
+Pass the corresponding `preparation_qc_rows` to retain earlier exclusions.
+Omitting a new event minimum keeps the prepared subset. If changing the
+minimum could restore an excluded row, prepare the original rows again.
+The distance API can detect conflicts only from supplied records.
+QC `source` distinguishes earlier exclusions from filtering during distance
+computation.
+
+Check `context["pattern_ids"]`, `context["observation_counts"]` and
+`context["cv_labels"]` for the observations behind each distance.
+`excluded_pattern_ids` and `excluded_cv_labels` describe unmatched or
+unusable units after event filtering. See threshold QC for event exclusions.
+
 Check `errors` from preparation and distance computation before using
 results. Invalid rows or groups can leave other results available. Group
 checks cover every supplied row even when requesting a subset of pairs.

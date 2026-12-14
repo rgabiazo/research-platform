@@ -427,6 +427,23 @@ def test_grouping_columns_mean_centering_and_event_count_are_preserved_in_prepar
     assert result.groups[0].group_by == ("participant_id", "task_id")
 
 
+@pytest.mark.parametrize("sweeps", [
+    [{"min_events": 1, "min_events_per_condition": True}],
+    [{"min_events": 1, "min_observations": None}],
+    [{"min_events_per_condition_per_run": 3, "min_observations": 1}],
+    [{"min_events": 1, "min_events_per_condition": 2}],
+    [{"min_events": 1, "min_observations": 1.0}],
+    [{"min_events": 1, "id": ""}],
+    [{"min_events": 1, "id": "t", "name": "other"}],
+    [{"min_events": 1}, {"min_events": 2, "id": "threshold-1"}],
+    [{"id": "t", "min_events": 1}, {"name": "t", "min_observations": 2}],
+])
+@pytest.mark.parametrize("api", [prepare_mvpa_pattern_row_groups, compute_mvpa_distances_from_prepared_groups])
+def test_invalid_sweep_declarations_fail_in_both_apis(sweeps, api) -> None:
+    with pytest.raises(ValueError, match="threshold"):
+        api([], threshold_sweeps=sweeps)
+
+
 def test_min_events_threshold_failure_records_json_safe_context() -> None:
     result = prepare_mvpa_pattern_row_groups(
         [

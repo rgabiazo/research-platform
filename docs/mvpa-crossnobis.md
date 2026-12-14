@@ -306,16 +306,27 @@ feature `f`. For each pair of distinct units `u, v`, sum
 `d[u, f] * d[v, f] / variance[f]` over features. Average those sums with
 equal weight over all unordered unit pairs. Identity uses variance one.
 With diagonal normalization, the native engine averages positive finite
-variance estimates for each feature. It keeps the cell and variance means
-exact for the supplied binary64 values when computing the distance.
+variance estimates for each feature across all prepared rows remaining
+in the group after event filtering. This includes unselected conditions
+and units outside a particular pair. Each row has equal weight in this
+pool. The engine keeps cell and variance means exact for the supplied
+binary64 values when computing the distance.
 Negative distances are valid. The engine adds no centering.
 
 Crossnobis needs at least two units with both conditions and must meet the
-configured minimum. The default requires every condition in every unit.
-The [direct Python API](../packages/research-analysis/README.md#direct-mvpa-distance-inputs)
-also permits pairwise matching in native crossnobis. Check `cv_labels`
-in each estimate's context before comparing pairs with different coverage.
-The materialized CLI workflow requires balanced coverage.
+configured minimum. Native crossnobis defaults to balanced coverage.
+The [Python API](../packages/research-analysis/README.md#preparing-mvpa-rows-in-python)
+also permits pairwise matching. The materialized CLI workflow requires
+balanced coverage.
+
+Apply `min_events` to each row before forming condition means. Check
+`min_observations` for each condition using only rows in units with both
+conditions. Repeated rows count separately. In the distance context,
+compare `cv_labels` and `observation_counts` across pairs. For native
+diagonal estimates, `noise_pool_observation_count` gives the pool size.
+Look up the group ID under `noise_pool_pattern_ids_by_group` in distance
+provenance to identify the rows used for noise. The distance writer saves
+this mapping under `input_provenance` in its JSON file.
 
 Explicitly selecting `rsatoolbox` requires the optional dependencies and
 balanced units. Its adapter passes cell and variance means as floating-point
@@ -323,8 +334,9 @@ values and multiplies the external channel average by feature count to
 recover the feature sum. A missing or failing dependency
 produces an error without switching engines.
 
-The separate `manual_diagonal_crossnobis_v1` estimator applies exclusions
-and event thresholds before averaging variances across eligible runs.
+The separate `manual_diagonal_crossnobis_v1` estimator defaults to pairwise
+matching. After exclusions and event filtering, it pools one common
+variance vector per contributing run. See `sigma_pooling_source_runs`.
 It divides each run's condition difference by the square root of the pooled
 variance per feature, then subtracts the spatial mean. Each unordered run
 pair contributes its dot product divided by the retained feature count.

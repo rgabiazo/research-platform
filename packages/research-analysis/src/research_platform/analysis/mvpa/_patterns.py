@@ -39,8 +39,10 @@ class Patterns:
     variances: Vector | None
     request: DistanceRequest
 
-    def pairs(self) -> Iterator[Pair]:
+    def pairs(self, pair_keys: frozenset[frozenset[str]] | None = None) -> Iterator[Pair]:
         for (i, a), (j, b) in combinations(enumerate(self.order), 2):
+            if pair_keys is not None and frozenset((a, b)) not in pair_keys:
+                continue
             if self.request.metric == METRIC_CROSSNOBIS:
                 units = tuple(u for u in self.units if u in self.cells[a] and u in self.cells[b])
                 minimum = max(2, self.request.cross_validation.minimum_units)

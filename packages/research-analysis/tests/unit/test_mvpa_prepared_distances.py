@@ -172,7 +172,7 @@ def _raw_manual_pattern_row(
     run_id: str,
     feature_values: list[float],
     *,
-    event_count: int,
+    event_count: int | None,
     index: int,
     noise_values: list[float] | tuple[float, ...] = (1.0, 1.0),
 ) -> dict[str, object]:
@@ -664,6 +664,180 @@ def test_manual_diagonal_cannot_center_a_single_remaining_feature() -> None:
     assert len(failed) == 6
     assert all(row.context["retained_feature_count"] == 1 for row in failed)
     assert all(row.context["min_valid_voxels"] == 2 for row in failed)
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_prepared_event_exclusions_precede_repeated_cell_means_and_variance_pool(manual: bool) -> None:
+    cells = [
+        ("a", "u", 1, 4), ("a", "u", 3, 3), ("b", "u", 0, 3),
+        ("a", "v", 2, 3), ("b", "v", 0, 4),
+        ("a", "u", 400, 2), ("b", "v", -800, None),
+        ("c", "v", 5, 3),
+    ]
+    rows = []
+    for i, (condition, run, value, count) in enumerate(cells):
+        variance = 25 if count is None or count < 3 else 7 if condition == "c" else 1
+        rows.append(_raw_manual_pattern_row(
+            condition, run, [value, 0], event_count=count, index=i, noise_values=[variance, 1],
+        ))
+    sweeps = [{"min_events": 2}, {"min_events_per_condition": "3", "min_observations": 2}]
+    for prefilter in (False, True):
+        prepared = prepare_mvpa_pattern_row_groups(rows, threshold_sweeps=sweeps if prefilter else ())
+        result = compute_mvpa_distances_from_prepared_groups(
+            prepared.groups, engine_name=ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1 if manual else "native_reference",
+            threshold_sweeps=sweeps, preparation_qc_rows=prepared.qc_rows, condition_pairs=[("a", "b")],
+            noise_normalization_method="diagonal",
+        )
+        assert not result.errors
+        distance, = result.distances
+        assert distance.distance == (1 if manual else 2)
+        assert distance.observation_count == distance.context["observation_count"] == 5
+        assert distance.context["observation_counts"] == {"a": 3, "b": 2}
+        assert distance.context["cv_labels"] == ("u", "v")
+        assert tuple(distance.context["pattern_ids"]) == tuple(f"raw-{i}" for i in range(5))
+        if manual:
+            assert distance.context["sigma_pooling_source_runs"] == ["u", "v"]
+        else:
+            pool_ids = _provenance(result)["noise_pool_pattern_ids_by_group"]
+            assert pool_ids[distance.group_id] == tuple(f"raw-{i}" for i in (0, 1, 2, 3, 4, 7))
+            assert distance.context["noise_pool_observation_count"] == 6
+        assert [qc.pattern_id for qc in result.qc_rows if qc.code == "threshold_failure"] == [
+            "raw-5", "raw-6", "raw-6"
+        ]
+        assert all(qc.status == "warning" for qc in result.qc_rows)
+        assert {qc.group_id for qc in result.qc_rows} == {distance.group_id}
+        assert {qc.source for qc in result.qc_rows} == {"row_preparation" if prefilter else "prepared_distances"}
+        json.dumps(result.to_dict(), allow_nan=False)
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_min_observations_uses_only_matched_rows_for_each_pair(manual: bool) -> None:
+    rows = [
+        _diagonal_row(condition, run, [1, 0], index=i, noise_values=[1, 1])
+        for i, (condition, run) in enumerate([
+            ("a", "u"), ("b", "u"), ("a", "v"), ("b", "v"), ("a", "w"), ("b", "x"),
+        ])
+    ]
+    result = compute_mvpa_distances_from_prepared_groups(
+        [_group(rows, voxel_index_hash="hash-a")],
+        engine_name=ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1 if manual else "native_reference",
+        require_balanced_condition_cv=False, threshold_sweeps=[{"min_observations": 3}],
+        noise_normalization_method="diagonal",
+    )
+    assert not result.distances
+    assert result.errors
+    failure, = [row for row in result.qc_rows if row.code == "threshold_failure"]
+    assert failure.context["observed_value"] == 2
+
+
+def test_unrequested_disjoint_pair_does_not_block_selected_native_distances() -> None:
+    rows = [
+        _row(condition, run, [int(condition == "b")], index=i)
+        for i, (condition, run) in enumerate([
+            ("a", "u"), ("b", "u"), ("a", "v"), ("b", "v"),
+            ("c", "w"), ("b", "w"), ("c", "x"), ("b", "x"),
+        ])
+    ]
+    result = compute_mvpa_distances_from_prepared_groups(
+        [_group(rows)], require_balanced_condition_cv=False, condition_pairs=[("b", "c"), ("a", "b")],
+    )
+    assert not result.errors
+    assert [row.distance for row in result.distances] == [1, 1]
+    assert [row.context["cv_labels"] for row in result.distances] == [("u", "v"), ("w", "x")]
+    assert [row.context["excluded_cv_labels"] for row in result.distances] == [("w", "x"), ("u", "v")]
+
+
+def test_zero_event_minimum_still_requires_known_counts_and_equivalent_aliases_are_allowed() -> None:
+    rows = [
+        _raw_manual_pattern_row(condition, run, [1, 0], event_count=0, index=i)
+        for i, (condition, run) in enumerate([("a", "u"), ("b", "u"), ("a", "v"), ("b", "v")])
+    ]
+    rows.append(_raw_manual_pattern_row("a", "v", [20, 0], event_count=None, index=4))
+    prepared = prepare_mvpa_pattern_row_groups(rows)
+    result = compute_mvpa_distances_from_prepared_groups(
+        prepared.groups,
+        threshold_sweeps=[{"id": "t", "name": "t", "min_events": 0, "min_events_per_condition": "0"}],
+        condition_pairs=[{"id": "p", "name": "p", "left": "a", "condition_a": "a", "right": "b"}],
+    )
+    assert not result.errors
+    assert result.distances[0].distance == 0
+    assert result.distances[0].observation_count == 4
+    assert result.qc_rows[0].context["failure_reason"] == "event_count_metadata_missing"
+
+
+def _event_rows() -> list[dict[str, object]]:
+    return [
+        _raw_manual_pattern_row(condition, run, [value, 0], event_count=count, index=i)
+        for i, (condition, run, value, count) in enumerate([
+            ("a", "u", 1, 4), ("b", "u", 0, 4), ("a", "v", 1, 4), ("b", "v", 0, 4),
+            ("a", "u", 101, 1), ("b", "u", 0, 1),
+        ])
+    ]
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_conflicting_event_exclusions_require_original_rows(manual: bool) -> None:
+    original = prepare_mvpa_pattern_row_groups(_event_rows())
+    prior = prepare_mvpa_pattern_row_groups(_event_rows(), threshold_sweeps=[{"id": "t", "min_events": 3}])
+    for groups in (original.groups, prior.groups):
+        result = compute_mvpa_distances_from_prepared_groups(
+            groups, preparation_qc_rows=prior.qc_rows,
+            threshold_sweeps=[{"id": "renamed", "min_events": 1}],
+            engine_name=ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1 if manual else "native_reference",
+            noise_normalization_method="diagonal",
+        )
+        assert not result.distances
+        assert any("original rows" in error for error in result.errors)
+    stale = compute_mvpa_distances_from_prepared_groups(original.groups, preparation_qc_rows=prior.qc_rows)
+    assert not stale.distances
+    assert stale.errors
+
+
+@pytest.mark.parametrize("sweeps", [None, [{"min_events": 2}], [{"min_events": 3}], [{"min_events": 1}, {"min_events": 4}]])
+def test_prior_exclusions_allow_curated_input_and_compatible_effective_minima(sweeps) -> None:
+    prior = prepare_mvpa_pattern_row_groups(_event_rows(), threshold_sweeps=[{"min_events": 3}])
+    result = compute_mvpa_distances_from_prepared_groups(
+        prior.groups, threshold_sweeps=sweeps, preparation_qc_rows=prior.qc_rows,
+    )
+    assert result.errors == ()
+    assert result.distances[0].distance == 1
+
+
+def test_empty_after_event_exclusion_is_scoped_to_the_affected_group() -> None:
+    sweeps = [{"min_events": 3}]
+    failed = prepare_mvpa_pattern_row_groups(_event_rows()[4:], threshold_sweeps=sweeps)
+    empty = compute_mvpa_distances_from_prepared_groups(
+        failed.groups, threshold_sweeps=sweeps, preparation_qc_rows=failed.qc_rows,
+    )
+    assert empty.errors and not empty.distances
+    other = prepare_mvpa_pattern_row_groups([dict(row, subject_id="sub-02") for row in _event_rows()])
+    mixed = compute_mvpa_distances_from_prepared_groups(other.groups, preparation_qc_rows=failed.qc_rows)
+    assert "empty_prepared_group" in _codes(mixed)
+    assert mixed.distances[0].distance == 51
+
+
+def test_manual_balance_can_be_required_explicitly() -> None:
+    result = compute_mvpa_distances_from_prepared_groups(
+        [_four_condition_manual_group(missing_condition_d_in_run3=True)],
+        engine_name=ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1, noise_normalization_method="diagonal",
+        require_balanced_condition_cv=True,
+    )
+    assert not result.distances
+    assert "unbalanced_condition_cv_presence" in _codes(result)
+
+
+@pytest.mark.parametrize("options", [
+    {"minimum_cv_units": 2.0}, {"require_balanced_condition_cv": 1},
+    {"require_balanced_condition_cv": "false"}, {"engine_name": "rsatoolbox", "require_balanced_condition_cv": False},
+    {"condition_pairs": [{"id": False, "left": "a", "right": "b"}]},
+    {"condition_pairs": [{"name": "p", "id": "q", "left": "a", "right": "b"}]},
+    {"condition_pairs": [{"left": "a", "condition_a": "c", "right": "b"}]},
+    {"condition_pairs": [{"id": "p", "left": "a", "right": "b"}, {"id": "p", "left": "a", "right": "c"}]},
+    {"condition_pairs": [{"a", "b"}]},
+])
+def test_ambiguous_pair_and_balance_options_raise(options) -> None:
+    with pytest.raises(ValueError):
+        compute_mvpa_distances_from_prepared_groups([], **options)
 
 
 def test_manual_sensitivity_threshold_exclusion_can_warn_when_distance_is_computed() -> None:
@@ -1259,6 +1433,12 @@ def test_min_observations_threshold_failure_records_pair_provenance() -> None:
         "observed_value": 2,
         "failure_reason": "observed_observations_below_required_minimum",
         "condition_pair_id": "pair-alpha",
+        "cv_labels": ("run-a", "run-b"),
+        "observation_count": 4,
+        "observation_counts": {"condition-a": 2, "condition-b": 2},
+        "pattern_ids": ("p1", "p2", "p3", "p4"),
+        "excluded_cv_labels": (),
+        "excluded_pattern_ids": (),
     }
     provenance = _provenance(result)
     assert provenance["threshold_sweep_count"] == 1

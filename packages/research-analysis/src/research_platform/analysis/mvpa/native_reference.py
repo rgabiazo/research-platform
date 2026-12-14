@@ -30,6 +30,15 @@ class NativeReferenceDistanceEngine:
         dataset: PatternDataset,
         request: DistanceRequest,
     ) -> tuple[DistanceEstimate, ...]:
+        return self._compute_distances(dataset, request, pair_keys=None)
+
+    def _compute_distances(
+        self,
+        dataset: PatternDataset,
+        request: DistanceRequest,
+        *,
+        pair_keys: frozenset[frozenset[str]] | None,
+    ) -> tuple[DistanceEstimate, ...]:
         if request.metric not in self.supported_metrics:
             supported = ", ".join(sorted(self.supported_metrics))
             raise ValueError(f"Unsupported distance metric {request.metric!r}. Use one of: {supported}.")
@@ -37,7 +46,7 @@ class NativeReferenceDistanceEngine:
         patterns = aggregate_patterns(dataset, request, self.diagonal_variances)
         if request.metric == METRIC_CROSSNOBIS:
             estimates = []
-            for pair in patterns.pairs():
+            for pair in patterns.pairs(pair_keys):
                 left = [patterns.cells[pair.condition_a][unit] for unit in pair.units]
                 right = [patterns.cells[pair.condition_b][unit] for unit in pair.units]
                 distance = crossnobis(left, right, patterns.variances)

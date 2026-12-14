@@ -358,6 +358,35 @@ def test_prepared_distance_outputs_write_distances_qc_and_compact_context(tmp_pa
     assert qc_rows[0]["context"] == '{"phase":"3B.4","thresholds":[1,2]}'
 
 
+def test_diagonal_pool_ids_are_written_once_per_group(tmp_path: Path) -> None:
+    rows = [
+        dict(
+            pattern_id=f"{condition}-{unit}", condition_id=condition, run_id=unit, feature_values=[1],
+            voxel_index_hash="h", noise_voxel_index_hash="h", noise_usable=True, noise_values=[1],
+            event_count=0 if condition == "excluded" else 2,
+        )
+        for unit in ("u", "v") for condition in ("a", "b", "c", "excluded")
+    ]
+    prepared = mvpa.prepare_mvpa_pattern_row_groups(rows)
+    result = mvpa.compute_mvpa_distances_from_prepared_groups(
+        prepared.groups, noise_normalization_method="diagonal", threshold_sweeps=[{"min_events": 1}],
+    )
+    write_prepared_mvpa_distance_outputs(
+        result, output_root=tmp_path, distances_path="rows.tsv", qc_path="qc.tsv", provenance_path="info.json",
+    )
+    provenance = json.loads((tmp_path / "info.json").read_text(encoding="utf-8"))["input_provenance"]
+    assert provenance["noise_pool_pattern_ids_by_group"] == {
+        prepared.groups[0].group_id: ["a-u", "b-u", "c-u", "a-v", "b-v", "c-v"],
+    }
+    distances = _read_tsv(tmp_path / "rows.tsv")
+    assert len(distances) == 3
+    for row in distances:
+        context = json.loads(row["context"])
+        assert "noise_pool_pattern_ids" not in context
+        assert context["noise_pool_observation_count"] == 6
+        assert len(context["pattern_ids"]) == 4
+
+
 def test_distance_provenance_json_uses_relative_paths_and_input_provenance(tmp_path: Path) -> None:
     output_root = tmp_path / "cache"
 

@@ -657,6 +657,7 @@ def _event_threshold_qc_rows(
     condition_id: str | None,
     cv_unit: str,
     cv_label: str | None,
+    group_id: str | None = None,
 ) -> tuple[MvpaPatternRowPreparationQcRow, ...]:
     qc_rows: list[MvpaPatternRowPreparationQcRow] = []
     for sweep in threshold_sweeps:
@@ -689,6 +690,7 @@ def _event_threshold_qc_rows(
                 ),
                 source_row_index=source_row_index,
                 group_key=group_key,
+                group_id=group_id or _group_id(group_key, tuple(group_key)),
                 pattern_id=pattern_id,
                 condition_id=condition_id,
                 cv_unit=cv_unit,
@@ -734,31 +736,50 @@ def _threshold_context(
     return context
 
 
+def _aliased_label(row: Mapping[str, Any], names: Sequence[str], *, field_name: str) -> str | None:
+    values = {_prepared_label(row[name], field_name=field_name) for name in names if name in row}
+    if len(values) > 1:
+        raise ValueError(f"{field_name} has conflicting aliases: {_joined(names)}.")
+    return next(iter(values), None)
+
+
+def _threshold_minimum(row: Mapping[str, Any], name: str, *, label: str) -> int | None:
+    counts: set[int] = set()
+    for key in (name, f"{name}_per_condition"):
+        if key in row:
+            value, error = _optional_non_negative_int(row[key], label=key)
+            if error or value is None:
+                raise ValueError(f"{label} {key} must be a non-negative integer.")
+            counts.add(value)
+    if len(counts) > 1:
+        raise ValueError(f"{label} has conflicting values for {name}.")
+    return next(iter(counts), None)
+
+
 def _validated_threshold_sweeps(value: Sequence[Mapping[str, Any]] | None) -> tuple[_ThresholdSweep, ...]:
     if value is None:
         return ()
-    if isinstance(value, (str, bytes, Mapping)):
-        raise ValueError("threshold_sweeps must be a sequence of mappings.")
     sweeps: list[_ThresholdSweep] = []
-    for index, raw_sweep in enumerate(value, start=1):
-        if not isinstance(raw_sweep, Mapping):
-            raise ValueError(f"threshold_sweeps item {index} must be a mapping.")
-        threshold_id = _optional_label(raw_sweep.get("id") or raw_sweep.get("name")) or f"threshold-{index}"
-        min_events, min_events_error = _optional_non_negative_int(
-            raw_sweep.get("min_events", raw_sweep.get("min_events_per_condition")),
-            label="min_events",
-        )
-        min_observations, min_observations_error = _optional_non_negative_int(
-            raw_sweep.get("min_observations", raw_sweep.get("min_observations_per_condition")),
-            label="min_observations",
-        )
-        if min_events_error is not None:
-            raise ValueError(f"threshold_sweeps item {index} {min_events_error}")
-        if min_observations_error is not None:
-            raise ValueError(f"threshold_sweeps item {index} {min_observations_error}")
-        if min_events is None and min_observations is None:
-            raise ValueError(f"threshold_sweeps item {index} must define min_events or min_observations.")
-        sweeps.append(_ThresholdSweep(threshold_id, min_events=min_events, min_observations=min_observations))
+    seen: set[str] = set()
+    for index, row in enumerate(_ordered_tuple(value, field_name="threshold_sweeps"), start=1):
+        label = f"threshold_sweeps item {index}"
+        if not isinstance(row, Mapping):
+            raise ValueError(f"{label} must be a mapping.")
+        unknown = set(row).difference({
+            "id", "name", "min_events", "min_events_per_condition",
+            "min_observations", "min_observations_per_condition",
+        })
+        if unknown:
+            raise ValueError(f"{label} has unsupported fields: {_joined(sorted(map(str, unknown)))}.")
+        threshold_id = _aliased_label(row, ("id", "name"), field_name=f"{label} id") or f"threshold-{index}"
+        if threshold_id in seen:
+            raise ValueError(f"Duplicate threshold ID {threshold_id!r}.")
+        seen.add(threshold_id)
+        events = _threshold_minimum(row, "min_events", label=label)
+        observations = _threshold_minimum(row, "min_observations", label=label)
+        if events is None and observations is None:
+            raise ValueError(f"{label} must define min_events or min_observations.")
+        sweeps.append(_ThresholdSweep(threshold_id, min_events=events, min_observations=observations))
     return tuple(sweeps)
 
 
