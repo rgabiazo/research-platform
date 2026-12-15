@@ -6,6 +6,116 @@ from copy import deepcopy
 from typing import Any, Iterable, Mapping
 
 
+def run_patterns(root: str, suffix: str) -> list[str]:
+    return [
+        root + "/{subject_dir}/" + session + "func/{bids_base}_" + suffix
+        for session in ("{session_dir}/", "")
+    ]
+
+
+def _bind_input_root(
+    analysis: dict[str, Any], key: str, local: str | None, remote: str | None, changed: list[str],
+) -> None:
+    inputs = analysis["inputs"]
+    config = inputs[key]
+    ref = config.get("root_ref")
+    if ref is not None and (not isinstance(ref, str) or not ref or ref.strip() != ref):
+        raise ValueError(f"Check analysis.inputs.{key}.root_ref.")
+    if ref and local is None and ("root" in config or "remote_root" in config):
+        raise ValueError(
+            f"Conflicting analysis.inputs.{key}.root_ref and inline root settings. "
+            "Choose a local root explicitly before changing the remote directory."
+        )
+    if not ref and local is None:
+        if not config.get("root"):
+            flag = "events" if key == "evs" else "confounds"
+            raise ValueError(f"Supply --{flag}-root before setting --remote-{flag}-root.")
+        config["remote_root"] = remote
+        return
+
+    roots = analysis.setdefault("external_input_roots", {})
+    if not isinstance(roots, dict):
+        raise ValueError("Define analysis.external_input_roots as a mapping.")
+    old = roots.get(ref, {}) if ref else {"local_root": config.get("root"), "remote_root": config.get("remote_root")}
+    if not isinstance(old, dict) or (local is None and not old.get("local_root")):
+        raise ValueError(f"Define analysis.external_input_roots.{ref}.local_root.")
+    shared = ref and any(
+        name != key and isinstance(item, dict) and item.get("root_ref") == ref
+        for name, item in inputs.items()
+    )
+    if shared or not ref:
+        preferred = "evs" if key == "evs" else "feat_confounds"
+        ref = preferred if preferred not in roots else f"{key}_root"
+        if ref in roots:
+            raise ValueError(f"Choose a separate analysis.inputs.{key}.root_ref before changing this root.")
+
+    # A destination belongs to the previous local path. Do not transfer it to another directory.
+    if remote is None and local == old.get("local_root"):
+        remote = old.get("remote_root")
+    roots[ref] = {
+        "sync_enabled": True, **old,
+        "local_root": local if local is not None else old["local_root"],
+        "remote_root": remote or "",
+    }
+    config.pop("root", None)
+    config.pop("remote_root", None)
+    config["root_ref"] = ref
+    changed.append(f"analysis.external_input_roots.{ref}")
+
+
+def configure_first_level_inputs(
+    analysis: dict[str, Any], *, events_root: str | None = None, remote_events_root: str | None = None,
+    confounds_root: str | None = None, remote_confounds_root: str | None = None,
+    confounds_pattern: str | None = None,
+) -> list[str]:
+    """Keep each file pattern anchored to the input it describes."""
+    # Editing uses the unexpanded document, including references shared by other inputs.
+    roots = analysis.get("external_input_roots")
+    names = list(roots) if isinstance(roots, dict) else []
+    names.extend(item.get("root_ref") for item in analysis["inputs"].values() if isinstance(item, dict))
+    if any(isinstance(name, str) and "${" in name for name in names):
+        raise ValueError(
+            "Use literal names for external_input_roots keys and all root_ref values before editing inputs. "
+            "Place environment placeholders in local_root or remote_root instead."
+        )
+    changed = []
+    for key, local, remote in (
+        ("evs", events_root, remote_events_root),
+        ("confounds", confounds_root, remote_confounds_root),
+    ):
+        pattern = confounds_pattern if key == "confounds" else None
+        if local is None and remote is None and pattern is None:
+            continue
+        config = analysis["inputs"].setdefault(key, {})
+        if not isinstance(config, dict):
+            raise ValueError(f"Define analysis.inputs.{key} as a mapping.")
+        if local is not None or remote is not None:
+            _bind_input_root(analysis, key, local, remote, changed)
+        anchor = "{input_root}" if config.get("root_ref") or config.get("root") else "{derivative_root}"
+        if pattern is not None:
+            config["patterns"] = (
+                [pattern] if "{" in pattern or "/" in pattern else run_patterns(anchor, pattern.lstrip("_"))
+            )
+        elif local is not None:
+            patterns = config.get("patterns")
+            if patterns is None:
+                suffix = "desc-{ev_name}_events.txt" if key == "evs" else "desc-confounds_noGSR.txt"
+                patterns = run_patterns(anchor, suffix)
+            if isinstance(patterns, str):
+                patterns = [patterns]
+            if not isinstance(patterns, list) or any(not isinstance(item, str) for item in patterns):
+                raise ValueError(f"Check analysis.inputs.{key}.patterns.")
+            alias = "{ev_root}/" if key == "evs" else "{confounds_root}/"
+            config["patterns"] = [
+                anchor + "/" + item.partition("/")[2] if item.startswith(("{derivative_root}/", alias)) else item
+                for item in patterns
+            ]
+        if local is not None or pattern is not None:
+            config["required"] = True
+        changed.append(f"analysis.inputs.{key}")
+    return changed
+
+
 def init_model_document(
     *,
     name: str,

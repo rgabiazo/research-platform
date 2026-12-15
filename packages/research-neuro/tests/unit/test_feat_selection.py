@@ -44,6 +44,65 @@ class FeatSelectionTests(unittest.TestCase):
             str(self.root), remote_derivative_root="/remote", row=row, context=self.context
         )
 
+    def test_runtime_uses_only_the_resolved_auxiliary_root(self):
+        for name in ("evs", "confounds"):
+            folder = self.root / name
+            folder.mkdir()
+            item = folder / "input.txt"
+            item.write_text("1 1 1\n")
+            shadow = self.root / item.name
+            shadow.write_text("2 2 2\n")
+            self.context["analysis_model"] = {"ev_order": ["go"] if name == "evs" else []}
+            self.context["input_roots"] = {name: {"path": name}}
+            for pattern in ("{input_root}/input.txt", str(item)):
+                for looks in ({}, {"root_ref": name}):
+                    self.inputs[name] = {"patterns": [pattern], **looks}
+                    unit = self.resolve(self.row)[0]
+                    actual = unit["ev_paths_by_name"]["go"] if name == "evs" else unit["confounds_path"]
+                    self.assertEqual(actual, item)
+            for overrides in (
+                {"root": str(self.root)}, {"patterns": ["{derivative_root}/input.txt"]},
+                {"patterns": [str(shadow)]}, {"patterns": ["{input_root}/../input.txt"]},
+                {"required": "false"},
+            ):
+                self.inputs[name] = {"patterns": ["{input_root}/input.txt"], "root_ref": name, **overrides}
+                with self.subTest(name=name, overrides=overrides), self.assertRaisesRegex(ValueError, "root|required"):
+                    self.resolve(self.row)
+            del self.inputs[name]
+        self.context["stage_config"] = {"validation": {"require_confounds": "false"}}
+        with self.assertRaisesRegex(ValueError, "require_confounds"):
+            self.resolve(self.row)
+
+    def test_derivative_backed_auxiliary_files_must_stay_under_derivative_root(self):
+        outside = self.root / "other" / f"{self.base}_motion.txt"
+        outside.parent.mkdir()
+        outside.touch()
+        inside = self.root / "derivative"
+        inside.mkdir()
+        self.bold.rename(inside / self.bold.name)
+        self.root = inside
+        motion = inside / outside.name
+        motion.symlink_to(outside)
+        (inside / "redirect").symlink_to(outside.parent)
+        eligible = inside / "actual.txt"
+        eligible.touch()
+        (inside / "alias.txt").symlink_to(eligible)
+        for key in ("evs", "confounds"):
+            self.context["analysis_model"] = {"ev_order": ["go"] if key == "evs" else []}
+            for pattern in (
+                "{derivative_root}/../other/{bids_base}_motion.txt", str(outside), str(motion),
+                "{derivative_root}/{bids_base}_motion.txt", "{derivative_root}/redirect/{bids_base}_motion.txt",
+            ):
+                self.inputs[key] = {"patterns": [pattern]}
+                with self.subTest(key=key, pattern=pattern), self.assertRaisesRegex(ValueError, "root"):
+                    self.resolve(self.row)
+            for pattern in ("{derivative_root}/alias.txt", str(eligible)):
+                self.inputs[key] = {"patterns": [pattern]}
+                unit = self.resolve(self.row)[0]
+                actual = unit["ev_paths_by_name"]["go"] if key == "evs" else unit["confounds_path"]
+                self.assertEqual(actual, eligible)
+            del self.inputs[key]
+
     def test_remote_patterns_require_the_exact_leading_root_and_preserve_the_tail(self):
         context = {**self.context, "input_derivative_root": self.root}
         for name in ("events", "events [A]"):

@@ -190,6 +190,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 elif link == "ev_to_mat":
                     timing.rename(matrix)
                     timing.symlink_to(matrix)
+                    _include_outputs_in_event_root(manifest)
                 elif link == "mat_to_ev":
                     matrix.symlink_to(timing)
                 else:
@@ -407,6 +408,12 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 timing = next(ev_root.rglob("*_desc-condition_a_events.txt"))
                 timing.unlink()
                 timing.symlink_to(marker)
+                with self.assertRaisesRegex(ValueError, "outside its input root"):
+                    build_runtime_plan(
+                        manifest=manifest, workspace_root=str(root),
+                        plan_path=str(plan), command_script_path=str(script)
+                    )
+                _include_outputs_in_event_root(manifest)
                 with self.assertRaisesRegex(ValueError, "collision"):
                     build_runtime_plan(
                         manifest=manifest, workspace_root=str(root),
@@ -710,6 +717,18 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 )
 
         self.assertIn("EV file is empty", str(exc_info.exception))
+
+
+def _include_outputs_in_event_root(manifest):
+    """Exercise output collisions even when a timing symlink stays inside its root."""
+    analysis = manifest["analysis"]
+    events = analysis["input_roots"]["evs"]
+    directory = Path(events["path"])
+    events["path"] = str(directory.parent)
+    evs = analysis["inputs"]["evs"]
+    evs["patterns"] = [
+        pattern.replace("{input_root}/", "{input_root}/" + directory.name + "/") for pattern in evs["patterns"]
+    ]
 
 
 def _build_manifest(

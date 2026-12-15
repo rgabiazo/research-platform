@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import glob
 from pathlib import Path
 import re
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
 
 from ....core.manifests import normalize_filter_values
 from ....core.tool_adapters import project_remote_inputs
@@ -125,7 +125,7 @@ class _Auxiliary:
 def _auxiliary_specs(context: dict[str, Any], workspace_root: str | Path) -> list[_Auxiliary]:
     inputs = context.get("analysis_inputs", {})
     stage = context.get("analysis_stage", context.get("stage_config", {}))
-    validation = stage.get("validation", {})
+    require_confounds = _require_confounds(stage.get("validation", {}))
     ev_order = context.get("analysis_model", {}).get("ev_order", [])
     if not isinstance(ev_order, (list, tuple)) or any(
         not isinstance(name, str) or not name.strip() for name in ev_order
@@ -137,15 +137,17 @@ def _auxiliary_specs(context: dict[str, Any], workspace_root: str | Path) -> lis
     specs = []
     for name in ("confounds", "evs"):
         config = inputs.get(name, {})
+        if not isinstance(config, dict):
+            raise ValueError(f"analysis.inputs.{name} must be a mapping.")
         root = _resolve_analysis_input_root(
             input_name=name, input_config=config, context=context, workspace_root=workspace_root
         )
         values = {}
         if root is not None:
             values["input_root"] = values["ev_root" if name == "evs" else "confounds_root"] = str(root)
-        patterns = _string_list(config.get("patterns"))
+        patterns = _input_patterns(name, config, root)
         if name == "confounds":
-            required = bool(config.get("required") or validation.get("require_confounds"))
+            required = config.get("required", False) or require_confounds
             specs.append(_Auxiliary(None, required, patterns, values))
         else:
             specs.extend(_Auxiliary(ev, True, patterns, values | {"ev_name": ev}) for ev in ev_order)
@@ -174,15 +176,16 @@ def portable_analysis_inputs(*, context: dict[str, Any]) -> dict[str, Any]:
         if not config or not config.get("patterns"):
             continue
         roots = {"{derivative_root}": derivative}
+        root = None
         if name != "bold":
             root = _resolve_analysis_input_root(
                 input_name=name, input_config=config, context=context, workspace_root=context["workspace_root"]
             )
             if root:
-                roots["{input_root}"] = root
+                roots = {"{input_root}": root}
                 roots["{ev_root}" if name == "evs" else "{confounds_root}"] = root
         patterns = []
-        for pattern in _string_list(config["patterns"]):
+        for pattern in _input_patterns(name, config, root):
             # Keep glob syntax intact. Normalizing a pattern can change its matches.
             if pattern.endswith(("/", "/.")):
                 raise ValueError(f"FEAT {name} pattern must select a file. Remove the directory suffix: {pattern!r}")
@@ -278,7 +281,7 @@ def _select_bold(
     discovery: bool = False,
     remote: bool = False,
 ) -> list[tuple[int, _Bold]]:
-    patterns = _string_list(context.get("analysis_inputs", {}).get("bold", {}).get("patterns"))
+    patterns = _input_patterns("bold", context.get("analysis_inputs", {}).get("bold", {}))
     values = {"derivative_root": glob.escape(str(root)), "subject_dir": "sub-*", "session_dir": "ses-*", "bids_base": "*"}
     matches: set[Path] = set()
     denoised: set[Path] | None = None
@@ -400,6 +403,11 @@ def _select_auxiliary(
         for match in glob.glob(rendered, recursive=True):
             path = Path(match)
             target = path.resolve()
+            if not target.is_relative_to(root):
+                raise ValueError(
+                    f"{label} for {image.base} resolves outside its input root: {path}. "
+                    "Check the pattern and any symlinks or declare a separate input root."
+                )
             if not target.is_file():
                 raise ValueError(f"Expected a regular {label} file for {image.base}: {path}")
             if anchors is not None and path == target:
@@ -426,15 +434,82 @@ def _select_auxiliary(
     return path, exact
 
 
-def _string_list(value: Any) -> list[str]:
+def _require_confounds(validation: Mapping[str, Any]) -> bool:
+    if not isinstance(validation, Mapping) or not isinstance(validation.get("require_confounds", False), bool):
+        raise ValueError("validation.require_confounds must be true or false.")
+    return validation.get("require_confounds", False)
+
+
+def validate_input_patterns(inputs: Mapping[str, Any], validation: Mapping[str, Any]) -> None:
+    required = _require_confounds(validation)
+    for name in ("bold", "evs", "confounds"):
+        config = inputs.get(name, {})
+        patterns = _input_patterns(name, config)
+        if not patterns and (name != "confounds" or config.get("required") or required):
+            raise ValueError(f"Provide analysis.inputs.{name}.patterns for this required input.")
+
+
+def _input_patterns(name: str, config: Mapping[str, Any], resolved_root: Path | None = None) -> list[str]:
+    label = f"analysis.inputs.{name}"
+    if not isinstance(config, Mapping):
+        raise ValueError(f"{label} must be a mapping.")
+    if not isinstance(config.get("required", False), bool):
+        raise ValueError(f"{label}.required must be true or false.")
+    for key in ("root", "root_ref"):
+        value = config.get(key)
+        if key in config and (not isinstance(value, str) or not value or value != value.strip()):
+            raise ValueError(f"{label}.{key} must be a nonempty string without outer whitespace.")
+    if "root_ref" in config and ("root" in config or "remote_root" in config):
+        raise ValueError(f"Use only {label}.root_ref and remove inline root and remote_root.")
+
+    root = str(resolved_root) if resolved_root is not None else config.get("root")
+    anchored = bool(root or config.get("root_ref"))
+    if name == "bold" and anchored:
+        raise ValueError(f"Remove {label}.root or root_ref. BOLD uses the derivative root.")
+    if config.get("remote_root") and not anchored:
+        raise ValueError(f"Define {label}.root before setting remote_root.")
+
+    tokens = {"derivative_root", "subject_dir", "session_dir", "bids_base"}
+    if name == "evs":
+        tokens.add("ev_name")
+    alias = "ev_root" if name == "evs" else "confounds_root"
+    if anchored:
+        tokens.update(("input_root", alias))
+    patterns = _string_list(config.get("patterns"), label)
+    for pattern in patterns:
+        unknown = set(re.findall(r"{([a-zA-Z0-9_]+)}", pattern)) - tokens
+        if unknown:
+            raise ValueError(f"Check {label}.patterns and its root. Unknown placeholders: {sorted(unknown)}.")
+        if name == "bold":
+            continue
+        # Inspect the components without normalizing the actual glob passed to selection.
+        parts = Path(pattern).parts
+        if ".." in parts:
+            raise ValueError(f"Keep {label}.patterns inside the input root. Remove '..' or declare a separate root.")
+        if not anchored:
+            if "{derivative_root}" in pattern and parts[0] != "{derivative_root}":
+                raise ValueError(f"Start {label}.patterns with {{derivative_root}}/ or declare an input root.")
+            continue
+        absolute = root and Path(root).is_absolute() and pattern.startswith(root.rstrip("/") + "/")
+        symbolic = parts and parts[0] in ("{input_root}", "{" + alias + "}")
+        if not (absolute or symbolic) or "{derivative_root}" in pattern:
+            raise ValueError(
+                f"Conflicting {label}.patterns and root. Start each pattern with {{input_root}}/ "
+                "and use a relative file path within that root."
+            )
+    return patterns
+
+
+def _string_list(value: Any, label: str = "FEAT input") -> list[str]:
     if value is None:
         return []
     if isinstance(value, str):
-        normalized = value.strip()
-        return [normalized] if normalized else []
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
-    return []
+        value = [value]
+    if not isinstance(value, list) or any(
+        not isinstance(item, str) or not item or item != item.strip() for item in value
+    ):
+        raise ValueError(f"{label}.patterns must contain nonempty strings without outer whitespace.")
+    return value
 
 
 def _resolve_analysis_input_root(

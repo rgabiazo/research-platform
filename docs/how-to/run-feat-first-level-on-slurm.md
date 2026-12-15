@@ -96,6 +96,12 @@ projects, remove preproc and wildcard fallback patterns from
 `analysis.inputs.bold.patterns` in `config/analysis.yaml` before discovery.
 [Choose one image and compatible auxiliary files per run](../analysis-workflows.md#choose-one-input-per-run).
 
+This example keeps events and required confounds together. For separate
+locations, change both `--confounds-root` and `--remote-confounds-root`.
+When moving an input later, supply its new remote path again. Check that
+each [external input](../analysis-workflows.md#external-analysis-input-roots)
+has one root and that its patterns start with `{input_root}/`.
+
 Use `--template deepprep-t1w-first-level` when the configured BOLD input is a DeepPrep T1w-space
 derivative. Preview [first-level design settings](../analysis-workflows.md#design-configure)
 with `rp analysis design configure first-level` and `--dry-run` before

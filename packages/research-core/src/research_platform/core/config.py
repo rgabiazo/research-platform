@@ -1003,6 +1003,23 @@ def resolve_project_hpc_data_root_declarations(
     return resolved, errors
 
 
+def _check_analysis_root_fields(analysis: dict[str, Any]) -> None:
+    for section in ("external_input_roots", "inputs"):
+        entries = analysis.get(section)
+        if not isinstance(entries, dict):
+            continue
+        for name, entry in entries.items():
+            if section == "external_input_roots":
+                _analysis_name(name, "external_input_roots root name")
+            if not isinstance(entry, dict):
+                continue
+            remote = entry.get("remote_root")
+            if remote is not None and (not isinstance(remote, str) or remote != remote.strip()):
+                raise ConfigurationParseError(
+                    f"analysis.{section}.{name}.remote_root must be a string without outer whitespace or null."
+                )
+
+
 def resolve_analysis_external_input_root_declarations(
     analysis_config: dict[str, Any],
     *,
@@ -1010,6 +1027,10 @@ def resolve_analysis_external_input_root_declarations(
     project_root: str | Path,
     require_remote_root: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
+    try:
+        _check_analysis_root_fields(analysis_config)
+    except ConfigurationParseError as exc:
+        return [], [str(exc)]
     external_roots = analysis_config.get("external_input_roots")
     if external_roots is None:
         return [], []
@@ -1019,17 +1040,13 @@ def resolve_analysis_external_input_root_declarations(
     resolved: list[dict[str, Any]] = []
     errors: list[str] = []
     for name, declaration in external_roots.items():
-        normalized_name = _optional_text(name)
         label = f"config/analysis.yaml analysis.external_input_roots.{name}"
-        if normalized_name is None:
-            errors.append(f"{label} must use a non-empty root name.")
-            continue
         if not isinstance(declaration, dict):
             errors.append(f"{label} must contain a mapping.")
             continue
 
-        local_root_value = _optional_text(declaration.get("local_root"))
-        if local_root_value is None:
+        local_root_value = declaration.get("local_root")
+        if not isinstance(local_root_value, str) or not local_root_value or local_root_value != local_root_value.strip():
             errors.append(f"{label} must define local_root.")
             continue
 
@@ -1055,16 +1072,62 @@ def resolve_analysis_external_input_root_declarations(
 
         resolved.append(
             build_data_root_spec(
-                _optional_text(declaration.get("label")) or _analysis_root_label(normalized_name),
+                _optional_text(declaration.get("label")) or _analysis_root_label(name),
                 local_root,
                 remote_root=remote_root,
                 sync_enabled=sync_enabled,
                 preserve_nested_sync_target=remote_root is not None,
-                name=normalized_name,
+                name=name,
                 source="analysis.external_input_roots",
             )
         )
     return resolved, errors
+
+
+def analysis_inline_root_declarations(inputs: dict[str, Any], workspace_root: Path) -> list[dict[str, Any]]:
+    """Include inline destinations in the same conflict checks as named roots."""
+    return [
+        build_data_root_spec(name, workspace_root / config["root"], remote_root=config["remote_root"])
+        for name, config in inputs.items()
+        if isinstance(config, dict) and isinstance(config.get("root"), str)
+        and config["root"] and config.get("remote_root")
+    ]
+
+
+def analysis_inputs_with_root_refs(analysis: dict[str, Any]) -> dict[str, Any]:
+    """Make legacy same-name input bindings explicit before editing or validating them."""
+    inputs = dict(analysis["inputs"])
+    roots = analysis.get("external_input_roots")
+    if isinstance(roots, dict):
+        for name, config in inputs.items():
+            if name in roots and isinstance(config, dict) and "root" not in config and "root_ref" not in config:
+                inputs[name] = {**config, "root_ref": name}
+    return inputs
+
+
+def validate_analysis_stage(adapter: Any, analysis: dict[str, Any], stage: dict[str, Any]) -> None:
+    """Check the active inputs with the adapter before authoring or planning."""
+    validate = getattr(adapter, "validate_analysis_stage", None)
+    if not callable(validate):
+        return
+    _check_analysis_root_fields(analysis)
+    inputs = analysis_inputs_with_root_refs(analysis)
+    roots = analysis.get("external_input_roots", {})
+    for name, config in inputs.items():
+        if not isinstance(config, dict) or "root_ref" not in config:
+            continue
+        ref = config["root_ref"]
+        if not isinstance(ref, str) or not ref or ref != ref.strip() or not isinstance(roots, dict):
+            raise ValueError(f"Check analysis.inputs.{name}.root_ref and analysis.external_input_roots.")
+        declaration = roots.get(ref)
+        if not isinstance(declaration, dict) or not declaration.get("local_root"):
+            raise ValueError(f"Define analysis.external_input_roots.{ref}.local_root for analysis.inputs.{name}.root_ref.")
+        if "root" in config or "remote_root" in config:
+            raise ValueError(f"Use only analysis.inputs.{name}.root_ref. Remove inline root and remote_root.")
+        # Check absolute input patterns against the selected local root, without modifying the saved reference.
+        inputs[name] = {**config, "root": declaration["local_root"]}
+        del inputs[name]["root_ref"]
+    validate(stage=stage, inputs=inputs)
 
 
 def _analysis_name(value: object, field: str) -> str:
@@ -1175,12 +1238,10 @@ def resolve_analysis_setup(
         if not isinstance(config, dict):
             raise ConfigurationParseError(f"Define analysis.inputs.{key} as a mapping in config/analysis.yaml.")
     tool, entry, adapter = resolve_analysis_tool(analysis, tool)
-    validate_stage = getattr(adapter, "validate_analysis_stage", None)
-    if callable(validate_stage):
-        try:
-            validate_stage(stage=settings, inputs=inputs)
-        except ValueError as exc:
-            raise ConfigurationParseError(f"Invalid analysis.stages.{stage} in config/analysis.yaml. {exc}") from exc
+    try:
+        validate_analysis_stage(adapter, analysis, settings)
+    except ValueError as exc:
+        raise ConfigurationParseError(f"Invalid analysis.stages.{stage} in config/analysis.yaml. {exc}") from exc
     return {
         "analysis_inputs": inputs,
         "analysis_stage_name": stage,
@@ -1319,6 +1380,7 @@ def validate_project_bundle(
                 for root_spec in analysis_external_roots
                 if _optional_text(root_spec.get("name")) is not None
             }
+            analysis_external_roots.extend(analysis_inline_root_declarations(analysis_inputs, resolved_root))
             # Operational callers resolve the effective selection with their own CLI overrides.
             if check_analysis_selection:
                 try:
@@ -1368,7 +1430,7 @@ def validate_project_bundle(
                         errors.append(
                             f"config/analysis.yaml analysis.inputs.evs.root_ref {ev_root_ref!r} was not found under analysis.external_input_roots."
                         )
-                elif _optional_text(evs_config.get("root")) is None:
+                elif _optional_text(evs_config.get("root")) is None and "evs" not in analysis_external_root_names:
                     errors.append("config/analysis.yaml analysis.inputs.evs must define either root_ref or root.")
                 try:
                     ev_patterns = _normalize_string_list(

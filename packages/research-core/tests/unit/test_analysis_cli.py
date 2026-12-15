@@ -742,6 +742,319 @@ class AnalysisCliTests(unittest.TestCase):
         batch.write_text("\n".join(lines) + "\n")
         return root, cli, verify, batch, config
 
+    def test_first_level_roots_init_rejects_ambiguous_flags_before_writes(self):
+        root, _, _, _, _ = self._scope_fixture()
+        for index, flags in enumerate((
+            ("--task-id", "study", "--task-id", "other"), ("--task-id", "task-"),
+            ("--events-root", ""), ("--remote-confounds-root", "/site/motion"),
+            ("--remote-events-root", "/site/events"), ("--template", " "),
+            ("--events-root", str(root / "study"), "--remote-events-root", "/site/events", "--remote-study-root", "/site/study"),
+            ("--confounds-root", str(root / "derivative"), "--remote-confounds-root", "/site/motion",
+             "--remote-derivative-root", "/site/derivative"),
+            ("--events-root", str(root), "--confounds-root", str(root),
+             "--remote-events-root", "/site/events", "--remote-confounds-root", "/site/motion"),
+        )):
+            project = f"project-new-{index}"
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    self._run_cli_for_workspace(
+                        ["project", "init", "bids-analysis", "--project", project, "--tool", "feat",
+                         "--study-root", str(root / "study"), "--derivative-root", str(root / "derivative"), *flags],
+                        workspace_root=root, artifact_root=root / "artifacts",
+                    )
+                self.assertFalse((root / "project" / project).exists())
+
+    def test_first_level_roots_honor_local_and_remote_confounds_and_timing(self):
+        from research_platform.neuro.fsl.feat.runtime import build_runtime_plan
+        from research_platform.neuro.fsl.timing import Timing
+
+        root, cli, verify, _, config = self._scope_fixture()
+        for subject in ("sub-007", "sub-009"):
+            base = f"{subject}_task-study_run-02"
+            for folder in ("events", "motion", "derivative"):
+                func = root / folder / subject / "func"
+                func.mkdir(parents=True, exist_ok=True)
+                if folder == "events":
+                    for ev in ("condition_a", "condition_b", "button_press"):
+                        (func / f"{base}_desc-{ev}_events.txt").write_text("1 2 1\n")
+                else:
+                    (func / f"{base}_desc-confounds_timeseries.tsv").write_text(
+                        ("1\n" if folder == "motion" else "2\n") * 120
+                    )
+        cli("analysis", "design", "configure", "first-level",
+            "--events-root", str(root / "events"), "--remote-events-root", "/site/events",
+            "--confounds-root", str(root / "motion"), "--remote-confounds-root", "/site/motion")
+        inputs = load_yaml(config)["analysis"]["inputs"]
+        subjects = ("--subject-id", "007", "009")
+        for mode in ("plan", "slurm"):
+            cli("run", mode, "analysis", "bids", "--run-id", mode, *subjects)
+        saved = load_yaml(root / "artifacts/runs/plan/run-manifest.yaml")
+        with (
+            mock.patch("research_platform.neuro.fsl.feat.runtime.resolve_timing", return_value=Timing(120, 2, "header", 2, "s")),
+            mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "ok")),
+        ):
+            result = build_runtime_plan(
+                manifest=saved, workspace_root=str(root), plan_path=str(root / saved["outputs"]["runtime_plan"]),
+                command_script_path=str(root / saved["outputs"]["command_script"]),
+            )
+        self.assertEqual(len(result["steps"]), 2)
+        designs = list((root / "artifacts/runs/plan/outputs/fsf").rglob("*.fsf"))
+        self.assertEqual(len(designs), 2)
+        for design in designs:
+            lines = design.read_text().splitlines()
+            self.assertEqual(sum("confoundev_files" in line and str(root / "motion") in line for line in lines), 1)
+            self.assertEqual(sum("custom" in line and str(root / "events") in line for line in lines), 3)
+        remote = load_yaml(root / "artifacts/runs/slurm/run-manifest.yaml")["analysis"]
+        self.assertNotIn("root", inputs["evs"])
+        self.assertEqual(remote["input_roots"]["feat_confounds"]["path"], "/site/motion")
+        self.assertTrue(all(p.startswith("{input_root}/") for p in remote["inputs"]["confounds"]["patterns"]))
+        cli("hpc", "verify", "data", *subjects)
+        paths = verify.call_args.kwargs["paths"]
+        self.assertEqual(sum(p.startswith("/site/motion/") and p.endswith(".tsv") for p in paths), 2)
+
+    def test_first_level_roots_preserve_pattern_only_location_and_shared_ref(self):
+        root, cli, _, _, path = self._scope_fixture()
+        configure = ("analysis", "design", "configure", "first-level")
+        cli(*configure, "--confounds-pattern", "desc-motion.txt")
+        inputs = load_yaml(path)["analysis"]["inputs"]
+        self.assertNotIn("root_ref", inputs["confounds"])
+        self.assertTrue(all(p.startswith("{derivative_root}/") for p in inputs["confounds"]["patterns"]))
+        doc = load_yaml(path)
+        analysis = doc["analysis"]
+        original = {"local_root": str(root / "study"), "remote_root": "/remote/study"}
+        analysis["external_input_roots"] = {"shared": original}
+        for name in ("evs", "confounds"):
+            item = analysis["inputs"][name]
+            item.pop("root", None)
+            item.update(root_ref="shared", patterns=["{input_root}/{bids_base}_" + name + ".txt"])
+        write_yaml(path, doc)
+        cli(*configure, "--confounds-pattern", "desc-new.txt")
+        self.assertEqual(load_yaml(path)["analysis"]["inputs"]["confounds"]["root_ref"], "shared")
+        cli(*configure, "--confounds-root", str(root / "derivative"))
+        analysis = load_yaml(path)["analysis"]
+        self.assertEqual(analysis["inputs"]["evs"]["root_ref"], "shared")
+        self.assertEqual(analysis["external_input_roots"]["shared"], original)
+        ref = analysis["inputs"]["confounds"]["root_ref"]
+        self.assertEqual(analysis["external_input_roots"][ref]["local_root"], str(root / "derivative"))
+        self.assertFalse(analysis["external_input_roots"][ref].get("remote_root"))
+
+    def test_first_level_roots_refuse_ignored_or_unpaired_declarations_before_write(self):
+        root, cli, _, _, path = self._scope_fixture()
+        configure = ("analysis", "design", "configure", "first-level")
+        original = path.read_bytes()
+        for flags in (
+            ("--remote-confounds-root", "/remote/other"),
+            ("--confounds-pattern", "{input_root}/motion.txt"),
+            ("--confounds-root", str(root / "study"), "--confounds-pattern", "{derivative_root}/motion.txt"),
+        ):
+            path.write_bytes(original)
+            with self.subTest(flags=flags), self.assertRaisesRegex(SystemExit, "root"):
+                cli(*configure, *flags)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_first_level_roots_edit_checks_existing_dataset_destinations(self):
+        root, cli, _, _, path = self._scope_fixture()
+        original = path.read_bytes()
+        configure = ("analysis", "design", "configure", "first-level")
+        path.with_name("compute.yaml").unlink()
+        for key, flag in (("evs", "events"), ("confounds", "confounds")):
+            for form in ("inline", "named", "new"):
+                path.write_bytes(original)
+                doc = load_yaml(path)
+                analysis = doc["analysis"]
+                local = str(root / ("study" if form == "new" else "derivative"))
+                flags = []
+                if form == "new":
+                    flags = [f"--{flag}-root", local]
+                elif form == "named":
+                    analysis["external_input_roots"] = {"custom": {"local_root": local}}
+                    analysis["inputs"][key] = {"root_ref": "custom", "patterns": ["{input_root}/x.txt"]}
+                else:
+                    analysis["inputs"][key] = {"root": local, "patterns": ["{input_root}/x.txt"]}
+                write_yaml(path, doc)
+                before = path.read_bytes()
+                for mode in (["--dry-run"], []):
+                    with self.subTest(key=key, form=form, mode=mode):
+                        with self.assertRaisesRegex(SystemExit, "conflicting remote_root"):
+                            cli(*configure, *flags, f"--remote-{flag}-root", "/other", *mode)
+                        self.assertEqual(path.read_bytes(), before)
+        path.write_bytes(original)
+        cli(*configure, "--remote-events-root", "/remote/derivative")
+        path.with_name("dataset.yaml").unlink()
+        cli(*configure, "--remote-events-root", "/other")
+
+    def test_first_level_roots_reject_nonpath_destinations(self):
+        root, cli, _, _, path = self._scope_fixture()
+        original = path.read_bytes()
+        configure = ("analysis", "design", "configure", "first-level", "--bet", "off")
+        for form in ("inline", "named"):
+            for value in (False, 0, [], {}, " /remote/path", "/remote/path "):
+                path.write_bytes(original)
+                doc = load_yaml(path)
+                analysis = doc["analysis"]
+                if form == "inline":
+                    analysis["inputs"]["evs"]["remote_root"] = value
+                else:
+                    analysis["external_input_roots"] = {"events": {
+                        "local_root": str(root / "derivative"), "remote_root": value,
+                    }}
+                    evs = analysis["inputs"]["evs"]
+                    evs.pop("root")
+                    evs["root_ref"] = "events"
+                path.write_text(json.dumps(doc))
+                before = path.read_bytes()
+                with self.subTest(form=form, value=value):
+                    self.assertEqual(cli("config", "validate")[0], 1)
+                    with self.assertRaisesRegex(SystemExit, "remote_root"):
+                        cli(*configure)
+                    self.assertEqual(path.read_bytes(), before)
+
+    def test_first_level_roots_reject_ambiguous_names_before_indexing(self):
+        root, cli, verify, _, path = self._scope_fixture()
+        doc = load_yaml(path)
+        analysis = doc["analysis"]
+        evs = analysis["inputs"]["evs"]
+        evs.pop("root")
+        evs["root_ref"] = "events"
+        analysis["external_input_roots"] = {
+            "events": {"local_root": str(root / "derivative")},
+            " events ": {"local_root": str(root / "study")},
+        }
+        path.write_text(json.dumps(doc))
+        self._assert_invalid_analysis(cli, "name")
+        verify.assert_not_called()
+
+    def test_first_level_roots_edit_checks_expanded_destinations_and_preserves_placeholders(self):
+        root, cli, _, _, path = self._scope_fixture()
+        doc = load_yaml(path)
+        doc["analysis"]["inputs"]["evs"]["root"] = "${LOCAL_EVENTS}"
+        dataset = path.with_name("dataset.yaml")
+        data = load_yaml(dataset)
+        data["dataset"]["remote_input_derivative_root"] = "${TARGET}"
+        write_yaml(dataset, data)
+        configure = ("analysis", "design", "configure", "first-level", "--hpf=100")
+        with mock.patch.dict(os.environ, {"TARGET": "/site/shared folder", "LOCAL_EVENTS": str(root / "derivative")}):
+            for value in (None, "", "${UNSET:-}", "${TARGET}", "/site/shared folder"):
+                doc["analysis"]["inputs"]["evs"]["remote_root"] = value
+                write_yaml(path, doc)
+                with self.subTest(value=value):
+                    cli(*configure)
+                    self.assertEqual(load_yaml(path, resolve_env=False)["analysis"]["inputs"], doc["analysis"]["inputs"])
+                    self.assertEqual(cli("config", "validate")[0], 0)
+            with self.assertRaisesRegex(SystemExit, "conflicting remote_root"):
+                cli(*configure, "--remote-events-root", "/site/conflict")
+
+    def test_first_level_input_edits_require_literal_names_for_all_root_bindings(self):
+        root, cli, _, _, path = self._scope_fixture()
+        configure = ("analysis", "design", "configure", "first-level")
+        doc = load_yaml(path)
+        analysis = doc["analysis"]
+        shared = root / "shared"
+        shared.mkdir()
+        self.enterContext(mock.patch.dict(os.environ, {"TEMP_FEAT_ALIAS": "shared", "LOCAL_SHARED": str(shared)}))
+        analysis["external_input_roots"] = {"shared": {"local_root": "${LOCAL_SHARED}"}}
+        for key in ("evs", "confounds"):
+            analysis["inputs"][key] = {"root_ref": "shared", "patterns": ["{input_root}/file.txt"]}
+        for key, ref in (("evs", "${TEMP_FEAT_ALIAS}"), ("confounds", "${UNSET:-shared}"), (None, None)):
+            if key:
+                analysis["inputs"][key]["root_ref"] = ref
+            else:
+                analysis["external_input_roots"]["${TEMP_FEAT_ALIAS}"] = {"local_root": str(root / "study")}
+            path.write_text(json.dumps(doc))
+            before = path.read_bytes()
+            for flag, value in (
+                ("--events-root", str(root / "study")), ("--confounds-root", str(root / "study")),
+                ("--remote-events-root", "/site/events"), ("--remote-confounds-root", "/site/motion"),
+                ("--confounds-pattern", "motion.txt"),
+            ):
+                with self.subTest(key=key, flag=flag):
+                    path.write_bytes(before)
+                    with self.assertRaisesRegex(SystemExit, "literal.*root_ref.*local_root.*remote_root"):
+                        cli(*configure, flag, value)
+                    self.assertEqual(path.read_bytes(), before)
+            if key:
+                path.write_bytes(before)
+                cli(*configure, "--hpf=90")
+                self.assertEqual(load_yaml(path, resolve_env=False)["analysis"]["inputs"], analysis["inputs"])
+                analysis["inputs"][key]["root_ref"] = "shared"
+
+    def test_first_level_input_edits_preserve_an_implicitly_shared_root(self):
+        root, cli, _, _, path = self._scope_fixture()
+        doc = load_yaml(path)
+        analysis = doc["analysis"]
+        analysis["external_input_roots"] = {"confounds": {"local_root": "${SHARED_ROOT}"}}
+        analysis["inputs"]["evs"] = {"root_ref": "confounds", "patterns": ["{input_root}/{ev_name}.txt"]}
+        analysis["inputs"]["confounds"] = {"patterns": ["{input_root}/motion.txt"]}
+        write_yaml(path, doc)
+        with mock.patch.dict(os.environ, {"SHARED_ROOT": str(root / "study")}):
+            cli("analysis", "design", "configure", "first-level", "--events-root", str(root / "derivative"))
+        saved = load_yaml(path, resolve_env=False)["analysis"]
+        roots = saved["external_input_roots"]
+        self.assertEqual(roots["confounds"]["local_root"], "${SHARED_ROOT}")
+        self.assertEqual(roots[saved["inputs"]["evs"]["root_ref"]]["local_root"], str(root / "derivative"))
+
+    def test_first_level_roots_implicit_named_confounds_agree_with_runtime(self):
+        root, cli, _, _, path = self._scope_fixture()
+        configure = ("analysis", "design", "configure", "first-level")
+        doc = load_yaml(path)
+        analysis = doc["analysis"]
+        analysis["external_input_roots"] = {"confounds": {"local_root": str(root / "study")}}
+        write_yaml(path, doc)
+        original = path.read_bytes()
+        self._assert_invalid_analysis(cli, "root")
+        for arg, message in (("--hpf=100", "root"), ("--confounds-pattern=desc-motion.txt", "--confounds-root")):
+            with self.subTest(arg=arg):
+                with self.assertRaisesRegex(SystemExit, message):
+                    cli(*configure, arg)
+                self.assertEqual(path.read_bytes(), original)
+        analysis["inputs"]["confounds"]["patterns"] = ["{input_root}/motion.txt"]
+        write_yaml(path, doc)
+        cli(*configure, "--confounds-pattern", "desc-motion.txt")
+        patterns = load_yaml(path)["analysis"]["inputs"]["confounds"]["patterns"]
+        self.assertTrue(all(pattern.startswith("{input_root}/") for pattern in patterns))
+        self.assertEqual(cli("config", "validate")[0], 0)
+        path.write_bytes(original)
+        cli(*configure, "--confounds-root", str(root / "study"), "--confounds-pattern", "desc-motion.txt")
+        self.assertEqual(load_yaml(path)["analysis"]["inputs"]["confounds"]["root_ref"], "confounds")
+
+    def test_first_level_roots_same_name_event_root_is_valid_without_inline_root(self):
+        root, cli, _, _, path = self._scope_fixture()
+        doc = load_yaml(path)
+        analysis = doc["analysis"]
+        analysis["inputs"]["evs"].pop("root")
+        analysis["external_input_roots"] = {"evs": {"local_root": str(root / "derivative")}}
+        write_yaml(path, doc)
+        self.assertEqual(cli("config", "validate")[0], 0)
+        cli("run", "plan", "analysis", "bids", "--run-id", "implicit")
+        manifest = load_yaml(root / "artifacts/runs/implicit/run-manifest.yaml")
+        self.assertIn("evs", manifest["analysis"]["input_roots"])
+
+    def test_first_level_roots_invalid_inputs_stop_before_planning(self):
+        root, cli, verify, _, path = self._scope_fixture()
+        original = path.read_bytes()
+        for key, updates, field in (
+            ("confounds", {"patterns": ["{derivative_root}/../study/{bids_base}_motion.txt"]}, "patterns"),
+            ("evs", {"remote_root": "/remote/different"}, "/remote/different"),
+            ("confounds", {"root": str(root / "derivative"), "remote_root": "/remote/different",
+                           "patterns": ["{input_root}/motion.txt"]}, "/remote/different"),
+            ("confounds", {"required": "false"}, "required"),
+            ("evs", {"patterns": ["{ev_root}/events.txt", ""]}, "patterns"),
+            ("bold", {"patterns": ["{derivative_root}/**/*_bold.nii.gz", False]}, "patterns"),
+            ("evs", {"root_ref": "shared"}, "root"),
+            ("evs", {"patterns": ["{derivative_root}/*{ev_name}.txt"]}, "root"),
+        ):
+            path.write_bytes(original)
+            doc = load_yaml(path)
+            doc["analysis"]["external_input_roots"] = {"shared": {"local_root": str(root / "study")}}
+            doc["analysis"]["inputs"][key].update(updates)
+            write_yaml(path, doc)
+            with self.subTest(key=key):
+                self._assert_invalid_analysis(cli, field)
+                with self.assertRaisesRegex(SystemExit, field) as error:
+                    cli("run", "submit", "analysis", "bids", "--discover", "--batch", "new", "--run-id", "new")
+                self.assertNotIn("existing run", str(error.exception))
+        verify.assert_not_called()
+
     def test_first_level_settings_invalid_or_duplicate_options_do_not_update_yaml(self):
         root, cli, _, _, path = self._scope_fixture()
         original = path.read_bytes()
@@ -980,13 +1293,63 @@ class AnalysisCliTests(unittest.TestCase):
                 doc["analysis"]["stages"]["first_level"].pop("run_id", None)
                 inputs["confounds"] = {"patterns": ["{derivative_root}/motion.txt"] if issue == "confounds" else []}
                 if issue == "EV":
-                    inputs["evs"]["patterns"] = ["{derivative_root}/*{ev_name}.txt"]
+                    inputs["evs"]["patterns"] = ["{input_root}/*{ev_name}.txt"]
                 write_yaml(config, doc)
                 for command in (("verify", "data"), ("sync", "data", "--selected-only")):
                     with self.assertRaisesRegex(SystemExit, issue):
                         cli("hpc", *command, "--batch", batch.stem)
         verify.assert_not_called()
         actions.assert_not_called()
+
+    def test_first_level_roots_remote_only_keeps_local_form_and_checks_shared_directory(self):
+        root, cli, _, _, path = self._scope_fixture()
+        configure = ("analysis", "design", "configure", "first-level")
+        shared = root / "shared"
+        shared.mkdir()
+        doc = load_yaml(path)
+        doc["analysis"]["inputs"]["evs"]["root"] = str(shared)
+        write_yaml(path, doc)
+        cli(*configure, "--remote-events-root", "/site/events")
+        after = load_yaml(path)["analysis"]["inputs"]["evs"]
+        self.assertEqual(after["root"], str(shared))
+        self.assertEqual(after["remote_root"], "/site/events")
+        original = path.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "conflicting remote_root"):
+            cli(*configure, "--confounds-root", str(shared), "--remote-confounds-root", "/site/motion")
+        self.assertEqual(original, path.read_bytes())
+
+    def test_first_level_roots_remote_only_cannot_choose_between_two_local_roots(self):
+        root, cli, _, _, path = self._scope_fixture()
+        original = load_yaml(path)
+        for key, flag in (("evs", "events"), ("confounds", "confounds")):
+            doc = load_yaml(path)
+            doc["analysis"]["external_input_roots"] = {"shared": {"local_root": str(root / "study")}}
+            doc["analysis"]["inputs"][key].update(
+                root=str(root / "derivative"), root_ref="shared", patterns=["{input_root}/file.txt"],
+            )
+            write_yaml(path, doc)
+            before = path.read_bytes()
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(SystemExit, "root_ref"):
+                    cli("analysis", "design", "configure", "first-level", f"--remote-{flag}-root", "/remote/site")
+                self.assertEqual(before, path.read_bytes())
+            write_yaml(path, original)
+
+    def test_first_level_roots_specialized_change_clears_previous_remote(self):
+        root, cli, _, _, path = self._scope_fixture()
+        configure = ("analysis", "design", "configure", "first-level")
+        shared = root / "shared"
+        shared.mkdir()
+        cli(*configure, "--events-root", str(shared), "--confounds-root", str(shared),
+            "--remote-events-root", "/site/shared", "--remote-confounds-root", "/site/shared")
+        original = path.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "conflicting remote_root"):
+            cli(*configure, "--remote-confounds-root", "/site/other")
+        self.assertEqual(original, path.read_bytes())
+        cli(*configure, "--confounds-root", str(root / "derivative"))
+        declarations = load_yaml(path)["analysis"]["external_input_roots"]
+        self.assertEqual(declarations["evs"]["remote_root"], "/site/shared")
+        self.assertFalse(declarations["feat_confounds"]["remote_root"])
 
     def test_batch_projection_external_ev_cannot_authorize_local_shadow_files(self):
         root, cli, verify, batch, config = self._scope_fixture()
@@ -1009,6 +1372,11 @@ class AnalysisCliTests(unittest.TestCase):
             else:
                 analysis["external_input_roots"] = {"events": {"local_root": str(events), "remote_root": remote}}
                 evs.update(root_ref="events", root=str(derivative))
+                analysis["inputs"]["evs"] = evs
+                write_yaml(config, doc)
+                with self.assertRaisesRegex(SystemExit, "root_ref"):
+                    cli("hpc", "verify", "data", "--batch", batch.stem)
+                del evs["root"]
             analysis["inputs"]["evs"] = evs
             write_yaml(config, doc)
             with self.subTest(key=key):

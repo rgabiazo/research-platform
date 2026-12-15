@@ -81,6 +81,8 @@ from .config import (
     ProjectOverlayNotFoundError,
     WorkspaceRootNotFoundError,
     analysis_default_stage,
+    analysis_inline_root_declarations,
+    analysis_inputs_with_root_refs,
     apply_hpc_target_defaults,
     build_data_root_spec,
     dump_yaml,
@@ -112,6 +114,7 @@ from .config import (
     resolve_env_value,
     resolve_workspace_hpc_runtime_default,
     summarize_bundle,
+    validate_analysis_stage,
     validate_tabular_feature_columns,
     validate_project_bundle,
     write_local_hpc_env_defaults,
@@ -328,38 +331,39 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     project_init_bids.set_defaults(handler=_handle_project_init_bids_preprocess)
     project_init_analysis = project_init_targets.add_parser(
-        "bids-analysis",
+        "bids-analysis", allow_abbrev=False,
         help="Scaffold an adapter-driven BIDS analysis project.",
     )
-    project_init_analysis.add_argument("--project", required=True, help="Project overlay name to create.")
-    project_init_analysis.add_argument("--study-root", required=True, help="Local raw BIDS dataset root.")
-    project_init_analysis.add_argument("--derivative-root", required=True, help="Local input derivative root.")
-    project_init_analysis.add_argument(
+    add_analysis_option = partial(project_init_analysis.add_argument, action=_RunSelector)
+    add_analysis_option("--project", required=True, help="Project overlay name to create.")
+    add_analysis_option("--study-root", required=True, help="Local raw BIDS dataset root.")
+    add_analysis_option("--derivative-root", required=True, help="Local input derivative root.")
+    add_analysis_option(
         "--tool",
         required=True,
         choices=registered_bids_analysis_tools(),
         help="Configured BIDS analysis tool.",
     )
-    project_init_analysis.add_argument("--task-id", default=None, help="Optional default task selector.")
-    project_init_analysis.add_argument("--remote-study-root", default=None, help="Optional remote raw BIDS dataset root.")
-    project_init_analysis.add_argument(
+    add_analysis_option("--task-id", default=None, help="Optional default task selector.")
+    add_analysis_option("--remote-study-root", default=None, help="Optional remote raw BIDS dataset root.")
+    add_analysis_option(
         "--remote-derivative-root",
         default=None,
         help="Optional remote input derivative root.",
     )
-    project_init_analysis.add_argument(
+    add_analysis_option(
         "--template",
-        default="auto",
+        default=None,
         help=(
             "Analysis scaffold template. Use auto, generic, or a tool-specific template "
             "such as fmripost-aroma-first-level or deepprep-t1w-first-level."
         ),
     )
-    project_init_analysis.add_argument("--events-root", default=None, help="Optional local first-level event/EV root.")
-    project_init_analysis.add_argument("--confounds-root", default=None, help="Optional local first-level confounds root.")
-    project_init_analysis.add_argument("--remote-events-root", default=None, help="Optional remote first-level event/EV root.")
-    project_init_analysis.add_argument("--remote-confounds-root", default=None, help="Optional remote first-level confounds root.")
-    project_init_analysis.add_argument("--hpc-target", default=None, help="Optional HPC target whose defaults should be applied while scaffolding.")
+    add_analysis_option("--events-root", default=None, help="Optional local first-level event/EV root.")
+    add_analysis_option("--confounds-root", default=None, help="Optional local first-level confounds root.")
+    add_analysis_option("--remote-events-root", default=None, help="Optional remote first-level event/EV root.")
+    add_analysis_option("--remote-confounds-root", default=None, help="Optional remote first-level confounds root.")
+    add_analysis_option("--hpc-target", default=None, help="Optional HPC target whose defaults should be applied while scaffolding.")
     project_init_analysis.set_defaults(handler=_handle_project_init_bids_analysis)
     project_init_tabular = project_init_targets.add_parser(
         "tabular-model",
@@ -2070,24 +2074,6 @@ def _handle_analysis_design_configure_first_level(args: argparse.Namespace) -> i
 
     changed: list[str] = []
     _configure_first_level_bold_inputs(args=args, inputs=inputs, changed=changed)
-    _configure_first_level_external_root(
-        args=args,
-        analysis=analysis,
-        local_arg="events_root",
-        remote_arg="remote_events_root",
-        root_name="evs",
-        changed=changed,
-    )
-    _configure_first_level_external_root(
-        args=args,
-        analysis=analysis,
-        local_arg="confounds_root",
-        remote_arg="remote_confounds_root",
-        root_name="feat_confounds",
-        changed=changed,
-    )
-    _configure_first_level_evs_input(args=args, inputs=inputs, changed=changed)
-    _configure_first_level_confounds_input(args=args, inputs=inputs, changed=changed)
     tool, _, adapter = _resolve_analysis_model_authoring_adapter(
         context={"analysis": analysis}, requested_tool=stage.get("tool")
     )
@@ -2095,11 +2081,39 @@ def _handle_analysis_design_configure_first_level(args: argparse.Namespace) -> i
     if not callable(configure):
         raise SystemExit(f"Tool {tool!r} does not support first-level design configuration.")
     try:
+        roots = _analysis_auxiliary_roots(args)
+        if args.confounds_pattern is not None or any(roots.values()):
+            configure_inputs = getattr(adapter, "configure_first_level_inputs", None)
+            if not callable(configure_inputs):
+                raise ValueError(f"Tool {tool!r} does not support first-level input configuration.")
+            effective = analysis_inputs_with_root_refs(analysis)
+            if (
+                args.confounds_pattern is not None and args.confounds_root is None
+                and effective.get("confounds") != inputs.get("confounds")
+            ):
+                # A suffix edit must not silently repair a contradictory legacy binding.
+                try:
+                    validate_analysis_stage(adapter, parse_yaml(original[0].decode("utf-8"))["analysis"], stage)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{exc} Set --confounds-root explicitly or remove a stale "
+                        "external_input_roots.confounds declaration for derivative-backed confounds."
+                    ) from exc
+            analysis["inputs"] = effective
+            changed.extend(configure_inputs(analysis, confounds_pattern=args.confounds_pattern, **roots))
         _configure_first_level_stage(args=args, stage=stage, changed=changed, configure=configure)
         updated = dump_yaml(document)
         if parse_yaml(updated, resolve_env=False) != document:
             raise ValueError("Cannot preserve the design settings in YAML.")
-    except ValueError as exc:
+        dataset_path = path.with_name("dataset.yaml")
+        dataset = {}
+        if dataset_path.is_symlink() or dataset_path.exists():
+            raw = _stable_regular_file_bytes(dataset_path, label="config/dataset.yaml")
+            dataset = parse_yaml(raw.decode("utf-8"))
+        _check_analysis_design(
+            adapter, parse_yaml(updated)["analysis"], root, path.parents[1], workspace=workspace, dataset=dataset,
+        )
+    except (OSError, ValueError) as exc:
         raise SystemExit(f"Invalid config/analysis.yaml. {exc}") from exc
 
     if args.dry_run:
@@ -8633,85 +8647,49 @@ def _configure_first_level_bold_inputs(
     changed.append("analysis.inputs.bold.patterns")
 
 
-def _configure_first_level_external_root(
-    *,
-    args: argparse.Namespace,
-    analysis: dict[str, Any],
-    local_arg: str,
-    remote_arg: str,
-    root_name: str,
-    changed: list[str],
-) -> None:
-    raw_local = _normalize_optional_cli_value(getattr(args, local_arg, None))
-    raw_remote = _normalize_optional_cli_value(getattr(args, remote_arg, None))
-    if raw_local is None and raw_remote is None:
-        return
-    external_roots = analysis.setdefault("external_input_roots", {})
-    if not isinstance(external_roots, dict):
-        raise SystemExit(
-            json.dumps(
-                {"error": "config/analysis.yaml analysis.external_input_roots must contain a mapping."},
-                indent=2,
-            )
+def _analysis_auxiliary_roots(args: argparse.Namespace) -> dict[str, str | None]:
+    paths = {}
+    for key in ("events_root", "confounds_root"):
+        label = key.replace("_", "-")
+        local = getattr(args, key, None)
+        paths[key] = str(_validate_existing_local_directory(local, label=f"--{label}")) if local is not None else None
+        paths[f"remote_{key}"] = _validate_remote_posix_root(
+            getattr(args, f"remote_{key}", None), label=f"--remote-{label}",
         )
-    root_config = external_roots.get(root_name)
-    if not isinstance(root_config, dict):
-        root_config = {}
-    if raw_local is not None:
-        root_config["local_root"] = str(_validate_existing_local_directory(raw_local, label=f"--{local_arg.replace('_', '-')}"))
-    if raw_remote is not None:
-        root_config["remote_root"] = _validate_remote_posix_root(raw_remote, label=f"--{remote_arg.replace('_', '-')}")
-    elif "remote_root" not in root_config:
-        root_config["remote_root"] = ""
-    if "sync_enabled" not in root_config:
-        root_config["sync_enabled"] = True
-    external_roots[root_name] = root_config
-    changed.append(f"analysis.external_input_roots.{root_name}")
+    return paths
 
 
-def _configure_first_level_evs_input(
-    *,
-    args: argparse.Namespace,
-    inputs: dict[str, Any],
-    changed: list[str],
+def _check_analysis_design(
+    adapter: Any, analysis: dict[str, Any], workspace_root: Path, project_root: Path,
+    *, workspace: dict[str, Any], dataset: dict[str, Any],
 ) -> None:
-    if _normalize_optional_cli_value(args.events_root) is None and _normalize_optional_cli_value(args.remote_events_root) is None:
-        return
-    evs_config = inputs.get("evs")
-    if not isinstance(evs_config, dict):
-        evs_config = {}
-    evs_config["required"] = True
-    evs_config["root_ref"] = "evs"
-    if not evs_config.get("patterns"):
-        evs_config["patterns"] = _first_level_ev_patterns()
-    inputs["evs"] = evs_config
-    changed.append("analysis.inputs.evs")
-
-
-def _configure_first_level_confounds_input(
-    *,
-    args: argparse.Namespace,
-    inputs: dict[str, Any],
-    changed: list[str],
-) -> None:
-    raw_pattern = _normalize_optional_cli_value(args.confounds_pattern)
-    has_confounds_root = (
-        _normalize_optional_cli_value(args.confounds_root) is not None
-        or _normalize_optional_cli_value(args.remote_confounds_root) is not None
+    stage = analysis["stages"]["first_level"]
+    validate_analysis_stage(adapter, analysis, stage)
+    roots, errors = resolve_analysis_external_input_root_declarations(
+        analysis, workspace_root=workspace_root, project_root=project_root,
     )
-    if raw_pattern is None and not has_confounds_root:
-        return
-    confounds_config = inputs.get("confounds")
-    if not isinstance(confounds_config, dict):
-        confounds_config = {}
-    confounds_config["required"] = True
-    confounds_config["root_ref"] = "feat_confounds"
-    if raw_pattern is not None:
-        confounds_config["patterns"] = _first_level_confounds_patterns(raw_pattern)
-    elif not confounds_config.get("patterns"):
-        confounds_config["patterns"] = _first_level_confounds_patterns("desc-confounds_noGSR.txt")
-    inputs["confounds"] = confounds_config
-    changed.append("analysis.inputs.confounds")
+    roots.extend(analysis_inline_root_declarations(analysis["inputs"], workspace_root))
+    # An editor may have only the analysis document and a partial dataset declaration.
+    bundle = {"workspace": workspace, "dataset": dataset}
+    data = dataset.get("dataset", {}) if isinstance(dataset, dict) else None
+    if not isinstance(data, dict):
+        raise ValueError("config/dataset.yaml dataset must contain a mapping.")
+    has_study = data.get("bids_root") or data.get("primary")
+    if has_study:
+        roots.append(build_data_root_spec(
+            "raw-dataset-root", resolve_bids_dataset_root(bundle, root=workspace_root),
+            remote_root=resolve_bids_remote_dataset_root(bundle),
+        ))
+    if data.get("input_derivative_root") or (has_study and data.get("input_derivative")):
+        remote = resolve_bids_remote_input_derivative_root(bundle) if data.get("input_derivative") else (
+            data.get("remote_input_derivative_root")
+        )
+        roots.append(build_data_root_spec(
+            "input-derivative-root", resolve_bids_input_derivative_root(bundle, root=workspace_root), remote_root=remote,
+        ))
+    _, conflicts = merge_declared_data_roots([], roots, conflict_label="Analysis input roots")
+    if errors or conflicts:
+        raise ValueError(" ".join([*errors, *conflicts]))
 
 
 def _configure_first_level_stage(
@@ -8763,28 +8741,6 @@ def _first_level_bold_patterns(*, space: str, desc: str) -> list[str]:
     return [
         "{derivative_root}/{subject_dir}/{session_dir}/func/{bids_base}" + suffix,
         "{derivative_root}/{subject_dir}/func/{bids_base}" + suffix,
-    ]
-
-
-def _first_level_ev_patterns() -> list[str]:
-    return [
-        "{input_root}/{subject_dir}/{session_dir}/func/{bids_base}_desc-{ev_name}_events.txt",
-        "{input_root}/{subject_dir}/func/{bids_base}_desc-{ev_name}_events.txt",
-    ]
-
-
-def _first_level_confounds_patterns(pattern: str) -> list[str]:
-    normalized = _normalize_optional_cli_value(pattern)
-    if normalized is None:
-        raise SystemExit(json.dumps({"error": "--confounds-pattern must not be empty."}, indent=2))
-    if "{" in normalized or "/" in normalized:
-        return [normalized]
-    filename = normalized.lstrip("_")
-    if "{bids_base}" not in filename:
-        filename = f"{{bids_base}}_{filename}"
-    return [
-        "{input_root}/{subject_dir}/{session_dir}/func/" + filename,
-        "{input_root}/{subject_dir}/func/" + filename,
     ]
 
 
@@ -11350,21 +11306,7 @@ def _scaffold_bids_analysis_project(args: argparse.Namespace) -> dict[str, Any]:
     adapter_ref = resolve_bids_analysis_tool_adapter_ref(args.tool)
     study_root = _validate_existing_local_directory(args.study_root, label="--study-root")
     derivative_root = _validate_existing_local_directory(args.derivative_root, label="--derivative-root")
-    events_root = (
-        _validate_existing_local_directory(args.events_root, label="--events-root")
-        if _normalize_optional_cli_value(getattr(args, "events_root", None)) is not None
-        else None
-    )
-    confounds_root = (
-        _validate_existing_local_directory(args.confounds_root, label="--confounds-root")
-        if _normalize_optional_cli_value(getattr(args, "confounds_root", None)) is not None
-        else None
-    )
-    remote_events_root = _validate_remote_posix_root(getattr(args, "remote_events_root", None), label="--remote-events-root")
-    remote_confounds_root = _validate_remote_posix_root(
-        getattr(args, "remote_confounds_root", None),
-        label="--remote-confounds-root",
-    )
+    roots = _analysis_auxiliary_roots(args)
     try:
         defaults = adapter.scaffold_project_defaults(
             project_name=project_name,
@@ -11372,10 +11314,7 @@ def _scaffold_bids_analysis_project(args: argparse.Namespace) -> dict[str, Any]:
             derivative_root=str(derivative_root),
             task_id=_normalize_optional_cli_value(args.task_id),
             template=_normalize_optional_cli_value(getattr(args, "template", None)),
-            events_root=str(events_root) if events_root is not None else None,
-            confounds_root=str(confounds_root) if confounds_root is not None else None,
-            remote_events_root=remote_events_root,
-            remote_confounds_root=remote_confounds_root,
+            **roots,
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
@@ -11447,6 +11386,15 @@ def _scaffold_bids_analysis_project(args: argparse.Namespace) -> dict[str, Any]:
         analysis_config["analysis"]["external_input_roots"] = dict(defaults["external_input_roots"])
     if defaults.get("task_id") is not None:
         analysis_config["analysis"]["stages"]["first_level"]["task_id"] = str(defaults["task_id"])
+
+    bids_batches.analysis_selection({}, analysis_config["analysis"]["stages"]["first_level"], {})
+    try:
+        _check_analysis_design(
+            adapter, analysis_config["analysis"], resolved_root, project_root_path,
+            workspace=workspace, dataset=dataset_config,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     created_files = [
         write_yaml(project_root_path / "project.yaml", project_config),
@@ -11899,6 +11847,11 @@ def _submit_remote_run(args: argparse.Namespace) -> int:
     except RunLifecycleError:
         raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        if (
+            not existing and claim is None and bids and args.run_action == "analysis"
+            and isinstance(exc, ConfigurationParseError)
+        ):
+            raise
         raise RunLifecycleError.for_reuse(run_id, f"the {args.run_target} submission could not be verified. {exc}") from exc
     finally:
         if claim is not None:

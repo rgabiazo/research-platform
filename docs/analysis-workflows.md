@@ -890,6 +890,13 @@ values, but they must be reviewed rather than treated as workspace defaults.
 `--template auto`, which keeps the generic FEAT scaffold unless the inputs clearly point to a known
 tool profile.
 
+Supply each initializer option once, with a nonempty value. The generic
+template uses `*_desc-<ev>_events.txt` in the event directory and looks
+for optional `*_desc-confounds_timeseries.tsv` files under the derivative
+root. Use `--events-root` or `--confounds-root` to point either search
+at a separate directory. An explicit confounds root makes those files
+required. Keep the subject, optional session and `func/` layout there.
+
 For fMRIPost-AROMA first-level FEAT inputs, provide the EV root during project creation:
 
 ```bash
@@ -908,8 +915,12 @@ rp project init bids-analysis \
   --task-id exampletask
 ```
 
-When `--derivative-root` looks like fMRIPost-AROMA and `--events-root` or `--confounds-root` is
-provided, `auto` selects `fmripost-aroma-first-level`. You can force that template explicitly:
+With `--events-root` or `--confounds-root`, `auto` selects
+`fmripost-aroma-first-level` if the derivative directory name contains
+`aroma` (case-insensitive). Otherwise, a derivative path containing both
+`deepprep` and `bold` as directory names selects `deepprep-t1w-first-level`.
+Both specialized templates require `--events-root` even when selected
+automatically. You can also select a template explicitly:
 
 ```bash
 rp project init bids-analysis \
@@ -949,6 +960,11 @@ rp project init bids-analysis \
 The DeepPrep T1w template generates `*_space-T1w_desc-preproc_bold.nii.gz` BOLD patterns, external
 EV/confound roots, noGSR confound patterns, and first-level settings for already-preprocessed inputs
 with registration, motion correction, slice timing, BET, normalization, and smoothing off.
+
+Both specialized templates use the events directory for confounds unless
+you set `--confounds-root`. When the local directories coincide, the
+initializer uses `--remote-events-root` for an omitted `--remote-confounds-root`.
+When they differ, specify each remote location separately.
 
 #### Choose one input per run
 
@@ -1073,9 +1089,14 @@ This example sets a one-second TR override for every selected run.
 Omitted options keep their current settings. To restore per-run TR
 inference, set `tr: null` in `config/analysis.yaml`. Add `--dry-run` to
 inspect the updated YAML before saving. Supply each option once with
-a nonempty value. Preview and save both check the resulting settings.
-They do not inspect the images. Runtime planning checks how many volumes
-will remain in each run.
+a nonempty value. Preview and save check `analysis.yaml` and compare
+destinations with any local study and derivative mappings in
+`config/dataset.yaml`. The editor works without that file or a compute
+profile. Use `rp config validate` to check the full project. A SLURM preview
+checks that the patterns can be translated to cluster paths. For a local
+mirror, `rp hpc verify data` resolves selected inputs locally before
+checking their remote paths. Runtime planning checks actual file matches
+and volume counts where FEAT runs.
 
 ```bash
 rp analysis design configure first-level \
@@ -1083,6 +1104,7 @@ rp analysis design configure first-level \
   --bold-space T1w \
   --bold-desc preproc \
   --confounds-root "$EV_ROOT" \
+  --remote-confounds-root "$REMOTE_EV_ROOT" \
   --confounds-pattern "desc-confounds_noGSR.txt" \
   --tr 1.0 \
   --hpf 100 \
@@ -1093,6 +1115,18 @@ rp analysis design configure first-level \
   --bet off \
   --prewhiten on
 ```
+
+Changing just `--confounds-pattern` keeps the current search root.
+A suffix such as `desc-motion.txt` selects `{bids_base}_desc-motion.txt`
+in each run's `func/` directory. With `--confounds-root`, use a suffix
+or a full pattern starting with `{input_root}/`. Either option makes
+confounds required. Changing a local directory clears its previous remote
+destination. Supply the corresponding remote option again for that site.
+A remote-only change needs one unambiguous local root for the input.
+Changing a root updates placeholder prefixes and leaves literal absolute
+patterns unchanged. Before moving files, replace the old absolute prefix
+with `{input_root}/` for an input with its own root, or `{derivative_root}/`
+for confounds still under the derivative directory.
 
 Use a direct project directory and a regular `config/analysis.yaml`
 without symbolic or hard links. A successful save atomically replaces
@@ -1363,11 +1397,16 @@ analysis:
 
 Rules:
 
-- `analysis.inputs.*.root_ref` takes precedence over a direct `root`.
+- Choose a named `root_ref` or an inline `root` for each input. For older configurations with both, check the intended path. To keep the named root, move its remote path into that declaration and remove the inline `root` and `remote_root`.
+- Without either field, a matching name in `external_input_roots` supplies the input root. If `external_input_roots.confounds` conflicts with a derivative pattern, set `--confounds-root` explicitly to move the search or remove the stale declaration to keep using the derivative directory.
+- Use exact root names and path strings without surrounding whitespace. An omitted, empty or null `remote_root` leaves the destination unspecified. Spaces within paths are allowed.
+- Give a shared local directory one remote destination. To move only one input, set its own local and remote paths together.
+- Use nonempty strings for each pattern and YAML booleans for `required` and `validation.require_confounds`.
 - local validation and `rp run plan analysis bids` stay lenient when the external root's `remote_root` env var is unset.
 - `rp run slurm analysis bids` and `rp run submit analysis bids` stay strict for selected external analysis roots that are outside the workspace and need a remote destination.
 - Project-wide data sync can include enabled external roots with configured destinations. Run staging alone does not ensure their contents are present. For selected sync, arrange external EV and confound files separately and check their expected paths with `rp hpc verify data`.
-- BOLD files must be under the derivative root. Start their patterns with `{derivative_root}`. EVs and confounds can use this root too, or `{input_root}` for their own configured root.
+- Start BOLD patterns with `{derivative_root}/`. Confounds without their own root can use it too. For an EV or confound input with a declared root, replace a stale `{derivative_root}/` prefix with `{input_root}/` even when the directories coincide. The aliases `{ev_root}/` and `{confounds_root}/` work for their respective inputs.
+- Local FEAT accepts a symbolic link when its target stays within the search root. Any run or EV labels on either path must agree with the selected run and condition. A shared timing path such as `{input_root}/shared/{ev_name}.txt` can omit run labels. Selected sync and verification require a direct match for the file. A link alone is insufficient. Declare a separate root for files elsewhere.
 - SLURM planning translates absolute patterns under these roots when the root is literal. Use a root placeholder if the root contains glob characters or substitutions. Keep wildcards in the relative path and end the pattern with a filename, without a trailing `/` or `/.`.
 - A nested sync destination does not change a template's search path. If the paths disagree, selected sync leaves that file out and lists the runtime destination for verification.
 
