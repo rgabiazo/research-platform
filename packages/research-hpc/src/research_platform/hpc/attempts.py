@@ -120,7 +120,10 @@ def submit_once(root: Path, request: dict, *, stage: dict, verify, dispatch, sav
         script_digest = payload_digest(root / "submit.sbatch")
         if stream is None:
             _directory(root / "hpc")
-            review = {"stage_plan_sha256": payload_digest(root / "hpc/stage-plan.yaml")}
+            review = {
+                "stage_plan_sha256": payload_digest(root / "hpc/stage-plan.yaml"),
+                "manifest_sha256": payload_digest(root / "run-manifest.yaml"),
+            }
         else:
             if script_digest != hashlib.sha256(stream).hexdigest():
                 raise ValueError("The script differs from the reviewed input.")

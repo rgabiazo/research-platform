@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterator
 from urllib.parse import urlsplit
 
-from research_platform.hpc import attempts
+from research_platform.hpc import attempts, jobs
 from research_platform.hpc.bootstrap import build_bootstrap_execution_plan, execute_bootstrap_plan
 from research_platform.hpc.connection import build_manifest_hpc_connection_hint, resolve_hpc_connection
 from research_platform.hpc.manifest import read_status, read_run_manifest, write_run_manifest, write_status
@@ -37,7 +37,6 @@ from research_platform.hpc.offline_validation import (
     validate_hpc_configuration,
 )
 from research_platform.hpc.remote import (
-    build_cancel_plan,
     build_pull_plan,
     build_stage_plan,
     build_submit_plan,
@@ -986,8 +985,10 @@ def _build_parser() -> argparse.ArgumentParser:
             "status",
             _handle_hpc_status,
             "Read recorded local state, or use --live for an immediate SSH/squeue query.",
-            "Read recorded local manifest/status state without a subprocess. With --live, immediately contact the "
-            "configured host over SSH and run one squeue query. Live status does not query sacct, reconcile terminal "
+            "Read recorded local manifest/status state without a subprocess. For an eligible manifest-backed job, "
+            "use --live to immediately contact the configured host over SSH and run one squeue query. A jobless "
+            "plan skips the query. Inconsistent submission records can stop it before SSH. Use site tools for "
+            "notebooks. Live status does not query sacct, reconcile terminal "
             "accounting, or prove output completeness; an empty squeue result is reported ambiguously as "
             "not-found-or-completed.",
         ),
@@ -1003,26 +1004,26 @@ def _build_parser() -> argparse.ArgumentParser:
             "cancel",
             _handle_hpc_cancel,
             "Record a local cancellation request and render scancel; do not execute it.",
-            "Record local cancel-requested state and render a possible scancel command when metadata permits. This "
-            "command invokes no SSH or scheduler subprocess and does not confirm remote cancellation.",
+            "Record local cancel-requested state and render a possible scancel command for a manifest-backed SLURM "
+            "run when metadata permits. Unresolved submissions can stop the request before writing. Use site tools "
+            "for notebooks. This command invokes no SSH or scheduler subprocess and does not confirm remote cancellation.",
         ),
     ):
         command = hpc_subparsers.add_parser(name, help=help_text, description=description)
-        if name == "stage":
-            command.allow_abbrev = False
+        explicit = name in {"stage", "status", "cancel"}
+        command.allow_abbrev = not explicit
         command.add_argument(
-            "--run-id", required=True, action=_RunSelector if name == "stage" else "store", help="Run id created by rp run ...",
+            "--run-id", required=True, action=_RunSelector if explicit else "store", help="Run id created by rp run ...",
         )
         if name == "status":
             command.add_argument(
                 "--live",
-                action="store_true",
+                action="count",
                 help=(
-                    "Immediately contact the configured host over SSH and run one squeue query; does not query "
-                    "sacct or prove a terminal outcome."
+                    "For a verified job or eligible legacy record, query squeue once over SSH."
                 ),
             )
-            _add_hpc_profile_args(command)
+            _add_hpc_profile_args(command, action=_RunSelector)
         if name == "bootstrap":
             command.add_argument("--execute", action="store_true", help="Explicitly execute the bootstrap plan after writing it.")
         if name in {"stage", "pull"}:
@@ -4397,56 +4398,22 @@ def _handle_hpc_stage(args: argparse.Namespace) -> int:
 
 
 def _handle_hpc_status(args: argparse.Namespace) -> int:
+    if (args.live or 0) > 1:
+        raise SystemExit("Supply --live only once.")
+    return _report_hpc_job(
+        args.run_id, live=bool(args.live), profile_name=args.profile, role=args.role, config_path=args.config,
+    )
+
+
+def _report_hpc_job(run_id: str, **options) -> int:
     context = _workspace_context()
-    manifest, status, _ = _load_run(context, args.run_id)
-    job_id = status.get("job_id") or manifest.get("slurm", {}).get("job_id")
-    payload = {
-        "run_id": manifest["run_id"],
-        "state": status.get("state"),
-        "last_updated": status.get("last_updated"),
-        "mode": status.get("mode") or manifest["execution"]["mode"],
-        "job_id": job_id,
-    }
-    if getattr(args, "live", False):
-        payload["scheduler"] = _query_live_scheduler_status(args, job_id=job_id)
-    print(json.dumps(payload, indent=2))
-    return 0
-
-
-def _query_live_scheduler_status(args: argparse.Namespace, *, job_id: str | None) -> dict[str, Any]:
-    if not job_id:
-        return {"checked": False, "reason": "no job id recorded"}
-    try:
-        profile, _, role = _load_hpc_profile(args)
-        mode = _hpc_profile_mode(role)
-        remote_command = f"squeue -h -j {shlex.quote(str(job_id))} -o '%i\t%T\t%j\t%u\t%M\t%R'"
-        command = build_ssh_command(profile, mode=mode, remote_command=remote_command, allocate_tty=False)
-        result = subprocess.run(command, check=False, capture_output=True, text=True)
-    except Exception as exc:  # pragma: no cover - defensive
-        return {"checked": False, "ok": False, "error": str(exc)}
-    stdout = (result.stdout or "").strip()
-    if result.returncode != 0:
-        return {
-            "checked": True,
-            "ok": False,
-            "command": command,
-            "returncode": result.returncode,
-            "stderr": (result.stderr or "").strip(),
-        }
-    if not stdout:
-        return {"checked": True, "ok": True, "command": command, "state": "not-found-or-completed"}
-    fields = stdout.splitlines()[0].split("\t")
-    return {
-        "checked": True,
-        "ok": True,
-        "command": command,
-        "job_id": fields[0] if len(fields) > 0 else str(job_id),
-        "state": fields[1] if len(fields) > 1 else "",
-        "name": fields[2] if len(fields) > 2 else "",
-        "user": fields[3] if len(fields) > 3 else "",
-        "elapsed": fields[4] if len(fields) > 4 else "",
-        "reason_or_node": fields[5] if len(fields) > 5 else "",
-    }
+    declared = context["workspace_root"] / Path(context["workspace"]["paths"]["artifacts_root"]).expanduser()
+    if ".." in declared.parts or declared != context["paths"]["artifacts_root"]:
+        raise SystemExit("Use a canonical local artifacts directory without links or traversal.")
+    root = declared / "runs" / validate_run_id(run_id)
+    report = jobs.job_report(root, workspace=context["workspace_root"], **options)
+    print(json.dumps(report, indent=2))
+    return report.get("returncode", 0)
 
 
 def _handle_hpc_bootstrap(args: argparse.Namespace) -> int:
@@ -4512,14 +4479,7 @@ def _handle_hpc_pull(args: argparse.Namespace) -> int:
 
 
 def _handle_hpc_cancel(args: argparse.Namespace) -> int:
-    context = _workspace_context()
-    manifest, status, run_root_path = _load_run(context, args.run_id)
-    plan = build_cancel_plan(manifest=manifest, status=status)
-    write_status(run_root_path, plan["status"])
-    report = dict(plan["report"])
-    _record_local_files_written(report, run_root_path / "status.yaml")
-    print(json.dumps(report, indent=2))
-    return 0
+    return _report_hpc_job(args.run_id, cancel=True, record=True)
 
 
 def _record_local_files_written(report: dict[str, Any], *paths: Path) -> None:

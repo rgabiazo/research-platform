@@ -18,7 +18,7 @@ from ._yaml import write_yaml
 from .manifest import verify_stage_files
 from .connection import ResolvedHpcConnection, build_manifest_hpc_connection_hint, resolve_hpc_connection
 from .ssh import build_ssh_command
-from .submission import checked_submission, render_submit_command
+from .submission import checked_submission, render_submit_command, valid_allocation
 from .sync import (
     build_rsync_pull_command as build_host_rsync_pull_command,
     build_rsync_push_command as build_host_rsync_push_command,
@@ -277,17 +277,51 @@ def build_pull_plan(
     return {"report": plan, "status": next_status}
 
 
-def build_cancel_plan(*, manifest: dict[str, Any], status: dict[str, Any]) -> dict[str, Any]:
-    job_id = status.get("job_id") or manifest.get("slurm", {}).get("job_id", "")
+def recorded_job(manifest: dict, status: dict, *, for_action: bool = False) -> tuple[str, str]:
+    execution = manifest.get("execution", {})
+    sources = (status, manifest.get("slurm", {}), execution)
+
+    def agreed(field):
+        values = [entry[field] for entry in sources if field in entry and entry[field] != ""]
+        if any(not isinstance(value, str) or value != values[0] for value in values):
+            raise ValueError(f"Expected a single consistent SLURM {field}.")
+        return values[0] if values else ""
+
+    job, cluster = agreed("job_id"), agreed("cluster")
+    if status.get("run_id", manifest["run_id"]) != manifest["run_id"]:
+        raise ValueError("The manifest and status identify different runs.")
+    if job or cluster or for_action:
+        if execution.get("mode") != "slurm" or status.get("mode", "slurm") != "slurm":
+            raise ValueError("Job controls require a SLURM run with matching local status.")
+        if (job or cluster) and not valid_allocation(job, cluster):
+            raise ValueError("Expected a single SLURM job ID and optional cluster for a SLURM run.")
+        if job and any(item.get("dry_run", False) is not False for item in (execution, status)):
+            raise ValueError("A dry run cannot identify a submitted SLURM job.")
+        states = {"pull-prepared", "pulled", "pull-failed", "cancel-requested"}
+        if job:
+            states.add("submitted")
+        else:
+            states.update({"planned", "stage-prepared", "staged", "bootstrap-planned", "bootstrap-complete"})
+        if status.get("state") not in states:
+            raise ValueError("The recorded state does not establish a usable job or jobless SLURM plan.")
+    return job, cluster
+
+
+def build_cancel_plan(
+    *, manifest: dict, status: dict, connection: ResolvedHpcConnection | None = None, workspace_root: Path | None = None,
+) -> dict:
+    job_id, cluster = recorded_job(manifest, status, for_action=True)
     cancel_command: list[str] = []
-    if job_id:
-        try:
-            cancel_command = _build_remote_command(resolve_hpc_connection(manifest=manifest), f"scancel {job_id}")
-        except ValueError:
-            cancel_command = []
+    hpc = manifest.get("hpc", {})
+    if job_id and (connection or hpc.get("ssh_host") or hpc.get("connection") or build_manifest_hpc_connection_hint()):
+        connection = connection or resolve_hpc_connection(manifest=manifest, workspace_root=workspace_root, for_stage=True)
+        selection = f" -M {cluster}" if cluster else ""
+        cancel_command = _build_remote_command(connection, f"scancel{selection} {job_id}")
     report = {
         "run_id": manifest["run_id"],
         "job_id": job_id,
+        "cluster": cluster,
+        "executed": False,
         "cancel_command": cancel_command,
     }
     next_status = dict(status) | {"state": "cancel-requested", "last_updated": _timestamp()}

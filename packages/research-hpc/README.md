@@ -373,7 +373,9 @@ readiness.
 
 ## Status and cancellation
 
-Default status reads recorded local state and invokes no subprocess:
+Use these commands for runs with a manifest. Check notebook jobs and
+request their cancellation through the site's scheduler tools. Default
+status reads recorded local state and invokes no subprocess.
 
 ```bash
 rp hpc status --run-id <run-id>
@@ -381,16 +383,17 @@ rp hpc status --run-id <run-id>
 
 Recorded state is not proof of the scheduler's current or terminal state.
 
-**SSH-active:** adding `--live` immediately loads the selected SSH profile and
-runs one `squeue` query:
+**SSH-active** — add `--live` to check one recorded allocation with `squeue`.
 
 ```bash
 rp hpc status --run-id <run-id> --live
 ```
 
-Inspect the returned payload's `checked` and `ok` fields. Empty output is the
-ambiguous `not-found-or-completed`, not proof of successful completion. The
-command does not run `sacct` or reconcile terminal accounting.
+Inspect the returned payload's `checked` and `ok` fields. A plan without a
+job ID skips the query. Expect one matching allocation row with a known
+state and no diagnostics. Empty successful output gives the ambiguous
+`not-found-or-completed`. The command does not run `sacct` or reconcile
+terminal accounting.
 
 Cancellation is currently a local request record:
 
@@ -402,6 +405,21 @@ It records `cancel-requested` and may render a possible `scancel` command. It
 has no `--execute` option, invokes no SSH or scheduler subprocess, and does not
 run `scancel`. The local record is not proof of remote cancellation or
 confirmed cancel behaviour.
+
+For acknowledged jobs these operations check the local submission records
+and effective SSH command and select the returned cluster with `-M` if
+present. Verify legacy job IDs and targets independently. Eligible legacy
+jobs without receipts carry a warning. Missing required receipts can stop
+the query or request before SSH or a status update.
+
+Set `RUN_ROOT` to the local directory containing `run-manifest.yaml`.
+The standalone commands read local records and preview cancellation
+without updating the status.
+
+```bash
+research-hpc status --run-root "$RUN_ROOT"
+research-hpc cancel --run-root "$RUN_ROOT"
+```
 
 ## Retrieval
 

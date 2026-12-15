@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Set
-from contextlib import suppress
+from collections.abc import Callable, Set
+from contextlib import contextmanager, suppress
 from pathlib import Path
 import stat
 from typing import Any
@@ -22,11 +22,13 @@ def read_run_manifest(run_root: str | Path) -> dict[str, Any]:
     return load_yaml(Path(run_root) / "run-manifest.yaml")
 
 
-def write_status(run_root: str | Path, status: dict[str, Any]) -> Path:
+def write_status(
+    run_root: str | Path, status: dict[str, Any], *, before_replace: Callable[[], None] | None = None,
+) -> Path:
     path = Path(run_root) / "status.yaml"
     with suppress(FileNotFoundError):
         _regular(path)
-    write_text_atomic(path, dump_yaml(status))
+    write_text_atomic(path, dump_yaml(status), before_replace=before_replace)
     return path
 
 
@@ -39,6 +41,23 @@ def _directory(path: Path) -> tuple[int, int]:
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError(f"Expected a real directory without links at {path}.")
     return info.st_dev, info.st_ino
+
+
+@contextmanager
+def _run_claim(root: Path):
+    path = root.with_name(f".{root.name}.claim")
+    path.mkdir()
+    identity = _directory(path)
+
+    def check():
+        if _directory(path) != identity or any(path.iterdir()):
+            raise ValueError(f"Execution claim changed. Inspect {path}.")
+
+    try:
+        yield check
+    finally:
+        check()
+        path.rmdir()
 
 
 def _regular(path: Path) -> tuple[int, ...]:

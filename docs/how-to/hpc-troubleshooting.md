@@ -48,25 +48,37 @@ plan for that root before authorizing it.
 
 ## Recorded State Versus Live Scheduler State
 
-This command reads only the local run manifest and recorded status and invokes
-no subprocess:
+For a run with a manifest, read the recorded status and local submission
+evidence without contacting the cluster. For notebook jobs, use your
+site's scheduler tools to check status or request cancellation.
 
 ```bash
 rp hpc status --run-id <run-id>
 ```
 
-It does not prove current or terminal scheduler state. Adding `--live`
-immediately loads the configured SSH profile, connects over SSH, and runs one
-`squeue` query:
+Add `--live` to check one recorded allocation over SSH with `squeue`.
 
 ```bash
 rp hpc status --run-id <run-id> --live
 ```
 
-Inspect the returned scheduler payload, including `checked` and `ok`. Empty
-`squeue` output is reported as `not-found-or-completed`; that is intentionally
-ambiguous and is not evidence of successful completion. `rp hpc status --live`
-does not run `sacct` or reconcile terminal accounting.
+Inspect `checked` and `ok` in the scheduler payload. A plan without a job ID
+skips the query. For a submitted job, keep the original run, script, stage
+plan, submission records and SSH settings together. Eligible legacy jobs
+without receipts carry a warning. When staging or submission records
+require a missing receipt, live status and cancellation can stop before
+SSH or a status update. The command expects a single job ID stored as
+decimal text. Reconcile any legacy or unresolved record with the scheduler
+and verify the target independently. Preserve the original files and
+never patch a receipt to enable a query.
+
+Only one matching allocation row with a recognized SLURM state is supported.
+Check arrays, job steps, unexpected banners, diagnostics and unsupported
+states with your site operator. Empty successful output gives
+`not-found-or-completed`. This is intentionally ambiguous and is not evidence of
+successful completion. Live status does not run `sacct` or reconcile terminal
+accounting. Elapsed time is for display only. A clock difference can give
+`INVALID`.
 
 ## Job Is Pending
 
@@ -139,7 +151,10 @@ cancellation of a remote job:
 rp hpc cancel --run-id <run-id>
 ```
 
-Preserve the recorded request and scheduler evidence. An advanced operator
+The local update requires an eligible SLURM run and exclusive access
+through the run's claim. Keep all clients on the same run storage.
+If the claim or records change, preserve the files and check the run
+before any further action. An advanced operator
 must separately apply and verify any site-approved scheduler action. The
 command does not run `scancel`; local `cancel-requested` state is not proof of
 remote cancellation.
@@ -169,8 +184,8 @@ a valid job ID. Do the same if the job ID is missing or ambiguous.
 A lost SSH reply, a login banner mixed with the job ID or conflicting output can leave
 `submit-uncertain` even when SLURM accepted the job. After an interruption,
 a submitted notebook can still show `planned` locally and a project run
-can still show `staged`. Keep the
-plan, status, terminal output and remote directory. Do not repeat the
+can still show `staged`. Keep the plan, status, terminal output and remote
+directory. Do not repeat the
 submission or reset the status.
 
 Preserve the hidden `.<run-id>.job` directory beside the local run.
@@ -187,8 +202,9 @@ An incomplete or missing record does not rule out a job.
 
 Compare the run ID, job name, owner, cluster, working directory and
 submission time with the site's queue and accounting records. Use site
-tools to check the acknowledged cluster directly. Live status queries
-do not automatically target that cluster. If the evidence is incomplete,
+tools to check the acknowledged cluster directly. For project runs, live status
+and the proposed cancellation command select the recorded cluster with
+`-M` when present. If the evidence is incomplete,
 ask the site operator to check for a job before planning another attempt.
 A job ID alone does not establish completion.
 

@@ -13,7 +13,6 @@ from typing import Any
 from .bootstrap import build_bootstrap_execution_plan, execute_bootstrap_plan
 from .manifest import read_status, read_run_manifest
 from .remote import (
-    build_cancel_plan,
     build_pull_plan,
     execute_pull_plan,
     execute_stage_plan,
@@ -29,7 +28,7 @@ from .ssh_profiles import (
     resolve_ssh_profile_config_path,
     upsert_ssh_profile_document,
 )
-from . import staging
+from . import jobs, staging
 from .transfers import build_rsync_pull_command, build_rsync_push_command, run_rsync_command
 from ._yaml import dump_yaml, load_yaml, parse_yaml
 
@@ -51,8 +50,8 @@ def main(argv: list[str] | None = None) -> int:
 
     for name in ("stage", "pull", "cancel", "submit"):
         separate = name in {"stage", "submit"}
-        command = subparsers.add_parser(name, allow_abbrev=not separate)
-        command.add_argument("--run-root", required=True, action=_StageOption if separate else "store")
+        command = subparsers.add_parser(name, allow_abbrev=name == "pull")
+        command.add_argument("--run-root", required=True, action="store" if name == "pull" else _StageOption)
         if separate:
             if name == "stage":
                 command.add_argument("--workspace-root", required=True, action=_StageOption)
@@ -69,8 +68,8 @@ def main(argv: list[str] | None = None) -> int:
     bootstrap.add_argument("--run-root", required=True)
     bootstrap.add_argument("--execute", action="store_true")
 
-    status = subparsers.add_parser("status")
-    status.add_argument("--run-root", required=True)
+    status = subparsers.add_parser("status", allow_abbrev=False)
+    status.add_argument("--run-root", required=True, action=_StageOption)
 
     ssh = subparsers.add_parser("ssh", help="Named SSH profile helpers.")
     ssh_subparsers = ssh.add_subparsers(dest="ssh_command", required=True)
@@ -159,6 +158,8 @@ def _add_optional_profile_args(parser: argparse.ArgumentParser, *, action="store
 
 
 def _handle_run_manifest_command(args: argparse.Namespace) -> dict[str, Any]:
+    if args.command in {"status", "cancel"}:
+        return jobs.job_report(Path(args.run_root), cancel=args.command == "cancel")
     if args.command in {"stage", "submit"}:
         options = dict(profile_name=args.profile, role=args.role, config_path=args.config)
         try:
@@ -193,8 +194,6 @@ def _handle_run_manifest_command(args: argparse.Namespace) -> dict[str, Any]:
                 report["execution"] = execute_pull_plan(report)
                 report["returncode"] = report["execution"]["returncode"]
             return report
-        if args.command == "cancel":
-            return build_cancel_plan(manifest=manifest, status=run_status)["report"]
         if args.command == "bootstrap":
             report = build_bootstrap_execution_plan(
                 run_root=run_root,
@@ -206,12 +205,7 @@ def _handle_run_manifest_command(args: argparse.Namespace) -> dict[str, Any]:
                 report["execution"] = execute_bootstrap_plan(report)
                 report["returncode"] = report["execution"]["returncode"]
             return report
-        return {
-            "run_id": manifest["run_id"],
-            "state": run_status.get("state"),
-            "last_updated": run_status.get("last_updated"),
-            "mode": manifest["execution"]["mode"],
-        }
+        raise ValueError("Unsupported run operation.")
     except ValueError as exc:
         return {"error": str(exc), "returncode": 1}
 

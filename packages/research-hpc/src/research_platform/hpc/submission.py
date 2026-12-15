@@ -88,11 +88,17 @@ def _allocation(invocation: str, stdout: str, stderr: str) -> tuple[str, str] | 
     if any(_SBATCH_ERROR.search(line) and line not in _RETRY_NOTICES for line in stderr.splitlines()):
         return None
     job, cluster = match.groups(default="")
+    return (job, cluster) if valid_allocation(job, cluster) else None
+
+
+def valid_allocation(job: str, cluster: str) -> bool:
+    if not isinstance(job, str) or not re.fullmatch(_ID, job):
+        return False
+    if not isinstance(cluster, str) or (cluster and not re.fullmatch(_CLUSTER, cluster)):
+        return False
     # The low 26 bits identify the local job. The two largest IDs are reserved.
     number = int(job)
-    if number > 4294967293 or not (number & ((1 << 26) - 1)) or cluster.lower() == "all":
-        return None
-    return job, cluster
+    return number <= 4294967293 and number & ((1 << 26) - 1) != 0 and cluster.lower() != "all"
 
 
 def checked_submission(plan: dict, execute: Callable, *, raw: bool = False, stream_root: str | None = None) -> dict:

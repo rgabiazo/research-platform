@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 import hashlib
@@ -16,7 +15,7 @@ from research_platform.utils.fileio import write_text_atomic
 
 from . import attempts, remote
 from ._yaml import dump_yaml, parse_yaml
-from .manifest import _check_tree, _directory, _read, _regular, payload_digest, verify_stage_files
+from .manifest import _check_tree, _directory, _read, _regular, _run_claim, payload_digest, verify_stage_files
 from .slurm import verify_slurm_command
 
 
@@ -104,23 +103,6 @@ class _Run:
             or _read(self.root / "status.yaml") != self.current
         ):
             raise ValueError("The run root, manifest or status changed during review.")
-
-    @contextmanager
-    def claim(self):
-        path = self.root.with_name(f".{self.root.name}.claim")
-        path.mkdir()
-        identity = _directory(path)
-
-        def check():
-            if _directory(path) != identity or any(path.iterdir()):
-                raise ValueError(f"Execution claim changed. Inspect {path}.")
-
-        try:
-            self.check()
-            yield check
-        finally:
-            check()
-            path.rmdir()
 
     def transition(self, state: str, plan: bytes, **details) -> None:
         status = {
@@ -260,7 +242,8 @@ def stage(
             raise ValueError(message)
         return report | {"inspection": message, "local_files_written": [], "staged_files": []}
 
-    with run.claim() as check_claim:
+    with _run_claim(run.root) as check_claim:
+        run.check()
         attempts.require_unused(run.root)
         fresh = run.status["state"] == "planned"
         if fresh:
@@ -332,7 +315,8 @@ def submit(root: Path, *, options: dict, execute: bool, dispatch) -> dict:
         ) | {"executed": False}
     result = None
     try:
-        with run.claim() as check_claim:
+        with _run_claim(run.root) as check_claim:
+            run.check()
             plan = _saved_plan(run)
             report = _verified_transfer(run, plan, options)
             run.check()

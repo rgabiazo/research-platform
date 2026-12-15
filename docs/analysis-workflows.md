@@ -180,10 +180,10 @@ rp hpc status --run-id <run-id>
 
 That status form reads recorded local manifest/status state and invokes no
 subprocess. It does not prove a scheduler job's current or terminal state.
-`rp hpc status --live` is different: it immediately loads the SSH profile and
-runs one remote `squeue` query. It does not run `sacct` or reconcile terminal
-accounting; empty `squeue` is the ambiguous `not-found-or-completed`, not proof
-of success. `rp hpc cancel` likewise does not cancel a remote job: it has no
+`rp hpc status --live` checks the recorded job and uses SSH to query
+`squeue` once, selecting the acknowledged cluster if present. It does not
+run `sacct` or reconcile terminal accounting. An empty reply gives the
+ambiguous `not-found-or-completed`. `rp hpc cancel` has no
 `--execute` option, records local `cancel-requested`, and may render a proposed
 `scancel` command without running it. Non-execute stage and pull forms can
 write local plan/status material, while their execute forms remain

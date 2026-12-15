@@ -3261,6 +3261,75 @@ class CoreCliTests(unittest.TestCase):
             self.assertIn("--profile", output.getvalue())
             self.assertNotIn("BIDS label", output.getvalue())
 
+    def test_bids_job_control_follows_one_recorded_allocation_and_profile(self):
+        runs, _, submit = self._bids_submission_fixture()
+        root = runs / "submitted"
+        workspace = runs.parents[1]
+        profile = self._write_ssh_profile_config(workspace)
+        options = ("--profile", "interactive-login", "--config", str(profile))
+
+        def accepted(plan):
+            return _successful_submit(plan, "517") | {"stdout": "517;alpha\n", "cluster": "alpha"}
+
+        with (
+            mock.patch.object(core_cli, "execute_stage_plan", side_effect=_successful_stage),
+            mock.patch.object(core_cli, "execute_submit_plan", side_effect=accepted),
+        ):
+            self.assertEqual(submit("submit", root.name, *options, "--execute")[0], 0)
+
+        def control(action, *args):
+            return self._run_cli_for_workspace(
+                ["hpc", action, "--run-id", root.name, *args], workspace_root=workspace,
+                artifact_root=runs.parent, extra_env=SLURM_ROOTS,
+            )
+
+        def running(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, "517\tRUNNING\tjob\talice\t00:01\tnode\n", "")
+
+        with mock.patch("subprocess.run", side_effect=running) as process:
+            for path in (profile, root / "submit.sbatch", root / "hpc/stage-plan.yaml",
+                         runs / ".submitted.job/acknowledgement.json", root / "status.yaml"):
+                saved = path.read_bytes()
+                path.write_bytes(saved.replace(b"cluster.example", b"other.example") if path == profile
+                                 else saved.replace(b"517", b"518") if path.name == "status.yaml" else saved + b"\n")
+                with self.subTest(path=path):
+                    self.assertNotEqual(control("status", "--live", *options)[0], 0)
+                    self.assertNotEqual(control("cancel")[0], 0)
+                changed = path.read_bytes()
+                path.write_bytes(saved)
+                if path.name != "status.yaml":
+                    before = (root / "status.yaml").read_bytes()
+                    with self.subTest(during_sync=path), mock.patch("os.fsync", side_effect=lambda fd: path.write_bytes(changed)):
+                        self.assertNotEqual(control("cancel")[0], 0)
+                        self.assertEqual((root / "status.yaml").read_bytes(), before)
+                        self.assertFalse((runs / ".submitted.claim").exists())
+                    path.write_bytes(saved)
+            process.assert_not_called()
+            self.assertEqual(control("pull")[0], 0)
+            for _ in range(2):
+                code, output = control("cancel")
+                self.assertEqual(code, 0, output)
+                self.assertEqual(json.loads(output)["cancel_command"][-1], "scancel -M alpha 517")
+            code, output = control("status", "--live")
+            self.assertEqual(code, 0, output)
+            self.assertIn("-M alpha", process.call_args.args[0][-1])
+
+            def changed(argv, **kwargs):
+                profile.write_text(profile.read_text().replace("cluster.example", "other.example"))
+                return running(argv)
+
+            process.side_effect = changed
+            code, output = control("status", "--live")
+            self.assertNotEqual(code, 0)
+            self.assertNotIn("RUNNING", output)
+
+            (runs / ".submitted.job").rename(runs / "preserved")
+            process.reset_mock()
+            self.assertNotEqual(control("cancel")[0], 0)
+            self.assertNotEqual(control("status", "--live")[0], 0)
+            self.assertIn("warning", json.loads(control("status")[1]))
+            process.assert_not_called()
+
     def test_bids_submission_survives_status_failure_and_blocks_restored_plan(self):
         runs, _, cli = self._bids_submission_fixture()
         name = "known"

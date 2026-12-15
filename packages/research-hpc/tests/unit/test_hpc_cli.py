@@ -632,6 +632,31 @@ class HpcCliTests(unittest.TestCase):
 
         return run, cli
 
+    def test_job_control_requires_the_acknowledged_standalone_allocation(self):
+        run, stage = self._stage_destination_fixture()
+
+        def cli(action, *args):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = main([action, "--run-root", str(run), *args])
+            return code, json.loads(output.getvalue())
+
+        def execute(argv, **kwargs):
+            return SimpleNamespace(args=argv, returncode=0, stdout="517;lab\n", stderr="")
+
+        with mock.patch("subprocess.run", side_effect=execute) as process:
+            self.assertEqual(stage("--execute")[0], 0)
+            self.assertEqual(cli("submit", "--execute")[0], 0)
+            process.reset_mock()
+            saved = (run / "status.yaml").read_bytes()
+            self.assertEqual(cli("cancel")[1]["cancel_command"][-1], "scancel -M lab 517")
+            self.assertEqual((run / "status.yaml").read_bytes(), saved)
+            self.assertEqual(cli("status")[1]["cluster"], "lab")
+            (run.parent / ".demo.job").rename(run.parent / "saved")
+            self.assertNotEqual(cli("cancel")[0], 0)
+            self.assertIn("warning", cli("status")[1])
+            process.assert_not_called()
+
     def test_stage_destination_checks_runtime_paths_before_ssh(self):
         run, cli = self._stage_destination_fixture()
         manifest = load_yaml(run / "run-manifest.yaml")

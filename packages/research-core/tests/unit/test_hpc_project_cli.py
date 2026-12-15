@@ -1293,6 +1293,197 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
 
         self.assertIn("selected-only data sync is currently supported only for adapter-backed BIDS projects", message)
 
+    def _job_control(self):
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
+        self._write_overlay_workspace(workspace)
+        profile = self._write_ssh_config(workspace)
+        root = workspace / "artifacts/runs/example"
+        root.mkdir(parents=True)
+        write_yaml(root / "run-manifest.yaml", {
+            "run_id": root.name, "execution": {"mode": "slurm"}, "slurm": {"job_id": "517"},
+            "hpc": {"ssh_host": "alice@cluster.example"},
+        })
+        write_yaml(root / "status.yaml", {"run_id": root.name, "state": "submitted", "job_id": "517"})
+
+        def cli(action="status", *options):
+            args = ["hpc", action, "--run-id", root.name]
+            if action == "status":
+                args.extend(["--live", "--profile", "interactive-login", "--config", str(profile)])
+            with redirect_stderr(io.StringIO()):
+                return self._run_cli([*args, *options], workspace_root=workspace, artifact_root=workspace / "artifacts")
+
+        child = self.enterContext(mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")))
+        return root, cli, child
+
+    def test_hpc_status_live_rejects_unrelated_or_ambiguous_replies(self):
+        _, cli, process = self._job_control()
+        row = "517\tPENDING\tmy job\talice\t0:00\t(Resources)\n"
+        for output in (row * 2, "banner\n" + row, row.replace("517", "516"), row.replace("517", "517.0"),
+                       row.replace("517", "517_0"), row.replace("PENDING", "UNKNOWN"), "517\tRUNNING",
+                       row.replace("alice", ""), row.replace("0:00", "broken"), " ", row + "\n", row.encode(), None):
+            with self.subTest(output=output):
+                process.side_effect = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, output, "")
+                code, output = cli()
+                self.assertNotEqual(code, 0)
+                self.assertFalse(json.loads(output)["scheduler"]["ok"])
+        for result in (None, OSError("lost"), subprocess.CompletedProcess(["ssh"], 0, row, "")):
+            with self.subTest(result=result):
+                process.side_effect = result if isinstance(result, Exception) else lambda *a, **kw: result
+                self.assertNotEqual(cli()[0], 0)
+        for code, error in ((False, ""), (0.0, ""), (0, "ssh: fatal error"), (1, ""), (0, b"")):
+            with self.subTest(code=code, error=error):
+                process.side_effect = lambda argv, **kw: subprocess.CompletedProcess(argv, code, "", error)
+                self.assertNotEqual(cli()[0], 0)
+
+    def test_hpc_status_live_displays_slurm_elapsed_time(self):
+        _, cli, process = self._job_control()
+        for elapsed in ("00:00", "12:45:34", "2-12:34:56", "INVALID"):
+            row = f"517\tPENDING\tjob\talice\t{elapsed}\t(Resources)\n"
+            process.side_effect = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, row, "")
+            with self.subTest(elapsed=elapsed):
+                self.assertEqual(json.loads(cli()[1])["scheduler"]["elapsed"], elapsed)
+
+    def test_hpc_status_live_refuses_run_changes_during_the_query(self):
+        root, cli, process = self._job_control()
+        for path in (root / "status.yaml", root / "run-manifest.yaml", root.parent / ".example.claim"):
+            def changed(argv, **kw):
+                path.touch()
+                return subprocess.CompletedProcess(argv, 0, "517\tRUNNING\tjob\talice\t0:01\tnode\n", "")
+            process.side_effect = changed
+            with self.subTest(path=path):
+                code, output = cli()
+                self.assertNotEqual(code, 0)
+                self.assertNotIn("RUNNING", output)
+        self.assertEqual(process.call_count, 3)
+
+    def test_hpc_status_jobless_plan_stays_offline_and_unresolved_submission_prevents_cancel(self):
+        root, cli, process = self._job_control()
+        manifest = {"run_id": root.name, "execution": {"mode": "slurm"}}
+        write_yaml(root / "run-manifest.yaml", manifest)
+        status = {"run_id": root.name, "state": "planned"}
+        write_yaml(root / "status.yaml", status)
+        code, output = cli()
+        self.assertEqual(code, 0)
+        self.assertFalse(json.loads(output)["scheduler"]["checked"])
+        code, output = cli("cancel")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)["cancel_command"], [])
+        write_yaml(root / "status.yaml", status | {"state": "submit-uncertain"})
+        self.assertNotEqual(cli("cancel")[0], 0)
+        self.assertNotEqual(cli()[0], 0)
+        process.assert_not_called()
+
+    def test_hpc_status_live_requires_explicit_unique_options_and_consistent_records(self):
+        root, cli, process = self._job_control()
+        for extra in (("--li",), ("--live",), ("--profile", "other"), ("--run-id", root.name),
+                      ("--role", "login", "--role", "robot"), ("--config", str(root / "missing.yaml"))):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                cli("status", *extra)
+        with self.assertRaises(SystemExit):
+            cli("cancel", "--run-id", root.name)
+        for change in ({"job_id": "518"}, {"run_id": "other"}, {"mode": "local"}, {"cluster": "ALL"},
+                       {"cluster": ["site"]}, {"job_id": "517,518"}, {"job_id": False}, {"job_id": 517}):
+            write_yaml(root / "status.yaml", {"run_id": root.name, "state": "submitted", "job_id": "517", **change})
+            with self.subTest(change=change):
+                self.assertNotEqual(cli()[0], 0)
+                self.assertNotEqual(cli("cancel")[0], 0)
+        (root / "status.yaml").write_text('run_id: example\nstate: submitted\njob_id: "516"\njob_id: "517"\n')
+        self.assertNotEqual(cli()[0], 0)
+        self.assertNotEqual(cli("cancel")[0], 0)
+        process.assert_not_called()
+
+    def test_hpc_status_legacy_cancel_without_target_only_records_the_request(self):
+        root, cli, process = self._job_control()
+        write_yaml(root / "run-manifest.yaml", {"run_id": root.name, "execution": {"mode": "slurm"}})
+        code, output = cli("cancel")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(json.loads(output)["cancel_command"], [])
+        self.assertIn("warning", json.loads(output))
+        self.assertIn("state: cancel-requested", (root / "status.yaml").read_text())
+        process.assert_not_called()
+
+    def test_hpc_status_cancel_rechecks_run_at_publication(self):
+        for case in ("status", "manifest", "evidence", "claim", "symlink", "hardlink"):
+            with self.subTest(case=case):
+                root, cli, process = self._job_control()
+                claim = root.parent / ".example.claim"
+                status = root / "status.yaml"
+                saved = root.parent / "saved"
+                saved.write_bytes(status.read_bytes())
+                held = []
+
+                def interrupt(fd):
+                    held.append(claim.is_dir())
+                    if case == "status":
+                        status.write_text('state: submitted\njob_id: "518"\n')
+                    elif case == "manifest":
+                        (root / "run-manifest.yaml").write_text("run_id: other\n")
+                    elif case == "evidence":
+                        (root.parent / ".example.job").mkdir()
+                    elif case == "claim":
+                        if claim.exists():
+                            claim.rename(root.parent / "original")
+                        claim.mkdir()
+                    else:
+                        status.unlink()
+                        (status.symlink_to if case == "symlink" else status.hardlink_to)(saved)
+
+                with mock.patch("os.fsync", side_effect=interrupt):
+                    self.assertNotEqual(cli("cancel")[0], 0)
+                self.assertEqual(held, [True])
+                self.assertIn("518" if case == "status" else "517", status.read_text())
+                self.assertEqual(claim.exists(), case == "claim")
+                self.assertFalse(list(root.glob(".status.yaml.*.tmp")))
+                process.assert_not_called()
+
+    def test_hpc_status_rejects_redirected_artifacts(self):
+        root, cli, process = self._job_control()
+        workspace = root.parents[2]
+        (workspace / "alias").symlink_to(root.parents[1])
+        config = workspace / "WORKSPACE.yaml"
+        text = config.read_text()
+        for value in ("alias", "other/../artifacts"):
+            config.write_text(text.replace("./artifacts", value))
+            for action in ("cancel", "status"):
+                with self.subTest(value=value, action=action), self.assertRaisesRegex(SystemExit, "artifacts"):
+                    cli(action)
+        self.assertIn("submitted", (root / "status.yaml").read_text())
+        process.assert_not_called()
+
+    def test_hpc_status_refuses_unrelated_or_unresolved_jobs(self):
+        root, cli, process = self._job_control()
+        for mode, state, job, dry in (
+            ("local", "completed", "", False), ("plan", "planned", "", False),
+            ("slurm", "submitted", "517", True), ("slurm", "planned", "517", False),
+            ("slurm", "staged", "517", False), ("slurm", "submission-uncertain", "517", False),
+            ("slurm", "submission-uncertain", "", False), ("slurm", "submitted", "", False),
+        ):
+            with self.subTest(mode=mode, state=state, job=job):
+                write_yaml(root / "run-manifest.yaml", {"run_id": root.name, "execution": {"mode": mode, "dry_run": dry}})
+                status = root / "status.yaml"
+                write_yaml(status, {"run_id": root.name, "state": state, "job_id": job})
+                before = status.read_bytes()
+                self.assertNotEqual(cli("cancel")[0], 0)
+                self.assertEqual(status.read_bytes(), before)
+                if job:
+                    self.assertNotEqual(cli()[0], 0)
+        process.assert_not_called()
+
+    def test_hpc_status_cancel_never_writes_through_links(self):
+        root, cli, process = self._job_control()
+        status = root / "status.yaml"
+        original = status.read_bytes()
+        saved = status.rename(root.parent / "saved")
+        for link in (status.symlink_to, status.hardlink_to):
+            with self.subTest(link=link):
+                link(saved)
+                self.assertNotEqual(cli("cancel")[0], 0)
+                self.assertEqual(saved.read_bytes(), original)
+                status.unlink()
+        process.assert_not_called()
+
     def test_hpc_status_live_queries_scheduler(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir)
@@ -1313,13 +1504,10 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 run_root / "status.yaml",
                 {"run_id": "unit-live", "state": "submitted", "job_id": "12345", "last_updated": "2026-01-01T00:00:00+00:00"},
             )
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
-                stdout="12345\tRUNNING\tjob\talice\t00:02\tcompute1\n",
-                stderr="",
-            )
-            with mock.patch("research_platform.core.cli.subprocess.run", return_value=completed) as run_mock:
+            def running(argv, **kwargs):
+                return subprocess.CompletedProcess(argv, 0, "12345\tRUNNING\tjob\talice\t00:02\tcompute1\n", "")
+
+            with mock.patch("subprocess.run", side_effect=running) as run_mock:
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -1370,8 +1558,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                     "last_updated": "2026-01-01T00:00:00+00:00",
                 },
             )
-            completed = subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="", stderr="")
-            with mock.patch("research_platform.core.cli.subprocess.run", return_value=completed) as run_mock:
+            with mock.patch("subprocess.run", side_effect=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", "")) as run_mock:
                 exit_code, output = self._run_cli(
                     [
                         "hpc",

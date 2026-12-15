@@ -45,7 +45,7 @@ The workspace CLI stays orchestration-only:
 - `rp hpc verify data --project <project> [--batch <batch>] [--workflow <workflow>] [--subject-id <subject>] [--session-id <session>] [--task-id <task>] [--run-id <row-run-id>] [--profile <profile>] [--role <role>] [--config <path>]` (checks remote paths over SSH after local resolution)
 - `rp hpc stage --run-id <run_id> [--execute] [--profile <profile>] [--role <role>] [--config <path>]`
 - `rp hpc status --run-id <run_id>`
-- `rp hpc status --run-id <run_id> --live` (immediately uses SSH for one `squeue` query)
+- `rp hpc status --run-id <run_id> --live` (uses SSH for one `squeue` query when a recorded job is available)
 - `rp hpc pull --run-id <run_id> [--profile <profile>] [--role <role>] [--config <path>]`
 - `rp hpc pull --run-id <run_id> --subpath <relative-subpath> --destination <local-destination> --execute [--profile <profile>] [--role <role>] [--config <path>]`
 - `rp hpc pull --run-id <run_id> --execute [--profile <profile>] [--role <role>] [--config <path>]`
@@ -84,9 +84,9 @@ rp --help
   validation.
 - `rp hpc verify data` resolves local selections before checking remote paths
   over SSH. It reads remote data without changing it.
-- `rp hpc status` without `--live` reads recorded local manifest/status state
-  only. `--live` immediately uses SSH for one `squeue` query; it never runs
-  `sacct`, and `not-found-or-completed` is ambiguous rather than success.
+- `rp hpc status` reads recorded local state. With `--live` and a recorded
+  job, it checks the run before using SSH for one `squeue` query. It never
+  runs `sacct`. The outcome `not-found-or-completed` is ambiguous.
 - `rp hpc cancel` has no `--execute` form. It records a local cancellation
   request and may render `scancel`; it does not run the command or confirm
   cancellation.
@@ -126,7 +126,7 @@ Operational notes:
 - With no explicit workflow or batch, verification can report only root checks when adapter inputs are unavailable. Review the number of rows checked.
 - `rp hpc stage` prepares a separate local transfer for a reviewed `rp run slurm` plan. A preview for a different SSH profile is read-only. Stage plans live under `hpc/` and `status.yaml` lives at the run root. Stage and pull require `--execute` for remote operations. Cancel has no `--execute` option: it records local `cancel-requested` state and may render a proposed `scancel` command, but it never runs `scancel` or confirms cancellation.
 - `rp hpc status --run-id <run_id>` reports only the local status recorded for that run and invokes no subprocess. It does not prove scheduler state.
-- `rp hpc status --run-id <run_id> --live` immediately loads the SSH profile, contacts the host, and runs one `squeue` query. It does not run `sacct`, reconcile terminal accounting, or prove output completeness. Empty `squeue` is reported as the deliberately ambiguous `not-found-or-completed`; inspect the scheduler payload's `checked` and `ok` values rather than treating a successful CLI invocation as job success.
+- `rp hpc status --run-id <run_id> --live` checks the recorded job before contacting the SSH host for one `squeue` query. An empty reply gives `not-found-or-completed`. Inspect `checked` and `ok` in the scheduler payload and [verify completion separately](hpc-troubleshooting.md#recorded-state-versus-live-scheduler-state).
 - Check the final exit status of each runtime command. [fMRIPost-AROMA 0.0.12](https://github.com/nipreps/fmripost-aroma/blob/0.0.12/src/fmripost_aroma/cli/run.py#L155-L209) can log “finished successfully” before report generation fails. The unit runner waits for each command to exit and stops on the first failure. Even after a zero exit, verify the expected derivatives and reports for each selected run.
 - `rp hpc stage --execute` and `rp hpc pull --execute` make execution explicit and generic.
 - `rp hpc stage`, `rp hpc pull`, and both plan and execute forms of `rp run submit preprocess bids` can use the same named SSH profile defaults as `rp hpc sync workspace` and `rp hpc sync data`.
@@ -421,11 +421,14 @@ path matches different files under the workspace and the project, supply
 an absolute path inside the workspace.
 Quote names with spaces and avoid glob patterns. Use `--output-notebook`
 for a single `.ipynb` filename without directories or format braces.
+Use a positive integer for `--cpus` and a single plain value without
+spaces for each of `--job-name`, `--mem` and `--time`.
 
 Local and remote runs use `notebook-runs/<project>/<run-id>` under their
 respective artifacts roots. With `--execute`, the SSH command reserves
 a new remote run directory, writes the script and checks its byte count
-with `wc -c` before calling `sbatch`. Check scheduler records and remote
+with `wc -c` before calling `sbatch`. A length mismatch stops submission.
+Matching lengths cannot prove identical contents. Check scheduler records and remote
 outputs to confirm completion.
 
 Preserve older notebook runs that contain only a script. For those runs
@@ -511,13 +514,16 @@ a hidden `.<run-id>.job` directory beside the local run.
 They save `intent.json` there before sending the
 submission command and `acknowledgement.json` after a confirmed reply.
 Keep the directory even if execution stops before dispatch. Its presence
-blocks another stage or submission under that ID, even after a status
-reset. This protection assumes all clients use the same persistent local
+blocks another stage or submission at that local run path, even after a
+status reset. The ID can exist in other run directories. This protection
+assumes all clients use the same persistent local
 run storage and preserve its records.
 
 The `submitted` status records the acknowledged job ID and, when supplied,
-the cluster. It confirms scheduler acceptance only. Check execution and
-completion separately.
+the cluster. For runs with a manifest, live status and the proposed
+cancellation command use that cluster when present. For notebook jobs,
+use the site's scheduler tools. Acknowledgement confirms scheduler acceptance only.
+Check execution and completion separately.
 If the CLI reports `submit-uncertain` or loses the reply, [check the
 scheduler and remote run](hpc-troubleshooting.md#uncertain-slurm-submission)
 before considering another submission.
@@ -646,8 +652,9 @@ env PATH="/tmp/research-platform-venv/bin:$PATH" \
 ```
 
 This status is recorded local state only. Establish terminal scheduler state
-separately before retrieval; `rp hpc status --live` performs one immediate SSH
-`squeue` query, but empty output is ambiguous and it does not run `sacct`.
+separately before retrieval. For a recorded job, `rp hpc status --live`
+queries `squeue` once over SSH. Empty output is ambiguous and the command
+does not run `sacct`.
 
 ```bash
 env PATH="/tmp/research-platform-venv/bin:$PATH" \
