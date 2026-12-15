@@ -283,10 +283,14 @@ saved model again from the verified input bytes and compares every
 report field, including JSON types, before publication.
 
 For generated SLURM logistic commands, `plan_tabular_inputs` takes the
-source bytes and the planned prepared table path. It returns the resolved
-positive label and a training digest covering the split, training-only
+source bytes and the planned prepared table path. It uses the same split
+for label selection and standardization within that snapshot. It returns
+the resolved positive label and a training digest covering the split, training-only
 standardization, prepared table and its run-specific path, ordered
-predictors, target and estimator settings. Core supplies this digest to
+predictors, target and estimator settings. When given an external split,
+`fit_standardization_plan` independently verifies it against the source rows.
+
+Core supplies the training digest to
 training and evaluation for a SLURM training plan. Evaluation uses the
 preprocessing digest recorded in the model without opening `prep.json`.
 For a locally committed model, Core instead supplies the three file digests

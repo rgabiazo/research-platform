@@ -19,6 +19,18 @@ def fit_standardization_plan(
     table_path: str | Path,
 ) -> dict[str, Any]:
     labels, _ = _validate_split(split_manifest, rows=rows, target_column=target_column)
+    return _fit_standardization(
+        rows=rows, feature_columns=feature_columns, target_column=target_column,
+        split_manifest=split_manifest, labels=labels, table_path=table_path,
+    )
+
+
+def _fit_standardization(
+    *, rows: list[dict[str, str]], feature_columns: list[str], target_column: str,
+    split_manifest: dict[str, Any], labels: Iterator[str], table_path: str | Path,
+) -> dict[str, Any]:
+    """Fit using the split and labels just created or verified on these rows."""
+
     fieldnames = list(rows[0])
     columns = _predictors(fieldnames, target_column, feature_columns, split_manifest["unit_column"])
     statistics = {}

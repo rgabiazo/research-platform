@@ -48,6 +48,51 @@ def test_plan_commands_reject_ambiguous_options(route, options, duplicate, capsy
     assert "only once" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(("objective", "positive", "columns"), [
+    ("independent_rows", "1", ["x", "z"]),
+    ("new_groups", "0", ["z", "x"]),
+])
+def test_planning_allocates_once_and_matches_public_preparation(tmp_path, objective, positive, columns):
+    from unittest.mock import patch
+
+    from research_platform.analysis import splits
+    from research_platform.analysis._identity import split_sha256
+    from research_platform.analysis.prediction import plan_tabular_inputs
+    from research_platform.analysis.prep import apply_standardization_plan, fit_standardization_plan
+
+    rows = [
+        {"id": str(i if objective == "independent_rows" else i // 2),
+         "x": str(i), "z": str(i % 3), "target": str(i % 2)}
+        for i in range(8)
+    ]
+    fields = list(rows[0])
+    table = _tabular.write_rows(tmp_path / "source.tsv", fieldnames=fields, rows=rows)
+    design = dict(table_path=table, target_column="target", seed=23, test_fraction=0.5,
+                  objective=objective, unit_column="id")
+    with patch.object(splits, "_allocate", wraps=splits._allocate) as allocate:
+        label, expected = plan_tabular_inputs(
+            source_bytes=table.read_bytes(), feature_columns=columns, model_settings={"positive_label": positive},
+            prepared_table_path="outputs/features.tsv", **design,
+        )
+    assert allocate.call_count == 1
+    assert label == positive and expected is not None
+
+    split = create_split_manifest(rows=rows, **design)
+    inputs = dict(rows=rows, feature_columns=columns, target_column="target", table_path=table)
+    plan = fit_standardization_plan(split_manifest=split, **inputs)
+    _, prepared = apply_standardization_plan(rows=rows, fieldnames=fields, plan=plan, split_manifest=split)
+    fit_partition_model(
+        rows=prepared, target_column="target", table_path="outputs/features.tsv", split_manifest=split,
+        plan=plan, kind="logistic_regression", positive_label=positive, expected_training_sha256=expected,
+    )
+
+    # An externally supplied partition still needs independent verification, even with a matching digest.
+    split["train_rows"], split["test_rows"] = split["test_rows"], split["train_rows"]
+    split["split_sha256"] = split_sha256(split)
+    with pytest.raises(ValueError, match="differ from the design"):
+        fit_standardization_plan(split_manifest=split, **inputs)
+
+
 def test_expected_training_rejects_coherent_leaked_preprocessing(tmp_path):
     from research_platform.analysis._identity import plan_sha256, table_sha256
     from research_platform.analysis._standardization import fit_column

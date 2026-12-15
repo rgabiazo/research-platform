@@ -22,8 +22,8 @@ from research_platform.ml.uncertainty import bootstrap_prediction_intervals
 
 from ._identity import SCHEMA_VERSION, _CANONICAL, _document_sha256, model_sha256, table_sha256, valid_digest
 from ._tabular import _json_from_bytes, _rows_from_bytes, numeric_value
-from .prep import _check_plan, _predictors, _settings_match, fit_standardization_plan
-from .splits import _validate_split, create_split_manifest
+from .prep import _check_plan, _fit_standardization, _predictors, _settings_match
+from .splits import _create_split, _validate_split
 
 
 class TrainingSettings(RegressionSettings, total=False):
@@ -163,7 +163,7 @@ def plan_tabular_inputs(
     if target_column not in names:
         raise ValueError(f"Selected target_column {target_column!r} is not present in the feature table.")
     columns = _predictors(names, target_column, feature_columns, unit_column)
-    split = create_split_manifest(
+    split, labels = _create_split(
         rows=rows, table_path=table_path, target_column=target_column, seed=seed, test_fraction=test_fraction,
         objective=objective, unit_column=unit_column,
     )
@@ -201,8 +201,9 @@ def plan_tabular_inputs(
     label = _training_labels(rows, training_rows, target_column, positive, option="positive_label").positive
     if prepared_table_path is None:
         return label, None
-    plan = fit_standardization_plan(
-        rows=rows, feature_columns=columns, target_column=target_column, split_manifest=split, table_path=table_path,
+    plan = _fit_standardization(
+        rows=rows, feature_columns=columns, target_column=target_column, split_manifest=split,
+        labels=labels, table_path=table_path,
     )
     return label, _training_sha256(
         split_sha256=split["split_sha256"], plan_sha256=plan["plan_sha256"],

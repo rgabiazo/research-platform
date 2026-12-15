@@ -64,6 +64,21 @@ def create_split_manifest(
     split_strategy: str = "stratified_binary",
     stratify_bin_count: int = 5,
 ) -> dict[str, Any]:
+    manifest, _ = _create_split(
+        rows=rows, target_column=target_column, objective=objective, unit_column=unit_column,
+        table_path=table_path, test_fraction=test_fraction, seed=seed,
+        split_strategy=split_strategy, stratify_bin_count=stratify_bin_count,
+    )
+    return manifest
+
+
+def _create_split(
+    *, rows: list[dict[str, str]], target_column: str, objective: str, unit_column: str,
+    table_path: str | Path, test_fraction: float, seed: int,
+    split_strategy: str = "stratified_binary", stratify_bin_count: int = 5,
+) -> tuple[dict[str, Any], Iterator[str]]:
+    """Return the split and its row labels together for use on this source snapshot."""
+
     manifest: dict[str, Any] = {
         "kind": "tabular_split",
         "schema_version": SPLIT_VERSION,
@@ -86,7 +101,11 @@ def create_split_manifest(
         manifest[f"{name}_rows"] = [i for i, assigned in enumerate(membership) if assigned == code]
     manifest["table_sha256"] = table_sha256(rows)
     manifest["split_sha256"] = split_sha256(manifest)
-    return manifest
+    return manifest, _membership_labels(membership)
+
+
+def _membership_labels(membership: bytearray) -> Iterator[str]:
+    return (_SPLIT_NAMES[code - 1] for code in membership)
 
 
 def _class_stratum(label: str) -> str:
@@ -317,4 +336,4 @@ def _validate_split(
                     raise ValueError("Prepared split_set labels differ from the split. Regenerate the features.")
         elif table_sha256(rows) != split_manifest["table_sha256"]:
             raise ValueError("Source table differs from the split. Recreate the split for this table.")
-    return (_SPLIT_NAMES[code - 1] for code in membership), strata
+    return _membership_labels(membership), strata
