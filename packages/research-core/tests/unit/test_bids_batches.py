@@ -24,6 +24,23 @@ class BidsBatchTests(unittest.TestCase):
         self.path = batches.batch_path(self.root, "group A+1")
         self.path.parent.mkdir(parents=True)
 
+    def test_analysis_selectors_validate_all_active_alternatives(self):
+        stage = {
+            "subject_id": ["A+B", "sub-A+B", "007"], "session_id": ["ses-001"],
+            "task_id": ["Study", "rest"], "task": ["task-rest", "Study"], "run_id": [1, "run-02"],
+        }
+        self.assertEqual(batches.analysis_selection({}, stage, {"task": False}), {
+            "subject_id": ["sub-A+B", "sub-007"], "session_id": "ses-001",
+            "task_id": ["task-Study", "task-rest"], "run_id": ["run-1", "run-02"],
+        })
+        for key, value in (
+            ("run_id", [1, True]), ("run_id", 1.5), ("task", ["Study", None]), ("task_id", []),
+            ("subject_id", ["007", {}]), ("session_id", " ses-01"), ("subject_id", "sub-sub-001"),
+            ("task_label", ["task-Study"]), ("task", ["study", "rest"]),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaises(batches.BatchError):
+                batches.analysis_selection({}, stage | {key: value}, {})
+
     def test_preprocessing_selector_precedence_and_literal_aliases(self):
         defaults = {"task_id": "study", "task_label": "task-study", "session_id": "ses-01"}
         dataset = {"task": "other", "task_label": "different", "run_id": "run-02", "subject_id": "002"}

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from inspect import signature
 import os
 import stat
 from pathlib import Path, PurePosixPath
@@ -10,6 +9,7 @@ from typing import Any
 
 from . import bids_batches
 from .config import (
+    analysis_default_stage,
     apply_hpc_target_defaults,
     build_data_root_spec,
     default_project_name,
@@ -23,6 +23,7 @@ from .config import (
     project_has_structured_config,
     project_slice,
     resolve_analysis_external_input_root_declarations,
+    resolve_analysis_setup,
     resolve_bids_dataset_root,
     resolve_bids_input_derivative_root,
     resolve_bids_remote_dataset_root,
@@ -38,7 +39,6 @@ from .config import (
 from .paths import dataset_path, pipeline_path, to_workspace_relative, workspace_paths
 from .tool_adapters import (
     input_root_specs,
-    load_bids_analysis_tool_adapter,
     load_bids_tool_adapter,
     mapped_input_path,
     remote_input_path,
@@ -81,11 +81,8 @@ def _batch_workflow(bundle: dict[str, Any], requested: str, batch: str | None) -
         if requested == "preprocess" and batch in (None, defaults["preprocess"]):
             return "preprocess"
     if analysis:
-        settings = analysis.get("defaults")
+        name = analysis_default_stage(analysis)
         stages = analysis.get("stages")
-        if not isinstance(settings, dict) or not isinstance(settings.get("stage"), str):
-            raise ValueError("Set analysis.defaults.stage in config/analysis.yaml.")
-        name = settings["stage"].strip()
         stage = stages.get(name) if isinstance(stages, dict) else None
         batch_name = stage.get("default_batch") if isinstance(stage, dict) else None
         if not isinstance(batch_name, str) or not batch_name.strip():
@@ -106,44 +103,6 @@ def _batch_workflow(bundle: dict[str, Any], requested: str, batch: str | None) -
     if batch is None and defaults["preprocess"] and defaults["preprocess"] != defaults["analysis"]:
         return "preprocess"
     raise ValueError("Ambiguous BIDS batch. Choose --workflow preprocess or --workflow analysis.")
-
-
-def _validate_selected_analysis(context: dict[str, Any], tool: str, adapter: Any) -> None:
-    if context["analysis_stage_name"] != "first_level":
-        raise ValueError("Set analysis.defaults.stage to first_level for BIDS analysis.")
-    if not isinstance(context["analysis_stage"].get("validation", {}), dict):
-        raise ValueError("Define analysis.stages.first_level.validation as a mapping in config/analysis.yaml.")
-    analysis = context["analysis"]
-    defaults = analysis["defaults"]
-    if adapter is None:
-        raise ValueError(f"Unknown analysis tool {tool!r}. Check analysis.tools in config/analysis.yaml.")
-    if not isinstance(analysis["tools"].get(str(defaults.get("tool", ""))), dict):
-        raise ValueError("Select an existing analysis.defaults.tool in config/analysis.yaml.")
-    if not isinstance(context["analysis_models"].get(str(defaults.get("model_ref", ""))), dict):
-        raise ValueError("Select an existing analysis.defaults.model_ref in config/analysis.yaml.")
-    inputs = context["analysis_inputs"]
-    if not isinstance(inputs, dict) or not inputs:
-        raise ValueError("Define analysis.inputs in config/analysis.yaml.")
-    for key, config in inputs.items():
-        if not isinstance(config, dict):
-            raise ValueError(f"Define analysis.inputs.{key} as a mapping in config/analysis.yaml.")
-    if adapter.tool_name() != tool:
-        raise ValueError(f"Check analysis.tools.{tool}.adapter. It declares tool {adapter.tool_name()!r}.")
-    # Preprocessing adapters have the same method names without analysis context.
-    try:
-        signature(adapter.discover_batch_rows).bind_partial(context=context)
-        signature(adapter.expected_remote_input_files).bind_partial(context=context)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Set analysis.tools.{tool}.adapter to a BIDS analysis adapter.") from exc
-    model_ref = context["analysis_model_ref"]
-    model = context["analysis_model"]
-    if not isinstance(model, dict) or not model:
-        raise ValueError(f"Check analysis model_ref {model_ref!r} and the model in config/analysis/models.")
-    validate_model = getattr(adapter, "validate_model_document", None)
-    if callable(validate_model):
-        errors = validate_model(model_name=model_ref, document={"model": model})
-        if errors:
-            raise ValueError(f"Invalid analysis model {model_ref!r}: " + " ".join(errors))
 
 
 def build_project_hpc_context(
@@ -239,33 +198,13 @@ def build_project_hpc_context(
                     requires_input_derivative = tool_adapter.requires_input_derivative()
             elif context["analysis"]:
                 requires_input_derivative = True
-                analysis_defaults = context["analysis"].get("defaults", {})
-                analysis_stage_name = str(analysis_defaults.get("stage", "")).strip()
-                analysis_stage = context["analysis"].get("stages", {}).get(analysis_stage_name, {})
-                analysis_model_ref = str(
-                    analysis_stage.get("model_ref") or analysis_defaults.get("model_ref") or ""
-                ).strip()
-                context["analysis_inputs"] = context["analysis"].get("inputs", {})
-                context["analysis_stage_name"] = analysis_stage_name
-                context["analysis_stage"] = analysis_stage if isinstance(analysis_stage, dict) else {}
-                context["analysis_model_ref"] = analysis_model_ref
-                context["analysis_model"] = (
-                    context.get("analysis_models", {}).get(analysis_model_ref, {})
-                    if analysis_model_ref
-                    else {}
-                )
-                tools = context["analysis"].get("tools", {})
-                default_tool_name = str(analysis_stage.get("tool") or analysis_defaults.get("tool", "")).strip()
-                tool_entry = tools.get(default_tool_name) if isinstance(tools, dict) else None
-                if isinstance(tool_entry, dict):
-                    try:
-                        tool_adapter = load_bids_analysis_tool_adapter(tool_entry)
-                    except ValueError as exc:
-                        if context.get("bids_workflow") == "analysis":
-                            raise
-                        validation_errors.append(str(exc))
-                if context.get("bids_workflow") == "analysis":
-                    _validate_selected_analysis(context, default_tool_name, tool_adapter)
+                try:
+                    context.update(resolve_analysis_setup(context["analysis"], context["analysis_models"]))
+                    tool_adapter = context["tool_adapter"]
+                except ValueError as exc:
+                    if context.get("bids_workflow") == "analysis":
+                        raise
+                    validation_errors.append(str(exc))
             if context["analysis"]:
                 requires_input_derivative = True
             if requires_input_derivative:
@@ -335,7 +274,7 @@ def build_project_hpc_context(
 
         # Check the selected adapter before project validation invokes its hooks.
         context["validation_errors"] = [
-            *validate_project_bundle(bundle, root=workspace_root),
+            *validate_project_bundle(bundle, root=workspace_root, check_analysis_selection=False),
             *context["validation_errors"],
         ]
 

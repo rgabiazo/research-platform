@@ -85,9 +85,9 @@ def validate_model_document(
     if not isinstance(model, Mapping):
         return ["Model document must contain a top-level 'model' mapping."]
 
-    declared_name = _optional_text(model.get("name"))
-    if declared_name is None:
-        errors.append("model.name must be defined.")
+    declared_name = model.get("name")
+    if not isinstance(declared_name, str) or not declared_name or declared_name != declared_name.strip():
+        errors.append("model.name must be a nonempty string without surrounding whitespace.")
     elif declared_name != model_name:
         errors.append(f"model.name {declared_name!r} must match the file name {model_name!r}.")
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from importlib import import_module
+from inspect import signature
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Protocol, runtime_checkable
 
@@ -341,11 +342,13 @@ def load_bids_tool_adapter(preprocessing: Mapping[str, Any]) -> BidsToolAdapter:
     )
 
 
-def load_bids_analysis_tool_adapter(tool_entry: Mapping[str, Any]) -> BidsAnalysisToolAdapter:
-    adapter_ref = str(tool_entry.get("adapter", "")).strip()
-    if not adapter_ref:
+def load_bids_analysis_tool_adapter(
+    tool_entry: Mapping[str, Any], *, tool_name: str | None = None,
+) -> BidsAnalysisToolAdapter:
+    adapter_ref = tool_entry.get("adapter")
+    if not isinstance(adapter_ref, str) or not adapter_ref or adapter_ref != adapter_ref.strip():
         raise ValueError("config/analysis.yaml must define analysis.tools.<tool>.adapter for the BIDS analysis slice.")
-    return _load_adapter(
+    adapter = _load_adapter(
         adapter_ref,
         required_methods=(
             "tool_name",
@@ -360,6 +363,17 @@ def load_bids_analysis_tool_adapter(tool_entry: Mapping[str, Any]) -> BidsAnalys
         ),
         ref_label="analysis.tools.<tool>.adapter",
     )
+    if tool_name is not None:
+        declared = adapter.tool_name()
+        if declared != tool_name:
+            raise ValueError(f"The adapter declares tool {declared!r} and must be configured under that name.")
+    # Preprocessing adapters expose the same method names without analysis context.
+    try:
+        signature(adapter.discover_batch_rows).bind_partial(context={})
+        signature(adapter.expected_remote_input_files).bind_partial(context={})
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Set analysis.tools.{tool_name or '<tool>'}.adapter to a BIDS analysis adapter.") from exc
+    return adapter
 
 
 def registered_bids_tools() -> tuple[str, ...]:

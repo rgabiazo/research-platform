@@ -79,6 +79,7 @@ from .config import (
     ConfigurationParseError,
     ProjectOverlayNotFoundError,
     WorkspaceRootNotFoundError,
+    analysis_default_stage,
     apply_hpc_target_defaults,
     build_data_root_spec,
     dump_yaml,
@@ -105,6 +106,8 @@ from .config import (
     resolve_bids_remote_input_derivative_root,
     resolve_project_hpc_data_root_declarations,
     resolve_analysis_external_input_root_declarations,
+    resolve_analysis_setup,
+    resolve_analysis_tool,
     resolve_env_value,
     resolve_workspace_hpc_runtime_default,
     summarize_bundle,
@@ -163,7 +166,6 @@ from .tabular_output_transaction import (
 )
 from .provision import build_project_data_sync_plan, build_project_sync_plan, build_provision_plan, build_workspace_sync_plan
 from .tool_adapters import (
-    load_bids_analysis_tool_adapter,
     load_bids_tool_adapter,
     load_registered_bids_analysis_tool_adapter,
     load_registered_bids_tool_adapter,
@@ -1295,7 +1297,7 @@ def _add_bids_run_filter_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_analysis_model_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--project", default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
-    parser.add_argument("--tool", default=None, help="Analysis tool name. Defaults to analysis.defaults.tool when configured.")
+    parser.add_argument("--tool", action=_RunSelector, help="Analysis tool name. Defaults to analysis.defaults.tool when configured.")
 
 
 def _add_bids_selector_args(parser: argparse.ArgumentParser) -> None:
@@ -8477,33 +8479,8 @@ def _resolve_analysis_model_authoring_adapter(
     context: dict[str, Any],
     requested_tool: str | None,
 ) -> tuple[str, dict[str, Any], Any]:
-    requested = _normalize_optional_cli_value(requested_tool)
-    defaults = context["analysis"].get("defaults", {})
-    default_tool = _normalize_optional_cli_value(defaults.get("tool")) if isinstance(defaults, dict) else None
-    tool_name = requested or default_tool
-    if tool_name is None:
-        raise SystemExit(
-            json.dumps(
-                {
-                    "error": (
-                        "Unable to infer an analysis tool for model authoring. "
-                        "Provide --tool or configure analysis.defaults.tool."
-                    )
-                },
-                indent=2,
-            )
-        )
-    tools = context["analysis"].get("tools", {})
-    tool_entry = tools.get(tool_name) if isinstance(tools, dict) else None
-    if not isinstance(tool_entry, dict):
-        raise SystemExit(
-            json.dumps(
-                {"error": f"config/analysis.yaml does not define analysis.tools.{tool_name}."},
-                indent=2,
-            )
-        )
+    tool_name, tool_entry, adapter = resolve_analysis_tool(context["analysis"], requested_tool)
     try:
-        adapter = load_bids_analysis_tool_adapter(tool_entry)
         authoring_adapter = require_bids_analysis_model_authoring_adapter(adapter, tool_name=tool_name)
     except ValueError as exc:
         raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
@@ -10336,8 +10313,9 @@ def _build_hpc_data_verification_plan(
     row_source = ""
     resolved_batch_name = _default_context_batch_name(project_context) if batch_name is None else batch_name
     batch_path = None
-    if project_context.get("slice") == "bids" and not project_context.get("analysis"):
-        selectors = _resolve_bids_selection(selectors, project_context)
+    if project_context.get("slice") == "bids":
+        resolve_selection = _resolve_analysis_selection if project_context.get("analysis") else _resolve_bids_selection
+        selectors = resolve_selection(selectors, project_context)
         require_rows = require_rows or bool(selectors)
     if resolved_batch_name is not None and project_context.get("slice") == "bids":
         batch_path = bids_batches.batch_path(project_context["project_root"], resolved_batch_name)
@@ -10395,9 +10373,7 @@ def _build_hpc_data_verification_plan(
             elif raw_auxiliary_paths:
                 auxiliary_paths = verification_paths(list(raw_auxiliary_paths))
 
-    if layer_b_note and project_context.get("slice") == "bids" and (
-        require_rows or batch_name or (project_context.get("analysis") and _resolve_analysis_selection(selectors, project_context))
-    ):
+    if layer_b_note and project_context.get("slice") == "bids" and (require_rows or batch_name):
         raise ValueError(f"Cannot verify the selected BIDS rows: {layer_b_note}.")
 
     paths = []
@@ -10449,14 +10425,13 @@ def _resolve_hpc_data_verification_rows(
     explicit_batch: bool = False,
 ) -> tuple[list[dict[str, str]], str, str]:
     if project_context.get("analysis"):
-        effective = _resolve_analysis_selection(selectors, project_context)
         if batch_path is not None and batch_path.exists():
             rows = list(_read_analysis_table(batch_path).rows)
             if rows:
-                return _filter_bids_rows(rows, effective), "batch manifest", ""
+                return _filter_bids_rows(rows, selectors), "batch manifest", ""
         if explicit_batch:
             raise SystemExit(f"Analysis batch is missing or empty: {batch_path}. Discover the requested batch first.")
-        return _discover_analysis_rows(project_context, effective), "adapter discovery", ""
+        return _discover_analysis_rows(project_context, selectors), "adapter discovery", ""
 
     table = _read_preprocessing_table(
         batch_path, project_context["tool_adapter"], project_context["preprocessing"]
@@ -10813,7 +10788,9 @@ def _build_context(
     expected_batch: manifests.ManifestTable | None = None,
 ) -> dict[str, Any]:
     bundle, resolved_root = _load_bundle(project_name)
-    errors = validate_project_bundle(bundle, root=resolved_root, require_default_batch=require_default_batch)
+    errors = validate_project_bundle(
+        bundle, root=resolved_root, require_default_batch=require_default_batch, check_analysis_selection=False,
+    )
     if errors:
         raise SystemExit(json.dumps({"valid": False, "errors": errors}, indent=2))
 
@@ -10900,7 +10877,9 @@ def _build_analysis_context(
     expected_batch_rows: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     bundle, resolved_root = _load_bundle(project_name)
-    errors = validate_project_bundle(bundle, root=resolved_root, require_default_batch=require_default_batch)
+    errors = validate_project_bundle(
+        bundle, root=resolved_root, require_default_batch=require_default_batch, check_analysis_selection=False,
+    )
     if errors:
         raise SystemExit(json.dumps({"valid": False, "errors": errors}, indent=2))
 
@@ -10909,28 +10888,13 @@ def _build_analysis_context(
     analysis = bundle["analysis"]["analysis"]
     analysis_models = bundle.get("analysis_models", {}).get("models", {})
     analysis_groupings = bundle.get("analysis_groupings", {}).get("groupings", {})
-    defaults = analysis.get("defaults", {})
     compute = bundle["compute"]["compute"]
 
-    selected_stage_name = _normalize_optional_cli_value(stage_name) or str(defaults["stage"])
-    stage_config = analysis.get("stages", {}).get(selected_stage_name)
-    if not isinstance(stage_config, dict):
-        raise SystemExit(json.dumps({"error": f"Unknown analysis stage: {selected_stage_name}"}, indent=2))
-    if selected_stage_name != "first_level":
-        raise SystemExit(json.dumps({"error": "The analysis action supports only analysis stage first_level."}, indent=2))
-
-    selected_tool_name = str(stage_config.get("tool") or defaults["tool"])
-    tool_entry = analysis.get("tools", {}).get(selected_tool_name)
-    if not isinstance(tool_entry, dict):
-        raise SystemExit(json.dumps({"error": f"Unknown analysis tool: {selected_tool_name}"}, indent=2))
-
-    resolved_model_ref = _normalize_optional_cli_value(model_ref) or str(stage_config.get("model_ref") or defaults["model_ref"])
-    selected_model = analysis_models.get(resolved_model_ref)
-    if not isinstance(selected_model, dict):
-        raise SystemExit(json.dumps({"error": f"Unknown analysis model ref: {resolved_model_ref}"}, indent=2))
-
-    runtime_profile_name = str(tool_entry.get("runtime_profile", "")).strip()
-    runtime_profile = _resolve_analysis_runtime_profile(compute, runtime_profile_name)
+    selected = resolve_analysis_setup(
+        analysis, analysis_models, compute=compute, stage_name=stage_name, model_ref=model_ref,
+    )
+    stage_config = selected["analysis_stage"]
+    runtime_profile = _resolve_analysis_runtime_profile(compute, selected["runtime_profile_name"])
     merged_compute = _merge_analysis_runtime_profile_compute(compute, runtime_profile)
 
     selected_batch = stage_config["default_batch"] if batch_name is None else batch_name
@@ -10953,16 +10917,9 @@ def _build_analysis_context(
         "dataset": dataset_config,
         "compute": merged_compute,
         "analysis": analysis,
-        "analysis_inputs": analysis.get("inputs", {}),
         "analysis_models": analysis_models,
         "analysis_groupings": analysis_groupings,
-        "analysis_stage_name": selected_stage_name,
-        "analysis_stage": stage_config,
-        "analysis_tool_name": selected_tool_name,
-        "analysis_tool": tool_entry,
-        "analysis_model_ref": resolved_model_ref,
-        "analysis_model": selected_model,
-        "runtime_profile_name": runtime_profile_name,
+        **selected,
         "runtime_profile": runtime_profile,
         "hpc_target": bundle.get("hpc_target"),
         "batch": {
@@ -10982,7 +10939,6 @@ def _build_analysis_context(
     context["remote_input_derivative_root"] = resolve_bids_remote_input_derivative_root(bundle)
     context["pipeline_root"] = pipeline_path(resolved_root, workspace, analysis["pipeline"])
     context["pipeline_defaults"] = load_yaml(context["pipeline_root"] / "config" / "defaults.yaml")
-    context["tool_adapter"] = load_bids_analysis_tool_adapter(tool_entry)
     context["analysis_input_roots"] = _resolve_analysis_input_roots_for_context(
         analysis=analysis,
         workspace_root=resolved_root,
@@ -11161,14 +11117,15 @@ def _default_project_batch_name(bundle: dict[str, Any]) -> str | None:
     if isinstance(preprocessing, dict) and preprocessing.get("default_batch"):
         return str(preprocessing["default_batch"])
     analysis = bundle.get("analysis", {}).get("analysis", {})
-    if not isinstance(analysis, dict):
+    return _default_analysis_batch_name(analysis)
+
+
+def _default_analysis_batch_name(analysis: dict[str, Any]) -> str | None:
+    if not isinstance(analysis, dict) or not analysis:
         return None
-    defaults = analysis.get("defaults", {})
-    stage_name = str(defaults.get("stage", "")).strip()
-    stage = analysis.get("stages", {}).get(stage_name)
-    if isinstance(stage, dict) and stage.get("default_batch"):
-        return str(stage["default_batch"])
-    return None
+    stages = analysis.get("stages")
+    stage = stages.get(analysis_default_stage(analysis)) if isinstance(stages, dict) else None
+    return stage.get("default_batch") if isinstance(stage, dict) else None
 
 
 def _default_context_batch_name(context: dict[str, Any]) -> str | None:
@@ -11178,14 +11135,7 @@ def _default_context_batch_name(context: dict[str, Any]) -> str | None:
     analysis_stage = context.get("analysis_stage")
     if isinstance(analysis_stage, dict) and analysis_stage.get("default_batch"):
         return str(analysis_stage["default_batch"])
-    analysis = context.get("analysis", {})
-    if isinstance(analysis, dict):
-        defaults = analysis.get("defaults", {})
-        stage_name = str(defaults.get("stage", "")).strip()
-        stage = analysis.get("stages", {}).get(stage_name)
-        if isinstance(stage, dict) and stage.get("default_batch"):
-            return str(stage["default_batch"])
-    return None
+    return _default_analysis_batch_name(context.get("analysis", {}))
 
 
 def _resolve_analysis_runtime_profile(compute: dict[str, Any], runtime_profile_name: str) -> dict[str, Any]:
@@ -14993,21 +14943,7 @@ def _read_analysis_table(
 def _resolve_analysis_selection(
     overrides: dict[str, object], context: dict[str, Any]
 ) -> dict[str, object]:
-    stage = context.get("analysis_stage", {})
-    dataset = context.get("dataset", {})
-    filters = {}
-    for key in ("subject_id", "session_id", "task_id", "run_id"):
-        filters[key] = (
-            normalize_filter_values(overrides.get(key))
-            or normalize_filter_values(stage.get(key))
-            or normalize_filter_values(dataset.get(key))
-            or (normalize_filter_values(dataset.get("task")) if key == "task_id" else ())
-        )
-    selection = {}
-    for key, values in _normalized_bids_filter_manifest(filters).items():
-        labels = list(dict.fromkeys(values))
-        selection[key] = labels[0] if len(labels) == 1 else labels
-    return selection
+    return bids_batches.analysis_selection(overrides, context.get("analysis_stage", {}), context.get("dataset", {}))
 
 
 def _discover_analysis_rows(

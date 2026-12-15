@@ -1014,6 +1014,9 @@ class AnalysisCliTests(unittest.TestCase):
         # Leave tool resolution with no selector that could independently require row checks.
         for field, value, error in (
             ("stages.first_level.model_ref", "undefined", "model"),
+            ("stages.first_level.model_ref", False, "model_ref"),
+            ("stages.first_level.tool", {}, "tool"),
+            ("stages.first_level.subject_id", ["007", ""], "subject_id"),
             ("defaults.model_ref", "undefined", "model"),
             ("stages.first_level.tool", "undefined", "tool"),
             ("stages.first_level.tool", "fmripost_aroma", "adapter"),
@@ -1292,6 +1295,233 @@ class AnalysisCliTests(unittest.TestCase):
                 self.assertIn("submission_identity", saved)
                 saved.pop("submission_identity")
                 self.assertEqual((stage / "run-manifest.yaml").read_bytes(), dump_yaml(saved).encode())
+
+    def test_effective_scope_invalid_config_stops_before_discovery_and_planning(self):
+        root, cli, verify, batch, config = self._scope_fixture()
+        discover = self.enterContext(mock.patch(
+            "research_platform.neuro.fsl.feat.adapter.FeatAnalysisAdapter.discover_batch_rows",
+            side_effect=AssertionError("unexpected discovery"),
+        ))
+        original = config.read_bytes()
+        for section, field, value in (
+            ("defaults", "stage", " first_level "),
+            ("defaults", "model_ref", " task_glm "),
+            ("defaults", "tool", False),
+            ("first_level", "tool", 0),
+            ("first_level", "model_ref", []),
+            ("first_level", "model_ref", " task_glm "),
+            ("first_level", "task_id", []),
+            ("first_level", "task_id", [""]),
+            ("first_level", "subject_id", ["007", ""]),
+            ("first_level", "session_id", [" "]),
+            ("first_level", "run_id", False),
+        ):
+            config.write_bytes(original)
+            document = load_yaml(config)
+            analysis = document["analysis"]
+            target = analysis["defaults"] if section == "defaults" else analysis["stages"][section]
+            target[field] = value
+            write_yaml(config, document)
+            with self.subTest(section=section, field=field, value=value):
+                code, output = cli("config", "validate")
+                self.assertEqual(code, 1, output)
+                self.assertIn(field, output)
+            for command in (
+                ("batch", "discover", "analysis", "bids", "--batch", "invalid"),
+                ("run", "plan", "analysis", "bids", "--run-id", "invalid"),
+                ("hpc", "verify", "data"),
+            ):
+                with self.subTest(command=command, field=field, value=value), self.assertRaisesRegex(SystemExit, field):
+                    cli(*command)
+        verify.assert_not_called()
+        discover.assert_not_called()
+        self.assertFalse(batch.with_name("invalid.tsv").exists())
+        self.assertFalse((root / "artifacts/runs/invalid").exists())
+
+    def _assert_invalid_analysis(self, cli, error, *, check_verify=True):
+        with self.subTest(command="config validate"):
+            code, output = cli("config", "validate")
+            self.assertEqual(code, 1, output)
+            self.assertIn(error, output)
+        commands = [
+            ("run", "plan", "analysis", "bids", "--run-id", "invalid"),
+            ("run", "slurm", "analysis", "bids", "--run-id", "invalid"),
+            ("batch", "discover", "analysis", "bids", "--batch", "invalid"),
+        ]
+        if check_verify:
+            commands.append(("hpc", "verify", "data", "--workflow", "analysis"))
+        for command in commands:
+            with self.subTest(command=command), self.assertRaisesRegex(SystemExit, error):
+                cli(*command)
+
+    def test_model_authoring_validates_only_the_effective_tool(self):
+        _, cli, _, _, config = self._scope_fixture()
+        document = load_yaml(config)
+        analysis = document["analysis"]
+        tools = analysis["tools"]
+        tools["other"] = dict(tools["feat"])
+        tools["invalid"] = {"adapter": "research_platform.core.config:parse_yaml"}
+        for default in ("other", "invalid", " feat ", False, None):
+            analysis["defaults"]["tool"] = default
+            write_yaml(config, document)
+            for target in ("task_glm", "--all"):
+                command = ("analysis", "model", "validate", target)
+                with self.subTest(default=default, target=target), self.assertRaisesRegex(SystemExit, "tool"):
+                    cli(*command)
+                with self.subTest(default=default, target=target, override="feat"):
+                    code, output = cli(*command, "--tool", "feat")
+                    self.assertEqual(code, 0)
+                    self.assertEqual(json.loads(output)["tool"], "feat")
+
+    def test_model_authoring_rejects_ambiguous_explicit_tool_before_writes(self):
+        _, cli, _, _, config = self._scope_fixture()
+        document = load_yaml(config)
+        tools = document["analysis"]["tools"]
+        tools["other"] = dict(tools["feat"])
+        write_yaml(config, document)
+        for command in (
+            ("validate", "task_glm"), ("validate", "--all"), ("show", "task_glm"),
+            ("init", "draft", "--template", "basic"), ("copy", "task_glm", "copied"),
+        ):
+            for args in (("other",), (" feat ",), ("",), ("other", "--tool", "feat"), ("feat", "--tool", "feat")):
+                with self.subTest(command=command, args=args), self.assertRaises(SystemExit):
+                    cli("analysis", "model", *command, "--tool", *args)
+        self.assertFalse((config.parent / "analysis/models/draft.yaml").exists())
+        self.assertFalse((config.parent / "analysis/models/copied.yaml").exists())
+
+    def test_analysis_model_identity_cannot_be_shadowed_by_other_files(self):
+        root, cli, verify, batch, config = self._scope_fixture()
+        path = config.parent / "analysis/models/task_glm.yaml"
+        document = load_yaml(path)
+        document["model"]["contrasts"][0]["weights"] = [-1, 0, 0]
+        for stem, name in (("AAA", "task_glm"), ("zzz", "task_glm"), ("zzz", " zzz "), ("zzz", ""), ("zzz", None)):
+            other = path.with_name(f"{stem}.yaml")
+            document["model"]["name"] = name
+            write_yaml(other, document)
+            with self.subTest(stem=stem, name=name):
+                self._assert_invalid_analysis(cli, "model.name")
+                self.assertEqual(cli("analysis", "model", "validate", "--all")[0], 1)
+                self.assertEqual(cli("analysis", "model", "validate", "task_glm")[0], 0)
+            other.unlink()
+        verify.assert_not_called()
+        self.assertFalse((root / "artifacts/runs/invalid").exists())
+        self.assertFalse(batch.with_name("invalid.tsv").exists())
+
+    def test_analysis_model_identity_requires_model_mapping_only_for_analysis(self):
+        _, cli, _, _, config, _ = self._mixed_scope()
+        path = config.parent / "analysis/models/task_glm.yaml"
+        write_yaml(path, load_yaml(path)["model"])
+        self.assertEqual(cli("analysis", "model", "validate", "--all")[0], 1)
+        with self.assertRaisesRegex(SystemExit, "model.name"):
+            cli("hpc", "verify", "data", "--workflow", "analysis")
+        self.assertIn("Workflow: preprocess", cli("hpc", "verify", "data", "--workflow", "preprocess")[1])
+
+    def test_analysis_selected_tool_must_match_adapter_and_profile(self):
+        _, cli, verify, _, config = self._scope_fixture()
+        document = load_yaml(config)
+        analysis = document["analysis"]
+        for tool, settings, error in (
+            ("another", dict(analysis["tools"]["feat"]), "adapter"),
+            ("fmripost_aroma", {"adapter": "research_platform.neuro.fmripost_aroma.adapter:FmripostAromaAdapter",
+                                "runtime_profile": "fsl"}, "adapter"),
+            ("unavailable", {"adapter": "missing", "runtime_profile": "fsl"}, "adapter"),
+            ("feat", dict(analysis["tools"]["feat"], runtime_profile="missing"), "tool_profiles"),
+        ):
+            analysis["stages"]["first_level"]["tool"] = tool
+            analysis["tools"][tool] = settings
+            write_yaml(config, document)
+            with self.subTest(tool=tool):
+                self._assert_invalid_analysis(cli, error, check_verify=tool != "feat")
+        verify.assert_not_called()
+
+    def test_analysis_selected_tool_without_profile_table_keeps_existing_defaults(self):
+        root, cli, _, _, config = self._scope_fixture()
+        compute = config.with_name("compute.yaml")
+        document = load_yaml(compute)
+        del document["compute"]["tool_profiles"]
+        write_yaml(compute, document)
+        cli("run", "plan", "analysis", "bids", "--run-id", "implicit")
+        saved = load_yaml(root / "artifacts/runs/implicit/run-manifest.yaml")
+        self.assertEqual(saved["tool"]["runtime_profile"], {"name": "fsl", "config": {}})
+
+    def test_analysis_selected_tool_rejects_invalid_adapter_factory(self):
+        _, cli, _, _, config = self._scope_fixture()
+        document = load_yaml(config)
+        document["analysis"]["tools"]["feat"]["adapter"] = "research_platform.core.config:parse_yaml"
+        write_yaml(config, document)
+        with self.assertRaisesRegex(SystemExit, "adapter"):
+            cli("run", "plan", "analysis", "bids", "--run-id", "invalid")
+
+    def test_analysis_selected_model_validation_follows_overrides(self):
+        root, cli, verify, batch, config = self._scope_fixture()
+        path = config.parent / "analysis/models/task_glm.yaml"
+        alternate = load_yaml(path)
+        alternate["model"].update(name="alternate", ev_order=[])
+        write_yaml(path.with_name("alternate.yaml"), alternate)
+        self.assertEqual(cli("config", "validate")[0], 0)
+        with self.assertRaisesRegex(SystemExit, "ev_order"):
+            cli("run", "plan", "analysis", "bids", "--model", "alternate", "--run-id", "invalid")
+        document = load_yaml(config)
+        document["analysis"]["stages"]["first_level"]["model_ref"] = "alternate"
+        write_yaml(config, document)
+        self._assert_invalid_analysis(cli, "ev_order")
+        with self.assertRaisesRegex(SystemExit, "ev_order"):
+            cli("run", "submit", "analysis", "bids", "--discover", "--batch", "invalid", "--run-id", "auto")
+        verify.assert_not_called()
+        self.assertFalse(batch.with_name("invalid.tsv").exists())
+        self.assertFalse((root / "artifacts/runs/invalid").exists())
+        cli("run", "plan", "analysis", "bids", "--model", "task_glm", "--run-id", "chosen")
+        saved = load_yaml(root / "artifacts/runs/chosen/run-manifest.yaml")
+        self.assertEqual(saved["analysis"]["model_ref"], "task_glm")
+
+    def test_effective_scope_preserves_selected_model_and_cli_override(self):
+        root, cli, verify, _, config = self._scope_fixture()
+        model = config.parent / "analysis/models/task_glm.yaml"
+        alternate = load_yaml(model)
+        alternate["model"]["name"] = "Second"
+        alternate["model"]["contrasts"][0]["weights"] = [-1, 0, 0]
+        write_yaml(model.with_name("Second.yaml"), alternate)
+        document = load_yaml(config)
+        stage = document["analysis"]["stages"]["first_level"]
+        stage.update(model_ref="Second", task_id=["study", "task-rest"], run_id=["run-01", "02"])
+        write_yaml(config, document)
+        for expected, args in (("Second", ()), ("task_glm", ("--model", "task_glm"))):
+            cli("run", "plan", "analysis", "bids", "--run-id", expected, *args)
+            saved = load_yaml(root / "artifacts/runs" / expected / "run-manifest.yaml")
+            self.assertEqual(saved["analysis"]["model_ref"], expected)
+            self.assertEqual(saved["analysis"]["model"]["name"], expected)
+            weights = saved["analysis"]["model"]["contrasts"][0]["weights"]
+            self.assertEqual(weights, [-1, 0, 0] if expected == "Second" else [1, 0, 0])
+            self.assertEqual(saved["batch"]["row_count"], 12)
+        cli("hpc", "verify", "data")
+        self.assertEqual(sum(path.endswith(".nii.gz") for path in verify.call_args.kwargs["paths"]), 12)
+
+    def test_effective_scope_dataset_aliases_and_nullable_overrides(self):
+        root, cli, verify, batch, config = self._scope_fixture()
+        document = load_yaml(config)
+        document["analysis"]["stages"]["first_level"].update(
+            task_id=None, model_ref=None, tool=None, run_id=["run-01", "02"]
+        )
+        write_yaml(config, document)
+        dataset = config.with_name("dataset.yaml")
+        document = load_yaml(dataset)
+        document["dataset"]["task_label"] = "rest"
+        write_yaml(dataset, document)
+        cli("batch", "discover", "analysis", "bids", "--batch", "alias")
+        discovered = batch.with_name("alias.tsv").read_text().splitlines()
+        self.assertEqual(len(discovered), 7)
+        self.assertTrue(all("task-rest" in row for row in discovered[1:]))
+        document["dataset"].update(task_id="study", task="task-study")
+        write_yaml(dataset, document)
+        for command in (("hpc", "verify", "data"), ("run", "slurm", "analysis", "bids", "--run-id", "conflict")):
+            with self.assertRaisesRegex(SystemExit, "task"):
+                cli(*command)
+        verify.assert_not_called()
+        cli("run", "plan", "analysis", "bids", "--run-id", "override", "--task-id", "study")
+        saved = load_yaml(root / "artifacts/runs/override/run-manifest.yaml")
+        self.assertEqual(saved["batch"]["row_count"], 6)
+        cli("hpc", "verify", "data", "--task-id", "study")
+        self.assertEqual(sum(path.endswith(".nii.gz") for path in verify.call_args.kwargs["paths"]), 6)
 
     def test_effective_scope_discovery_plan_slurm_and_verify(self):
         root, cli, verify, batch, config = self._scope_fixture()

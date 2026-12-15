@@ -1030,10 +1030,13 @@ The planner checks the header without loading voxel data. It converts
 seconds, milliseconds or microseconds to seconds, so a header interval of
 1250 ms gives `set fmri(tr) 1.25`.
 
-Check matching BOLD JSON files in the image directory and its ancestors
-up to the derivative dataset root. The planner also checks the raw
-dataset root and its corresponding subject, optional session and `func/`
-directories. After resolving the configured roots, the planner rejects
+Check matching BOLD JSON files in the image directory and its ancestors.
+The search stops after the first directory that is a declared root, contains
+`dataset_description.json` or sits directly under `derivatives/`. If no
+declared root contains the image, this search stays in its directory.
+For each configured root outside that search, the planner checks the root
+and the corresponding subject, optional session and `func/` directories.
+After resolving the configured roots, the planner rejects
 symlinked search directories and matching sidecars encountered during
 discovery. Use direct paths within each dataset.
 
@@ -1175,14 +1178,34 @@ output names.
 
 Discovery, analysis planning and data verification choose each subject,
 session, task and run selector independently. A command-line value overrides
-the first-level stage setting, which overrides the dataset default. A list
-of subjects matches any listed subject. Each selected row must also match
-the other active fields. Every requested label must occur in the resulting
+the first-level stage setting, which overrides the dataset default. Each
+configured field accepts a label or a nonempty list of alternatives.
+Rows must match every active field. Each requested label must occur in the resulting
 rows. Supply multiple subjects together or repeat `--subject-id`. Repeating
 a session, task or BIDS run option requires the same label each time.
 The optional prefix can vary, but zero padding must match. Conflicting
 values stop the command. Omit an unused option instead of
 supplying an empty value.
+
+In `config/analysis.yaml`, all three references under `analysis.defaults`
+must resolve even when a run specifies `--model`. Set `stage` to
+`first_level`, the only supported stage, `tool` to `feat` for FEAT, and
+`model_ref` to the exact model name. Use names without surrounding
+whitespace. The stage can override the tool and model. A run's `--model`
+takes precedence. Omit an optional YAML override or set it to `null`
+to inherit the next default.
+
+Each tool key must match the name declared by its analysis adapter.
+Set its `runtime_profile` to the compute profile name. If you define
+`compute.tool_profiles` in `config/compute.yaml`, include a mapping for
+that profile.
+
+Use `subject_id`, `session_id`, `task_id` and `run_id` in the stage or
+dataset. The task aliases `task` and `task_label` must agree with any other
+task setting at the same active level. Use strings for labels and quote
+padded numbers such as `"02"`. An integer run ID of `2` selects `run-2`.
+Replace empty lists or blank settings with `null` and remove empty list
+items. To leave a field unrestricted, omit it at every level.
 
 Use `--session-id` during discovery or verification. For run commands,
 configure `analysis.stages.first_level.session_id` or use a batch scoped
@@ -1511,8 +1534,16 @@ Rules:
 - `--interactive` is explicit; the CLI does not auto-enter wizard mode.
 - incomplete non-interactive FEAT init fails with a message that points users to `--interactive` or `--template`.
 - model files live under `project/<overlay>/config/analysis/models/<name>.yaml`.
-- the filename stem must match `model.name`.
-- `rp run ... analysis bids --model <name>` remains unchanged and continues to resolve the YAML model by name.
+- Every filename stem must match the nonempty string `model.name` exactly.
+- `rp run ... analysis bids --model <name>` selects that file for the run.
+
+For older flat files, indent the model fields under a top-level `model`
+mapping. Give each model its own name and matching filename. For example,
+`task_glm.yaml` must declare `model.name` as `task_glm`. Check references
+after renaming. Configuration validation, planning and selected input
+checks verify every model's identity and validate the selected model's
+contents. A named model check inspects just that file. Use `--all` to
+validate the contents of every model.
 
 ### Planning example with external inputs
 

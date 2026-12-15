@@ -79,6 +79,12 @@ class FeatAuthoringTests(unittest.TestCase):
         self.assertTrue(any("duplicate contrast names" in error for error in errors))
         self.assertTrue(any("must contain exactly 2 values" in error for error in errors))
 
+    def test_validate_requires_exact_string_model_name(self) -> None:
+        for name, stem in ((" task_glm ", "task_glm"), (" padded ", " padded "), (1, "1"), (False, "False")):
+            with self.subTest(name=name):
+                errors = validate_model_document(model_name=stem, document={"model": {"name": name}})
+                self.assertTrue(any("model.name" in error for error in errors))
+
     def test_validate_rejects_filename_name_mismatch(self) -> None:
         errors = validate_model_document(
             model_name="file_name",

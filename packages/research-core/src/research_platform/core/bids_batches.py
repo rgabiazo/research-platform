@@ -27,7 +27,7 @@ def selector_label(key: str, value: str) -> str:
     return value.removeprefix(PREFIXES[key] + "-")
 
 
-def _preprocessing_label(key: str, value: object, *, row: int | None = None) -> str:
+def _checked_label(key: str, value: object, *, row: int | None = None) -> str:
     label = selector_label(key, value) if isinstance(value, str) else ""
     if key == "run_id":
         valid = label.isascii() and label.isdecimal()
@@ -44,23 +44,38 @@ def _preprocessing_label(key: str, value: object, *, row: int | None = None) -> 
 
 def preprocessing_selection(overrides: Mapping, preprocessing: Mapping, dataset: Mapping) -> dict[str, object]:
     """Resolve each field independently. Only subjects have multiple alternatives."""
+    return _selection(overrides, preprocessing, dataset, analysis=False)
+
+
+def analysis_selection(overrides: Mapping, stage: Mapping, dataset: Mapping) -> dict[str, object]:
+    """Preserve prefixed analysis selectors and alternatives in the run manifest."""
+    return _selection(overrides, stage, dataset, analysis=True)
+
+
+def _selection(overrides: Mapping, settings: Mapping, dataset: Mapping, *, analysis: bool) -> dict[str, object]:
     selected = {}
     for key in COLUMNS:
         names = ("task_id", "task", "task_label") if key == "task_id" else (key,)
-        for source in (overrides, preprocessing, dataset):
+        for source in (overrides, settings, dataset):
             labels = []
             for name in names:
                 value = source.get(name)
                 if value is None or (source is overrides and value == ()):
                     continue
-                values = value if key == "subject_id" and isinstance(value, (tuple, list)) else [value]
+                multiple = analysis or key == "subject_id"
+                values = value if multiple and isinstance(value, (tuple, list)) else [value]
                 if not values:
                     raise BatchError(f"Provide at least one {name} or omit the selector.")
-                labels.extend(_preprocessing_label(key, item) for item in values)
+                if analysis and key == "run_id":
+                    values = [str(item) if type(item) is int else item for item in values]
+                alternatives = list(dict.fromkeys(_checked_label(key, item) for item in values))
+                if labels and set(labels) != set(alternatives):
+                    raise BatchError(f"Conflicting {key} selectors. Use matching labels for {', '.join(names)}.")
+                if not labels:
+                    labels = alternatives
             if labels:
-                labels = list(dict.fromkeys(labels))
-                if len(labels) > 1 and key != "subject_id":
-                    raise BatchError(f"Conflicting {key} selectors: {labels}. Choose one value.")
+                if analysis:
+                    labels = [f"{PREFIXES[key]}-{label}" for label in labels]
                 selected[key] = labels[0] if len(labels) == 1 else labels
                 break
     return selected
@@ -97,7 +112,7 @@ def _validate_preprocessing_rows(rows: Sequence[Mapping[str, str]]) -> None:
         for key in COLUMNS:
             value = row.get(key, "")
             if value != "" or key == "subject_id":
-                _preprocessing_label(key, value, row=index)
+                _checked_label(key, value, row=index)
 
 
 def _check_disjoint(rows: list[dict[str, str]]) -> None:

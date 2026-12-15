@@ -130,7 +130,11 @@ commands, select it with `--row-run-id 01` and reserve `--run-id` for the
 workflow run name. Use `--session-id` for discovery and verification. For
 run commands, configure `analysis.stages.first_level.session_id` or use a
 session-specific batch and check the defaults. Keep the same selectors
-through planning and submission.
+through planning and submission. In YAML, use exact tool and model names
+and quote padded labels such as `"01"`. Omit an optional override or set
+it to `null` to inherit the default. Remove blank labels and empty lists.
+Use `task_id` consistently and check older `task` or `task_label` settings
+at the same level for conflicts.
 
 ## Run a local preflight
 
@@ -191,9 +195,12 @@ TR or make the selection ambiguous.
 Use `--workflow analysis` to identify a custom FEAT batch in a project
 that also runs preprocessing. Sync and verification use the configured
 default stage and model. Overrides from a separate run command do not
-carry over. The `--subject-id` and `--task-id` flags on verification below
-do not limit the preceding sync. To transfer a smaller selection, discover
-a separate batch first and set `BATCH` to its name.
+carry over. Selected sync applies the configured stage and dataset selectors
+to the named batch. The flags on verification below have no effect on the
+preceding sync. To transfer a smaller selection, discover a separate batch
+and set `BATCH` to its name. Check the configured selectors first. Sync
+fails if the smaller batch omits any required alternative, such as a
+subject in a configured list.
 
 Review the workflow and file list. Selected sync includes only enabled
 files under the derivative root with the same relative path at the
