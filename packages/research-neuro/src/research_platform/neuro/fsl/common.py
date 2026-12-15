@@ -3,18 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import gzip
-import json
 import os
 import re
 import shlex
-import shutil
-import subprocess
-import struct
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from research_platform.utils.text import optional_text as _optional_text
+
+from .timing import resolve_timing
 
 _PLACEHOLDER_PATTERN = re.compile(r"{([A-Za-z0-9_]+)}")
 _ENTITY_PATTERNS = (
@@ -112,215 +109,15 @@ def infer_nvols_and_tr(
     override_tr: float | None = None,
     metadata_paths: Sequence[str | Path] | None = None,
     metadata_search_roots: Sequence[str | Path] | None = None,
-) -> tuple[int | None, float | None]:
-    nifti_path = Path(nifti)
-    nvols: int | None = None
-    tr: float | None = None
-
-    fslnvols = shutil.which("fslnvols")
-    fslval = shutil.which("fslval")
-    try:
-        if fslnvols:
-            output = subprocess.check_output([fslnvols, str(nifti_path)], text=True).strip()
-            nvols = int(output)
-        if override_tr is not None:
-            tr = float(override_tr)
-        elif fslval:
-            output = subprocess.check_output([fslval, str(nifti_path), "pixdim4"], text=True).strip()
-            tr = float(output)
-    except Exception:
-        pass
-
-    if nvols is None or tr is None:
-        try:
-            import nibabel as nib  # type: ignore
-
-            image = nib.load(str(nifti_path))
-            if nvols is None:
-                nvols = image.shape[3] if image.ndim == 4 else 1
-            if tr is None and image.ndim == 4:
-                zooms = image.header.get_zooms()
-                if len(zooms) > 3:
-                    tr_value = float(zooms[3])
-                    tr = tr_value if tr_value else None
-        except Exception:
-            pass
-    if nvols is None or tr is None:
-        header_nvols, header_tr = _read_nifti_header_nvols_and_tr(nifti_path)
-        if nvols is None:
-            nvols = header_nvols
-        if tr is None:
-            tr = header_tr
-    if tr is None:
-        tr = _read_tr_from_json_metadata(
-            nifti_path,
-            metadata_paths=metadata_paths,
-            metadata_search_roots=metadata_search_roots,
-        )
-    return nvols, tr
-
-
-def _read_nifti_header_nvols_and_tr(nifti_path: Path) -> tuple[int | None, float | None]:
-    try:
-        opener = gzip.open if nifti_path.name.endswith(".gz") else open
-        with opener(nifti_path, "rb") as handle:
-            header = handle.read(108)
-    except Exception:
-        return None, None
-    if len(header) < 108:
-        return None, None
-
-    endian = _infer_nifti_endianness(header[:4])
-    if endian is None:
-        return None, None
-
-    try:
-        dim = struct.unpack(f"{endian}8h", header[40:56])
-        pixdim = struct.unpack(f"{endian}8f", header[76:108])
-    except struct.error:
-        return None, None
-
-    nvols: int | None = None
-    tr: float | None = None
-    ndim = int(dim[0]) if dim else 0
-    if ndim >= 4:
-        nvols = int(dim[4]) if dim[4] > 0 else None
-        tr_value = float(pixdim[4])
-        tr = tr_value if tr_value > 0 else None
-    elif ndim > 0:
-        nvols = 1
-    return nvols, tr
-
-
-def _infer_nifti_endianness(raw_sizeof_hdr: bytes) -> str | None:
-    if len(raw_sizeof_hdr) != 4:
-        return None
-    if struct.unpack("<I", raw_sizeof_hdr)[0] == 348:
-        return "<"
-    if struct.unpack(">I", raw_sizeof_hdr)[0] == 348:
-        return ">"
-    return None
-
-
-def _read_tr_from_json_metadata(
-    nifti_path: Path,
-    *,
-    metadata_paths: Sequence[str | Path] | None,
-    metadata_search_roots: Sequence[str | Path] | None,
-) -> float | None:
-    explicit_candidates = [Path(path).resolve() for path in metadata_paths or []]
-    for candidate in explicit_candidates:
-        tr = _read_repetition_time_from_json(candidate)
-        if tr is not None:
-            return tr
-
-    candidates = _discover_related_bold_json_sidecars(
-        nifti_path,
-        metadata_search_roots=metadata_search_roots or (),
+) -> tuple[int, float]:
+    """Return the number of volumes and constant TR in seconds, or raise ValueError."""
+    timing = resolve_timing(
+        nifti,
+        override_tr=override_tr,
+        metadata_paths=metadata_paths,
+        metadata_search_roots=metadata_search_roots,
     )
-    for candidate in candidates:
-        tr = _read_repetition_time_from_json(candidate)
-        if tr is not None:
-            return tr
-    return None
-
-
-def _discover_related_bold_json_sidecars(
-    nifti_path: Path,
-    *,
-    metadata_search_roots: Sequence[str | Path],
-) -> list[Path]:
-    stem = strip_nii_suffix(nifti_path)
-    entities = parse_bidsish_entities(nifti_path)
-    bids_base = build_bids_base(entities)
-    if not bids_base:
-        return []
-
-    exact_sidecar = nifti_path.with_name(f"{stem}.json").resolve()
-    candidates: dict[Path, None] = {}
-    if exact_sidecar.exists():
-        candidates[exact_sidecar] = None
-
-    subject_dir = entities.get("subject_id")
-    session_dir = entities.get("session_id")
-    search_patterns = _metadata_search_patterns(
-        bids_base=bids_base,
-        subject_dir=subject_dir,
-        session_dir=session_dir,
-    )
-    for root_value in metadata_search_roots:
-        root = Path(root_value).resolve()
-        if not root.exists():
-            continue
-        for pattern in search_patterns:
-            for candidate in root.glob(pattern):
-                if candidate.is_file():
-                    candidates[candidate.resolve()] = None
-
-    space_token = _extract_filename_token(stem, prefix="space")
-    return sorted(
-        candidates,
-        key=lambda candidate: _metadata_candidate_sort_key(
-            candidate,
-            exact_sidecar=exact_sidecar,
-            space_token=space_token,
-        ),
-    )
-
-
-def _metadata_search_patterns(*, bids_base: str, subject_dir: str | None, session_dir: str | None) -> tuple[str, ...]:
-    patterns: list[str] = []
-    if subject_dir and session_dir:
-        patterns.append(f"**/{subject_dir}/{session_dir}/func/{bids_base}*_bold.json")
-    if subject_dir:
-        patterns.append(f"**/{subject_dir}/func/{bids_base}*_bold.json")
-    patterns.append(f"**/{bids_base}*_bold.json")
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for pattern in patterns:
-        if pattern in seen:
-            continue
-        seen.add(pattern)
-        deduped.append(pattern)
-    return tuple(deduped)
-
-
-def _metadata_candidate_sort_key(candidate: Path, *, exact_sidecar: Path, space_token: str | None) -> tuple[int, int, int, str]:
-    name = candidate.name
-    return (
-        0 if candidate == exact_sidecar else 1,
-        0 if _candidate_matches_space(name, space_token) else 1,
-        len(candidate.parts),
-        name,
-    )
-
-
-def _candidate_matches_space(name: str, space_token: str | None) -> bool:
-    if space_token is None:
-        return True
-    return f"_space-{space_token}_" in name or name.endswith(f"_space-{space_token}_bold.json")
-
-
-def _extract_filename_token(name: str, *, prefix: str) -> str | None:
-    match = re.search(rf"(?:^|_){prefix}-([^_]+)(?:_|$)", name)
-    if not match:
-        return None
-    return match.group(1)
-
-
-def _read_repetition_time_from_json(path: Path) -> float | None:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if not isinstance(payload, Mapping):
-        return None
-    value = payload.get("RepetitionTime")
-    try:
-        tr = float(value)
-    except (TypeError, ValueError):
-        return None
-    return tr if tr > 0 else None
+    return timing.nvols, timing.tr_seconds
 
 
 def resolve_fsl_runtime_backend(profile_config: Mapping[str, Any], *, mode: str) -> FslRuntimeBackendSpec:

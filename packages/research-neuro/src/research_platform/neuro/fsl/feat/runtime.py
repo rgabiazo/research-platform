@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import re
@@ -26,13 +26,13 @@ from .models import (
     write_text_file,
 )
 from .selection import _file_key, resolve_first_level_inputs
+from ..timing import resolve_timing
 from ..common import (
     FslRuntimeBackendSpec,
     build_fsl_container_prepare_shell,
     build_fsl_container_prepare_and_exec_shell,
     build_fsl_headless_env,
     collect_fsl_bind_roots,
-    infer_nvols_and_tr,
     normalize_entity_label,
     resolve_fsl_container_runtime_image,
     resolve_fsl_runtime_backend,
@@ -60,12 +60,13 @@ def build_runtime_plan(
     batch_path = Path(workspace_root) / manifest["batch"]["path"]
     batch_rows = _read_batch_rows(batch_path, manifest, stage_config)
     dataset_root = _resolve_manifest_path(workspace_root, manifest["dataset"]["root"])
+    derivative_root = _resolve_manifest_path(workspace_root, manifest["dataset"]["derivative_root"])
     resolution_context = dict(analysis_block)
     resolution_context["analysis_inputs"] = analysis_block.get("inputs", {})
     resolution_context["analysis_model"] = analysis_block.get("model", {})
     resolution_context["analysis_input_roots"] = analysis_block.get("input_roots", {})
     resolved_inputs, skipped_rows = resolve_first_level_inputs(
-        derivative_root=_resolve_manifest_path(workspace_root, manifest["dataset"]["derivative_root"]),
+        derivative_root=derivative_root,
         batch_rows=batch_rows,
         context=resolution_context,
         workspace_root=workspace_root,
@@ -102,12 +103,24 @@ def build_runtime_plan(
     files.extend(markers)
     for label, _, fsf_path in targets:
         files.extend((fsf_path, unit_marker_root / f"{label}.txt"))
-    _check_targets(
-        inputs=inputs,
+    outputs = _reserve_targets(
         files=files,
         results=[out_dir for _, out_dir, _ in targets],
         roots=[output_data_root, fsf_root, unit_marker_root],
     )
+
+    outputs.check_inputs(inputs)
+    timings = [
+        resolve_timing(
+            resolved["bold_path"],
+            override_tr=settings.get("tr"),
+            metadata_search_roots=[derivative_root],
+            raw_root=dataset_root,
+        )
+        for resolved in resolved_inputs
+    ]
+    sidecars = {path for timing in timings for path, _ in timing.metadata}
+    outputs.check_inputs(sidecars | {path.resolve() for path in sidecars})
 
     output_data_root.mkdir(parents=True, exist_ok=True)
     fsf_root.mkdir(parents=True, exist_ok=True)
@@ -130,18 +143,11 @@ def build_runtime_plan(
     empty_ev_policy = _resolve_empty_ev_policy(validation_config.get("empty_ev_policy"))
     overwrite_results = bool(stage_config.get("overwrite", {}).get("results", False))
 
-    for resolved, (unit_label, out_dir, fsf_path) in zip(resolved_inputs, targets):
+    for resolved, timing, (unit_label, out_dir, fsf_path) in zip(resolved_inputs, timings, targets, strict=True):
         out_dir.parent.mkdir(parents=True, exist_ok=True)
         fsf_path.parent.mkdir(parents=True, exist_ok=True)
 
-        nvols, tr = infer_nvols_and_tr(
-            resolved["bold_path"],
-            override_tr=_coerce_optional_float(settings.get("tr")),
-            metadata_search_roots=[dataset_root],
-        )
-        if nvols is None or tr is None:
-            raise ValueError(f"Unable to infer TR/nvols for FEAT input: {resolved['bold_path']}")
-
+        nvols, tr = timing.nvols, timing.tr_seconds
         ev_paths_by_name = {name: Path(path).resolve() for name, path in resolved["ev_paths_by_name"].items()}
         empty_evs, ev_problems = _inspect_ev_inputs(
             ev_paths_by_name=ev_paths_by_name,
@@ -206,6 +212,7 @@ def build_runtime_plan(
             "row": plan.row,
             "bids_base": plan.bids_base,
             "bold_path": str(plan.bold_path),
+            "timing": timing.as_dict(),
             "confounds_path": str(plan.confounds_path) if plan.confounds_path else None,
             "ev_paths_by_name": {name: str(path) for name, path in plan.ev_paths_by_name.items()},
             "output_dir": str(out_dir),
@@ -255,14 +262,26 @@ def build_runtime_plan(
     return plan
 
 
-def _check_targets(*, inputs: set[Path], files: list[Path], results: list[Path], roots: list[Path]) -> None:
-    """Reserve each output file and complete .feat tree before creating directories."""
-    occupied = {str(path).casefold() for path in inputs}
-    identities = {_file_key(path) for path in inputs}
-    directories = set(roots)
-    for path in inputs:
-        directories.update(path.parents)
+@dataclass(frozen=True)
+class _OutputPaths:
+    occupied: set[str]
+    identities: set[tuple[int, int]]
+    directories: set[str]
 
+    def check_inputs(self, paths: set[Path]) -> None:
+        for path in paths:
+            key = str(path).casefold()
+            if key in self.occupied or key in self.directories or _file_key(path) in self.identities:
+                raise ValueError(f"FEAT input collision: {path}. Choose distinct inputs and output targets.")
+            if any(str(parent).casefold() in self.occupied for parent in path.parents):
+                raise ValueError(f"FEAT directory collision: {path}. Keep inputs outside results.")
+
+
+def _reserve_targets(*, files: list[Path], results: list[Path], roots: list[Path]) -> _OutputPaths:
+    """Reserve each output file and complete .feat tree before creating directories."""
+    occupied = set()
+    identities = set()
+    directories = set(roots)
     for paths, is_result in ((files, False), (results, True)):
         for target in paths:
             path = target.resolve()
@@ -284,6 +303,7 @@ def _check_targets(*, inputs: set[Path], files: list[Path], results: list[Path],
     for directory in directories:
         if str(directory).casefold() in occupied or (directory.exists() and not directory.is_dir()):
             raise ValueError(f"FEAT directory collision: {directory}. Choose separate files and output directories.")
+    return _OutputPaths(occupied, identities, {str(path).casefold() for path in directories})
 
 
 def write_runtime_plan(plan: Mapping[str, Any], plan_path: str | Path) -> Path:
@@ -476,12 +496,6 @@ def _feat_output_stem(bids_base: str, *, output_desc: str | None) -> str:
     if output_desc is None:
         return bids_base
     return f"{bids_base}_desc-{output_desc}"
-
-
-def _coerce_optional_float(value: Any) -> float | None:
-    if value in (None, ""):
-        return None
-    return float(value)
 
 
 def _resolve_empty_ev_policy(value: Any) -> str:

@@ -199,17 +199,7 @@ class FslCommonTests(unittest.TestCase):
             nifti_path = Path(tmp_dir) / "demo_bold.nii.gz"
             _write_fake_nifti1_header(nifti_path, nvols=173, tr=1.0)
 
-            real_import = __import__
-
-            def _fake_import(name: str, *args: object, **kwargs: object) -> object:
-                if name == "nibabel":
-                    raise ImportError("synthetic missing nibabel")
-                return real_import(name, *args, **kwargs)
-
-            with (
-                mock.patch("research_platform.neuro.fsl.common.shutil.which", return_value=None),
-                mock.patch("builtins.__import__", side_effect=_fake_import),
-            ):
+            with mock.patch.dict(sys.modules, {"nibabel": None}), mock.patch("shutil.which", return_value=None):
                 nvols, tr = infer_nvols_and_tr(nifti_path)
 
         self.assertEqual(nvols, 173)
@@ -220,17 +210,7 @@ class FslCommonTests(unittest.TestCase):
             nifti_path = Path(tmp_dir) / "demo_bold.nii.gz"
             _write_fake_nifti1_header(nifti_path, nvols=200, tr=0.0)
 
-            real_import = __import__
-
-            def _fake_import(name: str, *args: object, **kwargs: object) -> object:
-                if name == "nibabel":
-                    raise ImportError("synthetic missing nibabel")
-                return real_import(name, *args, **kwargs)
-
-            with (
-                mock.patch("research_platform.neuro.fsl.common.shutil.which", return_value=None),
-                mock.patch("builtins.__import__", side_effect=_fake_import),
-            ):
+            with mock.patch.dict(sys.modules, {"nibabel": None}), mock.patch("shutil.which", return_value=None):
                 nvols, tr = infer_nvols_and_tr(nifti_path, override_tr=1.0)
 
         self.assertEqual(nvols, 200)
@@ -263,17 +243,7 @@ class FslCommonTests(unittest.TestCase):
             metadata_path.parent.mkdir(parents=True, exist_ok=True)
             metadata_path.write_text('{"RepetitionTime": 1.5}', encoding="utf-8")
 
-            real_import = __import__
-
-            def _fake_import(name: str, *args: object, **kwargs: object) -> object:
-                if name == "nibabel":
-                    raise ImportError("synthetic missing nibabel")
-                return real_import(name, *args, **kwargs)
-
-            with (
-                mock.patch("research_platform.neuro.fsl.common.shutil.which", return_value=None),
-                mock.patch("builtins.__import__", side_effect=_fake_import),
-            ):
+            with mock.patch.dict(sys.modules, {"nibabel": None}), mock.patch("shutil.which", return_value=None):
                 nvols, tr = infer_nvols_and_tr(
                     nifti_path,
                     metadata_search_roots=[root],
@@ -285,8 +255,11 @@ class FslCommonTests(unittest.TestCase):
 
 def _write_fake_nifti1_header(path: Path, *, nvols: int, tr: float) -> None:
     header = bytearray(348)
+    header[123] = 8  # seconds
+    header[344:348] = b"n+1\0"
     struct.pack_into("<I", header, 0, 348)
     struct.pack_into("<8h", header, 40, 4, 64, 64, 36, nvols, 1, 1, 1)
+    struct.pack_into("<2h", header, 70, 16, 32)  # float32
     struct.pack_into("<8f", header, 76, 0.0, 2.0, 2.0, 2.0, tr, 0.0, 0.0, 0.0)
     with gzip.open(path, "wb") as handle:
         handle.write(header)

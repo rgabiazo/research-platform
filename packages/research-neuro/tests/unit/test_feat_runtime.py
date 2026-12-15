@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from hashlib import sha256
+import gzip
+import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 from unittest import mock
+
+import nibabel as nib
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE_ROOT = PACKAGE_ROOT.parents[1]
@@ -20,6 +24,102 @@ from research_platform.neuro.fsl.feat.runtime import _feat_output_parent, _feat_
 class FeatRuntimeBackendTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch("shutil.which", return_value=None))
+
+    def timing_batch(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "workspace"
+        manifest, plan, script = _build_manifest(workspace_root=root, mode="local", runtime_profile={})
+        batch = root / manifest["batch"]["path"]
+        first = batch.read_text().splitlines()[1]
+        batch.write_text(batch.read_text() + first.replace("run-01", "run-02") + "\n")
+        evs = Path(manifest["analysis"]["input_roots"]["evs"]["path"])
+        for ev in evs.rglob("*run-01*.txt"):
+            ev.with_name(ev.name.replace("run-01", "run-02")).write_bytes(ev.read_bytes())
+        derivative = root / manifest["dataset"]["derivative_root"]
+        image = next(derivative.rglob("*.nii.gz"))
+        header = nib.Nifti1Header()
+        header.set_data_shape((2, 3, 4, 5))
+        header.set_xyzt_units("mm", "msec")
+        for run, interval in (("01", 1000), ("02", 1250)):
+            header["pixdim"][4] = interval
+            target = image.with_name(image.name.replace("run-01", f"run-{run}"))
+            target.write_bytes(gzip.compress(header.binaryblock))
+        sidecar = derivative / "task-rest_run-02_bold.json"
+        sidecar.write_text('{"RepetitionTime": 1.25}')
+        design = plan.parent / "fsf/sub-001/ses-01/sub-001_ses-01_task-rest_run-01.fsf"
+        args = dict(manifest=manifest, workspace_root=str(root), plan_path=str(plan), command_script_path=str(script))
+        return args, sidecar, design
+
+    def test_timing_published_in_seconds_with_original_evidence(self):
+        args, sidecar, design = self.timing_batch()
+        build_runtime_plan(**args)
+        first, second = json.loads(Path(args["plan_path"]).read_text())["steps"]
+        self.assertIn("set fmri(tr) 1.0\n", design.read_text())
+        self.assertIn("set fmri(npts) 5\n", design.read_text())
+        self.assertEqual(first["timing"]["source"], "header")
+        self.assertEqual(second["timing"]["tr_seconds"], 1.25)
+        self.assertIn("set fmri(tr) 1.25\n", Path(second["fsf_path"]).read_text())
+        sidecar.write_text('{"RepetitionTime": 1.75}')
+        args["manifest"]["analysis"]["stage_config"]["settings"]["tr"] = 2.0
+        result = build_runtime_plan(**args)
+        timing = result["steps"][1]["timing"]
+        self.assertEqual(timing["source"], "override")
+        self.assertEqual(timing["tr_seconds"], 2.0)
+        self.assertEqual(timing["nvols"], 5)
+        self.assertEqual(timing["pixdim4"], 1250)
+        self.assertEqual(timing["units"], "ms")
+        self.assertEqual(timing["metadata"], [{"path": str(sidecar), "RepetitionTime": 1.75}])
+        self.assertIn("set fmri(tr) 2.0\n", Path(second["fsf_path"]).read_text())
+
+    def test_only_raw_dataset_supplies_sibling_pipelines(self):
+        args, _, design = self.timing_batch()
+        dataset = args["manifest"]["dataset"]
+        root = Path(args["workspace_root"])
+        processed = (root / dataset["derivative_root"]).rename(root / "processed")
+        dataset["derivative_root"] = str(processed)
+        image = next(processed.rglob("*run-01*.nii.gz"))
+        header = nib.Nifti1Header(gzip.decompress(image.read_bytes()))
+        header["pixdim"][4] = 0
+        image.write_bytes(gzip.compress(header.binaryblock))
+        for source, tr in ((processed, 9), (root / dataset["root"], 0.857)):
+            func = source / "derivatives/upstream/sub-001/ses-01/func"
+            func.mkdir(parents=True)
+            sidecar = func / "sub-001_ses-01_task-rest_run-01_desc-other_bold.json"
+            sidecar.write_text(json.dumps({"RepetitionTime": tr}))
+        timing = build_runtime_plan(**args)["steps"][0]["timing"]
+        self.assertEqual(timing["metadata"], [{"path": str(sidecar), "RepetitionTime": 0.857}])
+        self.assertIn("set fmri(tr) 0.857\n", design.read_text())
+
+    def test_invalid_later_timing_or_override_preserves_design(self):
+        args, sidecar, design = self.timing_batch()
+        design.parent.mkdir(parents=True)
+        design.write_text("previous design")
+        settings = args["manifest"]["analysis"]["stage_config"]["settings"]
+        for bad in (True, False, 0, -1, float("nan"), float("inf"), [], {}, "2", ""):
+            settings["tr"] = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                build_runtime_plan(**args)
+        settings["tr"] = None
+        sidecar.write_text('{"RepetitionTime": 2}')
+        with self.assertRaises(ValueError):
+            build_runtime_plan(**args)
+        self.assertEqual(design.read_text(), "previous design")
+        self.assertFalse(Path(args["plan_path"]).exists())
+        self.assertFalse(Path(args["command_script_path"]).exists())
+
+    def test_later_metadata_protected_from_all_outputs(self):
+        for target in ("plan_path", "command_script_path", "symlink", "hardlink"):
+            args, sidecar, design = self.timing_batch()
+            if target in args:
+                args[target] = str(sidecar)
+            else:
+                design.parent.mkdir(parents=True)
+                if target == "symlink":
+                    design.symlink_to(sidecar)
+                else:
+                    design.hardlink_to(sidecar)
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "collision"):
+                build_runtime_plan(**args)
+            self.assertEqual(sidecar.read_text(), '{"RepetitionTime": 1.25}')
 
     def test_preflight_sidecars_cannot_overwrite_existing_files_or_linked_timings(self):
         for link in ("existing", "ev_to_mat", "mat_to_ev", "hardlink"):
@@ -52,7 +152,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 with (
                     mock.patch("shutil.which", return_value="/mock/feat_model"),
                     mock.patch("subprocess.run", side_effect=fake_model) as run,
-                    mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)),
+
                 ):
                     build_runtime_plan(
                         manifest=manifest, workspace_root=str(root),
@@ -97,7 +197,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
             design.parent.mkdir(parents=True)
             design.write_text("original")
             with (
-                mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)),
+
                 mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(False, "bad model")),
                 self.assertRaisesRegex(ValueError, "bad model"),
             ):
@@ -114,7 +214,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
             manifest, plan, script = _build_manifest(workspace_root=root, mode="local", runtime_profile={})
             batch = root / manifest["batch"]["path"]
             original = batch.read_text()
-            with mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)) as infer:
+            with mock.patch("research_platform.neuro.fsl.feat.runtime.resolve_timing") as infer:
                 for overrides in (
                     {"selection": {"subject_id": ["001", "002"]}},
                     {"selection": {"task_id": "study"}},
@@ -153,7 +253,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
         alias = batch.with_name("alias.tsv")
         alias.symlink_to(batch)
         manifest["batch"]["path"] = str(alias.relative_to(root))
-        with mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", side_effect=AssertionError):
+        with mock.patch("research_platform.neuro.fsl.feat.runtime.resolve_timing", side_effect=AssertionError):
             with self.assertRaisesRegex(ValueError, "batch"):
                 build_runtime_plan(
                     manifest=manifest, workspace_root=str(root), plan_path=str(plan), command_script_path=str(script)
@@ -186,10 +286,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
             batch.write_text(f"{header}\tnote\n{row}\tkeep\n{row.replace('001', '002')}\tother\n")
             manifest["selection"] = {"subject_id": "001"}
             manifest["analysis"]["stage_config"]["subject_id"] = "002"
-            with (
-                mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)),
-                mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "mock")),
-            ):
+            with mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "mock")):
                 result = build_runtime_plan(
                     manifest=manifest, workspace_root=str(root), plan_path=str(plan), command_script_path=str(script)
                 )
@@ -202,7 +299,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
             manifest, plan, script = _build_manifest(workspace_root=root, mode="local", runtime_profile={})
             batch = root / manifest["batch"]["path"]
             original = batch.read_text()
-            with mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr") as infer:
+            with mock.patch("research_platform.neuro.fsl.feat.runtime.resolve_timing") as infer:
                 for run in ("run-01", "run-02"):
                     batch.write_text(original + f"sub-001\tses-01\ttask-rest\t{run}\n")
                     with self.subTest(run=run), self.assertRaises(ValueError):
@@ -238,7 +335,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
             base = "sub-001_ses-01_task-rest_run-01"
             marker = markers / f"{base}.txt"
             results = outputs / "fsl_feat" / "sub-001" / "ses-01" / f"{base}.feat"
-            with mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr") as infer:
+            with mock.patch("research_platform.neuro.fsl.feat.runtime.resolve_timing") as infer:
                 for target, command in (
                     (marker, script), (markers / "_container-ready.txt", script),
                     (outputs / "complete.txt", script), (plan, plan / "child"),
@@ -274,7 +371,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
             file = folder / "file"
             file.touch()
             manifest["outputs"] = {"completion_marker": "done.txt"}
-            with mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr") as infer:
+            with mock.patch("research_platform.neuro.fsl.feat.runtime.resolve_timing") as infer:
                 for command in (folder, file / "child", root / "done.txt"):
                     with self.subTest(command=command), self.assertRaisesRegex(ValueError, "collision"):
                         build_runtime_plan(
@@ -298,10 +395,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 },
             )
 
-            with (
-                mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)),
-                mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")),
-            ):
+            with mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")):
                 plan = build_runtime_plan(
                     manifest=manifest,
                     workspace_root=str(workspace_root),
@@ -341,10 +435,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 },
             )
 
-            with (
-                mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)),
-                mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")),
-            ):
+            with mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")):
                 plan = build_runtime_plan(
                     manifest=manifest,
                     workspace_root=str(workspace_root),
@@ -395,10 +486,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 },
             )
 
-            with (
-                mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)),
-                mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")),
-            ):
+            with mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")):
                 plan = build_runtime_plan(
                     manifest=manifest,
                     workspace_root=str(workspace_root),
@@ -427,10 +515,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 },
             )
 
-            with (
-                mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)),
-                mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")),
-            ):
+            with mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")):
                 plan = build_runtime_plan(
                     manifest=manifest,
                     workspace_root=str(workspace_root),
@@ -457,10 +542,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 outputs={"desc": "modelA"},
             )
 
-            with (
-                mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)),
-                mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")),
-            ):
+            with mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")):
                 plan = build_runtime_plan(
                     manifest=manifest,
                     workspace_root=str(workspace_root),
@@ -487,10 +569,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 settings={"tr": None, "hpf": 100.0, "smooth_mm": 0.0},
             )
 
-            with (
-                mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)),
-                mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")),
-            ):
+            with mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")):
                 plan = build_runtime_plan(
                     manifest=manifest,
                     workspace_root=str(workspace_root),
@@ -532,10 +611,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 validation={"require_confounds": False, "allow_missing_evs": False, "empty_ev_policy": "as_zero"},
             )
 
-            with (
-                mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)),
-                mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")),
-            ):
+            with mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")):
                 plan = build_runtime_plan(
                     manifest=manifest,
                     workspace_root=str(workspace_root),
@@ -571,14 +647,13 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 validation={"require_confounds": False, "allow_missing_evs": False, "empty_ev_policy": "fail"},
             )
 
-            with mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)):
-                with self.assertRaises(ValueError) as exc_info:
-                    build_runtime_plan(
-                        manifest=manifest,
-                        workspace_root=str(workspace_root),
-                        plan_path=str(plan_path),
-                        command_script_path=str(command_script_path),
-                    )
+            with self.assertRaises(ValueError) as exc_info:
+                build_runtime_plan(
+                    manifest=manifest,
+                    workspace_root=str(workspace_root),
+                    plan_path=str(plan_path),
+                    command_script_path=str(command_script_path),
+                )
 
         self.assertIn("EV file is empty", str(exc_info.exception))
 
@@ -602,10 +677,12 @@ def _build_manifest(
     event_func_root.mkdir(parents=True, exist_ok=True)
     dataset_root.mkdir(parents=True, exist_ok=True)
 
-    (
-        func_root
-        / "sub-001_ses-01_task-rest_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"
-    ).write_text("", encoding="utf-8")
+    image = func_root / "sub-001_ses-01_task-rest_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"
+    header = nib.Nifti1Header()
+    header.set_data_shape((2, 3, 4, 120))
+    header.set_xyzt_units("mm", "sec")
+    header["pixdim"][4] = 2.0
+    image.write_bytes(gzip.compress(header.binaryblock))
     empty_ev_names = empty_ev_names or set()
     for ev_name in ("condition_a", "condition_b", "button_press"):
         (

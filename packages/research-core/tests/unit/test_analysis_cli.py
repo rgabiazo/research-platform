@@ -1322,6 +1322,7 @@ class AnalysisCliTests(unittest.TestCase):
 
     def test_effective_scope_saved_plan_rechecks_batch_before_fsf_generation(self):
         from research_platform.neuro.fsl.feat.runtime import build_runtime_plan
+        from research_platform.neuro.fsl.timing import Timing
 
         root, cli, _, _, _ = self._scope_fixture()
         cli("run", "plan", "analysis", "bids", "--subject-id", "007", "009", "--run-id", "pair")
@@ -1330,7 +1331,8 @@ class AnalysisCliTests(unittest.TestCase):
             manifest=manifest, workspace_root=str(root), plan_path=str(root / manifest["outputs"]["runtime_plan"]),
             command_script_path=str(root / manifest["outputs"]["command_script"]),
         )
-        with mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)):
+        timing = Timing(120, 2.0, "header", 2.0, "s")
+        with mock.patch("research_platform.neuro.fsl.feat.runtime.resolve_timing", return_value=timing):
             result = build_runtime_plan(**args)
         self.assertEqual([step["row"]["subject_id"] for step in result["steps"]], ["sub-007", "sub-009"])
         self.assertTrue(all(step["row"]["label"] == "  keep  " for step in result["steps"]))

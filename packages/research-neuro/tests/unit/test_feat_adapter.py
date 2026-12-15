@@ -12,6 +12,7 @@ CORE_PACKAGE_ROOT = WORKSPACE_ROOT / "packages" / "research-core"
 sys.path.insert(0, str(PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(CORE_PACKAGE_ROOT / "src"))
 
+from research_platform.neuro.fsl.timing import Timing
 from research_platform.neuro.fsl.feat.adapter import FeatAnalysisAdapter
 
 
@@ -236,8 +237,9 @@ class FeatAnalysisAdapterTests(unittest.TestCase):
             plan_path = workspace_root / "artifacts" / "runs" / "feat-plan" / "outputs" / "fsl-feat-plan.json"
             command_script_path = workspace_root / "artifacts" / "runs" / "feat-plan" / "outputs" / "run-fsl-feat.sh"
 
+            timing = Timing(120, 2.0, "header", 2.0, "s")
             with (
-                mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)),
+                mock.patch("research_platform.neuro.fsl.feat.runtime.resolve_timing", return_value=timing),
                 mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")),
             ):
                 plan = FeatAnalysisAdapter().build_runtime_plan(

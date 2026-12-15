@@ -1019,9 +1019,54 @@ sub-synthetic01_ses-01_task-exampletask_run-01_desc-button_press_events.txt
 sub-synthetic01_ses-01_task-exampletask_run-01_desc-confounds_noGSR.txt
 ```
 
+#### BOLD timing and volume count
+
+Leave `analysis.stages.first_level.settings.tr` null to infer a constant
+TR per run. Runtime planning checks every selected image before writing
+designs. Use a single-file NIfTI time series with positive spatial
+dimensions, at least two volumes and a real scalar integer or floating-point
+datatype with matching `bitpix`. Additional axes must have length one.
+The planner checks the header without loading voxel data. It converts
+seconds, milliseconds or microseconds to seconds, so a header interval of
+1250 ms gives `set fmri(tr) 1.25`.
+
+Check matching BOLD JSON files in the image directory and its ancestors
+up to the derivative dataset root. The planner also checks the raw
+dataset root and its corresponding subject, optional session and `func/`
+directories. After resolving the configured roots, the planner rejects
+symlinked search directories and matching sidecars encountered during
+discovery. Use direct paths within each dataset.
+
+Only one `bold.json` or `*_bold.json` file per level may have a subset of
+the selected image's labels. Match case and zero padding exactly and use
+each label once. For example, `run-1` and `run-01` are ambiguous while
+`run-10` is a different run. A more local `RepetitionTime` in seconds
+replaces an inherited value. Separate datasets must agree.
+
+If neither the matching files nor the header supplies a usable TR, the
+planner also checks matching BOLD JSON files for the same acquisition
+in those locations and in sibling `derivatives/<pipeline>/` trees under
+the raw root, using the same subject, session and `func/` layout. Only `space`,
+`res` and `desc` may differ. Each fallback file inherits within its own
+dataset. All effective intervals must agree. The search does not check
+whether a corresponding image exists or scan arbitrary subdirectories.
+
+When present, the JSON interval supplies the design TR and must match
+the converted header within one relative machine epsilon for its storage
+precision (2⁻²³ for NIfTI-1 or 2⁻⁵² for NIfTI-2). A zero header interval
+or unspecified time unit requires JSON timing or an explicit override.
+
+Use a finite positive numeric `settings.tr` in seconds only after checking
+the acquisition. It replaces the inferred interval for **every** selected
+run, including when a valid header and a single effective JSON value
+disagree. Invalid headers, malformed or ambiguous metadata, frequency
+units and `VolumeTiming` still stop planning. Check each step's `timing`
+in `outputs/fsl-feat-plan.json` for `nvols`, `tr_seconds`, `source`,
+the original `pixdim4` and `units`, and the metadata files and values.
+
 #### Design configure
 
-Generated first-level analysis projects can be adjusted without hand-editing YAML:
+This example sets a one-second TR override. Omit `--tr` to retain the current setting.
 
 ```bash
 rp analysis design configure first-level \

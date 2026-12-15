@@ -52,6 +52,27 @@ single stable high-level Python SDK.
 this package. It does not make an experimental adapter supported merely by
 exposing a command or configuration schema.
 
+## Experimental FEAT timing
+
+`research_platform.neuro.fsl.infer_nvols_and_tr` returns a volume count
+and constant TR in seconds. Invalid or unresolved timing raises
+`ValueError`. NiBabel reads NIfTI-1 and NIfTI-2 headers. A limited
+NIfTI-1 header reader also works without NiBabel.
+
+Pass derivative and raw dataset roots in `metadata_search_roots` to
+include inherited timing. For sibling pipelines, the helper uses a
+single raw root or a `derivatives/` directory. With multiple roots, it
+first excludes the closest declared ancestor of the image. If more
+than one candidate remains, it skips sibling discovery. A pipeline
+directly under `derivatives/` never expands into nested pipelines.
+
+For nonstandard layouts, supply additional dataset roots or explicit
+JSON files in `metadata_paths`. For explicit files the helper checks
+run labels on both the supplied and resolved paths.
+Explicit intervals must agree with effective sidecar values. See
+[BOLD timing and volume count](../../docs/analysis-workflows.md#bold-timing-and-volume-count)
+for supported locations, units, overrides and runtime evidence.
+
 ## Install from a source checkout
 
 The alpha packages are not published on PyPI. From the repository root, use a
