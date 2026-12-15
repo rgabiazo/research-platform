@@ -40,6 +40,19 @@ class DeepPrepSelectionTests(unittest.TestCase):
             ],
         )
 
+    def test_remote_projection_requires_subject_and_rejects_redirected_input(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "participants.tsv").touch()
+            options = {"remote_bids_root": "/remote", "row": {"subject_id": "001"}}
+            self.assertEqual(expected_remote_input_files(root, **options), [])
+            subject = root / "sub-001"
+            subject.mkdir()
+            (subject / "sub-001_T1w.nii.gz").symlink_to(root / "participants.tsv")
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                expected_remote_input_files(root, **options)
+
+
     def test_expected_remote_input_files_includes_raw_subject_bold_t1w_and_fmap_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             bids_root = Path(tmp_dir) / "bids"

@@ -14,6 +14,7 @@ sys.path.insert(0, str(PACKAGE_ROOT.parent / "research-core" / "src"))
 from research_platform.neuro.fsl.feat.selection import (
     discover_batch_rows,
     expected_remote_input_files,
+    portable_analysis_inputs,
     resolve_first_level_inputs,
 )
 
@@ -42,6 +43,167 @@ class FeatSelectionTests(unittest.TestCase):
         return expected_remote_input_files(
             str(self.root), remote_derivative_root="/remote", row=row, context=self.context
         )
+
+    def test_remote_patterns_require_the_exact_leading_root_and_preserve_the_tail(self):
+        context = {**self.context, "input_derivative_root": self.root}
+        for name in ("events", "events [A]"):
+            folder = self.root / name
+            folder.mkdir()
+            (folder / "motion.txt").touch()
+            for prefix in ("./", ".//", "././"):
+                pattern = prefix + "{input_root}/motion.txt"
+                self.inputs["confounds"] = {"root": str(folder), "patterns": [pattern]}
+                self.assertIsNone(self.resolve(self.row)[0]["confounds_path"])
+                with self.subTest(name=name, pattern=pattern, route="slurm"), self.assertRaisesRegex(ValueError, "pattern"):
+                    portable_analysis_inputs(context=context)
+                with self.subTest(name=name, pattern=pattern, route="verify"), self.assertRaisesRegex(ValueError, "pattern"):
+                    self.remote(self.row)
+            tail = "//./mo[tx]*.txt"
+            for prefix in (["{input_root}", str(folder)] if name == "events" else ["{input_root}"]):
+                self.inputs["confounds"]["patterns"] = [prefix + tail]
+                with self.subTest(prefix=prefix):
+                    rendered = portable_analysis_inputs(context=context)
+                    self.assertEqual(rendered["confounds"]["patterns"], ["{input_root}" + tail])
+                    self.assertEqual(self.remote(self.row)[-1], f"/remote/{name}/motion.txt")
+
+        for pattern in ("{input_root}suffix/file", "{input_root}/{derivative_root}/file", str(self.root) + "-other/file"):
+            self.inputs["confounds"]["patterns"] = [pattern]
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(ValueError, "pattern"):
+                portable_analysis_inputs(context=context)
+
+    def test_remote_optional_confound_cannot_turn_a_directory_pattern_into_a_file(self):
+        (self.root / "motion.txt").touch()
+        context = {**self.context, "input_derivative_root": self.root}
+        for prefix in ("{input_root}", str(self.root)):
+            for suffix in ("/", "/.", "//", "/.//"):
+                pattern = prefix + "/motion.txt" + suffix
+                self.inputs["confounds"] = {"root": str(self.root), "patterns": [pattern]}
+                self.assertIsNone(self.resolve(self.row)[0]["confounds_path"])
+                with self.subTest(pattern=pattern, route="slurm"), self.assertRaisesRegex(ValueError, "file"):
+                    portable_analysis_inputs(context=context)
+                with self.subTest(pattern=pattern, route="verify"), self.assertRaisesRegex(ValueError, "file"):
+                    self.remote(self.row)
+            self.inputs["confounds"]["patterns"] = [prefix + "/motion.txt"]
+            self.assertEqual(self.remote(self.row)[-1], "/remote/motion.txt")
+
+    def test_remote_absolute_pattern_requires_literal_root_but_accepts_globs_in_tail(self):
+        context = {**self.context, "input_derivative_root": self.root}
+        for name in ("workspace [A]", "workspace {subject_dir}"):
+            folder = self.root / name
+            folder.mkdir()
+            path = folder / "motion.txt"
+            path.touch()
+            self.inputs["confounds"] = {"root": str(folder), "patterns": [str(path)]}
+            self.assertIsNone(self.resolve(self.row)[0]["confounds_path"])
+            with self.subTest(name=name, route="slurm"), self.assertRaisesRegex(ValueError, "input_root"):
+                portable_analysis_inputs(context=context)
+            with self.subTest(name=name, route="verify"), self.assertRaisesRegex(ValueError, "input_root"):
+                self.remote(self.row)
+            self.inputs["confounds"]["patterns"] = ["{input_root}/m[oa]t?*.txt"]
+            self.assertEqual(self.resolve(self.row)[0]["confounds_path"], path)
+            self.assertEqual(self.remote(self.row)[-1], f"/remote/{name}/motion.txt")
+
+    def test_remote_batch_keeps_broad_row_owners_in_order_with_one_bold_inventory(self):
+        from research_platform.neuro.fsl.feat.adapter import FeatAnalysisAdapter
+
+        second = self.root / self.bold.name.replace("run-01", "run-02")
+        other = self.root / self.bold.name.replace("sub-S01", "sub-S02")
+        second.touch()
+        other.touch()
+        event = self.root / "shared.txt"
+        event.touch()
+        self.context["analysis_model"] = {"ev_order": ["go"]}
+        self.inputs["evs"] = {"patterns": [str(event)]}
+        rows = [{"subject_id": "S02", "metadata": "first"}, {"subject_id": "S01"}]
+        with mock.patch("glob.glob", wraps=glob.glob) as search:
+            groups = FeatAnalysisAdapter().expected_remote_input_pairs(
+                derivative_root=str(self.root), remote_derivative_root="/remote", rows=rows, context=self.context
+            )
+        self.assertEqual(sum("_bold" in call.args[0] for call in search.call_args_list), 1)
+        self.assertEqual(groups, [
+            [(other, "/remote/" + other.name), (event, "/remote/shared.txt")],
+            [(self.bold, "/remote/" + self.bold.name), (event, "/remote/shared.txt"), (second, "/remote/" + second.name)],
+        ])
+
+    def test_remote_projection_rejects_cross_row_collision_even_in_reverse_order(self):
+        from research_platform.neuro.fsl.feat.adapter import FeatAnalysisAdapter
+
+        other = self.root / self.bold.name.replace("sub-S01", "sub-S02")
+        other.touch()
+        self.inputs["confounds"] = {"patterns": ["{derivative_root}/{subject_dir}/motion.txt"]}
+        roots = []
+        rows = []
+        for subject in ("sub-S01", "sub-S02"):
+            folder = self.root / subject
+            folder.mkdir()
+            (folder / "motion.txt").touch()
+            roots.append({"path": folder, "remote_root": "/motion"})
+            rows.append({"subject_id": subject})
+        self.context["data_roots"] = roots
+        for order in (rows, rows[::-1]):
+            with self.subTest(order=order), self.assertRaisesRegex(ValueError, "/motion/motion.txt"):
+                FeatAnalysisAdapter().expected_remote_input_pairs(
+                    derivative_root=str(self.root), remote_derivative_root="/remote", rows=order, context=self.context
+                )
+
+    def test_remote_projection_does_not_bypass_an_unresolved_root_reference(self):
+        (self.root / "event.txt").touch()
+        self.context["analysis_model"] = {"ev_order": ["go"]}
+        self.inputs["evs"] = {"root_ref": "missing", "root": str(self.root), "patterns": ["{input_root}/event.txt"]}
+        with self.assertRaisesRegex(ValueError, "missing"):
+            self.remote(self.row)
+
+    def test_remote_projection_workspace_fallback_and_redirected_timing(self):
+        event = self.root / "event.txt"
+        event.touch()
+        self.context.update(workspace_root=self.root.parent, remote_workspace_root="/workspace",
+                            analysis_model={"ev_order": ["go"]})
+        self.inputs["evs"] = {"patterns": ["{derivative_root}/event.txt"]}
+        self.assertEqual(self.remote(self.row)[-1], "/remote/event.txt")
+        event.unlink()
+        with tempfile.TemporaryDirectory(dir=self.root.parent) as sibling:
+            path = Path(sibling) / "timing.txt"
+            path.touch()
+            event.symlink_to(path)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                self.remote(self.row)
+            self.inputs["evs"] = {"root": sibling, "patterns": ["{input_root}/timing.txt"]}
+            self.assertEqual(self.remote(self.row)[-1], f"/workspace/{path.parent.name}/timing.txt")
+
+    def test_remote_projection_anchors_to_the_pattern_root_and_checks_declarations(self):
+        event = self.root / "nested/within/ev.txt"
+        event.parent.mkdir(parents=True)
+        event.touch()
+        self.context["analysis_model"] = {"ev_order": ["go"]}
+        roots = [{"path": self.root / "nested", "remote_root": "/outer"},
+                 {"path": event.parent, "remote_root": "/inner"}]
+        for order in (roots, roots[::-1]):
+            self.context["data_roots"] = order
+            self.inputs["evs"] = {"patterns": ["{derivative_root}/nested/within/ev.txt"]}
+            self.assertEqual(self.remote(self.row), ["/remote/" + self.bold.name, "/remote/nested/within/ev.txt"])
+            self.inputs["evs"] = {"root": str(event.parent), "patterns": ["{input_root}/ev.txt"]}
+            self.assertEqual(self.remote(self.row), ["/remote/" + self.bold.name, "/inner/ev.txt"])
+        for remote in ("/other", "/outer/../other", "relative", "None/path"):
+            self.context["data_roots"] = roots + [{"path": event.parent, "remote_root": remote}]
+            with self.subTest(remote=remote), self.assertRaises(ValueError):
+                self.remote(self.row)
+        with tempfile.TemporaryDirectory() as sibling:
+            (Path(sibling) / "ev.txt").touch()
+            self.inputs["evs"] = {"root": sibling, "patterns": ["{input_root}/ev.txt"]}
+            self.context.update(remote_dataset_root=None, data_roots=[{"path": sibling, "remote_root": None}])
+            with self.assertRaisesRegex(ValueError, "remote"):
+                self.remote(self.row)
+
+    def test_remote_projection_cannot_merge_distinct_inputs_or_make_one_a_parent(self):
+        for name in ("events", "motion"):
+            (self.root / name).mkdir()
+            (self.root / name / "same.txt").touch()
+        self.context["analysis_model"] = {"ev_order": ["go"]}
+        self.inputs["evs"] = {"root": "events", "remote_root": "/target", "patterns": ["{input_root}/same.txt"]}
+        for destination in ("/target/", "/target/same.txt", "/target/./"):
+            self.inputs["confounds"] = {"root": "motion", "remote_root": destination, "patterns": ["{input_root}/same.txt"]}
+            with self.subTest(destination=destination), self.assertRaisesRegex(ValueError, "collision"):
+                self.remote(self.row)
 
     def test_same_run_variants_fail_with_both_paths_across_routes(self):
         self.inputs["bold"]["patterns"] = ["{derivative_root}/**/*.nii", "{derivative_root}/*.nii.gz"]

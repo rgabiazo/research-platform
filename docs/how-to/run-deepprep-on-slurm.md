@@ -171,7 +171,11 @@ Review the planned command before deciding whether its scope is suitable.
 
 ## Sync and verify
 
-Plan transfers first, then execute the reviewed plan:
+Plan transfers first. Selected sync includes eligible raw files and
+sidecars identified for the batch. A subject directory in the
+**Verification only** list is a path check. Sync never copies that
+directory recursively in selected mode. Review disabled subtrees and
+separate destinations and arrange any omitted inputs separately.
 
 ```bash
 rp hpc sync workspace

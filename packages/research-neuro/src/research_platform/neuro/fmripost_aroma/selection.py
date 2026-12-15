@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
+
+from research_platform.core.tool_adapters import project_remote_inputs
 
 _ENTITY_PREFIXES = {
     "sub": "subject_id",
@@ -101,7 +103,7 @@ def discover_derivative_runs(
             run_id=entities.get("run_id"),
             acquisition=entities.get("acquisition"),
             direction=entities.get("direction"),
-            source_file=str(path.resolve()),
+            source_file=str(path.absolute()),
         )
         key = (run.subject_id, run.session_id, run.task_id, run.run_id, run.acquisition, run.direction)
         discovered[key] = run
@@ -164,11 +166,28 @@ def expected_remote_input_files(
     remote_derivative_root: str,
     row: Mapping[str, str],
 ) -> list[str]:
+    pairs = expected_remote_input_pairs(
+        derivative_root=derivative_root, remote_derivative_root=remote_derivative_root, rows=[row], context={}
+    )
+    return [remote for _, remote in pairs[0]]
+
+
+def expected_remote_input_pairs(
+    *, derivative_root: str | Path, remote_derivative_root: str,
+    rows: list[Mapping[str, str]], context: dict[str, Any],
+) -> list[list[tuple[Path, str]]]:
+    root = Path(derivative_root).resolve()
+    return project_remote_inputs(
+        [_local_inputs(root, row) for row in rows], derivative_root=root,
+        remote_derivative_root=remote_derivative_root, context=context,
+    )
+
+
+def _local_inputs(local_root: Path, row: Mapping[str, str]) -> list[Path]:
     subject_id = row.get("subject_id", "")
     if not subject_id:
         return []
 
-    local_root = Path(derivative_root).resolve()
     runs = discover_derivative_runs(
         local_root,
         subject_id=subject_id,
@@ -176,21 +195,7 @@ def expected_remote_input_files(
         task_id=row.get("task_id"),
         run_id=row.get("run_id"),
     )
-    discovered: list[str] = []
-    seen: set[str] = set()
-    remote_root = Path("/", str(remote_derivative_root).lstrip("/"))
-    for run in runs:
-        source_path = Path(run.source_file).resolve()
-        try:
-            relative_path = source_path.relative_to(local_root)
-        except ValueError:
-            continue
-        remote_path = str((remote_root / relative_path).as_posix())
-        if remote_path in seen:
-            continue
-        seen.add(remote_path)
-        discovered.append(remote_path)
-    return discovered
+    return [Path(run.source_file) for run in runs]
 
 
 def build_flat_bids_filter(

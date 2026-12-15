@@ -19,7 +19,7 @@ from .command import (
     write_command_script,
     write_runtime_plan,
 )
-from .selection import discover_batch_rows, expected_remote_input_files
+from .selection import discover_batch_rows, expected_remote_input_files, expected_remote_input_pairs
 
 _ALLOWED_TOOL_OPTIONS = frozenset(
     {
@@ -140,6 +140,8 @@ class FmripostAromaAdapter:
         selectors: dict[str, str | None],
     ) -> list[dict[str, str]]:
         return discover_batch_rows(derivative_root, selectors=selectors)
+
+    expected_remote_input_pairs = staticmethod(expected_remote_input_pairs)
 
     def expected_remote_input_files(
         self,

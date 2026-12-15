@@ -186,10 +186,12 @@ carry over. The `--subject-id` and `--task-id` flags on verification below
 do not limit the preceding sync. To transfer a smaller selection, discover
 a separate batch first and set `BATCH` to its name.
 
-Review the workflow and file list. Selected sync includes only files
-mapped under the derivative root. Check separately
-that external timing and confound files are present at their configured
-remote locations.
+Review the workflow and file list. Selected sync includes only enabled
+files under the derivative root with the same relative path at the
+destination. Review **Verification only** paths and stage external timing
+and confound files separately. Configure each input root's `remote_root`
+for its cluster location. An explicit destination also applies to a
+local root inside the workspace.
 
 Only after offline validation, the following **SSH-active** readiness check
 immediately loads the configured profile and contacts its host. It may prompt
@@ -232,7 +234,8 @@ rp hpc verify data \
   --task-id "$TASK"
 ```
 
-Proceed only after verification reports every expected remote input.
+Check that verification reports every expected path. Confirm file contents
+separately before submitting.
 
 ## Render a SLURM bundle
 

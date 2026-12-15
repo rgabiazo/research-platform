@@ -1098,6 +1098,12 @@ A separate run's stage and model overrides do not carry over. Verification
 resolves the batch, selectors and local inputs before contacting the host
 over SSH. It may require host-key acceptance, authentication or MFA.
 
+FEAT resolves the selected rows together. Remove overlapping run rows,
+use run-specific confounds and name an exact timing file when intentionally
+sharing it for the same EV. Verification checks path presence under the
+roots used by the runtime templates. Resolve conflicting root mappings or
+destinations shared by different files before retrying.
+
 ```bash
 rp hpc verify data \
   --workflow analysis \
@@ -1160,8 +1166,10 @@ Rules:
 - `analysis.inputs.*.root_ref` takes precedence over a direct `root`.
 - local validation and `rp run plan analysis bids` stay lenient when the external root's `remote_root` env var is unset.
 - `rp run slurm analysis bids` and `rp run submit analysis bids` stay strict for selected external analysis roots that are outside the workspace and need a remote destination.
-- external analysis roots participate in the generic HPC `data_roots` flow, so they can be verified, synced, and staged without FEAT-specific core logic.
-- run manifests render execution-ready analysis root paths for SLURM, so remote FEAT planning does not rely on the original local absolute paths.
+- Project-wide data sync can include enabled external roots with configured destinations. Run staging alone does not ensure their contents are present. For selected sync, arrange external EV and confound files separately and check their expected paths with `rp hpc verify data`.
+- BOLD files must be under the derivative root. Start their patterns with `{derivative_root}`. EVs and confounds can use this root too, or `{input_root}` for their own configured root.
+- SLURM planning translates absolute patterns under these roots when the root is literal. Use a root placeholder if the root contains glob characters or substitutions. Keep wildcards in the relative path and end the pattern with a filename, without a trailing `/` or `/.`.
+- A nested sync destination does not change a template's search path. If the paths disagree, selected sync leaves that file out and lists the runtime destination for verification.
 
 ### FSL runtime backend
 

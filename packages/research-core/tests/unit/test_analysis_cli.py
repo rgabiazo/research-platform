@@ -751,6 +751,126 @@ class AnalysisCliTests(unittest.TestCase):
         actions = self.enterContext(mock.patch("research_platform.core.cli._build_sync_plan_actions", return_value=[]))
         return root, cli, verify, batch, config, actions
 
+    def test_batch_projection_templates_are_portable_and_follow_execution_roots(self):
+        root, cli, verify, batch, config = self._scope_fixture()
+        events = root / "timings"
+        derivative = root / "derivative"
+        for path in derivative.rglob("*_events.txt"):
+            event = events / path.relative_to(derivative)
+            event.parent.mkdir(parents=True, exist_ok=True)
+            path.rename(event)
+        document = load_yaml(config)
+        inputs = document["analysis"]["inputs"]
+        inputs["evs"] = {"root": str(events), "remote_root": "/sim/events", "patterns": [
+            str(events / "{subject_dir}/func/{bids_base}_desc-{ev_name}_events.txt")
+        ]}
+        inputs["bold"]["patterns"] = [str(derivative / "{subject_dir}/func/*_bold.nii.gz")]
+        write_yaml(config, document)
+        project = config.parents[1] / "project.yaml"
+        doc = load_yaml(project)
+        doc["hpc"] = {"data_roots": [
+            {"local_path": str(folder / "sub-007"), "remote_root": f"/redirect/{folder.name}", "sync_enabled": enabled}
+            for folder, enabled in ((events, False), (derivative, True))
+        ]}
+        write_yaml(project, doc)
+        cli("run", "slurm", "analysis", "bids", "--run-id", "portable")
+        saved = load_yaml(root / "artifacts/runs/portable/run-manifest.yaml")["analysis"]["inputs"]
+        cli("hpc", "verify", "data", "--batch", batch.stem)
+        paths = verify.call_args.kwargs["paths"]
+        for key, remote, placeholder in (("evs", "/sim/events", "{input_root}"), ("bold", "/remote/derivative", "{derivative_root}")):
+            with self.subTest(key=key):
+                self.assertTrue(any(path.startswith(remote + "/sub-007/func") for path in paths))
+                self.assertTrue(saved[key]["patterns"][0].startswith(placeholder + "/"))
+                self.assertNotIn(str(root), str(saved[key]))
+
+    def test_batch_projection_refuses_escaping_patterns_only_for_remote_use(self):
+        root, cli, verify, _, config = self._scope_fixture()
+        document = load_yaml(config)
+        patterns = ("{derivative_root}/../derivative/*_bold.nii.gz", str(root / "unmapped/*_bold.nii.gz"))
+        for index, pattern in enumerate(patterns):
+            document["analysis"]["inputs"]["bold"]["patterns"] = [pattern]
+            write_yaml(config, document)
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(SystemExit, "pattern"):
+                cli("run", "slurm", "analysis", "bids", "--run-id", f"unsafe{index}")
+        self.assertEqual(cli("run", "plan", "analysis", "bids", "--run-id", "local")[0], 0)
+        verify.assert_not_called()
+
+    def test_batch_projection_relative_workspace_renders_portable_input(self):
+        root, _, _, _, config = self._scope_fixture()
+        doc = load_yaml(config)
+        doc["analysis"]["inputs"]["evs"]["root"] = str(root / "events")
+        (root / "events").mkdir()
+        write_yaml(config, doc)
+        self._run_cli_for_workspace(
+            ["run", "slurm", "analysis", "bids", "--project", "project-scope", "--run-id", "relative"],
+            workspace_root=root, artifact_root=root / "artifacts", extra_env={"RP_REMOTE_WORKSPACE_ROOT": "remote/workspace"}
+        )
+        manifest = load_yaml(root / "artifacts/runs/relative/run-manifest.yaml")
+        self.assertEqual(manifest["analysis"]["inputs"]["evs"]["root"], "events")
+
+    def test_batch_projection_refuses_overlapping_rows_or_reused_inputs_before_io(self):
+        root, cli, verify, batch, config, actions = self._mixed_scope()
+        original = batch.read_text()
+        doc = load_yaml(config)
+        inputs = doc["analysis"]["inputs"]
+        (root / "derivative/motion.txt").touch()
+        for ev in ("condition_a", "condition_b", "button_press"):
+            (root / f"derivative/{ev}.txt").touch()
+        for issue in ("Duplicate", "Overlapping", "confounds", "EV"):
+            with self.subTest(issue=issue):
+                batch.write_text(original + {
+                    "Duplicate": original.splitlines()[2] + "\n",
+                    "Overlapping": "sub-007\t\ttask-study\t\tbroad\n",
+                }.get(issue, ""))
+                doc["analysis"]["stages"]["first_level"].pop("run_id", None)
+                inputs["confounds"] = {"patterns": ["{derivative_root}/motion.txt"] if issue == "confounds" else []}
+                if issue == "EV":
+                    inputs["evs"]["patterns"] = ["{derivative_root}/*{ev_name}.txt"]
+                write_yaml(config, doc)
+                for command in (("verify", "data"), ("sync", "data", "--selected-only")):
+                    with self.assertRaisesRegex(SystemExit, issue):
+                        cli("hpc", *command, "--batch", batch.stem)
+        verify.assert_not_called()
+        actions.assert_not_called()
+
+    def test_batch_projection_external_ev_cannot_authorize_local_shadow_files(self):
+        root, cli, verify, batch, config = self._scope_fixture()
+        self.enterContext(mock.patch("research_platform.core.cli._load_hpc_profile", return_value=(mock.Mock(), root, "login")))
+        actions = self.enterContext(mock.patch("research_platform.core.cli._build_sync_plan_actions", return_value=[]))
+        derivative = root / "derivative"
+        events = root / "other events"
+        events.mkdir()
+        for ev in ("condition_a", "condition_b", "button_press"):
+            (events / f"{ev}.txt").touch()
+            (derivative / "shadow").mkdir(exist_ok=True)
+            (derivative / f"shadow/{ev}.txt").write_text("unrelated")
+        remote = "/remote/derivative/shadow"
+        doc = load_yaml(config)
+        analysis = doc["analysis"]
+        for key in ("root", "root_ref"):
+            evs = {"patterns": ["{input_root}/{ev_name}.txt"]}
+            if key == "root":
+                evs.update(root=str(events), remote_root=remote)
+            else:
+                analysis["external_input_roots"] = {"events": {"local_root": str(events), "remote_root": remote}}
+                evs.update(root_ref="events", root=str(derivative))
+            analysis["inputs"]["evs"] = evs
+            write_yaml(config, doc)
+            with self.subTest(key=key):
+                self.assertEqual(cli("hpc", "verify", "data", "--batch", batch.stem)[0], 0)
+                self.assertIn(remote + "/button_press.txt", verify.call_args.kwargs["paths"])
+                _, output = cli("hpc", "sync", "data", "--selected-only", "--batch", batch.stem)
+                plan = actions.call_args.kwargs["plan"]
+                self.assertEqual(len(plan["entries"]), 3)
+                self.assertTrue(all(item["source"].endswith("_bold.nii.gz") for item in plan["entries"]))
+                self.assertIn(remote + "/button_press.txt", output)
+                cli("run", "slurm", "analysis", "bids", "--run-id", key)
+                saved = load_yaml(root / f"artifacts/runs/{key}/run-manifest.yaml")["analysis"]
+                rendered = saved["inputs"]["evs"]["root"] if key == "root" else saved["input_roots"]["events"]["path"]
+                self.assertEqual(rendered, remote)
+                self.assertNotIn(str(root), str(saved["inputs"]))
+
+
     def test_implicit_batch_show_identifies_missing_preprocessing_default(self):
         _, cli, _, batch, _, _ = self._mixed_scope()
         self.assertEqual(json.loads(cli("batch", "show")[1])["name"], "sessions")
@@ -788,7 +908,7 @@ class AnalysisCliTests(unittest.TestCase):
         actions.assert_not_called()
 
     def test_preprocessing_schema_deepprep_mode_is_explicit(self):
-        _, cli, verify, batch, config, _ = self._mixed_scope()
+        root, cli, verify, batch, config, _ = self._mixed_scope()
         preprocessing = config.with_name("preprocessing.yaml")
         document = load_yaml(preprocessing)
         document["preprocessing"].update(
@@ -796,8 +916,8 @@ class AnalysisCliTests(unittest.TestCase):
         )
         batch.with_name("sessions.tsv").write_text("subject_id\nsub-007\n")
         expected_files = self.enterContext(mock.patch(
-            "research_platform.neuro.deepprep.adapter.DeepPrepAdapter.expected_remote_input_files",
-            return_value=["/remote/study/sub-007/anat/sub-007_T1w.nii.gz"],
+            "research_platform.neuro.deepprep.adapter.DeepPrepAdapter.expected_remote_input_pairs",
+            return_value=[[(root / "study/sub-007/anat/sub-007_T1w.nii.gz", "/remote/study/sub-007/anat/sub-007_T1w.nii.gz")]],
         ))
         for options in ("invalid", {"anat_only": False}, {"anat_only": True, "bold_only": True}):
             document["preprocessing"]["tool_options"] = options

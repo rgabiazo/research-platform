@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import csv
 from pathlib import Path
-from typing import Mapping
+from typing import Any, Mapping
+
+from research_platform.core.tool_adapters import project_remote_inputs
 
 _BATCH_SELECTOR_KEYS = ("subject_id", "session_id", "task_id", "run_id")
 _ENTITY_PREFIXES = {
@@ -84,23 +86,39 @@ def expected_remote_input_files(
     remote_bids_root: str,
     row: Mapping[str, str],
 ) -> list[str]:
+    pairs = expected_remote_input_pairs(
+        derivative_root=bids_root, remote_derivative_root=remote_bids_root, rows=[row], context={}
+    )
+    return [remote for _, remote in pairs[0]]
+
+
+def expected_remote_input_pairs(
+    *, derivative_root: str | Path, remote_derivative_root: str,
+    rows: list[Mapping[str, str]], context: dict[str, Any],
+) -> list[list[tuple[Path, str]]]:
+    root = Path(derivative_root).resolve()
+    return project_remote_inputs(
+        [_local_inputs(root, row) for row in rows], derivative_root=root,
+        remote_derivative_root=remote_derivative_root, context=context,
+    )
+
+
+def _local_inputs(local_root: Path, row: Mapping[str, str]) -> list[Path]:
     subject_id = normalize_entity_label(row.get("subject_id"), "sub")
-    if not subject_id or not str(remote_bids_root).strip():
+    if not subject_id:
         return []
-
-    local_root = Path(bids_root).resolve()
-    remote_root = Path("/", str(remote_bids_root).lstrip("/"))
     subject_dir = local_root / f"sub-{subject_id}"
-    expected: list[str] = []
-
+    if subject_dir.is_symlink():
+        raise ValueError(f"Selected subject directory is a symlink: {subject_dir}")
+    if not subject_dir.is_dir():
+        return []
+    expected: list[Path] = []
     for root_file in ("dataset_description.json", "participants.tsv"):
         path = local_root / root_file
         if path.exists():
-            expected.append(str((remote_root / root_file).as_posix()))
+            expected.append(path)
 
-    if subject_dir.exists():
-        expected.append(str((remote_root / subject_dir.relative_to(local_root)).as_posix()))
-
+    expected.append(subject_dir)
     for bold_path in _matching_raw_bold_files(
         subject_dir,
         subject_id=subject_id,
@@ -108,21 +126,21 @@ def expected_remote_input_files(
         task_id=row.get("task_id"),
         run_id=row.get("run_id"),
     ):
-        expected.append(_remote_path(local_root=local_root, remote_root=remote_root, local_path=bold_path))
+        expected.append(bold_path)
         sidecar = _sidecar_json_path(bold_path)
         if sidecar.exists():
-            expected.append(_remote_path(local_root=local_root, remote_root=remote_root, local_path=sidecar))
+            expected.append(sidecar)
 
     for t1w_path in _iter_raw_t1w_files(subject_dir):
-        expected.append(_remote_path(local_root=local_root, remote_root=remote_root, local_path=t1w_path))
+        expected.append(t1w_path)
         sidecar = _sidecar_json_path(t1w_path)
         if sidecar.exists():
-            expected.append(_remote_path(local_root=local_root, remote_root=remote_root, local_path=sidecar))
+            expected.append(sidecar)
 
     for fmap_path in _matching_raw_fmap_files(subject_dir, session_id=row.get("session_id")):
-        expected.append(_remote_path(local_root=local_root, remote_root=remote_root, local_path=fmap_path))
+        expected.append(fmap_path)
 
-    return _dedupe(expected)
+    return expected
 
 
 def _discover_subjects(root: Path) -> list[str]:
@@ -265,10 +283,6 @@ def _sidecar_json_path(path: Path) -> Path:
     if path.name.endswith(".nii.gz"):
         return path.with_name(path.name[:-7] + ".json")
     return path.with_suffix(".json")
-
-
-def _remote_path(*, local_root: Path, remote_root: Path, local_path: Path) -> str:
-    return str((remote_root / local_path.resolve().relative_to(local_root)).as_posix())
 
 
 def _dedupe(values: list[str]) -> list[str]:

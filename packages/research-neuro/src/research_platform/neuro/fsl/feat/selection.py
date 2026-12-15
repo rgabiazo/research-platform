@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 import glob
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Iterator
 
 from ....core.manifests import normalize_filter_values
+from ....core.tool_adapters import project_remote_inputs
 from ..._bold import IMAGE_ENTITIES, RUN_FIELDS, parse_bold_entities, validate_run_identity
 from ..common import normalize_entity_label, render_path_pattern, resolve_reference_path
 
@@ -45,11 +46,22 @@ def resolve_first_level_inputs(
     context: dict[str, Any],
     workspace_root: str | Path,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    inputs = _indexed_inputs(derivative_root, batch_rows, context, workspace_root)
+    return [unit for _, unit in inputs], []
+
+
+def _indexed_inputs(
+    derivative_root: str | Path,
+    batch_rows: list[dict[str, str]],
+    context: dict[str, Any],
+    workspace_root: str | Path,
+    *,
+    anchors: dict[Path, Path] | None = None,
+) -> Iterator[tuple[int, dict[str, Any]]]:
     root = Path(derivative_root).resolve()
-    images = _select_bold(root, batch_rows, context)
+    images = _select_bold(root, batch_rows, context, remote=anchors is not None)
     specs = _auxiliary_specs(context, workspace_root)
     assignments = {_file_key(image.path): (image.base, "BOLD", set()) for _, image in images}
-    resolved = []
     for index, image in images:
         confounds = None
         timings = {}
@@ -60,7 +72,7 @@ def resolve_first_level_inputs(
             "bids_base": image.base,
         }
         for spec in specs:
-            path, explicit = _select_auxiliary(image, spec, values | spec.values)
+            path, explicit = _select_auxiliary(image, spec, values | spec.values, anchors=anchors)
             if path is None:
                 if spec.required:
                     raise ValueError(f"Missing required {spec.label} for {image.base}. Check input patterns and root.")
@@ -82,7 +94,7 @@ def resolve_first_level_inputs(
             else:
                 timings[spec.ev] = path
 
-        resolved.append({
+        yield index, {
             "row": batch_rows[index] | image.row,
             "entities": image.entities,
             "bids_base": image.base,
@@ -90,8 +102,7 @@ def resolve_first_level_inputs(
             "confounds_path": confounds,
             "ev_paths_by_name": timings,
             "missing_evs": [],
-        })
-    return resolved, []
+        }
 
 
 def _file_key(path: Path) -> tuple[int, int]:
@@ -148,49 +159,73 @@ def expected_remote_input_files(
     row: dict[str, str],
     context: dict[str, Any],
 ) -> list[str]:
-    workspace_root = Path(context["workspace_root"]).resolve()
-    local_derivative_root = Path(derivative_root).resolve()
-    remote_workspace_root = str(context.get("compute", {}).get("slurm", {}).get("remote_workspace_root", "")).strip()
-    remote_dataset_root = str(context.get("remote_dataset_root", "")).strip()
-    declared_data_roots = _declared_data_roots(context)
-    resolved_inputs, _ = resolve_first_level_inputs(
-        derivative_root=local_derivative_root,
-        batch_rows=[row],
-        context=context,
-        workspace_root=workspace_root,
+    pairs = expected_remote_input_pairs(
+        derivative_root=derivative_root, remote_derivative_root=remote_derivative_root, rows=[row], context=context
     )
-    if not resolved_inputs:
-        return []
+    return [remote for _, remote in pairs[0]]
 
-    paths: list[str] = []
-    for resolved in resolved_inputs:
-        for path in (
-            resolved["bold_path"],
-            resolved.get("confounds_path"),
-            *resolved.get("ev_paths_by_name", {}).values(),
-        ):
-            if path is None:
-                continue
-            remote_path = _remote_path_for_local(
-                local_path=Path(path),
-                workspace_root=workspace_root,
-                local_derivative_root=local_derivative_root,
-                remote_derivative_root=remote_derivative_root,
-                remote_workspace_root=remote_workspace_root,
-                remote_dataset_root=remote_dataset_root,
-                local_dataset_root=Path(context["dataset_root"]).resolve() if context.get("dataset_root") else None,
-                declared_data_roots=declared_data_roots,
-            )
-            if remote_path:
-                paths.append(remote_path)
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for path in paths:
-        if path in seen:
+
+def portable_analysis_inputs(*, context: dict[str, Any]) -> dict[str, Any]:
+    """Express FEAT patterns relative to roots available at execution."""
+    derivative = Path(context["input_derivative_root"]).resolve()
+    inputs = dict(context["analysis_inputs"])
+    for name in ("bold", "evs", "confounds"):
+        config = inputs.get(name)
+        if not config or not config.get("patterns"):
             continue
-        seen.add(path)
-        deduped.append(path)
-    return deduped
+        roots = {"{derivative_root}": derivative}
+        if name != "bold":
+            root = _resolve_analysis_input_root(
+                input_name=name, input_config=config, context=context, workspace_root=context["workspace_root"]
+            )
+            if root:
+                roots["{input_root}"] = root
+                roots["{ev_root}" if name == "evs" else "{confounds_root}"] = root
+        patterns = []
+        for pattern in _string_list(config["patterns"]):
+            # Keep glob syntax intact. Normalizing a pattern can change its matches.
+            if pattern.endswith(("/", "/.")):
+                raise ValueError(f"FEAT {name} pattern must select a file. Remove the directory suffix: {pattern!r}")
+            if pattern.startswith("/"):
+                for token, root in sorted(roots.items(), key=lambda item: -len(item[1].parts)):
+                    prefix = str(root).rstrip("/")
+                    if not pattern.startswith(prefix + "/"):
+                        continue
+                    if glob.escape(prefix) != prefix or re.search(r"{[A-Za-z0-9_]+}", prefix):
+                        raise ValueError(
+                            f"Ambiguous absolute FEAT {name} pattern {pattern!r}. "
+                            f"Use {token} for the root and keep globs and substitutions in the relative path."
+                        )
+                    pattern = token + pattern.removeprefix(prefix)
+                    break
+            first, _, tail = pattern.partition("/")
+            if first not in roots or not tail or ".." in tail.split("/") or any(token in tail for token in roots):
+                raise ValueError(
+                    f"Cannot map remote FEAT {name} pattern {pattern!r}. Start with "
+                    f"{' or '.join(roots)} and use a relative path without '..'."
+                )
+            patterns.append(pattern)
+        inputs[name] = {**config, "patterns": patterns}
+    return inputs
+
+
+def expected_remote_input_pairs(
+    *, derivative_root: str, remote_derivative_root: str, rows: list[dict[str, str]], context: dict[str, Any]
+) -> list[list[tuple[Path, str]]]:
+    root = Path(derivative_root).resolve()
+    inputs = portable_analysis_inputs(context={**context, "input_derivative_root": root})
+    context = {**context, "analysis_inputs": inputs}
+    groups: list[list[Path]] = [[] for _ in rows]
+    anchors: dict[Path, Path] = {}
+    for index, unit in _indexed_inputs(root, rows, context, context["workspace_root"], anchors=anchors):
+        groups[index].append(unit["bold_path"])
+        if unit["confounds_path"]:
+            groups[index].append(unit["confounds_path"])
+        groups[index].extend(unit["ev_paths_by_name"].values())
+    return project_remote_inputs(
+        groups, derivative_root=root, remote_derivative_root=remote_derivative_root,
+        context=context, input_anchors=anchors,
+    )
 
 
 def _comparison_label(label: str) -> str:
@@ -241,6 +276,7 @@ def _select_bold(
     context: dict[str, Any],
     *,
     discovery: bool = False,
+    remote: bool = False,
 ) -> list[tuple[int, _Bold]]:
     patterns = _string_list(context.get("analysis_inputs", {}).get("bold", {}).get("patterns"))
     values = {"derivative_root": glob.escape(str(root)), "subject_dir": "sub-*", "session_dir": "ses-*", "bids_base": "*"}
@@ -311,6 +347,8 @@ def _select_bold(
         if len(owners) > 1:
             raise ValueError(f"Overlapping FEAT batch rows select {image.base}: {path}")
         index = owners[0]
+        if remote and (not target.is_relative_to(root) or target not in matches):
+            raise ValueError(f"Remote BOLD must match directly under the derivative root without a symlink: {path}")
         if not target.is_file():
             raise ValueError(f"Expected a regular BOLD file for {image.base}: {path}")
         key = tuple(identity.values())
@@ -351,7 +389,7 @@ def _select_bold(
 
 
 def _select_auxiliary(
-    image: _Bold, spec: _Auxiliary, values: dict[str, str]
+    image: _Bold, spec: _Auxiliary, values: dict[str, str], *, anchors: dict[Path, Path] | None
 ) -> tuple[Path | None, set[Path]]:
     label = spec.label
     candidates: dict[Path, set[Path]] = defaultdict(set)
@@ -364,6 +402,10 @@ def _select_auxiliary(
             target = path.resolve()
             if not target.is_file():
                 raise ValueError(f"Expected a regular {label} file for {image.base}: {path}")
+            if anchors is not None and path == target:
+                anchor = Path(values["derivative_root"]) if pattern.startswith("{derivative_root}/") else root
+                if anchors.setdefault(path, anchor) != anchor:
+                    raise ValueError(f"Conflicting remote pattern roots for {label}: {path}. Use a single root.")
             exact = candidates[target]
             if not any(char in pattern for char in "*?["):
                 exact.add(path)
@@ -378,7 +420,10 @@ def _select_auxiliary(
     if len(candidates) > 1:
         paths = ", ".join(map(str, sorted(candidates)))
         raise ValueError(f"Ambiguous {label} for {image.base}: {paths}. Narrow the input patterns.")
-    return next(iter(candidates.items()), (None, set()))
+    path, exact = next(iter(candidates.items()), (None, set()))
+    if anchors is not None and path is not None and path not in anchors:
+        raise ValueError(f"Remote {label} for {image.base} resolves only through a symlink. Match the file directly.")
+    return path, exact
 
 
 def _string_list(value: Any) -> list[str]:
@@ -392,54 +437,6 @@ def _string_list(value: Any) -> list[str]:
     return []
 
 
-def _remote_path_for_local(
-    *,
-    local_path: Path,
-    workspace_root: Path,
-    local_derivative_root: Path,
-    remote_derivative_root: str,
-    remote_workspace_root: str,
-    remote_dataset_root: str,
-    local_dataset_root: Path | None,
-    declared_data_roots: list[dict[str, Any]],
-) -> str | None:
-    for root_spec in declared_data_roots:
-        root_path = Path(root_spec["path"]).resolve()
-        remote_root = str(root_spec.get("remote_root", "")).strip()
-        if not remote_root:
-            continue
-        try:
-            relative_to_declared_root = local_path.resolve().relative_to(root_path)
-        except ValueError:
-            relative_to_declared_root = None
-        if relative_to_declared_root is not None:
-            return str(PurePosixPath(remote_root) / relative_to_declared_root.as_posix())
-
-    try:
-        relative_to_derivative = local_path.resolve().relative_to(local_derivative_root)
-    except ValueError:
-        relative_to_derivative = None
-    if relative_to_derivative is not None:
-        return str(PurePosixPath(remote_derivative_root) / relative_to_derivative.as_posix())
-
-    if local_dataset_root is not None and remote_dataset_root:
-        try:
-            relative_to_dataset = local_path.resolve().relative_to(local_dataset_root)
-        except ValueError:
-            relative_to_dataset = None
-        if relative_to_dataset is not None:
-            return str(PurePosixPath(remote_dataset_root) / relative_to_dataset.as_posix())
-
-    if remote_workspace_root:
-        try:
-            relative_to_workspace = local_path.resolve().relative_to(workspace_root)
-        except ValueError:
-            relative_to_workspace = None
-        if relative_to_workspace is not None:
-            return str(PurePosixPath(remote_workspace_root) / relative_to_workspace.as_posix())
-    return None
-
-
 def _resolve_analysis_input_root(
     *,
     input_name: str,
@@ -451,15 +448,16 @@ def _resolve_analysis_input_root(
     if not isinstance(input_roots, dict):
         input_roots = context.get("input_roots", {})
 
-    root_ref = str(input_config.get("root_ref", "")).strip()
-    if root_ref and isinstance(input_roots, dict):
-        root_spec = input_roots.get(root_ref)
+    root_ref = str(input_config.get("root_ref") or "").strip()
+    if root_ref:
+        root_spec = input_roots.get(root_ref) if isinstance(input_roots, dict) else None
         if isinstance(root_spec, dict):
-            root_value = str(root_spec.get("path", "")).strip()
+            root_value = str(root_spec.get("path") or "").strip()
             if root_value:
                 return resolve_reference_path(workspace_root, root_value)
+        raise ValueError(f"Unknown or missing {input_name} input root_ref: {root_ref}.")
 
-    direct_root = str(input_config.get("root", "")).strip()
+    direct_root = str(input_config.get("root") or "").strip()
     if direct_root:
         return resolve_reference_path(workspace_root, direct_root)
 
@@ -467,44 +465,7 @@ def _resolve_analysis_input_root(
     if isinstance(input_roots, dict):
         root_spec = input_roots.get(input_name)
         if isinstance(root_spec, dict):
-            root_value = str(root_spec.get("path", "")).strip()
+            root_value = str(root_spec.get("path") or "").strip()
             if root_value:
                 return resolve_reference_path(workspace_root, root_value)
     return None
-
-
-def _declared_data_roots(context: dict[str, Any]) -> list[dict[str, Any]]:
-    roots: list[dict[str, Any]] = []
-    for root_spec in context.get("data_roots", []):
-        if not isinstance(root_spec, dict):
-            continue
-        if root_spec.get("path") is None:
-            continue
-        roots.append(root_spec)
-
-    analysis_input_roots = context.get("analysis_input_roots")
-    if isinstance(analysis_input_roots, dict):
-        for root_spec in analysis_input_roots.values():
-            if not isinstance(root_spec, dict):
-                continue
-            if root_spec.get("path") is None:
-                continue
-            roots.append(root_spec)
-
-    inputs = context.get("analysis_inputs", {})
-    if isinstance(inputs, dict):
-        for input_config in inputs.values():
-            if not isinstance(input_config, dict):
-                continue
-            if str(input_config.get("root_ref", "")).strip():
-                continue
-            direct_root = str(input_config.get("root", "")).strip()
-            if not direct_root:
-                continue
-            roots.append(
-                {
-                    "path": resolve_reference_path(context["workspace_root"], direct_root),
-                    "remote_root": str(input_config.get("remote_root", "")).strip() or None,
-                }
-            )
-    return roots

@@ -5356,6 +5356,123 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         self.assertEqual(plan["rows"][0]["expected_paths"], ["/remote/custom/sentinel-input.nii.gz"])
         fake_adapter.expected_remote_input_files.assert_called_once()
 
+    def _selected_fixture(self):
+        from research_platform.neuro.deepprep.adapter import DeepPrepAdapter
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        batch = root / "manifests/batches/test.tsv"
+        batch.parent.mkdir(parents=True)
+        batch.write_text("subject_id\tsession_id\ttask_id\trun_id\n001\t\t\t\n")
+        data = root / "local data"
+        subject = data / "sub-001"
+        subject.mkdir(parents=True)
+        (data / "participants.tsv").touch()
+        (subject / "sub-001_T1w.nii.gz").touch()
+        context = {
+            "project_root": root, "slice": "bids", "tool_adapter": DeepPrepAdapter(),
+            "input_derivative_root": data, "remote_input_derivative_root": "/remote data",
+            "preprocessing": {"default_batch": "test"}, "data_roots": [],
+        }
+        def plan():
+            return _build_selected_data_sync_plan(project_name="test", project_context=context, batch_name="test")
+
+        return data, context, plan
+
+    def test_selected_data_sync_plan_requires_exact_source_and_respects_disabled_roots(self):
+        data, context, plan = self._selected_fixture()
+        subject = data / "sub-001"
+        for spec in ({"sync_enabled": False}, {"remote_root": "/remote data/other"}):
+            context["data_roots"] = [{"label": "nested", "path": subject, **spec}]
+            selected = plan()
+            self.assertEqual([entry["source"] for entry in selected["entries"]], [str(data / "participants.tsv")])
+            self.assertIn("sub-001_T1w.nii.gz", str(selected["omissions"]))
+        context["data_roots"] = [{"label": "base", "path": data, "sync_enabled": False}]
+        with self.assertRaisesRegex(SystemExit, "disabled"):
+            plan()
+        context["data_roots"] = []
+        context["remote_input_derivative_root"] = "/remote/../invalid"
+        with self.assertRaisesRegex(ValueError, "remote"):
+            plan()
+        context["remote_input_derivative_root"] = "/remote data"
+        fake = mock.Mock()
+        fake.expected_remote_input_files.return_value = ["/remote data/participants.tsv"]
+        context["tool_adapter"] = fake
+        with self.assertRaisesRegex(ValueError, "exact"):
+            plan()
+
+    def test_selected_data_sync_plan_refuses_adapter_pairs_under_redirected_subtree(self):
+        data, context, plan = self._selected_fixture()
+        subject = data / "sub-001"
+        context["data_roots"] = [{"label": "nested", "path": subject, "remote_root": "/other"}]
+        original = context["tool_adapter"]
+        paths = _build_hpc_data_verification_plan(
+            project_name="test", project_context=context, batch_name="test", selectors={},
+        )["paths"]
+        with self.subTest(adapter="native"):
+            self.assertIn("/remote data/sub-001/sub-001_T1w.nii.gz", paths)
+            self.assertNotIn("/other/sub-001_T1w.nii.gz", paths)
+
+        class Custom:
+            def expected_remote_input_pairs(self, **kwargs):
+                return original.expected_remote_input_pairs(**{**kwargs, "context": {}})
+
+        context["tool_adapter"] = Custom()
+        selected = plan()
+        self.assertEqual([entry["source"] for entry in selected["entries"]], [str(data / "participants.tsv")])
+        self.assertIn("/remote data/sub-001/sub-001_T1w.nii.gz", str(selected["omissions"]))
+
+    def test_selected_data_sync_plan_checks_source_when_rendering_and_before_transfer(self):
+        from research_platform.core.cli import _build_sync_plan_actions, _execute_sync_actions
+
+        data, _, plan = self._selected_fixture()
+        selected = plan()
+        src = data / "participants.tsv"
+        target = data / "other"
+        target.touch()
+        def replace():
+            src.unlink()
+            src.symlink_to(target)
+            return subprocess.CompletedProcess([], 0)
+
+        with mock.patch("research_platform.core.cli.build_ssh_command", return_value=["mkdir"]), mock.patch(
+            "research_platform.core.cli._build_profile_push_command", return_value=["push"]
+        ):
+            def render():
+                return _build_sync_plan_actions(
+                    plan=selected, workspace_root=data.parent, remote_workspace_root="/workspace",
+                    profile=None, mode="login", dry_run=True,
+                )
+
+            actions = render()
+            with mock.patch("subprocess.run", side_effect=lambda *a, **kw: replace()) as child:
+                with redirect_stdout(io.StringIO()):
+                    self.assertNotEqual(_execute_sync_actions(actions), 0)
+                self.assertEqual(child.call_count, 1)
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                render()
+
+    def test_selected_data_sync_plan_reports_partial_child_failures(self):
+        from research_platform.core.cli import _execute_sync_actions
+
+        actions = [
+            {"mkdir_command": ["mkdir", name], "rsync_command": ["push", name], "destination_path": name}
+            for name in ("first", "second", "last")
+        ]
+        success = subprocess.CompletedProcess([], 0)
+        for operation, offset in (("mkdir", 2), ("rsync", 3)):
+            for failure in (subprocess.CompletedProcess([], 23), OSError(), None, subprocess.CompletedProcess([], False)):
+                with self.subTest(operation=operation, failure=failure), mock.patch(
+                    "subprocess.run", side_effect=[success] * offset + [failure],
+                ) as child, redirect_stdout(io.StringIO()) as output:
+                    code = _execute_sync_actions(actions)
+                    self.assertEqual(code, 23 if getattr(failure, "returncode", None) == 23 else 1)
+                    self.assertEqual(child.call_count, offset + 1)
+                    self.assertIn(operation, output.getvalue())
+                    self.assertIn("second", output.getvalue())
+                    self.assertIn("1 earlier", output.getvalue())
+                    self.assertIn("1 unattempted", output.getvalue())
+
+
     def test_selected_data_sync_plan_skips_directory_markers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             project_root = Path(tmp_dir) / "project"
@@ -5370,15 +5487,11 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
             file_path = subject_dir / "ses-01" / "anat" / "sub-001_ses-01_T1w.nii.gz"
             file_path.parent.mkdir(parents=True, exist_ok=True)
             file_path.write_text("", encoding="utf-8")
-            fake_adapter = mock.Mock()
-            fake_adapter.expected_remote_input_files.return_value = [
-                "/remote/bids/sub-001",
-                "/remote/bids/sub-001/ses-01/anat/sub-001_ses-01_T1w.nii.gz",
-            ]
+            from research_platform.neuro.deepprep.adapter import DeepPrepAdapter
             context = {
                 "project_root": project_root,
                 "slice": "bids",
-                "tool_adapter": fake_adapter,
+                "tool_adapter": DeepPrepAdapter(),
                 "input_derivative_root": bids_root,
                 "remote_input_derivative_root": "/remote/bids",
                 "preprocessing": {"default_batch": "default"},

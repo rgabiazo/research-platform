@@ -8,7 +8,7 @@ from typing import Any, Mapping
 from research_platform.utils.text import optional_text as _optional_text
 
 from .command import build_runtime_plan, compact_batch_columns
-from .selection import discover_batch_rows, expected_remote_input_files
+from .selection import discover_batch_rows, expected_remote_input_files, expected_remote_input_pairs
 
 _ALLOWED_TOOL_OPTIONS = frozenset(
     {
@@ -103,6 +103,8 @@ class DeepPrepAdapter:
         selectors: dict[str, str | None],
     ) -> list[dict[str, str]]:
         return discover_batch_rows(derivative_root, selectors=selectors)
+
+    expected_remote_input_pairs = staticmethod(expected_remote_input_pairs)
 
     def expected_remote_input_files(
         self,

@@ -15,7 +15,12 @@ from .authoring import (
     validate_model_document,
 )
 from .runtime import build_runtime_plan
-from .selection import discover_batch_rows, expected_remote_input_files
+from .selection import (
+    discover_batch_rows,
+    expected_remote_input_files,
+    expected_remote_input_pairs,
+    portable_analysis_inputs,
+)
 from ..common import resolve_reference_path
 
 _AUTO_TEMPLATE = "auto"
@@ -86,6 +91,9 @@ class FeatAnalysisAdapter:
         context: dict[str, Any],
     ) -> list[dict[str, str]]:
         return discover_batch_rows(derivative_root, selectors=selectors, context=context)
+
+    portable_analysis_inputs = staticmethod(portable_analysis_inputs)
+    expected_remote_input_pairs = staticmethod(expected_remote_input_pairs)
 
     def expected_remote_input_files(
         self,

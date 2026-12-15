@@ -111,10 +111,13 @@ from .config import (
 )
 from .hpc_projects import (
     adapter_data_root_declarations,
+    adapter_input_paths,
     build_project_hpc_context,
     build_workspace_hpc_context,
     default_notebook_launch_path,
     notebook_launch_target,
+    selected_source_identity,
+    selected_sync_entries,
 )
 from . import bids_batches, bids_run, manifests
 from .manifests import filter_manifest_rows, normalize_filter_values
@@ -159,6 +162,8 @@ from .tool_adapters import (
     load_bids_tool_adapter,
     load_registered_bids_analysis_tool_adapter,
     load_registered_bids_tool_adapter,
+    mapped_input_path,
+    remote_input_roots,
     require_bids_analysis_model_authoring_adapter,
     registered_bids_analysis_tools,
     registered_bids_tools,
@@ -5462,10 +5467,17 @@ def _handle_hpc_sync_data(args: argparse.Namespace) -> int:
     )
     if project_context.get("bids_workflow"):
         lines.insert(1, f"Workflow: {project_context['bids_workflow']}")
+    for omission in plan.get("omissions", []):
+        lines.append(f"Verification only: {omission}")
     print("\n".join(lines))
     if not getattr(args, "execute", False):
         return 0
     return _execute_sync_actions(actions)
+
+
+def _check_selected_source(item: dict[str, Any]) -> None:
+    if "source_identity" in item and selected_source_identity(Path(item["source"])) != item["source_identity"]:
+        raise ValueError(f"Selected source changed since planning: {item['source']}")
 
 
 def _build_selected_data_sync_plan(
@@ -5483,48 +5495,16 @@ def _build_selected_data_sync_plan(
     if local_derivative_root is None or remote_derivative_root is None:
         raise SystemExit("--selected-only data sync requires local and remote input derivative roots.")
 
+    pairs: list[tuple[Path, str]] = []
     verification_plan = _build_hpc_data_verification_plan(
-        project_name=project_name,
-        project_context=project_context,
-        batch_name=batch_name,
-        selectors={},
+        project_name=project_name, project_context=project_context,
+        batch_name=batch_name, selectors={}, sources=pairs,
     )
-    entries: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
-    local_root = Path(local_derivative_root).resolve()
-    remote_root = PurePosixPath(remote_derivative_root)
-    for row in verification_plan.get("rows", []):
-        for remote_path_text in row.get("expected_paths", []):
-            remote_path = PurePosixPath(str(remote_path_text))
-            try:
-                relative = remote_path.relative_to(remote_root)
-            except ValueError:
-                continue
-            source_path = local_root / Path(*relative.parts)
-            if source_path.exists() and not source_path.is_file():
-                continue
-            key = (str(source_path), remote_path.as_posix())
-            if key in seen:
-                continue
-            seen.add(key)
-            entries.append(
-                {
-                    "label": "selected-input",
-                    "kind": "file",
-                    "source": str(source_path),
-                    "destination": remote_path.as_posix(),
-                    "exclude_files": [],
-                    "sync_scope": "data",
-                }
-            )
+    entries, omissions = selected_sync_entries(project_context, pairs, verification_plan["auxiliary_paths"])
     if not entries:
-        note = verification_plan.get("layer_b_note") or "adapter did not resolve selected input files"
+        note = ", ".join(omissions) or verification_plan["layer_b_note"] or "no exact files"
         raise SystemExit(f"--selected-only data sync could not resolve concrete input files: {note}.")
-    return {
-        "kind": "selected-data-sync-plan",
-        "entries": entries,
-        "batch": batch_name,
-    }
+    return {"kind": "selected-data-sync-plan", "entries": entries, "omissions": omissions, "batch": batch_name}
 
 
 def _handle_hpc_verify_data(args: argparse.Namespace) -> int:
@@ -9773,7 +9753,14 @@ def _build_sync_plan_actions(
 ) -> list[dict[str, Any]]:
     actions: list[dict[str, Any]] = []
     for entry in plan.get("entries", []):
-        source_path = (workspace_root / entry["source"]).resolve()
+        source_path = workspace_root / entry["source"]
+        if "source_identity" in entry:
+            try:
+                _check_selected_source(entry)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+        else:
+            source_path = source_path.resolve()
         destination_path = str(PurePosixPath(remote_workspace_root) / entry["destination"])
         source_is_directory = entry.get("kind", "directory") == "directory"
         mkdir_target = destination_path if source_is_directory else str(PurePosixPath(destination_path).parent)
@@ -9800,6 +9787,7 @@ def _build_sync_plan_actions(
                 "exclude_files": list(entry.get("exclude_files", [])),
                 "mkdir_command": mkdir_command,
                 "rsync_command": rsync_command,
+                **({"source_identity": entry["source_identity"]} if "source_identity" in entry else {}),
             }
         )
     return actions
@@ -9807,17 +9795,28 @@ def _build_sync_plan_actions(
 
 def _execute_sync_actions(actions: list[dict[str, Any]]) -> int:
     created_targets: set[tuple[str, ...]] = set()
-    for action in actions:
-        mkdir_command = action["mkdir_command"]
-        mkdir_key = tuple(mkdir_command)
-        if mkdir_key not in created_targets:
-            mkdir_result = subprocess.run(mkdir_command, check=False, text=True)
-            if mkdir_result.returncode != 0:
-                return mkdir_result.returncode
-            created_targets.add(mkdir_key)
-        rsync_result = subprocess.run(action["rsync_command"], check=False, text=True)
-        if rsync_result.returncode != 0:
-            return rsync_result.returncode
+    for index, action in enumerate(actions):
+        for operation in ("mkdir", "rsync"):
+            command = action[f"{operation}_command"]
+            if operation == "mkdir" and tuple(command) in created_targets:
+                continue
+            try:
+                if operation == "rsync":
+                    _check_selected_source(action)
+                result = subprocess.run(command, check=False, text=True)
+                code = getattr(result, "returncode", None)
+                if type(code) is not int:
+                    raise ValueError("missing or invalid child exit status")
+                if not code:
+                    if operation == "mkdir":
+                        created_targets.add(tuple(command))
+                    continue
+                reason = f"exit {code}"
+            except (OSError, ValueError) as exc:
+                code, reason = 1, str(exc)
+            print(f"{operation} failed for {action['destination_path']} ({reason}). "
+                  f"{index} earlier rsync commands exited successfully, {len(actions) - index - 1} unattempted actions.")
+            return code
     return 0
 
 
@@ -10520,6 +10519,7 @@ def _build_hpc_data_verification_plan(
     batch_name: str | None,
     selectors: dict[str, object],
     require_rows: bool = False,
+    sources: list[tuple[Path, str]] | None = None,
 ) -> dict[str, Any]:
     remote_roots = _hpc_data_verification_roots(project_context)
     verification_rows: list[dict[str, Any]] = []
@@ -10557,26 +10557,14 @@ def _build_hpc_data_verification_plan(
                 explicit_batch=bool(batch_name),
             )
             unresolved_rows: list[str] = []
-            for row in selected_rows:
-                if project_context.get("analysis"):
-                    expected_paths = project_context["tool_adapter"].expected_remote_input_files(
-                        derivative_root=str(local_derivative_root),
-                        remote_derivative_root=remote_derivative_root,
-                        row=row,
-                        context=project_context,
-                    )
-                else:
-                    expected_paths = project_context["tool_adapter"].expected_remote_input_files(
-                        derivative_root=str(local_derivative_root),
-                        remote_derivative_root=remote_derivative_root,
-                        row=row,
-                    )
+            groups = adapter_input_paths(project_context, selected_rows, sources=sources)
+            for row, expected_paths in zip(selected_rows, groups, strict=True):
                 if not expected_paths:
                     unresolved_rows.append(_render_bids_row_label(row))
                     continue
                 verification_rows.append(
                     {
-                        "row": {name: row.get(name, "") for name in ("subject_id", "session_id", "task_id", "run_id")},
+                        "row": dict(row),
                         "expected_paths": expected_paths,
                     }
                 )
@@ -11297,10 +11285,12 @@ def _resolve_analysis_input_roots_for_context(
 
 def _analysis_input_root_refs(context: dict[str, Any]) -> list[str]:
     refs: list[str] = []
-    for input_config in context.get("analysis_inputs", {}).values():
-        if not isinstance(input_config, dict):
+    for name, config in context.get("analysis_inputs", {}).items():
+        if not isinstance(config, dict):
             continue
-        root_ref = _normalize_optional_cli_value(input_config.get("root_ref"))
+        root_ref = _normalize_optional_cli_value(config.get("root_ref"))
+        if root_ref is None and not config.get("root") and name in context.get("analysis_input_roots", {}):
+            root_ref = name
         if root_ref is not None and root_ref not in refs:
             refs.append(root_ref)
     return refs
@@ -11331,23 +11321,19 @@ def _selected_analysis_external_roots(context: dict[str, Any]) -> list[dict[str,
 
 def _ensure_analysis_slurm_external_roots(context: dict[str, Any]) -> None:
     workspace_root = Path(context["workspace_root"]).resolve()
+    try:
+        roots = remote_input_roots(context)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     missing: list[dict[str, str]] = []
     for root_spec in _selected_analysis_external_roots(context):
         source_path = Path(root_spec["path"]).resolve()
-        try:
-            source_path.relative_to(workspace_root)
-        except ValueError:
-            remote_root = _normalize_optional_cli_value(root_spec.get("remote_root"))
-            if remote_root is None:
-                missing.append(
-                    {
-                        "label": str(root_spec.get("label", "analysis-input-root")),
-                        "path": str(source_path),
-                        "source": str(root_spec.get("source", "analysis")),
-                    }
-                )
-        else:
-            continue
+        if not source_path.is_relative_to(workspace_root) and mapped_input_path(source_path, roots) is None:
+            missing.append({
+                "label": str(root_spec.get("label", "analysis-input-root")),
+                "path": str(source_path),
+                "source": str(root_spec.get("source", "analysis")),
+            })
     if not missing:
         return
     raise SystemExit(
@@ -11361,23 +11347,18 @@ def _ensure_analysis_slurm_external_roots(context: dict[str, Any]) -> None:
     )
 
 
-def _analysis_root_execution_value(*, context: dict[str, Any], root_spec: dict[str, Any], mode: str) -> str:
-    source_path = Path(root_spec["path"]).resolve()
-    workspace_root = Path(context["workspace_root"]).resolve()
-    try:
-        relative = source_path.relative_to(workspace_root)
-    except ValueError:
-        relative = None
-    if mode != "slurm":
-        if relative is not None:
-            return relative.as_posix()
-        return str(source_path)
-    if relative is not None:
-        return relative.as_posix()
-    remote_root = _normalize_optional_cli_value(root_spec.get("remote_root"))
-    if remote_root is None:
-        return str(source_path)
-    return remote_root
+def _analysis_root_execution_value(context: dict[str, Any], source_path: Path, mode: str) -> str:
+    source_path = source_path.resolve()
+    if mode == "slurm":
+        try:
+            remote = mapped_input_path(source_path, remote_input_roots(context))
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        if remote is not None:
+            return str(remote)
+        if not source_path.is_relative_to(Path(context["workspace_root"]).resolve()):
+            raise SystemExit("Configure a remote root for the selected external analysis input.")
+    return to_workspace_relative(source_path, context["workspace_root"])
 
 
 def _analysis_manifest_input_roots(*, context: dict[str, Any], mode: str) -> dict[str, dict[str, Any]]:
@@ -11385,8 +11366,10 @@ def _analysis_manifest_input_roots(*, context: dict[str, Any], mode: str) -> dic
     for name, root_spec in context.get("analysis_input_roots", {}).items():
         if not isinstance(root_spec, dict):
             continue
+        if mode == "slurm" and name not in _analysis_input_root_refs(context):
+            continue
         rendered[str(name)] = {
-            "path": _analysis_root_execution_value(context=context, root_spec=root_spec, mode=mode),
+            "path": _analysis_root_execution_value(context, Path(root_spec["path"]), mode),
             "remote_root": _normalize_optional_cli_value(root_spec.get("remote_root")),
             "sync_enabled": bool(root_spec.get("sync_enabled", True)),
         }
@@ -11400,20 +11383,12 @@ def _analysis_manifest_inputs(*, context: dict[str, Any], mode: str) -> dict[str
             rendered[input_name] = input_config
             continue
         rendered_config = dict(input_config)
-        if _normalize_optional_cli_value(rendered_config.get("root_ref")) is None:
-            direct_root = _normalize_optional_cli_value(rendered_config.get("root"))
-            if direct_root is not None:
-                source_path = Path(direct_root).expanduser()
-                if not source_path.is_absolute():
-                    source_path = (Path(context["workspace_root"]).resolve() / source_path).resolve()
-                rendered_config["root"] = _analysis_root_execution_value(
-                    context=context,
-                    root_spec={
-                        "path": source_path,
-                        "remote_root": rendered_config.get("remote_root"),
-                    },
-                    mode=mode,
-                )
+        if _normalize_optional_cli_value(rendered_config.get("root_ref")):
+            if mode == "slurm":
+                rendered_config.pop("root", None)
+        elif direct_root := _normalize_optional_cli_value(rendered_config.get("root")):
+            source_path = Path(context["workspace_root"]) / direct_root
+            rendered_config["root"] = _analysis_root_execution_value(context, source_path, mode)
         rendered[input_name] = rendered_config
     return rendered
 
@@ -12396,6 +12371,12 @@ def _plan_bids_analysis_run(
     )
     if mode == "slurm":
         _ensure_analysis_slurm_external_roots(context)
+        adapter = context["tool_adapter"]
+        if callable(getattr(type(adapter), "portable_analysis_inputs", None)):
+            try:
+                context = {**context, "analysis_inputs": adapter.portable_analysis_inputs(context=context)}
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "analysis", "bids")
     selection = _resolve_analysis_selection(_bids_run_batch_filters(args), context)
     selected_rows = _filter_bids_rows(context["batch"]["rows"], selection)

@@ -165,6 +165,22 @@ to older sync commands that supplied only a batch. With no selection
 options, data sync uses all configured, enabled sync roots. Review the
 workflow, sources and destinations before authorizing a transfer.
 
+Selected sync requires an adapter that identifies each local source and
+remote destination. Adapters that supply only remote paths can still
+verify them. The plan includes regular files under the input root that
+keep the same relative path under its remote root. A disabled root
+(`sync_enabled: false`) excludes its whole subtree. Review **Verification
+only** destinations for excluded files, separate roots, directories and
+auxiliary inputs. A nested sync destination that differs from the
+runtime path excludes that file too. If every input is excluded, the
+command stops before transfer. Arrange missing inputs separately, then use
+`rp hpc verify data` with the same workflow and batch to check path
+presence. This check does not compare file contents.
+
+Selected sync rechecks the local file identity and metadata before each
+push. A failed action stops later transfers. The report counts earlier
+successful rsync exits. Check the destination before retrying.
+
 ### Review a BIDS batch before planning
 
 Use a tab-separated file with `subject_id`, `session_id`, `task_id` and
