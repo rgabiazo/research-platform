@@ -332,9 +332,10 @@ rp run local evaluate model \
   --execute
 ```
 
-Training must succeed before evaluation can even be planned. Evaluation
-accepts only an unchanged, digest-valid, successful local train transaction for
-the same project and batch.
+Training must succeed before evaluation can even be planned locally.
+Local evaluation checks the training transaction and every recorded digest
+for the same project and batch. See the separate
+[SLURM planning workflow](analysis-workflows.md#slurm-tabular-training-and-evaluation-plans).
 
 Successful `outputs/` inventories are:
 

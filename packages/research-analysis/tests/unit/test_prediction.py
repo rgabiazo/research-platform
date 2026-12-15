@@ -30,6 +30,67 @@ def _digest(model: dict[str, Any]) -> str:
     return hashlib.sha256(f"research-platform:tabular-model:v1\n{text}\n".encode()).hexdigest()
 
 
+@pytest.mark.parametrize(("route", "options", "duplicate"), [
+    ("prep fit", ["--split", "s"], "--expected-table-sha256"),
+    ("prep apply", ["--plan", "p"], "--plan"),
+    ("model train", ["--split", "s"], "--iterations"),
+    ("model train", ["--split", "s"], "--positive-label"),
+    ("model train", ["--split", "s"], "--expected-training-sha256"),
+    ("model evaluate", ["--split", "s", "--model", "m"], "--expected-training-sha256"),
+    ("model train", ["--split", "s"], "--table-reference"),
+    ("model evaluate", ["--split", "s", "--model", "m"], "--model"),
+    ("stats summary_table", ["--column", "x"], "--expected-table-sha256"),
+])
+def test_plan_commands_reject_ambiguous_options(route, options, duplicate, capsys):
+    with pytest.raises(SystemExit) as error:
+        main([*route.split(), "--table", "t", "--output", "out", *options, duplicate, "3", duplicate, "4"])
+    assert error.value.code == 2
+    assert "only once" in capsys.readouterr().err
+
+
+def test_expected_training_rejects_coherent_leaked_preprocessing(tmp_path):
+    from research_platform.analysis._identity import plan_sha256, table_sha256
+    from research_platform.analysis._standardization import fit_column
+    from research_platform.analysis.prep import fit_standardization_plan
+    from research_platform.analysis.prediction import plan_tabular_inputs
+
+    args = _inputs(tmp_path)
+    source, split_path = Path(args[1]), Path(args[3])
+    split = _tabular.read_json(split_path)
+    features = tmp_path / "features.tsv"
+    _, expected = plan_tabular_inputs(
+        source_bytes=source.read_bytes(), table_path=source, target_column="target", feature_columns=["x"],
+        seed=23, test_fraction=0.5, objective="independent_rows", unit_column="id",
+        model_settings={}, prepared_table_path=str(features),
+    )
+    fields, rows = _tabular.read_rows(source)
+    plan = fit_standardization_plan(
+        rows=rows, table_path=source, target_column="target", split_manifest=split, feature_columns=["x"],
+    )
+    # Deliberately leak both held-out rows and make all the downstream hashes agree.
+    stats = fit_column([float(row["x"]) for row in rows], "x")
+    assert plan["statistics"]["x"] != stats
+    plan["statistics"]["x"] = stats
+    for index, row in enumerate(rows):
+        row["x"] = repr((float(row["x"]) - stats["mean"]) / stats["scale"])
+        row["split_set"] = "train" if index in split["train_rows"] else "test"
+    plan["prepared_table_sha256"] = table_sha256(rows, prepared=True)
+    plan["plan_sha256"] = plan_sha256(plan)
+    plan_path = _tabular.write_json(tmp_path / "plan.json", plan)
+    _tabular.write_rows(features, fieldnames=[*fields, "split_set"], rows=rows)
+    args[1] = str(features)
+    model, report = tmp_path / "model.json", tmp_path / "report.json"
+    train = ["model", "train", *args, "--plan", str(plan_path), "--output", str(model)]
+    evaluate = ["model", "evaluate", *args, "--model", str(model), "--output", str(report)]
+    pin = ["--expected-training-sha256", expected]
+    assert main([*train, *pin]) == 1
+    assert not model.exists()
+    assert main(train) == 0
+    assert main([*evaluate, *pin]) == 1
+    assert not report.exists()
+    assert main(evaluate) == 0
+
+
 def test_grouped_report_uses_test_units_and_preserves_absent_profiles() -> None:
     from research_platform.analysis.prep import fit_standardization_plan
 
@@ -458,7 +519,7 @@ def test_evaluation_checks_rehashed_class_pair(tmp_path: Path, change: dict[str,
 
 
 @pytest.mark.parametrize("options", [
-    [], ["--positive-label", ""], ["--positive-label", "Yes"], ["--positive-label", "yes", "--positive-label", "no"],
+    [], ["--positive-label", ""], ["--positive-label", "Yes"],
 ])
 def test_noncanonical_classes_require_one_exact_choice(
     tmp_path: Path, options: list[str], capsys: pytest.CaptureFixture[str],

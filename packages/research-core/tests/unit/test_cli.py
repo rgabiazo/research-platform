@@ -873,7 +873,7 @@ class CoreCliTests(unittest.TestCase):
                     mock.patch.object(core_cli, "_run_paths") as run_paths_mock,
                     mock.patch.object(core_cli, "acquire_execution_claim") as claim_mock,
                     mock.patch.object(core_cli, "_load_tabular_input_run") as local_input_mock,
-                    mock.patch.object(core_cli, "_load_legacy_tabular_input_run") as legacy_input_mock,
+                    mock.patch.object(core_cli, "_load_slurm_tabular_input_run") as slurm_input_mock,
                     mock.patch.object(core_cli.subprocess, "run") as subprocess_mock,
                     mock.patch.object(core_cli, "execute_stage_plan") as stage_mock,
                     mock.patch.object(core_cli, "execute_submit_plan") as submit_mock,
@@ -897,7 +897,7 @@ class CoreCliTests(unittest.TestCase):
                 run_paths_mock.assert_not_called()
                 claim_mock.assert_not_called()
                 local_input_mock.assert_not_called()
-                legacy_input_mock.assert_not_called()
+                slurm_input_mock.assert_not_called()
                 subprocess_mock.assert_not_called()
                 stage_mock.assert_not_called()
                 submit_mock.assert_not_called()
@@ -4377,6 +4377,136 @@ class CoreCliTests(unittest.TestCase):
             train_manifest["predictor_contract"],
         )
         self.assertEqual(status["state"], "succeeded")
+
+    def _plan_synthetic_slurm(self, root, run_id, *workflow):
+        artifact_root = root / "artifacts"
+        status, _ = self._run_cli_for_workspace(
+            ["run", "slurm", *workflow, "--project", "test-tabular", "--run-id", run_id],
+            workspace_root=root, artifact_root=artifact_root,
+            extra_env={"RP_REMOTE_WORKSPACE_ROOT": str(root), "RP_REMOTE_ARTIFACTS_ROOT": str(root / "remote")},
+        )
+        self.assertEqual(status, 0)
+        run = artifact_root / "runs" / run_id
+        commands = _analysis_cli_commands((run / "execute.sh").read_text())
+        self.assertEqual(commands, load_yaml(run / "run-manifest.yaml")["plan"]["commands"])
+        return [command[3:] for command in commands]
+
+    def test_tabular_slurm_raw_readers_check_the_reviewed_source(self):
+        from contextlib import chdir
+        from research_platform.analysis.cli import main as analyze
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = self._write_tabular_slurm_workspace(root)
+            source = Path("datasets/ds-tabular/derivatives/features/test-tabular/toy_features.tsv")
+            (project / "config/analysis").mkdir()
+            write_yaml(project / "config/analysis/stats.yaml", {
+                "analysis": {"kind": "summary_table", "input_table": str(source), "columns": ["feature_a"]},
+            })
+            stats = self._plan_synthetic_slurm(root, "summary", "analysis", "tabular", "--analysis", "stats")
+            prep = self._plan_synthetic_slurm(root, "prep", "preprocess", "tabular")
+            train = self._plan_synthetic_slurm(root, "train", "train", "model")
+            raw = (root / source).read_bytes()
+            (root / source).write_bytes(raw.replace(b"record-001", b"record-011"))
+            with chdir(root):
+                for command in (stats[0], prep[0], train[0]):
+                    with self.subTest(route=command[:2]):
+                        self.assertEqual(analyze(command), 1)
+                        self.assertFalse(Path(command[command.index("--output") + 1]).exists())
+            for command in stats + prep + train[:3]:
+                self.assertEqual(command[command.index("--expected-table-sha256") + 1], hashlib.sha256(raw).hexdigest())
+
+    def test_tabular_slurm_generated_training_and_evaluation_use_the_frozen_recipe(self):
+        from contextlib import chdir
+        from research_platform.analysis.cli import main as analyze
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = self._write_tabular_slurm_workspace(root)
+            design, model = project / "config/preprocessing.yaml", project / "config/models.yaml"
+            settings = load_yaml(design)
+            settings["preprocessing"].update(objective="new_groups", split_seed=9, test_fraction=0.5)
+            write_yaml(design, settings)
+            predictors = load_yaml(model)
+            predictors["models"]["default"].update(positive_label="0", iterations=5, learning_rate=1)
+            write_yaml(model, predictors)
+            train = self._plan_synthetic_slurm(root, "fit", "train", "model", "--profile", "synthetic")
+            settings["preprocessing"]["split_seed"] = 11
+            write_yaml(design, settings)
+            predictors["models"]["default"].update(positive_label="1", iterations=7)
+            write_yaml(model, predictors)
+            score, = self._plan_synthetic_slurm(
+                root, "score", "evaluate", "model", "--input-run", "fit", "--profile", "synthetic",
+            )
+            with chdir(root):
+                for command in train[:3]:
+                    self.assertEqual(analyze(command), 0)
+                fit = train[-1]
+                other = fit.copy()
+                other[other.index("--iterations") + 1] = "7"
+                self.assertEqual(analyze(other), 1)
+                fitted = Path(score[score.index("--model") + 1])
+                self.assertFalse(fitted.exists())
+                # A valid model fitted with different settings must also fail on the evaluation side.
+                pin = other.index("--expected-training-sha256")
+                del other[pin:pin + 2]
+                self.assertEqual(analyze(other), 0)
+                self.assertEqual(analyze(score), 1)
+                fitted.unlink()
+                self.assertEqual(analyze(fit), 0)
+                original = json.loads(fitted.read_text())
+                self.assertEqual(original["positive_label"], "0")
+                self.assertEqual(original["iterations"], 5)
+                fitted.write_text(json.dumps(dict(original, table_path=str(root / "other/features.tsv"))))
+                self.assertEqual(analyze(score), 1)
+                self.assertFalse(Path(score[score.index("--output") + 1]).exists())
+                fitted.write_text(json.dumps(original))
+                self.assertEqual(analyze(score), 0)
+
+    def test_tabular_slurm_evaluation_requires_intact_matching_training_plan(self):
+        for case in ("table", "batch", "settings", "outputs", "digest", "state", "submit.sbatch",
+                     "execute.sh", "claim", "symlink", "workspace"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self._write_tabular_slurm_workspace(root)
+                self._plan_synthetic_slurm(root, "fit", "train", "model")
+                artifact_root = root / "artifacts"
+                run = artifact_root / "runs/fit"
+                path = run / "run-manifest.yaml"
+                manifest = load_yaml(path)
+                if case in ("table", "batch"):
+                    source = root / (manifest["dataset"]["feature_table"] if case == "table" else manifest["batch"]["path"])
+                    source.write_bytes(source.read_bytes().replace(b"\n", b"\r\n"))
+                elif case == "state":
+                    write_yaml(run / "status.yaml", {**load_yaml(run / "status.yaml"), "state": "failed"})
+                elif case == "claim":
+                    core_cli.claim_path(artifact_root, "fit").mkdir(parents=True)
+                elif case == "symlink":
+                    path.rename(root / "moved.yaml")
+                    path.symlink_to(root / "moved.yaml")
+                elif case in ("submit.sbatch", "execute.sh"):
+                    (run / case).write_text("changed")
+                elif case != "workspace":
+                    if case == "settings":
+                        manifest["settings"]["model"]["iterations"] = 9
+                    elif case == "outputs":
+                        manifest["outputs"]["model"] = manifest["outputs"]["features_table"]
+                    else:
+                        del manifest["source_digests"]["input_table_sha256"]
+                    # Matching file hashes alone cannot make an inconsistent plan valid.
+                    manifest["plan_identity"] = core_cli.build_plan_identity(
+                        manifest, (run / "execute.sh").read_bytes(), (run / "submit.sbatch").read_bytes(),
+                    )
+                    write_yaml(path, manifest)
+                error = self._run_cli_system_exit_for_workspace(
+                    ["run", "slurm", "evaluate", "model", "--project", "test-tabular",
+                     "--run-id", "score", "--input-run", "fit"],
+                    workspace_root=root, artifact_root=artifact_root,
+                    extra_env={"RP_REMOTE_WORKSPACE_ROOT": str(root / "other" if case == "workspace" else root),
+                               "RP_REMOTE_ARTIFACTS_ROOT": str(root / "remote")},
+                )
+                self.assertIn("fit", error)
+                self.assertFalse((artifact_root / "runs/score").exists())
 
     def test_tabular_slurm_run_writes_submit_script(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

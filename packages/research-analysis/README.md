@@ -178,8 +178,11 @@ SHA-256 checks the exact bytes before parsing. These checks detect changes
 but cannot authenticate a manifest or guarantee independent observations.
 
 Supply ordered `--feature-columns` to `prep fit` and to training commands
-using original tables. When applying a plan with a split, the source,
-split and prepared values must match. Without a split, application checks
+using original tables. Repeat `--feature-columns` to extend the ordered list
+without duplicating names. Supply each scalar option only once in split,
+preprocessing, logistic and statistics commands. When applying a plan
+with a split, the source, split and prepared values must match.
+Without a split, application checks
 the plan and accepts compatible new rows without assigning labels.
 
 Each predictor's exact training mean is computed from finite binary64
@@ -278,6 +281,17 @@ It checks the model digest and the portable `outputs/features.tsv` reference.
 For local logistic evaluation, `validate_tabular_evaluation` scores the
 saved model again from the verified input bytes and compares every
 report field, including JSON types, before publication.
+
+For generated SLURM logistic commands, `plan_tabular_inputs` takes the
+source bytes and the planned prepared table path. It returns the resolved
+positive label and a training digest covering the split, training-only
+standardization, prepared table and its run-specific path, ordered
+predictors, target and estimator settings. Core supplies this digest to
+training and evaluation for a SLURM training plan. Evaluation uses the
+preprocessing digest recorded in the model without opening `prep.json`.
+For a locally committed model, Core instead supplies the three file digests
+from the training receipt. The portable model digest still excludes the
+table path. See [SLURM planning limits](../../docs/analysis-workflows.md#slurm-tabular-training-and-evaluation-plans).
 
 ### Cross-validation within the training set
 

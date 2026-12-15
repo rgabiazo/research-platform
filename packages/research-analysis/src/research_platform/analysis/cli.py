@@ -24,7 +24,7 @@ class _Once(argparse.Action):
 
 
 def _add_fit_arguments(parser: argparse.ArgumentParser, *, binary: bool, validation: bool) -> None:
-    action = _Once if validation else "store"
+    action = _Once if validation or binary else "store"
     parser.add_argument(
         "--table", required=True, action=action,
         help="Original split source table." if validation else "Original or prepared feature table path.",
@@ -47,9 +47,11 @@ def _add_fit_arguments(parser: argparse.ArgumentParser, *, binary: bool, validat
         )
         parser.set_defaults(handler=_run_cross_validate)
     else:
-        parser.add_argument("--table-reference", help="Optional metadata-only reference. Input is read from --table.")
-        parser.add_argument("--plan", help="Required for prepared tables. Omit for the original split source.")
-        parser.add_argument("--expected-plan-sha256", help="Expected SHA-256 of the exact plan bytes.")
+        parser.add_argument("--table-reference", action=action, help="Optional metadata-only reference. Input is read from --table.")
+        parser.add_argument("--plan", action=action, help="Required for prepared tables. Omit for the original split source.")
+        parser.add_argument("--expected-plan-sha256", action=action, help="Expected SHA-256 of the exact plan bytes.")
+        if binary:
+            parser.add_argument("--expected-training-sha256", action=_Once, help=argparse.SUPPRESS)
         parser.set_defaults(handler=_run_model_train)
 
     def setting(flag: str, value_type, help_text: str) -> None:
@@ -57,7 +59,7 @@ def _add_fit_arguments(parser: argparse.ArgumentParser, *, binary: bool, validat
 
     if binary:
         parser.add_argument(
-            "--positive-label", action=_Once if validation else "append", metavar="LABEL",
+            "--positive-label", action=_Once, metavar="LABEL",
             help="Exact target text encoded as 1. Required unless the two classes are 0 and 1.",
         )
         parser.add_argument("--kind", action=action, default="logistic_regression", help="Only logistic_regression is supported.")
@@ -119,23 +121,23 @@ def _build_parser() -> argparse.ArgumentParser:
     prep = subparsers.add_parser("prep", help="Preprocessing plan operations.")
     prep_subparsers = prep.add_subparsers(dest="prep_command", required=True)
     prep_fit = prep_subparsers.add_parser("fit", help="Fit a preprocessing plan on the training split.")
-    prep_fit.add_argument("--table", required=True, help="Canonical feature table path.")
-    prep_fit.add_argument("--split", required=True, help="Split manifest path.")
-    prep_fit.add_argument("--expected-table-sha256", help="Optional expected SHA-256 of the exact table bytes.")
-    prep_fit.add_argument("--expected-split-sha256", help="Optional expected SHA-256 of the exact split bytes.")
-    prep_fit.add_argument("--target-column", help="Target column in the split.")
+    prep_fit.add_argument("--table", action=_Once, required=True, help="Canonical feature table path.")
+    prep_fit.add_argument("--split", action=_Once, required=True, help="Split manifest path.")
+    prep_fit.add_argument("--expected-table-sha256", action=_Once, help="Optional expected SHA-256 of the exact table bytes.")
+    prep_fit.add_argument("--expected-split-sha256", action=_Once, help="Optional expected SHA-256 of the exact split bytes.")
+    prep_fit.add_argument("--target-column", action=_Once, help="Target column in the split.")
     prep_fit.add_argument("--feature-columns", nargs="+", action="extend", help="Required ordered predictor columns.")
-    prep_fit.add_argument("--output", required=True, help="Output preprocessing plan path.")
+    prep_fit.add_argument("--output", action=_Once, required=True, help="Output preprocessing plan path.")
     prep_fit.set_defaults(handler=_run_prep_fit)
 
     prep_apply = prep_subparsers.add_parser("apply", help="Apply a preprocessing plan.")
-    prep_apply.add_argument("--table", required=True, help="Canonical feature table path.")
-    prep_apply.add_argument("--plan", required=True, help="Preprocessing plan path.")
-    prep_apply.add_argument("--split", help="Optional split manifest to annotate output rows.")
-    prep_apply.add_argument("--expected-table-sha256", help="Optional expected SHA-256 of the exact table bytes.")
-    prep_apply.add_argument("--expected-plan-sha256", help="Optional expected SHA-256 of the exact plan bytes.")
-    prep_apply.add_argument("--expected-split-sha256", help="Optional expected SHA-256 of the exact split bytes.")
-    prep_apply.add_argument("--output", required=True, help="Output transformed table path.")
+    prep_apply.add_argument("--table", action=_Once, required=True, help="Canonical feature table path.")
+    prep_apply.add_argument("--plan", action=_Once, required=True, help="Preprocessing plan path.")
+    prep_apply.add_argument("--split", action=_Once, help="Optional split manifest to annotate output rows.")
+    prep_apply.add_argument("--expected-table-sha256", action=_Once, help="Optional expected SHA-256 of the exact table bytes.")
+    prep_apply.add_argument("--expected-plan-sha256", action=_Once, help="Optional expected SHA-256 of the exact plan bytes.")
+    prep_apply.add_argument("--expected-split-sha256", action=_Once, help="Optional expected SHA-256 of the exact split bytes.")
+    prep_apply.add_argument("--output", action=_Once, required=True, help="Output transformed table path.")
     prep_apply.set_defaults(handler=_run_prep_apply)
 
     model = subparsers.add_parser("model", help="Model operations.")
@@ -146,14 +148,15 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_fit_arguments(model_cv, binary=True, validation=True)
 
     model_evaluate = model_subparsers.add_parser("evaluate", help="Evaluate a logistic regression model.")
-    model_evaluate.add_argument("--table", required=True, help="Exact feature table used for training.")
-    model_evaluate.add_argument("--split", required=True, help="Split manifest path.")
-    model_evaluate.add_argument("--target-column", help="Binary target column.")
-    model_evaluate.add_argument("--model", required=True, help="Trained model manifest path.")
-    model_evaluate.add_argument("--expected-table-sha256", help="Optional expected SHA-256 of the exact table bytes.")
-    model_evaluate.add_argument("--expected-split-sha256", help="Optional expected SHA-256 of the exact split bytes.")
-    model_evaluate.add_argument("--expected-model-sha256", help="Optional expected SHA-256 of the exact model bytes.")
-    model_evaluate.add_argument("--output", required=True, help="Output evaluation report path.")
+    model_evaluate.add_argument("--table", action=_Once, required=True, help="Exact feature table used for training.")
+    model_evaluate.add_argument("--split", action=_Once, required=True, help="Split manifest path.")
+    model_evaluate.add_argument("--target-column", action=_Once, help="Binary target column.")
+    model_evaluate.add_argument("--model", action=_Once, required=True, help="Trained model manifest path.")
+    model_evaluate.add_argument("--expected-table-sha256", action=_Once, help="Optional expected SHA-256 of the exact table bytes.")
+    model_evaluate.add_argument("--expected-split-sha256", action=_Once, help="Optional expected SHA-256 of the exact split bytes.")
+    model_evaluate.add_argument("--expected-model-sha256", action=_Once, help="Optional expected SHA-256 of the exact model bytes.")
+    model_evaluate.add_argument("--output", action=_Once, required=True, help="Output evaluation report path.")
+    model_evaluate.add_argument("--expected-training-sha256", action=_Once, help=argparse.SUPPRESS)
     model_evaluate.set_defaults(handler=_run_model_evaluate)
 
     regression = subparsers.add_parser("regression", help="Regression model operations.")
@@ -186,44 +189,44 @@ def _build_parser() -> argparse.ArgumentParser:
     stats_subparsers = stats.add_subparsers(dest="stats_command", required=True)
 
     correlation = stats_subparsers.add_parser("correlation", help="Compute a Pearson or Spearman correlation.")
-    correlation.add_argument("--table", required=True)
-    correlation.add_argument("--expected-table-sha256")
-    correlation.add_argument("--x", required=True)
-    correlation.add_argument("--y", required=True)
-    correlation.add_argument("--method", choices=("pearson", "spearman"), default="pearson")
-    correlation.add_argument("--output", required=True)
+    correlation.add_argument("--table", action=_Once, required=True)
+    correlation.add_argument("--expected-table-sha256", action=_Once)
+    correlation.add_argument("--x", action=_Once, required=True)
+    correlation.add_argument("--y", action=_Once, required=True)
+    correlation.add_argument("--method", action=_Once, choices=("pearson", "spearman"), default="pearson")
+    correlation.add_argument("--output", action=_Once, required=True)
     correlation.set_defaults(handler=_run_stats_correlation)
 
     summary = stats_subparsers.add_parser("summary_table", help="Summarize numeric columns.")
-    summary.add_argument("--table", required=True)
-    summary.add_argument("--expected-table-sha256")
+    summary.add_argument("--table", action=_Once, required=True)
+    summary.add_argument("--expected-table-sha256", action=_Once)
     summary.add_argument("--column", action="append", required=True)
-    summary.add_argument("--output", required=True)
+    summary.add_argument("--output", action=_Once, required=True)
     summary.set_defaults(handler=_run_stats_summary_table)
 
     linear_model = stats_subparsers.add_parser("linear_model", help="Fit a small ordinary least-squares model.")
-    linear_model.add_argument("--table", required=True)
-    linear_model.add_argument("--expected-table-sha256")
-    linear_model.add_argument("--outcome", required=True)
+    linear_model.add_argument("--table", action=_Once, required=True)
+    linear_model.add_argument("--expected-table-sha256", action=_Once)
+    linear_model.add_argument("--outcome", action=_Once, required=True)
     linear_model.add_argument("--predictor", action="append", required=True)
-    linear_model.add_argument("--output", required=True)
+    linear_model.add_argument("--output", action=_Once, required=True)
     linear_model.set_defaults(handler=_run_stats_linear_model)
 
     anova = stats_subparsers.add_parser("anova", help="Compute a one-way ANOVA summary.")
-    anova.add_argument("--table", required=True)
-    anova.add_argument("--expected-table-sha256")
-    anova.add_argument("--outcome", required=True)
-    anova.add_argument("--group", required=True)
-    anova.add_argument("--output", required=True)
+    anova.add_argument("--table", action=_Once, required=True)
+    anova.add_argument("--expected-table-sha256", action=_Once)
+    anova.add_argument("--outcome", action=_Once, required=True)
+    anova.add_argument("--group", action=_Once, required=True)
+    anova.add_argument("--output", action=_Once, required=True)
     anova.set_defaults(handler=_run_stats_anova)
 
     mixed = stats_subparsers.add_parser("mixed_effects", help="Render a grouped mixed-effects-ready summary.")
-    mixed.add_argument("--table", required=True)
-    mixed.add_argument("--expected-table-sha256")
-    mixed.add_argument("--outcome", required=True)
+    mixed.add_argument("--table", action=_Once, required=True)
+    mixed.add_argument("--expected-table-sha256", action=_Once)
+    mixed.add_argument("--outcome", action=_Once, required=True)
     mixed.add_argument("--predictor", action="append", default=[])
-    mixed.add_argument("--group")
-    mixed.add_argument("--output", required=True)
+    mixed.add_argument("--group", action=_Once)
+    mixed.add_argument("--output", action=_Once, required=True)
     mixed.set_defaults(handler=_run_stats_mixed_effects)
     return parser
 
@@ -318,9 +321,9 @@ def _run_model_train(args: argparse.Namespace) -> int:
     try:
         if args.command == "model" and args.kind != "logistic_regression":
             raise ValueError("Use logistic_regression for binary classification.")
-        positive = getattr(args, "positive_label", None)
-        if positive and len(positive) > 1:
-            raise ValueError("Supply --positive-label only once.")
+        expected_training = getattr(args, "expected_training_sha256", None)
+        if expected_training is not None and args.table_reference is not None:
+            raise ValueError("A reviewed training run cannot override its prepared table reference.")
         if args.expected_plan_sha256 is not None and args.plan is None:
             raise ValueError("--expected-plan-sha256 requires --plan.")
         _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
@@ -328,7 +331,7 @@ def _run_model_train(args: argparse.Namespace) -> int:
         plan = read_json(args.plan, expected_sha256=args.expected_plan_sha256) if args.plan is not None else None
         model = fit_partition_model(
             rows=rows, split_manifest=split, plan=plan, kind=args.kind,
-            positive_label=positive[0] if positive else None,
+            positive_label=getattr(args, "positive_label", None), expected_training_sha256=expected_training,
             target_column=_target(args, split), feature_columns=args.feature_columns,
             table_path=args.table_reference if args.table_reference is not None else args.table,
             **{name: value for name, value in vars(args).items() if name in TrainingSettings.__optional_keys__},
@@ -352,6 +355,7 @@ def _run_model_evaluate(args: argparse.Namespace) -> int:
         report = evaluate_partition_model(
             rows=rows, split_manifest=split, model=model, target_column=_target(args, split), table_path=args.table,
             task="classification" if args.command == "model" else "regression",
+            expected_training_sha256=getattr(args, "expected_training_sha256", None),
             **{name: value for name, value in vars(args).items() if name in EvaluationSettings.__optional_keys__},
         )
         write_json(args.output, report)

@@ -1579,12 +1579,119 @@ def test_evaluation_planning_rejects_source_recovery_race_after_transaction_vali
     process_mock.assert_not_called()
 
 
-def test_slurm_evaluation_keeps_legacy_plan_only_contract(tmp_path: Path) -> None:
+def _plan_slurm_evaluation(options):
+    return _run_cli(
+        ["run", "slurm", "evaluate", "model", "--project", "test-tabular", "--input-run", "training",
+         "--run-id", "evaluate"], **options,
+    )
+
+
+def _training_for_evaluation(tmp_path, source):
+    root = tmp_path / "workspace"
+    artifacts = root / "artifacts"
+    _, batch, table = _write_workspace(root)
+    options = dict(workspace_root=root, artifact_root=artifacts)
+    training = artifacts / "runs/training"
+    if source == "local":
+        _plan_and_execute_train(**options, run_id="training")
+    else:
+        code, message = _run_cli(
+            ["run", "slurm", "train", "model", "--project", "test-tabular", "--run-id", "training"], **options,
+        )
+        assert code == 0, message
+    return training, batch, table, options
+
+
+@pytest.mark.parametrize("source", ["local", "slurm"])
+@pytest.mark.parametrize("change", [
+    "claim", "status.yaml", "run-manifest.yaml", "execute.sh", "root", "table", "batch", "inventory", "output",
+    "hardlink",
+])
+@pytest.mark.parametrize("phase", ["validation", "evaluation"])
+def test_evaluation_rechecks_training_evidence_after_validation(tmp_path, monkeypatch, source, change, phase):
+    training, batch, table, options = _training_for_evaluation(tmp_path, source)
+    if change == "hardlink":
+        alias = tmp_path / "linked-table"
+        alias.hardlink_to(table)
+    method = "_render_tabular_plan"
+    if phase == "validation" and source == "local":
+        method = "validate_committed_tabular_transaction"
+    original = getattr(core_cli, method)
+    changed = False
+
+    def change_during_check(*args, **kwargs):
+        nonlocal changed
+        result = original(*args, **kwargs)
+        if changed or (phase == "evaluation" and kwargs.get("run_action") != "evaluate"):
+            return result
+        changed = True
+        if change == "claim":
+            (training.parent / ".training.claim").mkdir()
+        elif change == "root":
+            training.rename(training.parent / "moved")
+            training.mkdir()
+        elif change == "status.yaml":
+            write_yaml(training / change, dict(load_yaml(training / change), state="failed"))
+        elif change == "inventory":
+            (training / "outputs/extra").touch()
+        elif change == "hardlink":
+            alias.write_bytes(alias.read_bytes() + b"\n")
+        elif change in {"table", "batch"}:
+            (table if change == "table" else batch).unlink()
+        else:
+            output = "outputs/model.json" if source == "local" else "submit.sbatch"
+            path = training / (output if change == "output" else change)
+            path.write_bytes(path.read_bytes() + b"\n")
+        return result
+
+    monkeypatch.setattr(core_cli, method, change_during_check)
+    code, message = _plan_slurm_evaluation(options)
+    assert changed and code != 0, message
+    assert not (training.parent / "evaluate").exists()
+
+
+@pytest.mark.parametrize(("source", "change"), [
+    *((source, change) for source in ("local", "slurm")
+      for change in ("job", "last_updated", "run-manifest.yaml", "status.yaml", "execute.sh")),
+    ("local", "project"), ("local", "batch"), ("slurm", "receipt"), ("slurm", "submit.sbatch"),
+])
+def test_evaluation_refuses_contradictory_or_linked_training_controls(tmp_path, source, change):
+    training, _, _, options = _training_for_evaluation(tmp_path, source)
+    status = training / "status.yaml"
+    if change == "job":
+        write_yaml(status, dict(load_yaml(status), job_id="7"))
+    elif change == "last_updated":
+        write_yaml(status, dict(load_yaml(status), last_updated=" "))
+    elif change == "receipt":
+        write_yaml(status, dict(load_yaml(status), transaction_manifest_sha256="a" * 64))
+    elif change in ("project", "batch"):
+        path = training / "run-manifest.yaml"
+        write_yaml(path, {**load_yaml(path), change: None})
+    else:
+        (tmp_path / "linked").hardlink_to(training / change)
+    code, message = _plan_slurm_evaluation(options)
+    assert code != 0, message
+    assert not (training.parent / "evaluate").exists()
+
+
+@pytest.mark.parametrize("source", ["local", "slurm"])
+def test_evaluation_accepts_unchanged_hardlinked_raw_inputs(tmp_path, source):
+    _, batch, table, options = _training_for_evaluation(tmp_path, source)
+    (tmp_path / "batch").hardlink_to(batch)
+    (tmp_path / "table").hardlink_to(table)
+    code, message = _plan_slurm_evaluation(options)
+    assert code == 0, message
+
+
+def test_slurm_evaluation_pins_locally_committed_training_outputs(tmp_path: Path) -> None:
+    from contextlib import chdir
+    from research_platform.analysis.cli import main as analyze
+
     workspace_root = tmp_path / "workspace"
     artifact_root = workspace_root / "artifacts"
     _write_workspace(workspace_root)
     source_id = "source-for-slurm"
-    _plan_and_execute_train(
+    train_root = _plan_and_execute_train(
         workspace_root=workspace_root,
         artifact_root=artifact_root,
         run_id=source_id,
@@ -1607,18 +1714,35 @@ def test_slurm_evaluation_keeps_legacy_plan_only_contract(tmp_path: Path) -> Non
         artifact_root=artifact_root,
     )
 
+    assert code == 0
     run_root = artifact_root / "runs" / run_id
     manifest = load_yaml(run_root / "run-manifest.yaml")
     reviewed_script = (run_root / "execute.sh").read_text(encoding="utf-8")
-    assert code == 0
     assert manifest["execution"]["mode"] == "slurm"
     assert "output_transaction" not in manifest
     assert (run_root / "outputs").is_dir()
     assert not any((run_root / "outputs").iterdir())
     assert "model evaluate" in reviewed_script
-    assert "--expected-table-sha256" not in reviewed_script
-    assert "--expected-split-sha256" not in reviewed_script
-    assert "--expected-model-sha256" not in reviewed_script
+    assert str(workspace_root) not in reviewed_script
+    assert manifest["input_run"]["transaction_manifest_sha256"] == load_yaml(
+        train_root / "status.yaml"
+    )["transaction_manifest_sha256"]
+    command = manifest["plan"]["commands"][0][3:]
+    with chdir(workspace_root):
+        for name, filename in (("table", "features.tsv"), ("split", "split.json"), ("model", "model.json")):
+            value = (train_root / "outputs" / filename).read_bytes()
+            path = Path(command[command.index(f"--{name}") + 1])
+            assert path == Path("remote/workspace/artifacts/runs") / source_id / "outputs" / filename
+            assert f"--expected-{name}-sha256 {hashlib.sha256(value).hexdigest()}" in reviewed_script
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(value)
+        model = Path(command[command.index("--model") + 1])
+        original = model.read_bytes()
+        model.write_text(json.dumps(dict(json.loads(original), table_path="other-run/features.tsv")))
+        assert analyze(command) == 1
+        assert not Path(command[command.index("--output") + 1]).exists()
+        model.write_bytes(original)
+        assert analyze(command) == 0
 
 
 def test_oversized_integer_correlation_fails_without_publication(tmp_path: Path) -> None:

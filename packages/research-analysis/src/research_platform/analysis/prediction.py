@@ -20,9 +20,9 @@ from research_platform.ml.train import (
 
 from research_platform.ml.uncertainty import bootstrap_prediction_intervals
 
-from ._identity import SCHEMA_VERSION, _CANONICAL, model_sha256, table_sha256, valid_digest
+from ._identity import SCHEMA_VERSION, _CANONICAL, _document_sha256, model_sha256, table_sha256, valid_digest
 from ._tabular import _json_from_bytes, _rows_from_bytes, numeric_value
-from .prep import _check_plan, _predictors, _settings_match
+from .prep import _check_plan, _predictors, _settings_match, fit_standardization_plan
 from .splits import _validate_split, create_split_manifest
 
 
@@ -112,6 +112,53 @@ def validate_tabular_inputs(
 ) -> str | None:
     """Check binary split and predictor inputs. Return the positive class for training only."""
 
+    positive, _ = plan_tabular_inputs(
+        source_bytes=source_bytes, objective=objective, unit_column=unit_column, table_path=table_path,
+        target_column=target_column, feature_columns=feature_columns, seed=seed, test_fraction=test_fraction,
+        model_settings=model_settings, check_copied_cell=check_copied_cell,
+    )
+    return positive
+
+
+def _training_sha256(
+    *, split_sha256: str, plan_sha256: str | None, input_table_sha256: str, table_path: str,
+    target_column: str, feature_columns: list[str], positive_label: str, learning_rate: float, iterations: int,
+) -> str:
+    # A training plan binds the prepared path even though the model itself is portable.
+    recipe = {
+        "schema_version": SCHEMA_VERSION, "kind": "logistic_regression",
+        "split_sha256": split_sha256, "plan_sha256": plan_sha256, "input_table_sha256": input_table_sha256,
+        "prepared_table_path": table_path, "target_column": target_column, "feature_columns": feature_columns,
+        "positive_label": positive_label, "learning_rate": learning_rate, "iterations": iterations,
+    }
+    return _document_sha256(recipe, domain=b"research-platform:tabular-training:v1\n", digest_key="training_sha256")
+
+
+def _verify_training(expected: str, actual: str) -> None:
+    if not valid_digest(expected) or expected != actual:
+        raise ValueError("Training inputs or settings differ from the reviewed plan. Check the run and its outputs.")
+
+
+def plan_tabular_inputs(
+    *,
+    source_bytes: bytes,
+    objective: str,
+    unit_column: str,
+    table_path: str | Path,
+    target_column: str,
+    feature_columns: list[str],
+    seed: int,
+    test_fraction: float,
+    model_settings: Mapping[str, Any] | None = None,
+    check_copied_cell: Callable[[str, str, int], None] | None = None,
+    prepared_table_path: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Check one source snapshot and optionally bind its fitted preprocessing to a training run."""
+
+    if prepared_table_path is not None and (
+        not isinstance(prepared_table_path, str) or not prepared_table_path.strip() or model_settings is None
+    ):
+        raise ValueError("A training plan requires a prepared table path and model settings.")
     names, rows = _rows_from_bytes(source_bytes, path=table_path)
     if target_column not in names:
         raise ValueError(f"Selected target_column {target_column!r} is not present in the feature table.")
@@ -123,13 +170,14 @@ def validate_tabular_inputs(
     predictors = set(columns)
     copied = [name for name in names if name not in predictors]
     for number, row in enumerate(rows, 1):
-        for column in columns:
-            numeric_value(row[column], column=column, row_number=number)
+        if prepared_table_path is None:  # Otherwise the fitted plan checks every predictor during projection.
+            for column in columns:
+                numeric_value(row[column], column=column, row_number=number)
         if check_copied_cell is not None:
             for column in copied:
                 check_copied_cell(row[column], column, number)
     if model_settings is None:
-        return None
+        return None, None
 
     if not isinstance(model_settings, Mapping):
         raise ValueError("model_settings must be a mapping of logistic training settings.")
@@ -143,14 +191,25 @@ def validate_tabular_inputs(
         raise ValueError("Training feature_columns must match the selected predictors in order.")
 
     training_rows = split["train_rows"]
-    logistic_settings(
+    rate, iterations = logistic_settings(
         model_settings.get("learning_rate", 0.2), model_settings.get("iterations", 350),
         training_rows=len(training_rows),
     )
     positive = model_settings.get("positive_label")
     if "positive_label" in model_settings and not isinstance(positive, str):
         raise ValueError("positive_label must be text. Quote numeric labels.")
-    return _training_labels(rows, training_rows, target_column, positive, option="positive_label").positive
+    label = _training_labels(rows, training_rows, target_column, positive, option="positive_label").positive
+    if prepared_table_path is None:
+        return label, None
+    plan = fit_standardization_plan(
+        rows=rows, feature_columns=columns, target_column=target_column, split_manifest=split, table_path=table_path,
+    )
+    return label, _training_sha256(
+        split_sha256=split["split_sha256"], plan_sha256=plan["plan_sha256"],
+        input_table_sha256=plan["prepared_table_sha256"], table_path=prepared_table_path,
+        target_column=target_column, feature_columns=columns, positive_label=label,
+        learning_rate=rate, iterations=iterations,
+    )
 
 
 def _continuous_target(value: str, column: str, number: int) -> float:
@@ -192,10 +251,13 @@ def fit_partition_model(
     feature_columns: list[str] | None = None,
     plan: dict[str, Any] | None = None,
     positive_label: str | None = None,
+    expected_training_sha256: str | None = None,
     **settings: Unpack[TrainingSettings],
 ) -> dict[str, Any]:
     """Train on the split source or the exact output of an explicit preprocessing plan."""
 
+    if expected_training_sha256 is not None and (kind != "logistic_regression" or plan is None):
+        raise ValueError("The reviewed training plan requires prepared inputs and logistic regression.")
     labels, digest, _ = _partition(rows, split_manifest, target_column, prepared=plan is not None)
     fieldnames = list(rows[0])
     if plan is not None:
@@ -209,6 +271,13 @@ def fit_partition_model(
     if kind == "logistic_regression":
         options = _logistic_options(settings)
         mapping = _training_labels(rows, split_manifest["train_rows"], target_column, positive_label)
+        if expected_training_sha256 is not None:
+            rate, iterations = logistic_settings(**options, training_rows=len(split_manifest["train_rows"]))
+            _verify_training(expected_training_sha256, _training_sha256(
+                split_sha256=split_manifest["split_sha256"], plan_sha256=plan["plan_sha256"],
+                input_table_sha256=digest, table_path=str(table_path), target_column=target_column,
+                feature_columns=columns, positive_label=mapping.positive, learning_rate=rate, iterations=iterations,
+            ))
         features, classes = _numeric_rows(rows, labels, columns, target_column, partition="train", parse=mapping.encode)
         model = fit_logistic_regression(
             feature_rows=features, targets=classes, feature_columns=columns, target_column=target_column,
@@ -281,6 +350,7 @@ def evaluate_partition_model(
     table_path: str | Path,
     task: Literal["classification", "regression"],
     model: dict[str, Any],
+    expected_training_sha256: str | None = None,
     **settings: Unpack[EvaluationSettings],
 ) -> dict[str, Any]:
     """Evaluate a bound model on the held-out rows in table order."""
@@ -290,6 +360,15 @@ def evaluate_partition_model(
     if settings.keys() - EvaluationSettings.__optional_keys__:
         raise ValueError("Only bootstrap_iterations and bootstrap_seed are supported for regression evaluation.")
     _check_model(model, task=task, target_column=target_column)
+    if expected_training_sha256 is not None:
+        if task != "classification" or model["plan_sha256"] is None or model["table_path"] != str(table_path):
+            raise ValueError("Use the reviewed training run's prepared table and logistic model.")
+        _verify_training(expected_training_sha256, _training_sha256(
+            split_sha256=model["split_sha256"], plan_sha256=model["plan_sha256"],
+            input_table_sha256=model["input_table_sha256"], table_path=model["table_path"],
+            target_column=target_column, feature_columns=model["feature_columns"],
+            positive_label=model["positive_label"], learning_rate=model["learning_rate"], iterations=model["iterations"],
+        ))
     labels, digest, strata = _partition(rows, split_manifest, target_column, prepared=model["plan_sha256"] is not None)
     if model["input_table_sha256"] != digest or model["split_sha256"] != split_manifest["split_sha256"]:
         raise ValueError("Evaluation requires the exact table and split used for training.")

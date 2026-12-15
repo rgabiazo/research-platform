@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from copy import deepcopy
 import hashlib
@@ -12581,8 +12581,8 @@ def _check_tabular_copied_cell(value: str, column: str, number: int) -> None:
 
 
 def _resolve_tabular_predictor_contract(
-    context: dict[str, Any], *, training: bool,
-) -> tuple[dict[str, Any], str, str | None]:
+    context: dict[str, Any], *, training: bool, prepared_table_path: str | None = None,
+) -> tuple[dict[str, Any], str, str | None, str | None]:
     """Bind the selected predictors and training class to one verified source read."""
 
     model_config = context["models"].get("default", {})
@@ -12615,12 +12615,13 @@ def _resolve_tabular_predictor_contract(
     if training and isinstance(model_config.get("learning_rate"), str):
         raise RunLifecycleError("Set models.default.learning_rate to an unquoted decimal such as 0.00001.")
     try:
-        from research_platform.analysis.prediction import validate_tabular_inputs
+        from research_platform.analysis.prediction import plan_tabular_inputs
     except ImportError as exc:
         raise RunLifecycleError("Install research-analysis and research-ml to plan tabular runs.") from exc
     try:
         source = _stable_regular_file_bytes(table_path, label="Tabular input table")
-        positive_label = validate_tabular_inputs(
+        positive_label, training_sha256 = plan_tabular_inputs(
+            prepared_table_path=prepared_table_path,
             source_bytes=source, table_path=table_path, target_column=target_column,
             feature_columns=feature_columns, seed=settings.get("split_seed", 23), test_fraction=fraction,
             objective=settings.get("objective"), unit_column=settings.get("unit_column"),
@@ -12635,7 +12636,7 @@ def _resolve_tabular_predictor_contract(
         "feature_columns": feature_columns,
         "feature_count": len(feature_columns),
     }
-    return predictors, hashlib.sha256(source).hexdigest(), positive_label
+    return predictors, hashlib.sha256(source).hexdigest(), positive_label, training_sha256
 
 
 def _tabular_input_predictor_contract(*, run_id: str, manifest: dict[str, Any]) -> dict[str, Any]:
@@ -12767,43 +12768,29 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, args.run_action, args.run_target)
     input_run: dict[str, Any] | None = None
     tsv_memo = _TsvParseMemo()
-    model_config = dict(context["models"].get("default", {}))
-    if args.run_action == "evaluate":
-        input_run = (
-            _load_tabular_input_run(context, getattr(args, "input_run"), tsv_memo=tsv_memo)
-            if mode in {"plan", "local"}
-            else _load_legacy_tabular_input_run(context, getattr(args, "input_run"))
+    connection = _manifest_hpc_connection_hint(args)
+    with ExitStack() as rendering:
+        if args.run_action == "evaluate":
+            input_run = _load_tabular_input_run(
+                context, args.input_run, tsv_memo=tsv_memo, allow_slurm_plan=mode == "slurm",
+                connection=connection, check_until=rendering,
+            )
+        root, manifest, script, slurm_script = _render_tabular_plan(
+            context=context, run_id=run_id, mode=mode, input_run=input_run, connection=connection,
+            run_action=args.run_action, run_target=args.run_target, dry_run=args.dry_run,
         )
-        predictor_contract = _tabular_input_predictor_contract(run_id=input_run["run_id"], manifest=input_run["manifest"])
-        source_settings = input_run["manifest"].get("settings")
-        split_settings = source_settings.get("preprocessing") if isinstance(source_settings, dict) else None
-        if not isinstance(split_settings, dict) or split_settings.keys() != {
-            "split_seed", "test_fraction", "objective", "unit_column",
-        }:
-            raise RunLifecycleError("Input run lacks a complete split design. Retrain with objective and unit_column.")
-        source_table = Path(context["feature_table_path"])
-        if mode in {"plan", "local"}:
-            source_table_sha256 = _stable_regular_file_sha256(source_table, label="Tabular input table")
-            if source_table_sha256 != input_run["manifest"]["source_digests"].get("input_table_sha256"):
-                raise RunLifecycleError(
-                    "The current input table differs from the training source. "
-                    "Restore the original table or train again with a new run id."
-                )
-        else:
-            source_table_sha256 = _file_sha256(source_table)
-    else:
-        predictor_contract, source_table_sha256, positive_label = _resolve_tabular_predictor_contract(
-            context, training=args.run_action == "train",
-        )
-        settings = context["preprocessing"]
-        split_settings = {
-            "split_seed": settings.get("split_seed", 23),
-            "test_fraction": settings.get("test_fraction", 0.25),
-            "objective": settings["objective"],
-            "unit_column": settings["unit_column"],
-        }
-        if positive_label is not None:
-            model_config["positive_label"] = positive_label
+    return _finalize_tabular_run(
+        context=context, tsv_memo=tsv_memo, run_root_path=root, manifest=manifest,
+        execute_script=script, slurm_script=slurm_script, command=manifest["execution"]["command"],
+        mode=mode, execute=execute, quiet=quiet,
+    )
+
+
+def _render_tabular_plan(
+    *, context: dict[str, Any], run_id: str, mode: str, input_run: dict[str, Any] | None,
+    connection: dict[str, str] | None, run_action: str, run_target: str, dry_run: bool,
+) -> tuple[Path, dict[str, Any], bytes, bytes | None]:
+    """Render without publishing so a frozen training plan can be checked before evaluation."""
 
     run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _run_paths(context, run_id)
     slurm_run_paths = _resolve_slurm_run_paths(context=context, run_id=run_id) if mode == "slurm" else None
@@ -12816,12 +12803,49 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
     features_path_value = _tabular_planned_output_path(mode=mode, output_dir=output_dir_value, filename="features.tsv")
     model_path_value = _tabular_planned_output_path(mode=mode, output_dir=output_dir_value, filename="model.json")
     evaluation_path_value = _tabular_planned_output_path(mode=mode, output_dir=output_dir_value, filename="evaluation.json")
+    model_config = dict(context["models"].get("default", {}))
+    training_sha256 = None
+    if input_run is not None:
+        predictor_contract = _tabular_input_predictor_contract(run_id=input_run["run_id"], manifest=input_run["manifest"])
+        source_settings = input_run["manifest"].get("settings")
+        split_settings = source_settings.get("preprocessing") if isinstance(source_settings, dict) else None
+        if not isinstance(split_settings, dict) or split_settings.keys() != {
+            "split_seed", "test_fraction", "objective", "unit_column",
+        }:
+            raise RunLifecycleError("Input run lacks a complete split design. Retrain with objective and unit_column.")
+        if input_run["manifest"]["execution"]["mode"] == "slurm":
+            training_sha256 = input_run["manifest"]["training_sha256"]
+            source_table_sha256 = input_run["manifest"]["source_digests"]["input_table_sha256"]
+        else:
+            source_table_sha256 = _stable_regular_file_sha256(
+                Path(context["feature_table_path"]), label="Tabular input table",
+            )
+            if source_table_sha256 != input_run["manifest"]["source_digests"].get("input_table_sha256"):
+                raise RunLifecycleError(
+                    "The current input table differs from the training source. "
+                    "Restore the original table or train again with a new run id."
+                )
+    else:
+        training = run_action == "train"
+        predictor_contract, source_table_sha256, positive_label, training_sha256 = _resolve_tabular_predictor_contract(
+            context, training=training, prepared_table_path=features_path_value if training and slurm_run_paths else None,
+        )
+        settings = context["preprocessing"]
+        split_settings = {
+            "split_seed": settings.get("split_seed", 23),
+            "test_fraction": settings.get("test_fraction", 0.25),
+            "objective": settings["objective"],
+            "unit_column": settings["unit_column"],
+        }
+        if positive_label is not None:
+            model_config["positive_label"] = positive_label
+
     final_split_path = output_dir / "split.json"
     final_prep_path = output_dir / "prep.json"
     final_features_path = output_dir / "features.tsv"
     final_model_path = output_dir / "model.json"
     final_evaluation_path = output_dir / "evaluation.json"
-    resources = _resolve_run_resources(context=context, workload=_run_resource_workload_key(args.run_action, args.run_target), mode=mode)
+    resources = _resolve_run_resources(context=context, workload=_run_resource_workload_key(run_action, run_target), mode=mode)
     commands: list[list[str]]
     outputs: dict[str, str]
     tool: dict[str, str]
@@ -12829,32 +12853,37 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
     target = predictor_contract["target_column"]
     target_args = [f"--target-column={target}"] if target.startswith("-") else ["--target-column", target]
 
-    if args.run_action == "evaluate":
+    if run_action == "evaluate":
         assert input_run is not None
-        if slurm_run_paths:
+        if training_sha256 is not None:
             source_outputs = input_run["manifest"]["outputs"]
-            source_split_value = str(source_outputs["split_manifest"])
-            source_features_value = str(source_outputs["features_table"])
-            source_model_value = str(source_outputs["model"])
-            source_split_path = _resolve_reference_path(context["workspace_root"], source_split_value)
-            source_features_path = _resolve_reference_path(context["workspace_root"], source_features_value)
-            source_model_path = _resolve_reference_path(context["workspace_root"], source_model_value)
-            evaluation_integrity_args: list[str] = []
+            evaluation_integrity_args = ["--expected-training-sha256", training_sha256]
+            input_run_block = {
+                "run_id": input_run["run_id"],
+                "plan_identity": dict(input_run["manifest"]["plan_identity"]),
+                "predictor_contract": predictor_contract,
+            }
         else:
-            source_split = input_run["consumed"]["split_manifest"]
-            source_features = input_run["consumed"]["features_table"]
-            source_model = input_run["consumed"]["model"]
-            source_split_path = Path(source_split["path"])
-            source_features_path = Path(source_features["path"])
-            source_model_path = Path(source_model["path"])
+            consumed = input_run["consumed"]
+            if slurm_run_paths:
+                remote = _resolve_slurm_run_paths(context=context, run_id=input_run["run_id"])
+                output_root = PurePosixPath(remote["output_dir"])
+                source_outputs = {
+                    name: str(output_root / record["relative_path"]) for name, record in consumed.items()
+                }
+            else:
+                source_outputs = {name: str(record["path"]) for name, record in consumed.items()}
             evaluation_integrity_args = [
-                "--expected-table-sha256",
-                str(source_features["sha256"]),
-                "--expected-split-sha256",
-                str(source_split["sha256"]),
-                "--expected-model-sha256",
-                str(source_model["sha256"]),
+                "--expected-table-sha256", consumed["features_table"]["sha256"],
+                "--expected-split-sha256", consumed["split_manifest"]["sha256"],
+                "--expected-model-sha256", consumed["model"]["sha256"],
             ]
+            input_run_block = _tabular_evaluation_input_block(
+                input_run=input_run, predictor_contract=predictor_contract,
+            )
+        if slurm_run_paths:
+            for name in ("model", "features_table", "split_manifest"):
+                input_run_block[name] = source_outputs[name]
         commands = [
             [
                 "python3",
@@ -12863,12 +12892,12 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
                 "model",
                 "evaluate",
                 "--table",
-                str(source_features_path),
+                source_outputs["features_table"],
                 "--split",
-                str(source_split_path),
+                source_outputs["split_manifest"],
                 *target_args,
                 "--model",
-                str(source_model_path),
+                source_outputs["model"],
                 *evaluation_integrity_args,
                 "--output",
                 evaluation_path_value,
@@ -12878,26 +12907,6 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
             "evaluation": evaluation_path_value if slurm_run_paths else to_workspace_relative(final_evaluation_path, context["workspace_root"]),
         }
         tool = {"model": str(input_run["manifest"]["tool"]["model"])}
-        if slurm_run_paths:
-            input_run_block = {
-                "run_id": input_run["run_id"],
-                "model": source_model_value,
-                "features_table": source_features_value,
-                "split_manifest": source_split_value,
-                "predictor_contract": {
-                    "target_column": predictor_contract["target_column"],
-                    "feature_columns": list(predictor_contract["feature_columns"]),
-                    "feature_count": predictor_contract["feature_count"],
-                },
-            }
-            source_plan_identity = input_run["manifest"].get("plan_identity")
-            if isinstance(source_plan_identity, dict):
-                input_run_block["plan_identity"] = dict(source_plan_identity)
-        else:
-            input_run_block = _tabular_evaluation_input_block(
-                input_run=input_run,
-                predictor_contract=predictor_contract,
-            )
     else:
         feature_table_value = to_workspace_relative(context["feature_table_path"], context["workspace_root"])
         columns = predictor_contract["feature_columns"]
@@ -12906,7 +12915,7 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
             if any(column.startswith("-") for column in columns)
             else ["--feature-columns", *columns]
         )
-        table_integrity_args = [] if slurm_run_paths else ["--expected-table-sha256", source_table_sha256]
+        table_integrity_args = ["--expected-table-sha256", source_table_sha256]
         commands = [
             [
                 "python3",
@@ -12967,7 +12976,7 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
             "features_table": features_path_value if slurm_run_paths else to_workspace_relative(final_features_path, context["workspace_root"]),
         }
         tool = {"preprocessing": "standardize_numeric"}
-        if args.run_action == "train":
+        if run_action == "train":
             commands.append(
                 [
                     "python3",
@@ -12990,7 +12999,8 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
                     str(model_config.get("learning_rate", 0.2)),
                     "--iterations",
                     str(model_config.get("iterations", 350)),
-                    *([] if slurm_run_paths else ["--table-reference", "outputs/features.tsv"]),
+                    *(["--expected-training-sha256", training_sha256] if slurm_run_paths
+                      else ["--table-reference", "outputs/features.tsv"]),
                     "--output",
                     model_path_value,
                 ]
@@ -13013,7 +13023,7 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
         "run_id": run_id,
         "created_at": _timestamp(),
         "slice": "tabular",
-        "workflow": {"action": args.run_action, "target": args.run_target},
+        "workflow": {"action": run_action, "target": run_target},
         "project": {"name": context["project"]["name"], "root": to_workspace_relative(context["project_root"], context["workspace_root"])},
         "batch": {
             "name": context["batch"]["name"],
@@ -13031,12 +13041,15 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
         "resources": resources,
         "tool": tool,
         "source_digests": {
-            "batch_sha256": _file_sha256(Path(context["batch"]["path"])),
+            "batch_sha256": (
+                input_run["manifest"]["source_digests"]["batch_sha256"] if slurm_run_paths and input_run
+                else _stable_regular_file_sha256(Path(context["batch"]["path"]), label="Tabular batch manifest")
+            ),
             "input_table_sha256": source_table_sha256,
         },
         "settings": {
             "preprocessing": split_settings,
-            "model": dict(model_config) if args.run_action == "train" else {},
+            "model": dict(model_config) if run_action == "train" else {},
         },
         "plan": {"commands": [list(item) for item in commands]},
         "predictor_contract": {
@@ -13053,11 +13066,11 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
             log_dir=log_dir_value,
             status_path=status_path_value,
             workspace_root=context["workspace_root"],
-            dry_run=bool(args.dry_run or mode == "plan"),
+            dry_run=bool(dry_run or mode == "plan"),
         ),
     }
     if mode in {"plan", "local"}:
-        if args.run_action == "evaluate":
+        if run_action == "evaluate":
             transaction_outputs = [("evaluation", "evaluation.json", "json")]
         else:
             transaction_outputs = [
@@ -13065,13 +13078,15 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
                 ("prep_plan", "prep.json", "json"),
                 ("features_table", "features.tsv", "tsv"),
             ]
-            if args.run_action == "train":
+            if run_action == "train":
                 transaction_outputs.append(("model", "model.json", "json"))
         manifest["output_transaction"] = _tabular_transaction_plan(
             run_id=run_id,
             workflow=dict(manifest["workflow"]),
             outputs=transaction_outputs,
         )
+    if training_sha256 is not None:
+        manifest["training_sha256"] = training_sha256
     if input_run_block is not None:
         manifest["input_run"] = input_run_block
     manifest, slurm_script = _complete_run_manifest(
@@ -13080,21 +13095,10 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
         manifest=manifest,
         command=command,
         mode=mode,
-        job_name=f"{args.run_action}-{args.run_target}-{run_id}",
-        hpc_connection=_manifest_hpc_connection_hint(args),
+        job_name=f"{run_action}-{run_target}-{run_id}",
+        hpc_connection=connection,
     )
-    return _finalize_tabular_run(
-        context=context,
-        tsv_memo=tsv_memo,
-        run_root_path=run_root_path,
-        manifest=manifest,
-        execute_script=execute_script,
-        slurm_script=slurm_script,
-        command=command,
-        mode=mode,
-        execute=execute,
-        quiet=quiet,
-    )
+    return run_root_path, manifest, execute_script, slurm_script
 
 
 def _build_project_hpc_context_for_tabular_analysis(project_name: str) -> dict[str, Any]:
@@ -13133,8 +13137,7 @@ def _plan_tabular_analysis_run(
     )
     source_table_sha256 = _file_sha256(analysis_spec["input_table_path"])
     stats_command = _tabular_analysis_command(analysis_spec=analysis_spec, output_path=report_path_value)
-    if not slurm_run_paths:
-        stats_command.extend(["--expected-table-sha256", source_table_sha256])
+    stats_command.extend(["--expected-table-sha256", source_table_sha256])
     execute_script = _render_run_shell_script(
         commands=[stats_command],
         workspace_root_ref=_resolve_execution_workspace_root(context=context, mode=mode),
@@ -14896,53 +14899,104 @@ def _load_run(context: dict[str, Any], run_id: str) -> tuple[dict[str, Any], dic
     return read_run_manifest(run_root_path), read_status(run_root_path), run_root_path
 
 
-def _load_legacy_tabular_input_run(context: dict[str, Any], run_id: str) -> dict[str, Any]:
-    """Preserve the pre-transaction remote planning boundary for SLURM plans."""
+def _load_slurm_tabular_input_run(
+    context: dict[str, Any], run_id: str, *, connection: dict[str, str] | None, identity: dict[str, Any],
+) -> dict[str, Any]:
+    """Check the local training plan only. No scheduler or remote output is consulted."""
 
-    run_root_path = run_path(context["paths"]["artifacts_root"], run_id)
     try:
-        manifest = read_run_manifest(run_root_path)
-    except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
-        raise RunLifecycleError(f"Input run {run_id!r} could not be loaded: {exc}") from exc
-    workflow = manifest.get("workflow")
-    if manifest.get("slice") != "tabular" or workflow != {"action": "train", "target": "model"}:
-        raise RunLifecycleError(f"Input run {run_id!r} must be a tabular train-model run.")
-    if manifest.get("project", {}).get("name") != context["project"]["name"]:
-        raise RunLifecycleError(f"Input run {run_id!r} belongs to a different project.")
-    if manifest.get("batch", {}).get("name") != context["batch"]["name"]:
-        raise RunLifecycleError(
-            f"Input run {run_id!r} does not match batch {context['batch']['name']!r}."
+        manifest, status, root = _inspect_tabular_reviewed_plan(
+            context=context, run_id=run_id, requested_identity=identity, allow_claim=False,
+            expected_workflow={"action": "train", "target": "model"},
         )
-    outputs = manifest.get("outputs")
-    if not isinstance(outputs, dict):
-        raise RunLifecycleError(f"Input run {run_id!r} has no output plan.")
-    missing = [name for name in ("split_manifest", "features_table", "model") if not outputs.get(name)]
-    if missing:
-        raise RunLifecycleError(
-            f"Input run {run_id!r} is missing planned outputs: {', '.join(missing)}."
+        if (
+            status["mode"] != "slurm" or status["job_id"] or not status["last_updated"].strip()
+            or "transaction_manifest_sha256" in status or not manifest.get("training_sha256")
+        ):
+            raise RunLifecycleError("Use an unsubmitted SLURM training plan with a training digest.")
+        # Rebuild from the current workspace and source bytes with the original scientific choices.
+        settings = manifest["settings"]
+        if not isinstance(settings["model"], dict) or not isinstance(settings["preprocessing"], dict):
+            raise RunLifecycleError("Invalid training settings.")
+        frozen = {
+            **context,
+            "models": {"default": settings["model"]},
+            "preprocessing": {**context["preprocessing"], **settings["preprocessing"]},
+        }
+        _, expected, script, slurm = _render_tabular_plan(
+            context=frozen, run_id=run_id, mode="slurm", input_run=None, connection=connection,
+            run_action="train", run_target="model", dry_run=manifest["execution"]["dry_run"],
         )
-    return {"run_id": run_id, "run_root": run_root_path, "manifest": manifest}
+        if build_plan_identity(expected, execute_script=script, slurm_script=slurm) != manifest["plan_identity"]:
+            raise RunLifecycleError("The source, batch, remote workspace or training plan has changed.")
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise RunLifecycleError(
+            f"Invalid SLURM training plan {run_id!r}. Regenerate it with a new run id. {exc}"
+        ) from exc
+    return {"run_id": run_id, "run_root": root, "manifest": manifest}
+
+
+def _tabular_file_revision(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@contextmanager
+def _stable_training_run(context: dict[str, Any], run_id: str, root: Path) -> Iterator[None]:
+    """Detect changes around receipt verification or SLURM reconstruction without rereading large inputs."""
+
+    def snapshot() -> dict[Path, tuple[int, ...]]:
+        _require_real_directory(root, run_id=run_id, label="input run root")
+        if path_entry_exists(claim_path(context["paths"]["artifacts_root"], run_id)):
+            raise RunLifecycleError.for_reuse(run_id, "the input run has an execution claim")
+        if tabular_staging_entries(root):
+            raise RunLifecycleError.for_reuse(run_id, "the input run has transaction recovery residue")
+        paths = [root, Path(context["batch"]["path"]), Path(context["feature_table_path"])]
+        revisions = {path: _tabular_file_revision(path.lstat()) for path in paths}
+        for path in root.iterdir():
+            info = path.lstat()
+            if path.name in {"run-manifest.yaml", "status.yaml", "execute.sh", "submit.sbatch"}:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise RunLifecycleError.for_reuse(run_id, f"{path.name} must be a single-link regular file")
+            revisions[path] = _tabular_file_revision(info)
+            if path.name == TABULAR_FINAL_OUTPUT_DIRECTORY and stat.S_ISDIR(info.st_mode):
+                for output in path.iterdir():
+                    revisions[output] = _tabular_file_revision(output.lstat())
+        return revisions
+
+    try:
+        before = snapshot()
+        yield
+        if snapshot() != before:
+            raise RunLifecycleError.for_reuse(run_id, "the input training run or its sources changed during verification")
+    except RunLifecycleError:
+        raise
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise RunLifecycleError.for_reuse(run_id, f"the input training transaction is invalid: {exc}") from exc
 
 
 def _load_tabular_input_run(
     context: dict[str, Any], run_id: str, *, tsv_memo: _TsvParseMemo,
+    allow_slurm_plan: bool = False, connection: dict[str, str] | None = None,
+    check_until: ExitStack | None = None,
 ) -> dict[str, Any]:
     run_root_path = run_path(context["paths"]["artifacts_root"], run_id)
-    try:
-        _require_real_directory(run_root_path, run_id=run_id, label="input run root")
-        run_root_identity = _real_directory_identity(
-            run_root_path,
-            label="Input training run root",
-        )
-        if path_entry_exists(claim_path(context["paths"]["artifacts_root"], run_id)):
-            raise RunLifecycleError.for_reuse(run_id, "the input run has an execution claim")
-        if tabular_staging_entries(run_root_path):
-            raise RunLifecycleError.for_reuse(run_id, "the input run has transaction recovery residue")
+    # Planning keeps the same guard through rendering. Revalidation checks immediately on return.
+    with ExitStack() as reading:
+        guard = check_until if check_until is not None else reading
+        guard.enter_context(_stable_training_run(context, run_id, run_root_path))
         manifest_bytes = _require_real_file(
             run_root_path / "run-manifest.yaml",
             run_id=run_id,
             label="input run manifest",
         )
+        manifest = parse_yaml(manifest_bytes.decode("utf-8"), resolve_env=False)
+        if not isinstance(manifest, dict):
+            raise RunLifecycleError.for_reuse(run_id, "the input run manifest must be a mapping")
+        execution = manifest.get("execution")
+        if allow_slurm_plan and isinstance(execution, dict) and execution.get("mode") == "slurm":
+            return _load_slurm_tabular_input_run(
+                context, run_id, connection=connection, identity=manifest.get("plan_identity", {}),
+            )
         status_bytes = _require_real_file(
             run_root_path / "status.yaml",
             run_id=run_id,
@@ -14954,11 +15008,10 @@ def _load_tabular_input_run(
             label="input reviewed execution script",
         )
         try:
-            manifest = parse_yaml(manifest_bytes.decode("utf-8"), resolve_env=False)
             status = parse_yaml(status_bytes.decode("utf-8"), resolve_env=False)
         except (UnicodeDecodeError, ValueError) as exc:
             raise RunLifecycleError.for_reuse(run_id, "the input control files are malformed") from exc
-        if not isinstance(manifest, dict) or not isinstance(status, dict):
+        if not isinstance(status, dict):
             raise RunLifecycleError.for_reuse(run_id, "the input control files are not mappings")
         if manifest.get("run_id") != run_id or status.get("run_id") != run_id:
             raise RunLifecycleError.for_reuse(run_id, "the input control files identify another run")
@@ -14972,7 +15025,10 @@ def _load_tabular_input_run(
             raise RunLifecycleError.for_reuse(run_id, "the input is not a local tabular train-model run")
         if status.get("state") != "succeeded" or status.get("mode") != "local":
             raise RunLifecycleError.for_reuse(run_id, "the input training transaction is not locally succeeded")
-        execution = manifest.get("execution")
+        if status["job_id"] or not status["last_updated"].strip():
+            raise RunLifecycleError.for_reuse(run_id, "the local training status has a job ID or missing timestamp")
+        if not isinstance(manifest.get("project"), dict) or not isinstance(manifest.get("batch"), dict):
+            raise RunLifecycleError.for_reuse(run_id, "the input project and batch must be mappings")
         if not isinstance(execution, dict) or execution.get("mode") not in {"plan", "local"}:
             raise RunLifecycleError.for_reuse(run_id, "the input training plan is remote or malformed")
         if manifest.get("project", {}).get("name") != context["project"]["name"]:
@@ -15038,19 +15094,6 @@ def _load_tabular_input_run(
                 f"The status of training run {run_id!r} has no matching transaction manifest digest. "
                 "Preserve the run and train again with a new run id."
             )
-        _require_unchanged_real_directory(
-            run_root_path,
-            expected_identity=run_root_identity,
-            label="Input training run root",
-        )
-        if path_entry_exists(claim_path(context["paths"]["artifacts_root"], run_id)):
-            raise RunLifecycleError.for_reuse(run_id, "the input run acquired an execution claim during validation")
-        if tabular_staging_entries(run_root_path):
-            raise RunLifecycleError.for_reuse(run_id, "the input run acquired transaction recovery residue during validation")
-    except (FileNotFoundError, OSError, ValueError, RuntimeError, TabularOutputTransactionError) as exc:
-        if isinstance(exc, RunLifecycleError):
-            raise
-        raise RunLifecycleError.for_reuse(run_id, f"the input training transaction is invalid: {exc}") from exc
 
     records_by_name = {record.logical_name: record for record in records}
     consumed: dict[str, dict[str, Any]] = {}
@@ -15099,19 +15142,7 @@ def _stable_regular_file_bytes(path: Path, *, label: str) -> bytes:
                 break
             chunks.append(chunk)
         after = os.fstat(descriptor)
-        if (
-            before.st_dev,
-            before.st_ino,
-            before.st_size,
-            before.st_mtime_ns,
-            before.st_ctime_ns,
-        ) != (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
-            after.st_ctime_ns,
-        ):
+        if _tabular_file_revision(before) != _tabular_file_revision(after):
             raise RunLifecycleError(f"{label} changed while it was hashed: {path}")
         current = os.lstat(path)
         if stat.S_ISLNK(current.st_mode) or (current.st_dev, current.st_ino) != (after.st_dev, after.st_ino):

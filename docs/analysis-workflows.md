@@ -253,7 +253,7 @@ successful status, manifest digest and committed files remain intact.
 
 #### Verified training inputs for evaluation
 
-Evaluation can be planned only from an unclaimed, `succeeded`, local
+Local evaluation can be planned only from an unclaimed, `succeeded`, local
 `train model` run for the same project and batch. Its reviewed plan and
 `execute.sh` must still validate; `outputs/` must contain exactly the train
 inventory; and every regular nonsymlink output must match the portable path,
@@ -291,9 +291,59 @@ order, so their row numbers match the sorted `test_rows` in `split.json`.
 Earlier reports numbered rows within the test subset. Regenerate those
 reports before joining predictions to the original table by row number.
 
-Remote and SLURM tabular plans retain their existing experimental or plan-only
-boundary. They are not covered by local staging, output attestation, downstream
-digest verification, or live-cluster validation.
+#### SLURM tabular training and evaluation plans
+
+For `rp run slurm evaluate model`, choose a training `--input-run` for
+the same project, batch and source bytes. Two sources are supported.
+
+- For a completed local training run, the local checks above still apply.
+  Provide identical copies of `split.json`, `features.tsv` and `model.json`
+  under the training run's `outputs/` in the configured remote artifacts
+  root. Check the paths in the generated evaluation command. It verifies
+  all three file digests against the local receipt. Planning transfers no files.
+- For a `rp run slurm train model` plan, keep the remote workspace, profile
+  and training workload's resource settings unchanged. Evaluation can use
+  different resources. Plan both runs before staging. Keep the training
+  run unclaimed in `planned` state with its original scripts and
+  empty output, work and log directories. Regenerate older SLURM plans
+  with new run IDs.
+
+With a configured SLURM workspace, plan the two runs in this order.
+
+```bash
+rp run slurm train model \
+  --project project-pilot-tabular --batch toy_binary_logreg \
+  --run-id tabular-slurm-train
+rp run slurm evaluate model \
+  --project project-pilot-tabular --batch toy_binary_logreg \
+  --input-run tabular-slurm-train --run-id tabular-slurm-evaluate
+```
+
+Plan evaluation before any `rp hpc stage` call for the training run.
+Even a staging preview creates an `hpc/` directory that prevents reuse
+of that training plan. `rp run submit` does not support tabular training
+or model evaluation.
+
+When planning SLURM training, Core creates the split from the local source
+snapshot and fits standardization on the training rows. Only evaluation
+planning from a SLURM training plan repeats those steps with the saved
+settings, even if project defaults have changed. Neither planning step
+fits a model or contacts the cluster.
+
+Commands that read raw inputs check their exact bytes, including for
+`analysis tabular`. For a SLURM training plan, Core records
+`training_sha256` and passes it to the training and evaluation commands.
+The model records the split, preprocessing and prepared-table digests.
+Evaluation checks these together with the table path, predictor order,
+target, positive class and logistic settings against the planned digest.
+It consumes the split, prepared table and model without loading a separate
+`prep.json`. Numerical differences across environments can cause these
+exact checks to fail. Align software and inputs before regenerating plans.
+
+These checks establish compatibility with the reviewed plan. They do not
+prove remote execution, authenticate fitted coefficients or protect against
+replacement of the plan and all its evidence. Local output transactions
+and receipts do not apply to remote outputs.
 
 ### Bring your own table
 
@@ -366,7 +416,7 @@ rp run local evaluate model \
   --run-id "$EVALUATE_RUN_ID" --input-run "$TRAIN_RUN_ID" --execute
 ```
 
-Do not plan evaluation until the training status is `succeeded`. The training
+Plan local evaluation only after training reaches `succeeded`. The training
 transaction must still have its exact reviewed script, inventory, manifest,
 sizes, and digests. Preprocess commits `split.json`, `prep.json`, and
 `features.tsv`; train adds `model.json`; evaluation commits
@@ -521,9 +571,9 @@ when training directly on the original table used to create the split.
 Supply an ordered `--feature-columns` list for `prep fit` and raw training.
 For prepared training, omit the list to use the plan's predictors or
 repeat them in the same order. For names starting with a dash, use
-`--target-column=--target` and `--unit-column=--unit`. Specify each split
-option once. On `prep fit`, `model train` and `regression train`, use one
-argument per predictor in order, for example
+`--target-column=--target` and `--unit-column=--unit`. Split, preprocessing,
+logistic and statistics commands reject repeated scalar options. You can
+repeat `--feature-columns` to extend the list in order, for example
 `--feature-columns=-x --feature-columns=plain --feature-columns=--other`.
 
 The fit uses the exact mean of each predictor's parsed training values
@@ -673,8 +723,7 @@ Stage separation is enforced at the `rp` layer:
 - `rp run train model` creates train-stage outputs, including the model artifact
 - `rp run evaluate model` must consume an existing train run via `--input-run <train_run_id>` and only runs `model evaluate`
 
-The primary public sequence must complete training before evaluation can be
-planned. For example:
+For local execution, finish training before planning evaluation.
 
 ```bash
 rp run local train model \
