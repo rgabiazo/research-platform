@@ -66,6 +66,13 @@ direction and estimability. See
 [FEAT estimate numbers](../../docs/mvpa-crossnobis.md#feat-estimate-numbers)
 for supported layouts and contrast selection.
 
+For a [standalone FEAT smoke check](../../docs/mvpa-crossnobis.md#standalone-feat-smoke-check),
+use the local command or `compute_manual_crossnobis_smoke` from
+`research_platform.neuro.mvpa.manual_smoke` with the `analysis` extra.
+Supply independent FEAT runs, a binary ROI mask and three-column event
+timings. The check is experimental and read-only unless you request a new
+JSON file.
+
 ## Experimental FEAT timing
 
 `research_platform.neuro.fsl.infer_nvols_and_tr` returns a volume count

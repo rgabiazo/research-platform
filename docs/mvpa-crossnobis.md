@@ -260,6 +260,76 @@ contrast declarations take precedence over the legacy `pe_mapping_aliases`
 fallback. Keep numeric PE, COPE and VARCOPE selectors out of condition
 and contrast declarations.
 
+### Standalone FEAT smoke check
+
+To check manual diagonal crossnobis for one ROI and condition pair, use existing
+FEAT results from independent acquisitions. This experimental local command
+requires no project or cluster.
+For example, suppose each FEAT directory has timing files
+`events/bright.txt` and `events/dark.txt` and the EV titles are in French.
+
+```sh
+rp analysis mvpa smoke-manual-crossnobis \
+  --subject sub-001 --roi-mask roi.nii.gz \
+  --condition-a bright --condition-a-alias "Lumière vive" \
+  --condition-b dark --condition-b-alias "Obscurité" \
+  --feat-run 01=first.feat --feat-run 02=second.feat \
+  --event-pattern 'events/{condition}.txt'
+```
+
+Use simple run and condition IDs starting with an ASCII letter or digit,
+followed by ASCII letters, digits, underscores, periods or hyphens. Choose
+IDs unique across sessions, even ignoring case. Use a bare run ID or one
+lowercase `run-` prefix. `01` and `run-01` denote the same run. `1` is
+distinct. Give each assignment once. Each condition ID and its title
+aliases must together match just one EV, ignoring case. Override a run's
+`design.fsf` with `--design-file 01=designs/first.fsf` when necessary.
+
+An explicit `--event-file 01:bright:timings/bright.txt` takes precedence
+over the pattern for that run and condition. Relative explicit paths start
+in the current directory. Relative patterns start in each FEAT directory.
+Patterns can use `{feat_dir}` (absolute), `{run}` or `{run_id}` (without
+`run-`), `{condition}` or `{condition_id}`, `{subject}`, `{subject_id}`
+(without `sub-`) and `{phase}` when `--phase` is supplied.
+
+Each nonblank timing row must contain three finite numbers for onset,
+nonnegative duration and amplitude. Omit headers and comments. Early
+onsets and signed amplitudes are allowed. Even zero amplitude counts as
+one row. Malformed timing files fail the check. By default both conditions
+need at least one row in a run. `--min-events 0` disables the count minimum
+for known counts, including empty files. Missing files give unknown counts
+and drop the run even at zero. Use `--excluded-run 02` to omit a declared run.
+
+Use a binary 3D mask and real 3D estimates on the same grid, including
+affine and spatial units. Each run needs its own FEAT directory. The
+selected `stats/peN.nii.gz` and `stats/sigmasquareds.nii.gz` files must
+be distinct, including through links. Designs and timings can be shared.
+You assert the file assignments, condition labels and independence of runs.
+These checks cannot detect a consistently swapped label or copied estimate.
+Matching titles and sufficient event counts establish neither onset alignment
+nor design estimability.
+
+An estimate needs at least two eligible runs. Centering requires at least
+two voxels retained across all eligible runs. At each retained voxel,
+both PEs and the variance must be finite in every run, and the pooled
+variance must be positive. A finite negative variance in the ROI is an
+error. Raise the voxel minimum with `--min-valid-voxels`. The estimator
+reports its effective minimum in `min_valid_voxels`.
+
+Review the PE mapping, event counts and run QC in the JSON on stdout.
+If too few runs or voxels qualify, the command returns diagnostic JSON
+and exits nonzero. If it encounters invalid timing data, images, designs
+or incompatible grids, it reports the error on stderr and exits nonzero
+without saving the optional JSON file.
+
+The command writes nothing by default. To save JSON, including QC for
+insufficient data, add `--output results/check.json`. Use a fresh path
+outside `stats/`, without symlinks or `..`. Keep it distinct even ignoring
+case from every input, including missing files, pattern candidates and
+linked estimates in excluded runs.
+Use a local filesystem supporting hard links and keep paths stable during
+the check.
+
 ## Image grid and centering checks
 
 Within each unit, the ROI mask and any usable noise image must match the
@@ -378,8 +448,6 @@ are fine. A genuinely missing match stays unmapped and follows the
 configured fail, warn or skip policy. Ambiguous matches and invalid
 column layouts always fail. Compare the title or aliases with the original
 `design.fsf` and correct the mismatched declarations.
-In `smoke-manual-crossnobis`, each condition ID also
-participates in the case-insensitive alias search.
 
 Use `selector` or `pattern_selector` for a condition's selector mapping.
 The event-file identifier (`event_id`, `event_name` or `ev_name`) must

@@ -285,6 +285,16 @@ def _numeric_shape(
     return count, columns or 0
 
 
+def count_feat_events(path: Path) -> int:
+    """Count validated FEAT onset, duration and amplitude rows."""
+    try:
+        with path.open(encoding="utf-8") as stream:
+            rows, _ = _numeric_shape(stream, columns=3, events=True)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Invalid 3-column EV file {path}: {exc}") from exc
+    return rows
+
+
 def inspect_ev_files(
     ev_paths_by_name: dict[str, Path], *, ev_order: list[str], allow_empty: bool,
 ) -> tuple[list[str], list[str]]:
@@ -296,10 +306,9 @@ def inspect_ev_files(
             problems.append(f"Missing EV file for {name}.")
             continue
         try:
-            with path.open(encoding="utf-8") as stream:
-                rows, _ = _numeric_shape(stream, columns=3, events=True)
-        except (OSError, ValueError) as exc:
-            problems.append(f"Invalid 3-column EV file {path}: {exc}")
+            rows = count_feat_events(path)
+        except ValueError as exc:
+            problems.append(str(exc))
             continue
         if rows == 0:
             if allow_empty:

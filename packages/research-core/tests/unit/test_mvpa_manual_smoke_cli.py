@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 import pytest
 
@@ -104,6 +105,49 @@ def test_manual_crossnobis_smoke_cli_reference_comparison_reports_pass_and_fail(
     assert fail_code == 0
     assert fail_payload["reference_comparison"]["reference_crossnobis"] == pytest.approx(2.0)
     assert fail_payload["reference_comparison"]["passed"] is False
+
+
+def test_standalone_smoke_handles_relative_feat_paths_and_invalid_inputs(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    mask = _write_image(Path("roi.nii.gz"), np.ones((2, 1, 1), dtype=np.uint8))
+    args = ["analysis", "mvpa", "smoke-manual-crossnobis", "--subject", "test",
+            "--roi-mask", str(mask), "--condition-a", "pair_enc_hit", "--condition-b", "item_enc_hit",
+            "--event-pattern", "{feat_dir}/{condition}.txt"]
+    for run in ("01", "02"):
+        path = _write_feat_run(Path(f"run {run}.feat"), pair_values=[1, -1], item_values=[0, 0])
+        args.extend(["--feat-run", f"{run}={path}"])
+        for condition in ("pair_enc_hit", "item_enc_hit"):
+            (path / f"{condition}.txt").write_text("-1 0 -2\n")
+    with patch("research_platform.core.cli.load_local_hpc_env_defaults") as defaults:
+        assert main(args) == 0
+        defaults.assert_not_called()
+    assert json.loads(capsys.readouterr().out)["valid_runs"] == ["01", "02"]
+    result = Path("summary.json")
+    assert main([*args, "--output", str(result), "--min-events", "0"]) == 0
+    saved = result.read_bytes()
+    assert json.loads(saved)["min_events"] == 0
+    assert main([*args, "--output", str(result), "--min-events", "3"]) == 1
+    assert "new output file" in capsys.readouterr().err
+    assert result.read_bytes() == saved
+    for flag, value in (("--subject", "other"), ("--event-pattern", "alternate"),
+                        ("--tolerance", "1"), ("--output", "new.json")):
+        with pytest.raises(SystemExit):
+            main([*args, flag, value, flag, value])
+        assert "only once" in capsys.readouterr().err
+    for prefix in ("Run-", "run-RUN-"):
+        changed = [f"{prefix}{item}" if item.startswith("01=") else item for item in args]
+        assert main(changed) == 1
+        assert "run-" in capsys.readouterr().err
+    for extra in (["--feat-run", "01=run 01.feat"], ["--feat-run", "run-01=run 01.feat"],
+                  ["--event-file", "99:item_enc_hit:missing.txt"],
+                  ["--design-file", "01=one", "--design-file", "01=two"],
+                  ["--event-file", "02:item_enc_hit:a", "--event-file", "02:item_enc_hit:b"]):
+        assert main([*args, *extra]) == 1
+        assert "error:" in capsys.readouterr().err
+    pe = Path("run 02.feat/stats/pe1.nii.gz")
+    pe.write_bytes(b"not an image")
+    assert main(args) == 1
+    assert pe.name in capsys.readouterr().err
 
 
 def _run_smoke(args: list[str]) -> tuple[int, dict[str, object]]:

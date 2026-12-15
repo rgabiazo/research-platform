@@ -192,6 +192,22 @@ def _image_values(image: Any, *, label: str, mask: np.ndarray | None = None) -> 
     return values if mask is None else np.asarray(values, dtype=np.float64)
 
 
+def _read_image_values(
+    path: Path, *, reference: Any = None, mask: np.ndarray | None = None,
+) -> tuple[Any, np.ndarray]:
+    """Read a real 3D volume, optionally selecting voxels on a reference grid."""
+    backend = _require_nibabel()
+    try:
+        image = load_nifti_image(path)
+        _validate_image_grid(reference if reference is not None else image, image)
+        return image, _image_values(image, label=str(path), mask=mask)
+    except (
+        OSError, EOFError, ValueError, zlib.error, backend.filebasedimages.ImageFileError,
+        backend.spatialimages.HeaderDataError, backend.spatialimages.HeaderTypeError,
+    ) as exc:
+        raise ValueError(f"Could not read NIfTI image {path}: {exc}") from exc
+
+
 def xyz_to_voxel(
     xyz_mm: Sequence[float],
     affine: Any,

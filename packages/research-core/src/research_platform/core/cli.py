@@ -256,7 +256,9 @@ def main(argv: list[str] | None = None) -> int:
                 return args.handler(args)
             except (OSError, ValueError) as exc:
                 raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
-        if args.handler is not _handle_analysis_design_configure_first_level and command_args[:2] not in (
+        if args.handler not in (
+            _handle_analysis_design_configure_first_level, _handle_analysis_mvpa_smoke_manual_crossnobis,
+        ) and command_args[:2] not in (
             ["hpc", "setup"], ["hpc", "validate"]
         ):
             with suppress(WorkspaceRootNotFoundError):
@@ -814,28 +816,31 @@ def _build_parser() -> argparse.ArgumentParser:
         "smoke-manual-crossnobis",
         help="Compute one read-only manual diagonal crossnobis smoke/equivalence estimate.",
     )
-    analysis_mvpa_smoke.add_argument("--subject", required=True)
-    analysis_mvpa_smoke.add_argument("--roi-mask", required=True)
-    analysis_mvpa_smoke.add_argument("--roi-label", default=None)
-    analysis_mvpa_smoke.add_argument("--phase", default=None)
-    analysis_mvpa_smoke.add_argument("--condition-a", required=True)
-    analysis_mvpa_smoke.add_argument("--condition-b", required=True)
-    analysis_mvpa_smoke.add_argument("--condition-a-alias", action="append", default=[])
-    analysis_mvpa_smoke.add_argument("--condition-b-alias", action="append", default=[])
-    analysis_mvpa_smoke.add_argument("--feat-run", action="append", required=True, help="Run FEAT directory as RUN=PATH.")
-    analysis_mvpa_smoke.add_argument("--design-file", action="append", default=[], help="Optional design override as RUN=PATH.")
-    analysis_mvpa_smoke.add_argument("--event-file", action="append", default=[], help="Event file as RUN:CONDITION:PATH.")
-    analysis_mvpa_smoke.add_argument("--event-pattern", default=None)
-    analysis_mvpa_smoke.add_argument("--min-events", type=int, default=1)
-    analysis_mvpa_smoke.add_argument("--min-valid-voxels", type=int, default=1)
-    analysis_mvpa_smoke.add_argument("--excluded-run", action="append", default=[])
-    analysis_mvpa_smoke.add_argument("--reference-tsv", default=None)
-    analysis_mvpa_smoke.add_argument("--reference-column", default="crossnobis")
-    analysis_mvpa_smoke.add_argument("--reference-subject-column", default="subject_id")
-    analysis_mvpa_smoke.add_argument("--reference-roi-column", default="roi_label")
-    analysis_mvpa_smoke.add_argument("--reference-phase-column", default="phase")
-    analysis_mvpa_smoke.add_argument("--tolerance", type=float, default=1e-8)
-    analysis_mvpa_smoke.add_argument("--output", default=None)
+    analysis_mvpa_smoke.add_argument("--subject", action=_RunSelector, required=True)
+    analysis_mvpa_smoke.add_argument("--roi-mask", action=_RunSelector, required=True)
+    analysis_mvpa_smoke.add_argument("--roi-label", action=_RunSelector)
+    analysis_mvpa_smoke.add_argument("--phase", action=_RunSelector)
+    analysis_mvpa_smoke.add_argument("--condition-a", action=_RunSelector, required=True)
+    analysis_mvpa_smoke.add_argument("--condition-b", action=_RunSelector, required=True)
+    analysis_mvpa_smoke.add_argument("--condition-a-alias", action="append", help="Alternative FEAT EV title.")
+    analysis_mvpa_smoke.add_argument("--condition-b-alias", action="append", help="Alternative FEAT EV title.")
+    analysis_mvpa_smoke.add_argument("--feat-run", action="append", required=True, help="Repeat RUN=PATH for independent FEAT directories.")
+    analysis_mvpa_smoke.add_argument("--design-file", action="append", help="Optional design override as RUN=PATH.")
+    analysis_mvpa_smoke.add_argument("--event-file", action="append", help="Three-column timing file as RUN:CONDITION:PATH.")
+    analysis_mvpa_smoke.add_argument(
+        "--event-pattern", action=_RunSelector,
+        help="Fallback path relative to each FEAT directory, e.g. events/{condition}.txt, or absolute.",
+    )
+    analysis_mvpa_smoke.add_argument("--min-events", type=int, action=_RunSelector)
+    analysis_mvpa_smoke.add_argument("--min-valid-voxels", type=int, action=_RunSelector)
+    analysis_mvpa_smoke.add_argument("--excluded-run", action="append")
+    analysis_mvpa_smoke.add_argument("--reference-tsv", action=_RunSelector)
+    analysis_mvpa_smoke.add_argument("--reference-column", action=_RunSelector)
+    analysis_mvpa_smoke.add_argument("--reference-subject-column", action=_RunSelector)
+    analysis_mvpa_smoke.add_argument("--reference-roi-column", action=_RunSelector)
+    analysis_mvpa_smoke.add_argument("--reference-phase-column", action=_RunSelector)
+    analysis_mvpa_smoke.add_argument("--tolerance", type=float, action=_RunSelector)
+    analysis_mvpa_smoke.add_argument("--output", action=_RunSelector, help="Optional new JSON file. Never overwrites.")
     analysis_mvpa_smoke.set_defaults(handler=_handle_analysis_mvpa_smoke_manual_crossnobis)
 
     analysis_mvpa_run = analysis_mvpa_subparsers.add_parser("run", help="Preview or execute an MVPA runtime run.")
@@ -3125,18 +3130,17 @@ def _handle_analysis_mvpa_smoke_manual_crossnobis(args: argparse.Namespace) -> i
             condition_b=args.condition_b,
             condition_a_aliases=tuple(args.condition_a_alias or ()),
             condition_b_aliases=tuple(args.condition_b_alias or ()),
-            min_events=args.min_events,
-            min_valid_voxels=args.min_valid_voxels,
             excluded_runs=tuple(args.excluded_run or ()),
             reference_tsv=args.reference_tsv,
-            reference_column=args.reference_column,
-            reference_subject_column=args.reference_subject_column,
-            reference_roi_column=args.reference_roi_column,
-            reference_phase_column=args.reference_phase_column,
-            tolerance=args.tolerance,
             output_path=args.output,
+            **{
+                key: getattr(args, key)
+                for key in ("min_events", "min_valid_voxels", "tolerance", "reference_column",
+                            "reference_subject_column", "reference_roi_column", "reference_phase_column")
+                if getattr(args, key) is not None
+            },
         )
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(payload, indent=2, sort_keys=True))
@@ -3149,7 +3153,9 @@ def _parse_key_path_specs(values: list[str], *, label: str, separator: str) -> d
         key, sep, path = str(value).partition(separator)
         if not sep or not key.strip() or not path.strip():
             raise ValueError(f"{label} values must use RUN{separator}PATH.")
-        parsed[_normalize_run_selector(key)] = path.strip()
+        if key in parsed:
+            raise ValueError(f"Repeated {label} for run {key!r}. Supply one path per run.")
+        parsed[key] = path
     return parsed
 
 
@@ -3160,13 +3166,10 @@ def _parse_event_file_specs(values: list[str]) -> dict[tuple[str, str], str]:
         condition_id, sep2, path = remainder.partition(":")
         if not sep or not sep2 or not run_id.strip() or not condition_id.strip() or not path.strip():
             raise ValueError("--event-file values must use RUN:CONDITION:PATH.")
-        parsed[(_normalize_run_selector(run_id), condition_id.strip())] = path.strip()
+        if (run_id, condition_id) in parsed:
+            raise ValueError(f"Repeated --event-file for run {run_id!r} and condition {condition_id!r}.")
+        parsed[run_id, condition_id] = path
     return parsed
-
-
-def _normalize_run_selector(value: object) -> str:
-    text = str(value).strip()
-    return text.removeprefix("run-")
 
 
 def _handle_analysis_mvpa_run(args: argparse.Namespace) -> int:
