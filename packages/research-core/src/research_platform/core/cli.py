@@ -44,6 +44,8 @@ from research_platform.hpc.remote import (
     execute_stage_plan,
     execute_submit_plan,
     resolve_remote_run_root,
+    verification_paths,
+    verified_path_status,
     verify_remote_paths,
 )
 from research_platform.hpc.ssh import build_ssh_command, render_ssh_shell, run_ssh_connectivity_check
@@ -5519,29 +5521,23 @@ def _handle_hpc_verify_data(args: argparse.Namespace) -> int:
             selectors=_bids_selector_values(args),
             require_rows=bool(getattr(args, "workflow", None)),
         )
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
-
-    remote_report: dict[str, Any] = {}
-    if verification_plan["paths"]:
-        try:
+        remote_report = {}
+        if verification_plan["paths"]:
             remote_report = verify_remote_paths(
-                paths=verification_plan["paths"],
+                paths=list(verification_plan["paths"]),
                 profile_name=getattr(args, "profile", None),
                 role=getattr(args, "role", None),
                 config_path=getattr(args, "config", None),
                 workspace_root=project_context["workspace_root"],
             )
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
-
-    summary = _summarize_hpc_data_verification(
-        verification_plan=verification_plan,
-        remote_report=remote_report,
-    )
+        summary = _summarize_hpc_data_verification(verification_plan=verification_plan, remote_report=remote_report)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    except OSError as exc:
+        raise SystemExit(f"Remote verification failed. Check SSH and the requested paths. {exc}") from exc
     print("\n".join(_render_hpc_data_verification_report(summary)))
-    if remote_report and int(remote_report.get("returncode", 0)) != 0:
-        return int(remote_report["returncode"])
+    if summary["transport_failure"]:
+        return summary["transport_failure"]["returncode"]
     return 1 if summary["has_missing"] else 0
 
 
@@ -10521,7 +10517,7 @@ def _build_hpc_data_verification_plan(
     require_rows: bool = False,
     sources: list[tuple[Path, str]] | None = None,
 ) -> dict[str, Any]:
-    remote_roots = _hpc_data_verification_roots(project_context)
+    remote_roots = _hpc_data_verification_roots(project_context) if sources is None else []
     verification_rows: list[dict[str, Any]] = []
     auxiliary_paths: list[str] = []
     issues = [
@@ -10559,9 +10555,11 @@ def _build_hpc_data_verification_plan(
             unresolved_rows: list[str] = []
             groups = adapter_input_paths(project_context, selected_rows, sources=sources)
             for row, expected_paths in zip(selected_rows, groups, strict=True):
-                if not expected_paths:
+                if isinstance(expected_paths, (list, tuple)) and not expected_paths:
                     unresolved_rows.append(_render_bids_row_label(row))
                     continue
+                if sources is None:
+                    expected_paths = verification_paths(expected_paths)
                 verification_rows.append(
                     {
                         "row": dict(row),
@@ -10581,22 +10579,26 @@ def _build_hpc_data_verification_plan(
 
             expected_auxiliary = getattr(project_context["tool_adapter"], "expected_remote_auxiliary_files", None)
             raw_auxiliary_paths = expected_auxiliary(context=project_context) if callable(expected_auxiliary) else []
-            auxiliary_paths = (
-                [str(path) for path in raw_auxiliary_paths]
-                if isinstance(raw_auxiliary_paths, (list, tuple, set))
-                else []
-            )
+            if sources is not None:
+                if isinstance(raw_auxiliary_paths, (list, tuple, set)):
+                    auxiliary_paths = [str(path) for path in raw_auxiliary_paths]
+            elif not isinstance(raw_auxiliary_paths, (list, tuple, set)):
+                raise ValueError("Remote verification requires a list of auxiliary paths.")
+            elif raw_auxiliary_paths:
+                auxiliary_paths = verification_paths(list(raw_auxiliary_paths))
 
     if layer_b_note and project_context.get("slice") == "bids" and (
         require_rows or batch_name or (project_context.get("analysis") and _resolve_analysis_selection(selectors, project_context))
     ):
         raise ValueError(f"Cannot verify the selected BIDS rows: {layer_b_note}.")
 
-    paths = _dedupe_text_values(
-        [root["path"] for root in remote_roots]
-        + [path for row in verification_rows for path in row["expected_paths"]]
-        + auxiliary_paths
-    )
+    paths = []
+    if sources is None and (remote_roots or project_context.get("tool_adapter") is not None):
+        paths = verification_paths(
+            [root["path"] for root in remote_roots]
+            + [path for row in verification_rows for path in row["expected_paths"]]
+            + auxiliary_paths
+        )
     return {
         "project": project_name,
         "workflow": project_context.get("bids_workflow"),
@@ -10613,22 +10615,21 @@ def _build_hpc_data_verification_plan(
 
 
 def _hpc_data_verification_roots(project_context: dict[str, Any]) -> list[dict[str, str]]:
-    roots: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for label, path in (
-        ("remote dataset root", _normalize_optional_cli_value(project_context.get("remote_dataset_root"))),
-        ("remote derivative root", _normalize_optional_cli_value(project_context.get("remote_input_derivative_root"))),
-    ):
-        if path is None or path in seen:
+    candidates = [
+        ("remote dataset root", project_context.get("remote_dataset_root")),
+        ("remote derivative root", project_context.get("remote_input_derivative_root")),
+        *((f"{spec['label']} remote root", spec.get("remote_root")) for spec in project_context.get("data_roots", [])),
+    ]
+    roots = []
+    seen = set()
+    for label, raw in candidates:
+        if raw is None or raw == "":
+            continue
+        path = verification_paths([raw])[0]
+        if path in seen and label not in {"remote dataset root", "remote derivative root"}:
             continue
         seen.add(path)
         roots.append({"label": label, "path": path})
-    for root_spec in project_context.get("data_roots", []):
-        remote_root = _normalize_optional_cli_value(root_spec.get("remote_root"))
-        if remote_root is None or remote_root in seen:
-            continue
-        seen.add(remote_root)
-        roots.append({"label": f"{root_spec['label']} remote root", "path": remote_root})
     return roots
 
 
@@ -10693,18 +10694,6 @@ def _render_bids_row_label(row: dict[str, str]) -> str:
     return ", ".join(selected) if selected else "<unlabeled row>"
 
 
-def _dedupe_text_values(values: list[str]) -> list[str]:
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for value in values:
-        normalized = str(value).strip()
-        if not normalized or normalized in seen:
-            continue
-        seen.add(normalized)
-        deduped.append(normalized)
-    return deduped
-
-
 def _normalize_bids_selector_label(value: str | None, *, prefix: str) -> str | None:
     normalized = _normalize_optional_cli_value(value)
     if normalized is None:
@@ -10726,23 +10715,13 @@ def _summarize_hpc_data_verification(
     verification_plan: dict[str, Any],
     remote_report: dict[str, Any],
 ) -> dict[str, Any]:
+    requested = verification_plan["paths"]
+    if not requested and any(verification_plan.get(key) for key in ("remote_roots", "rows", "auxiliary_paths")):
+        raise ValueError("Remote verification did not request the required paths. Check the configured roots.")
+    path_status = verified_path_status(requested, remote_report) if requested else {}
     transport_failure = _summarize_hpc_verify_transport_failure(remote_report)
     probe_failed = transport_failure is not None
-    path_status = {
-        item["path"]: bool(item["exists"])
-        for item in remote_report.get("paths", [])
-    } if not probe_failed else {}
-    missing_paths = (
-        []
-        if probe_failed
-        else _dedupe_text_values(
-            [
-                path
-                for path in verification_plan["paths"]
-                if not path_status.get(path, False)
-            ]
-        )
-    )
+    missing_paths = [] if probe_failed else [path for path in requested if not path_status[path]]
     rows_all_present = 0
     if not probe_failed:
         for row in verification_plan["rows"]:
@@ -10750,34 +10729,12 @@ def _summarize_hpc_data_verification(
             if expected_paths and all(path_status.get(path, False) for path in expected_paths):
                 rows_all_present += 1
 
-    dataset_root = _summarize_hpc_verify_root(
-        _normalize_optional_cli_value(
-            next(
-                (root["path"] for root in verification_plan["remote_roots"] if root["label"] == "remote dataset root"),
-                None,
-            )
-        ),
-        path_status=path_status,
-        probe_failed=probe_failed,
-    )
-    derivative_root = _summarize_hpc_verify_root(
-        _normalize_optional_cli_value(
-            next(
-                (root["path"] for root in verification_plan["remote_roots"] if root["label"] == "remote derivative root"),
-                None,
-            )
-        ),
-        path_status=path_status,
-        probe_failed=probe_failed,
-    )
+    roots = verification_plan["remote_roots"]
+    dataset_root = next((root["path"] for root in roots if root["label"] == "remote dataset root"), None)
+    derivative_root = next((root["path"] for root in roots if root["label"] == "remote derivative root"), None)
     additional_roots = [
-        {
-            "label": root["label"],
-            "path": root["path"],
-            "status": "not checked" if probe_failed else "present" if path_status.get(root["path"], False) else "missing",
-        }
-        for root in verification_plan["remote_roots"]
-        if root["label"] not in {"remote dataset root", "remote derivative root"}
+        {"label": root["label"], **_summarize_hpc_verify_root(root["path"], path_status=path_status, probe_failed=probe_failed)}
+        for root in roots if root["label"] not in {"remote dataset root", "remote derivative root"}
     ]
     return {
         "project": verification_plan["project"],
@@ -10785,14 +10742,14 @@ def _summarize_hpc_data_verification(
         "batch_name": verification_plan["batch_name"],
         "row_source": verification_plan["row_source"],
         "layer_b_note": verification_plan["layer_b_note"],
-        "dataset_root": dataset_root,
-        "derivative_root": derivative_root,
+        "dataset_root": _summarize_hpc_verify_root(dataset_root, path_status=path_status, probe_failed=probe_failed),
+        "derivative_root": _summarize_hpc_verify_root(derivative_root, path_status=path_status, probe_failed=probe_failed),
         "additional_roots": additional_roots,
         "row_count": len(verification_plan["rows"]),
         "rows_all_present": rows_all_present,
         "missing_paths": missing_paths,
         "issues": list(verification_plan["issues"]),
-        "connection": remote_report.get("connection", {}),
+        "connection": remote_report.get("connection") if isinstance(remote_report.get("connection"), dict) else {},
         "has_missing": bool(missing_paths),
         "transport_failure": transport_failure,
     }
@@ -10814,12 +10771,10 @@ def _summarize_hpc_verify_root(
 def _summarize_hpc_verify_transport_failure(remote_report: dict[str, Any]) -> dict[str, Any] | None:
     if not remote_report:
         return None
-    returncode = int(remote_report.get("returncode", 0))
+    returncode = remote_report["returncode"]
     if returncode == 0:
         return None
-    detail = _normalize_optional_cli_value(remote_report.get("stderr")) or _normalize_optional_cli_value(
-        remote_report.get("stdout")
-    )
+    detail = _normalize_optional_cli_value(remote_report.get("stderr"))
     if detail is None:
         detail = "Remote path probe failed before any path status could be confirmed."
     else:

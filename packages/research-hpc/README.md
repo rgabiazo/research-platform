@@ -249,7 +249,15 @@ validation. It contacts configured paths over SSH:
 rp hpc verify data --project <project-name>
 ```
 
-It does not prove scheduler, runtime, software, quota, or full dataset
+The package helper `verify_remote_paths` checks a nonempty list in one SSH
+command. It keeps exact path spellings and reports duplicates once in
+request order. Paths may contain spaces and Unicode. Omit outer whitespace,
+control characters and `.` or `..` components. Each requested path needs
+one unambiguous reply. Invalid replies raise `ValueError`. A nonzero
+transport exit returns no path results. If the command exceeds system
+limits, split the request into smaller batches.
+
+Presence does not prove scheduler, runtime, software, quota, or full dataset
 readiness.
 
 ## Status and cancellation

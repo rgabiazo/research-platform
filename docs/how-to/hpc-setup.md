@@ -177,6 +177,15 @@ command stops before transfer. Arrange missing inputs separately, then use
 `rp hpc verify data` with the same workflow and batch to check path
 presence. This check does not compare file contents.
 
+Read the root statuses and row count together. If row checks were skipped,
+only the listed roots and any listed auxiliary paths were checked. A
+project with no adapter and no remote roots reports zero rows without
+opening SSH. If a complete reply reports missing paths, the command lists
+them under `Missing paths` and exits with code 1. A transport error or an
+incomplete, duplicate or unexpected reply leaves path presence unknown.
+Check SSH connectivity and shell startup output, then retry. For a
+command-length error, verify smaller batches separately.
+
 Selected sync rechecks the local file identity and metadata before each
 push. A failed action stops later transfers. The report counts earlier
 successful rsync exits. Check the destination before retrying.

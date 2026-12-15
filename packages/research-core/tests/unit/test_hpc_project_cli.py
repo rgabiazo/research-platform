@@ -4822,6 +4822,110 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
             output,
         )
 
+    def _path_probe_fixture(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("subprocess.run", side_effect=AssertionError))
+        self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
+        self._write_overlay_workspace(root)
+        context = {"workspace_root": root, "slice": "tabular", "remote_dataset_root": "/A"}
+        self.enterContext(mock.patch("research_platform.core.cli._hpc_batch_context", return_value=context))
+        probe = self.enterContext(mock.patch("research_platform.core.cli.verify_remote_paths"))
+
+        def verify():
+            return self._run_cli(
+                ["hpc", "verify", "data", "--project", "project-demo-notebook"],
+                workspace_root=root, artifact_root=root / "output",
+            )
+        return verify, context, probe
+
+    def test_path_probe_refuses_malformed_reports(self):
+        verify, _, probe = self._path_probe_fixture()
+        present = {"path": "/A", "exists": True}
+        valid = {"paths": [present], "returncode": 0}
+        for report in (None, {}, {"paths": [present]}, valid | {"ok": False}, valid | {"ok": 1},
+                       valid | {"connection": "invalid"},
+                       valid | {"returncode": False}, valid | {"returncode": 0.0}, valid | {"returncode": "0"},
+                       valid | {"paths": []}, valid | {"paths": [present, present]},
+                       valid | {"paths": [present, {"path": "/B", "exists": True}]},
+                       valid | {"paths": [{"path": "/A", "exists": "false"}]}, valid | {"paths": [None]}):
+            probe.return_value = report
+            with self.subTest(report=report), self.assertRaisesRegex(SystemExit, "verification"):
+                verify()
+
+    def test_path_probe_rejects_invalid_root_before_ssh_and_allows_empty_adapterless_project(self):
+        verify, context, probe = self._path_probe_fixture()
+        for value in (" /A", "/A ", "/A\nB", "/A/../B", 12):
+            context["remote_dataset_root"] = value
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                verify()
+        context.clear()
+        code, output = verify()
+        self.assertEqual(code, 0)
+        self.assertIn("not configured", output)
+        self.assertIn("Rows checked: 0", output)
+        probe.assert_not_called()
+
+    def test_path_probe_reports_both_roles_for_one_shared_root(self):
+        verify, context, probe = self._path_probe_fixture()
+        context["remote_input_derivative_root"] = "/A"
+        context["data_roots"] = [{"label": "raw-dataset-root", "remote_root": "/A"}]
+        for code, status in ((0, "present"), (1, "missing"), (255, "not checked")):
+            with self.subTest(status=status):
+                probe.reset_mock()
+                probe.return_value = {
+                    "returncode": 255 if code == 255 else 0,
+                    "paths": [] if code == 255 else [{"path": "/A", "exists": code == 0}],
+                }
+                exit_code, output = verify()
+                self.assertEqual(exit_code, code)
+                probe.assert_called_once()
+                self.assertEqual(probe.call_args.kwargs["paths"], ["/A"])
+                self.assertIn(f"Remote dataset root: {status} (/A)", output)
+                self.assertIn(f"Remote derivative root: {status} (/A)", output)
+                self.assertEqual(output.splitlines().count("- /A"), int(code == 1))
+
+    def test_path_probe_distinguishes_missing_transport_and_incomplete_results(self):
+        verify, context, probe = self._path_probe_fixture()
+        context["remote_input_derivative_root"] = "/B"
+        rows = [{"path": "/B", "exists": False}, {"path": "/A", "exists": True}]
+        probe.return_value = {"paths": rows, "returncode": 0, "ok": False}
+        code, output = verify()
+        self.assertEqual(code, 1)
+        self.assertIn("Remote derivative root: missing (/B)", output)
+        probe.return_value = {"paths": rows, "returncode": 255, "stdout": "present\t/A"}
+        code, output = verify()
+        self.assertEqual(code, 255)
+        self.assertIn("Transport failure", output)
+        self.assertIn("Remote derivative root: not checked (/B)", output)
+        self.assertNotIn("Missing paths", output)
+        self.assertNotIn("present", output.split("Transport failure")[-1])
+        probe.side_effect = OSError("connection failed")
+        with self.assertRaisesRegex(SystemExit, "SSH"):
+            verify()
+
+    def test_path_probe_checks_literal_adapter_paths_before_connection(self):
+        verify, context, probe = self._path_probe_fixture()
+        adapter = mock.Mock(spec=["expected_remote_input_files", "expected_remote_auxiliary_files"])
+        context.update(slice="bids", tool_adapter=adapter, input_derivative_root=context["workspace_root"],
+                       remote_input_derivative_root="/B", preprocessing={})
+        rows = [{"subject_id": "001"}]
+        with mock.patch("research_platform.core.cli._resolve_hpc_data_verification_rows", return_value=(rows, "test", "")):
+            for paths, auxiliary in (([" /p"], []), (["/p "], []), ("/p", []), ([None], []),
+                                     (["/p"], ["/q\t"]), (["/p"], "/q"), (["/p"], [None])):
+                adapter.expected_remote_input_files.return_value = paths
+                adapter.expected_remote_auxiliary_files.return_value = auxiliary
+                with self.subTest(paths=paths, auxiliary=auxiliary), self.assertRaises(SystemExit):
+                    verify()
+            probe.assert_not_called()
+            adapter.expected_remote_input_files.return_value = [Path("/remote/é x"), "/remote/é x"]
+            adapter.expected_remote_auxiliary_files.return_value = ["/remote//extra"]
+            probe.side_effect = lambda **kwargs: {
+                "paths": [{"path": path, "exists": True} for path in reversed(kwargs["paths"])], "returncode": 0,
+            }
+            self.assertEqual(verify()[0], 0)
+            self.assertEqual(probe.call_args.kwargs["paths"], ["/A", "/B", "/remote/é x", "/remote//extra"])
+
     def test_hpc_verify_data_reports_present_remote_roots_and_row_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir)
@@ -5334,7 +5438,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 "subject_id\tsession_id\ttask_id\trun_id\nsub-001\tses-01\ttask-rest\trun-01\n",
                 encoding="utf-8",
             )
-            fake_adapter = mock.Mock()
+            fake_adapter = mock.Mock(spec=["expected_remote_input_files"])
             fake_adapter.expected_remote_input_files.return_value = ["/remote/custom/sentinel-input.nii.gz"]
             context = {
                 "project_root": project_root,
@@ -5563,7 +5667,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            fake_adapter = mock.Mock()
+            fake_adapter = mock.Mock(spec=["expected_remote_input_files"])
             fake_adapter.expected_remote_input_files.side_effect = lambda **kwargs: [
                 f"/remote/custom/{kwargs['row']['subject_id']}.nii.gz"
             ]
@@ -5596,7 +5700,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 "subject_id\tsession_id\ttask_id\trun_id\nsub-001\tses-01\ttask-rest\trun-01\n",
                 encoding="utf-8",
             )
-            fake_adapter = mock.Mock()
+            fake_adapter = mock.Mock(spec=["expected_remote_input_files"])
             fake_adapter.expected_remote_input_files.return_value = [
                 "/remote/analysis/events/sub-001/ses-01/func/sub-001_ses-01_task-rest_run-01_desc-condition_a_events.txt"
             ]

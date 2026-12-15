@@ -23,7 +23,7 @@ from .sync import (
 from .transfers import build_rsync_pull_command as build_profile_rsync_pull_command, build_rsync_push_command as build_profile_rsync_push_command
 
 _SBATCH_SUBMITTED_JOB_PATTERN = re.compile(r"Submitted batch job (\d+)")
-_REMOTE_PATH_STATUS_PATTERN = re.compile(r"^(present|missing)\t(.*)$")
+_INVALID_VERIFICATION = "Invalid remote path verification reply. Check SSH output and retry verification."
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
@@ -276,16 +276,62 @@ def build_submit_plan(
     }
 
 
+def verification_paths(paths: list[str | PurePosixPath] | tuple[str | PurePosixPath, ...]) -> list[str]:
+    """Check literal probe requests and retain the first occurrence of each path."""
+    if not isinstance(paths, (list, tuple)) or not paths:
+        raise ValueError("Remote verification requires a nonempty list of paths.")
+    unique: dict[str, None] = {}
+    for index, path in enumerate(paths, start=1):
+        if isinstance(path, PurePosixPath):
+            path = str(path)
+        if (
+            not isinstance(path, str) or not path or path != path.strip() or not path.isprintable()
+            or any(part in {".", ".."} for part in path.split("/"))
+        ):
+            raise ValueError(
+                f"Invalid remote verification path {index}. Provide literal paths without outer whitespace, "
+                "control characters or '.' and '..' components."
+            )
+        unique[path] = None
+    return list(unique)
+
+
+def verified_path_status(paths: list[str], report: dict[str, Any]) -> dict[str, bool]:
+    """Require exactly one boolean result per requested path after a successful probe."""
+    if not isinstance(report, dict) or type(report.get("returncode")) is not int:
+        raise ValueError(_INVALID_VERIFICATION)
+    if report["returncode"] != 0:
+        return {}
+    rows = report.get("paths")
+    expected = set(paths)
+    if (
+        not expected or not isinstance(rows, list) or len(rows) != len(expected)
+        or not isinstance(report.get("connection", {}), dict)
+    ):
+        raise ValueError(_INVALID_VERIFICATION)
+    statuses = {}
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("exists")) is not bool:
+            raise ValueError(_INVALID_VERIFICATION)
+        path = row.get("path")
+        if not isinstance(path, str) or path not in expected or path in statuses:
+            raise ValueError(_INVALID_VERIFICATION)
+        statuses[path] = row["exists"]
+    if "ok" in report and report["ok"] is not all(statuses.values()):
+        raise ValueError(_INVALID_VERIFICATION)
+    return statuses
+
+
 def verify_remote_paths(
     *,
-    paths: list[str],
+    paths: list[str | PurePosixPath],
     profile_name: str | None = None,
     role: str | None = None,
     config_path: str | Path | None = None,
     workspace_root: str | Path | None = None,
     runner: Runner | None = None,
 ) -> dict[str, Any]:
-    normalized_paths = _dedupe_remote_paths(paths)
+    requested = verification_paths(paths)
     connection = resolve_hpc_connection(
         manifest=_verification_connection_manifest(
             profile_name=profile_name,
@@ -297,18 +343,35 @@ def verify_remote_paths(
         config_path=config_path,
         workspace_root=workspace_root,
     )
-    command = _build_remote_path_verify_command(connection, normalized_paths)
-    execution = _run_runner_command(command, runner=runner or subprocess.run, capture_output=True)
-    reported_paths = _parse_remote_path_status_output(normalized_paths, execution["stdout"])
-    return {
+    command = _build_remote_path_verify_command(connection, requested)
+    run = subprocess.run if runner is None else runner
+    try:
+        completed = run(command, check=False, text=True, capture_output=True)
+        code, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
+    except OSError as exc:
+        raise ValueError(f"Remote verification failed. Check SSH or try a smaller batch. {exc}") from exc
+    except (AttributeError, TypeError, UnicodeError) as exc:
+        raise ValueError(_INVALID_VERIFICATION) from exc
+    if type(code) is not int:
+        raise ValueError(_INVALID_VERIFICATION)
+    if code != 0:
+        stdout = stdout if isinstance(stdout, str) else ""
+        stderr = stderr if isinstance(stderr, str) else ""
+    elif not isinstance(stdout, str) or not isinstance(stderr, str):
+        raise ValueError(_INVALID_VERIFICATION)
+    report = {
         "connection": _render_connection_report(connection),
         "command": command,
-        "paths": reported_paths,
-        "ok": execution["returncode"] == 0 and all(item["exists"] for item in reported_paths),
-        "returncode": execution["returncode"],
-        "stdout": execution["stdout"],
-        "stderr": execution["stderr"],
+        "paths": _parse_remote_path_status_output(stdout) if code == 0 else [],
+        "returncode": code,
+        "stdout": stdout,
+        "stderr": stderr,
     }
+    statuses = verified_path_status(requested, report)
+    if code == 0:
+        report["paths"] = [{"path": path, "exists": statuses[path]} for path in requested]
+    report["ok"] = code == 0 and all(statuses.values())
+    return report
 
 
 def execute_submit_plan(plan: dict[str, Any]) -> dict[str, Any]:
@@ -696,43 +759,24 @@ def _verification_connection_manifest(
 
 
 def _build_remote_path_verify_command(connection: ResolvedHpcConnection, paths: list[str]) -> list[str]:
-    if not paths:
-        return _build_remote_command(connection, "true")
-    lines = ["set -eu"]
-    for path in paths:
-        quoted = shlex.quote(path)
-        lines.extend(
-            [
-                f"if [ -e {quoted} ]; then",
-                f"  printf 'present\\t%s\\n' {quoted}",
-                "else",
-                f"  printf 'missing\\t%s\\n' {quoted}",
-                "fi",
-            ]
-        )
-    return _build_remote_command(connection, "\n".join(lines))
+    script = (
+        f"set -eu\nfor file in {shlex.join(paths)}; do\n"
+        '  if [ -e "$file" ]; then result=present; else result=missing; fi\n'
+        """  printf '%s\\t%s\\n' "$result" "$file"\ndone"""
+    )
+    return _build_remote_command(connection, script)
 
 
-def _parse_remote_path_status_output(paths: list[str], stdout: str) -> list[dict[str, Any]]:
-    parsed: dict[str, bool] = {}
-    for raw_line in stdout.splitlines():
-        match = _REMOTE_PATH_STATUS_PATTERN.match(raw_line.strip())
-        if match is None:
-            continue
-        parsed[match.group(2)] = match.group(1) == "present"
-    return [{"path": path, "exists": parsed.get(path, False)} for path in paths]
-
-
-def _dedupe_remote_paths(paths: list[str]) -> list[str]:
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for raw_path in paths:
-        normalized = str(PurePosixPath(str(raw_path).strip()))
-        if not normalized or normalized in seen:
-            continue
-        seen.add(normalized)
-        deduped.append(normalized)
-    return deduped
+def _parse_remote_path_status_output(stdout: str) -> list[dict[str, Any]]:
+    rows = []
+    for line in stdout.split("\n"):
+        if "\t" not in line and not re.match(r"\s*(present|missing)\b", line, re.IGNORECASE):
+            continue  # Separate login banners can precede the probe.
+        status, separator, path = line.partition("\t")
+        if not separator or status not in {"present", "missing"}:
+            raise ValueError(_INVALID_VERIFICATION)
+        rows.append({"path": path, "exists": status == "present"})
+    return rows
 
 
 def _required_remote_directories(
@@ -819,21 +863,6 @@ def _run_command(
     return {
         "scope": scope or "",
         "label": label or "",
-        "command": command,
-        "returncode": completed.returncode,
-        "stdout": completed.stdout if capture_output else "",
-        "stderr": completed.stderr if capture_output else "",
-    }
-
-
-def _run_runner_command(
-    command: list[str],
-    *,
-    runner: Runner,
-    capture_output: bool,
-) -> dict[str, Any]:
-    completed = runner(command, check=False, text=True, capture_output=capture_output)
-    return {
         "command": command,
         "returncode": completed.returncode,
         "stdout": completed.stdout if capture_output else "",
