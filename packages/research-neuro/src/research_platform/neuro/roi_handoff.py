@@ -13,14 +13,17 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any
 import copy
+import json
 
+from research_platform.neuro import _localizer_ffx_receipts as receipts
 from research_platform.neuro.localizer_ffx import LocalizerFixedEffectsPlan
 from research_platform.neuro import roi_execution, roi_loso
 from research_platform.neuro.roi_execution import RoiExecutionContext
 from research_platform.utils.text import optional_text as _optional_text
 
 
-_REQUIRED_FFX_OUTPUT_KINDS = ("output_cope", "output_varcope", "output_mask")
+_UNSET = object()
+_INVALID_EVIDENCE = (ValueError, TypeError, KeyError, AttributeError, OverflowError, RuntimeError)
 _CATALOG_METADATA_KEYS = frozenset(
     {
         "label",
@@ -312,58 +315,66 @@ class LosoRoiHandoffPlan:
 def inventory_completed_subject_ffx_outputs(
     localizer_ffx_plan: LocalizerFixedEffectsPlan | Mapping[str, Any] | Any,
     *,
-    execution_result: Mapping[str, Any] | Any | None = None,
+    execution_result: Any = _UNSET,
     check_filesystem: bool = True,
+    require_verified_execution: bool = False,
 ) -> tuple[CompletedSubjectFfxOutputInventoryRow, ...]:
-    """Normalize planned subject-level FFX outputs into completion rows."""
+    """Inventory one intact plan. Omit execution_result only for supplied files."""
 
     plan_payload = _mapping_payload(localizer_ffx_plan)
     if plan_payload is None:
         return ()
+    try:
+        products = receipts.planned_products(plan_payload)
+    except _INVALID_EVIDENCE:
+        return ()
 
-    result_payload = _mapping_payload(execution_result) if execution_result is not None else None
-    output_rows = _mapping_rows(plan_payload.get("output_path_rows"))
-    outputs_by_job = _output_rows_by_job(output_rows)
-    result_state = _execution_result_state(result_payload)
-    inventory: list[CompletedSubjectFfxOutputInventoryRow] = []
-
-    for job in _mapping_rows(plan_payload.get("ffx_job_rows")):
-        job_id = _optional_text(job.get("job_id")) or ""
-        rows_by_kind = outputs_by_job.get(job_id, {})
-        paths = {kind: _optional_text(rows_by_kind.get(kind, {}).get("path")) for kind in _REQUIRED_FFX_OUTPUT_KINDS}
-        output_dir = _optional_text(job.get("output_dir"))
-        warnings: list[str] = []
-        errors: list[str] = []
-        missing_paths: list[str] = []
-        completion_source = "filesystem" if result_payload is None else "execution_result+filesystem"
-
-        missing_declared = [kind for kind, path in paths.items() if path is None]
-        for kind in missing_declared:
-            errors.append(f"Missing planned {kind} path for localizer FFX job {job_id!r}.")
-            missing_paths.append(kind)
-
-        filesystem_present = _path_presence(paths, enabled=bool(check_filesystem or result_payload is not None))
-        for kind, present in filesystem_present.items():
-            if not present:
-                path = paths.get(kind)
-                missing_paths.append(path or kind)
-                errors.append(f"Planned {kind} does not exist: {path}.")
-
-        if result_payload is not None:
-            if job_id not in result_state["completed_job_ids"]:
-                errors.append(f"Execution result does not mark localizer FFX job {job_id!r} completed.")
-            for kind in _REQUIRED_FFX_OUTPUT_KINDS:
-                status = result_state["expected_status_by_job_kind"].get((job_id, kind))
-                if status != "present":
-                    path = paths.get(kind)
-                    missing_paths.append(path or kind)
-                    errors.append(f"Execution result does not report {kind} present for localizer FFX job {job_id!r}.")
-
-        complete = not errors and all(paths.values())
-        if not check_filesystem and result_payload is None:
-            complete = False
-            warnings.append("Filesystem completion checks were disabled; planned outputs were not marked complete.")
+    errors = []
+    warnings = []
+    digests = {}
+    completion_source = "filesystem"
+    supplied = execution_result is not _UNSET
+    try:
+        if type(require_verified_execution) is not bool or type(check_filesystem) is not bool:
+            raise ValueError("Use booleans for require_verified_execution and check_filesystem.")
+        if supplied:
+            result = _mapping_payload(execution_result)
+            if not result:
+                raise ValueError("Supply the execution result mapping or omit it for filesystem inventory.")
+            digests = receipts.check_receipt(
+                plan_payload, products, result, require_verified_execution=require_verified_execution,
+            )
+            completion_source = "verified_execution" if digests else "compact_unverified"
+            warnings.extend(result.get("warnings", ()))
+        elif require_verified_execution:
+            raise ValueError("Supply the full execution result to verify these products.")
+        elif not check_filesystem:
             completion_source = "planned_unchecked"
+            warnings.append("Filesystem completion checks were disabled. Outputs remain unchecked.")
+    except _INVALID_EVIDENCE as exc:
+        completion_source = "invalid"
+        errors.append(f"Invalid or incomplete fixed-effects execution result: {exc}")
+
+    inventory = []
+    for job in plan_payload["ffx_job_rows"]:
+        job_id = job["job_id"]
+        paths = products[job_id]
+        output_dir = job["output_dir"]
+        missing_paths = []
+        job_errors = list(errors)
+        if supplied or check_filesystem:
+            for role in receipts.IMAGE_ROLES:
+                path = Path(paths[role])
+                try:
+                    if digests:
+                        if receipts.image_sha256(path) != digests[job_id, role]:
+                            raise ValueError("SHA256 mismatch. Restore the original product or rerun the job.")
+                    else:
+                        receipts.regular_file(path)
+                except (ValueError, OSError, RuntimeError) as exc:
+                    missing_paths.append(str(path))
+                    job_errors.append(f"Invalid {job_id} {role} at {path}: {exc}")
+        complete = not job_errors and completion_source != "planned_unchecked"
 
         inventory.append(
             CompletedSubjectFfxOutputInventoryRow(
@@ -382,11 +393,11 @@ def inventory_completed_subject_ffx_outputs(
                 cope_path=paths.get("output_cope"),
                 varcope_path=paths.get("output_varcope"),
                 mask_path=paths.get("output_mask"),
-                completion_source=completion_source,
+                completion_source="invalid" if supplied and job_errors else completion_source,
                 complete=complete,
                 status="complete" if complete else "missing",
                 warnings=tuple(_dedupe(warnings)),
-                errors=tuple(_dedupe(errors)),
+                errors=tuple(_dedupe(job_errors)),
                 missing_paths=tuple(_dedupe(missing_paths)),
             )
         )
@@ -517,29 +528,21 @@ def plan_loso_roi_handoff(
     handoff_config: Mapping[str, Any] | None = None,
     roi_set_reference: str | Path | None = None,
     roi_set_document: Mapping[str, Any] | None = None,
-    localizer_ffx_plan: LocalizerFixedEffectsPlan | Mapping[str, Any] | Any | None = None,
-    localizer_ffx_execution_result: Mapping[str, Any] | Any | None = None,
+    localizer_ffx_plan: Any = _UNSET,
+    localizer_ffx_execution_result: Any = _UNSET,
+    require_verified_execution: bool | object = _UNSET,
     roots: Mapping[str, str | Path | Mapping[str, Any]] | None = None,
     context: RoiExecutionContext | None = None,
-    check_filesystem: bool = True,
+    check_filesystem: bool | object = _UNSET,
     preview_existing_roi_build: bool | None = None,
     generate_plan_object: bool | None = None,
     validate_personal_paths: bool = True,
 ) -> LosoRoiHandoffPlan:
     """Return a JSON-safe, no-write handoff plan for existing LOSO ROI builds."""
 
-    document_payload = document if isinstance(document, Mapping) else {}
-    config = _handoff_payload(document_payload)
-    if handoff_config is not None:
-        config = {**dict(config), **dict(handoff_config)}
-
-    plan = localizer_ffx_plan or config.get("localizer_fixed_effects_plan") or config.get("ffx_plan")
-    execution_result = (
-        localizer_ffx_execution_result
-        if localizer_ffx_execution_result is not None
-        else config.get("localizer_fixed_effects_execution_result")
-        or config.get("ffx_execution_result")
-    )
+    sections = _handoff_sections(document)
+    overrides = _handoff_sections(handoff_config)
+    config = {**sections[0], **overrides[0]}
     roi_doc = roi_set_document or _mapping_or_none(config.get("roi_set_document") or config.get("roi_set"))
     roi_reference = _optional_text(roi_set_reference) or _optional_text(
         config.get("roi_set_reference") or config.get("roi_set_ref") or config.get("roi_set_path")
@@ -557,14 +560,30 @@ def plan_loso_roi_handoff(
 
     warnings: list[str] = []
     errors: list[str] = []
-    if plan is None:
-        errors.append("A LocalizerFixedEffectsPlan object or compatible mapping is required.")
-
-    completed_rows = inventory_completed_subject_ffx_outputs(
-        plan,
-        execution_result=execution_result,
-        check_filesystem=check_filesystem,
-    ) if plan is not None else ()
+    plan = None
+    completed_rows = ()
+    sources = sections + overrides
+    try:
+        plan = _evidence(sources, localizer_ffx_plan, "localizer_ffx_plan", "localizer_fixed_effects_plan", "ffx_plan")
+        if plan is _UNSET:
+            raise ValueError("A LocalizerFixedEffectsPlan object or compatible mapping is required.")
+        result = _evidence(
+            sources, localizer_ffx_execution_result, "localizer_ffx_execution_result",
+            "localizer_fixed_effects_execution_result", "ffx_execution_result",
+        )
+        strict = _evidence(sources, require_verified_execution, "require_verified_execution")
+        check = _evidence(sources, check_filesystem, "check_filesystem")
+        completed_rows = inventory_completed_subject_ffx_outputs(
+            plan, execution_result=result, check_filesystem=True if check is _UNSET else check,
+            require_verified_execution=False if strict is _UNSET else strict,
+        )
+        if not completed_rows:
+            raise ValueError("Missing or damaged fixed-effects plan. Regenerate the plan and review the jobs.")
+    except _INVALID_EVIDENCE as exc:
+        errors.append(f"Cannot verify fixed-effects inventory: {exc}")
+    ready = bool(completed_rows) and all(row.complete for row in completed_rows)
+    if completed_rows and not ready:
+        errors.append("Fixed-effects inventory is not complete. Check the planned products and execution evidence.")
     missing_rows = _missing_rows_from_inventory(completed_rows)
     errors.extend(row.message for row in missing_rows if row.severity == "error" and row.message)
     warnings.extend(row.message for row in missing_rows if row.severity == "warning" and row.message)
@@ -576,7 +595,7 @@ def plan_loso_roi_handoff(
 
     generated_doc: dict[str, Any] | None = None
     planning_doc = roi_doc
-    if generate_object:
+    if generate_object and ready:
         try:
             if roi_doc is None:
                 raise ValueError("Generated plan-object mode requires an existing ROI set document.")
@@ -593,7 +612,7 @@ def plan_loso_roi_handoff(
     mapping_rows: tuple[LosoFixedEffectsInputMappingRow, ...] = ()
     build_preview_rows: tuple[ExistingRoiBuildPreviewRow, ...] = ()
     package_rows: list[CommandPackagePlanPreviewRow] = []
-    if planning_doc is not None:
+    if planning_doc is not None and ready:
         try:
             mapping_rows = map_ffx_outputs_to_loso_fixed_effects_inputs(
                 completed_rows,
@@ -636,16 +655,17 @@ def plan_loso_roi_handoff(
                         errors=(str(exc),),
                     )
                 )
-    elif roi_reference is not None:
+    elif roi_reference is not None and planning_doc is None:
         warnings.append("ROI set reference was preserved, but no ROI set document was supplied for fixed-effects input validation.")
 
     matched_job_ids = {row.matched_source_job_id for row in mapping_rows if row.matched_source_job_id is not None}
-    handoff_rows = tuple(_handoff_row(row, matched=row.source_job_id in matched_job_ids) for row in completed_rows if row.complete)
+    handoff_rows = tuple(_handoff_row(row, matched=row.source_job_id in matched_job_ids) for row in completed_rows if ready)
     root_rows = _root_ref_rows(_mapping_payload(plan), roots, roi_context)
 
+    modes = {row.completion_source for row in completed_rows}
     source_spec = LosoRoiHandoffSourceSpec(
         localizer_plan_source="provided_object" if plan is not None else "missing",
-        completion_check="execution_result+filesystem" if execution_result is not None else "filesystem",
+        completion_check=completed_rows[0].completion_source if len(modes) == 1 else "invalid",
         roi_set_reference=roi_reference,
         roi_set_name=_roi_set_name(planning_doc),
         generated_plan_object=generated_doc is not None,
@@ -680,39 +700,37 @@ def plan_loso_roi_handoff(
     )
 
 
-def _handoff_payload(document: Mapping[str, Any]) -> Mapping[str, Any]:
-    workflow = document.get("analysis_workflow")
-    if isinstance(workflow, Mapping):
-        extensions = workflow.get("extensions")
-        if isinstance(extensions, Mapping):
-            mvpa = extensions.get("mvpa")
-            if isinstance(mvpa, Mapping):
-                for key in ("loso_roi_handoff", "roi_handoff", "step5_handoff"):
-                    if isinstance(mvpa.get(key), Mapping):
-                        return mvpa[key]  # type: ignore[return-value]
-        if isinstance(workflow.get("mvpa"), Mapping):
-            mvpa = workflow["mvpa"]  # type: ignore[index]
-            if isinstance(mvpa, Mapping):
-                for key in ("loso_roi_handoff", "roi_handoff", "step5_handoff"):
-                    if isinstance(mvpa.get(key), Mapping):
-                        return mvpa[key]  # type: ignore[return-value]
-    for key in ("loso_roi_handoff", "roi_handoff", "step5_handoff"):
-        if isinstance(document.get(key), Mapping):
-            return document[key]  # type: ignore[return-value]
-    return document if _looks_like_handoff_config(document) else {}
+def _handoff_sections(document: Any) -> list[Mapping[str, Any]]:
+    if not isinstance(document, Mapping):
+        return [{}]
+    workflow = _mapping_or_none(document.get("analysis_workflow")) or {}
+    extensions = _mapping_or_none(workflow.get("extensions")) or {}
+    sections = []
+    for parent in (extensions.get("mvpa"), workflow.get("mvpa"), document):
+        if isinstance(parent, Mapping):
+            for key in ("loso_roi_handoff", "roi_handoff", "step5_handoff"):
+                if isinstance(parent.get(key), Mapping):
+                    sections.append(parent[key])
+    return [*sections, document]
 
 
-def _looks_like_handoff_config(document: Mapping[str, Any]) -> bool:
-    return any(
-        key in document
-        for key in (
-            "roi_set_document",
-            "roi_set_reference",
-            "localizer_fixed_effects_plan",
-            "fixed_effects_inputs",
-            "generate_plan_object",
-        )
-    )
+def _evidence(sections, explicit, *keys):
+    """Coalesce equivalent evidence without a false-like fallback or override."""
+    values = [section[key] for section in sections for key in keys if key in section]
+    if explicit is not _UNSET:
+        values.append(explicit)
+    if not values:
+        return _UNSET
+    if keys[0] in ("require_verified_execution", "check_filesystem"):
+        if not all(type(value) is bool for value in values):
+            raise ValueError(f"{keys[0]} must be a boolean.")
+    else:
+        values = [_mapping_payload(value) for value in values]
+        if not all(values):
+            raise ValueError(f"Supply a nonempty {keys[0]} or omit the field.")
+    if len(values) > 1 and len({json.dumps(v, sort_keys=True, allow_nan=False) for v in values}) != 1:
+        raise ValueError(f"Conflicting {keys[0]} declarations. Supply only one value.")
+    return values[0]
 
 
 def _mapping_payload(value: Any) -> Mapping[str, Any] | None:
@@ -750,45 +768,7 @@ def _mapping_rows(raw: Any) -> tuple[dict[str, Any], ...]:
     return tuple(rows)
 
 
-def _output_rows_by_job(output_rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Mapping[str, Any]]]:
-    grouped: dict[str, dict[str, Mapping[str, Any]]] = {}
-    for row in output_rows:
-        job_id = _optional_text(row.get("job_id"))
-        path_kind = _optional_text(row.get("path_kind"))
-        if job_id is None or path_kind is None:
-            continue
-        grouped.setdefault(job_id, {})[path_kind] = row
-    return grouped
 
-
-def _execution_result_state(result: Mapping[str, Any] | None) -> dict[str, Any]:
-    completed = {
-        str(row["job_id"])
-        for row in _mapping_rows(result.get("completed_job_rows") if result is not None else None)
-        if _optional_text(row.get("job_id")) is not None and _optional_text(row.get("status")) == "completed"
-    }
-    status_by_kind: dict[tuple[str, str], str] = {}
-    if result is not None:
-        for row in _mapping_rows(result.get("expected_output_check_rows")):
-            job_id = _optional_text(row.get("job_id"))
-            kind = _optional_text(row.get("path_kind"))
-            status = _optional_text(row.get("status"))
-            if job_id is not None and kind is not None and status is not None:
-                status_by_kind[(job_id, kind)] = status
-        for completed_row in _mapping_rows(result.get("completed_job_rows")):
-            for row in _mapping_rows(completed_row.get("expected_outputs")):
-                job_id = _optional_text(row.get("job_id") or completed_row.get("job_id"))
-                kind = _optional_text(row.get("path_kind"))
-                status = _optional_text(row.get("status"))
-                if job_id is not None and kind is not None and status is not None:
-                    status_by_kind[(job_id, kind)] = status
-    return {"completed_job_ids": completed, "expected_status_by_job_kind": status_by_kind}
-
-
-def _path_presence(paths: Mapping[str, str | None], *, enabled: bool) -> dict[str, bool]:
-    if not enabled:
-        return {}
-    return {kind: bool(path and Path(path).is_file()) for kind, path in paths.items() if path is not None}
 
 
 def _cope_number_from_path(path: str | None) -> str | None:

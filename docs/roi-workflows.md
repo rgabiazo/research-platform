@@ -24,11 +24,9 @@ group FEAT orchestration, changes LOSO FLAME1 generation beyond consuming
 existing masks, adds analysis-bids runtime stages, or stages/submits any HPC
 ROI jobs.
 
-Completed subject-level localizer FFX outputs can now be handed off in
-plan-only mode from `research-neuro` into this existing LOSO ROI planning
-surface. The handoff validates that configured fixed-effects input paths are
-satisfied by completed FFX COPE, VARCOPE, and mask outputs; it does not create
-ROI masks, run FLAME1, transform masks, or run extraction.
+Use the [read-only fixed-effects handoff](#checking-completed-fixed-effects-products)
+to inspect subject-level localizer COPE, VARCOPE and mask outputs before
+planning a LOSO ROI build.
 
 MNI-to-T1w ROI transform planning is also available in `research-neuro` as a
 plan-only preflight surface. It inventories existing MNI-space ROI masks,
@@ -953,6 +951,70 @@ option. Choose a fresh directory without symlink redirection. The
 `build_fixed_effects_command_plan` helper only prepares argument lists.
 Running them directly bypasses the executor's image checks, staging and
 rollback.
+
+### Checking completed fixed-effects products
+
+All inventory modes require an intact current-format `plan`.
+Keep the plan and the full dictionary returned by
+`execute_localizer_fixed_effects_plan` together. Both support a JSON round
+trip. With that dictionary in `result`, check the products without
+running FSL or writing files.
+
+```python
+from research_platform.neuro.roi_handoff import plan_loso_roi_handoff
+
+handoff = plan_loso_roi_handoff(
+    localizer_ffx_plan=plan,
+    localizer_ffx_execution_result=result,
+    require_verified_execution=True,
+)
+if not handoff.valid:
+    raise ValueError(handoff.errors)
+print(handoff.source_spec.completion_check, handoff.warnings)
+```
+
+Pass an existing `roi_set_document` and its named `roots` to also preview
+the ROI plan. For inventory alone, use
+`inventory_completed_subject_ffx_outputs(plan, execution_result=result, require_verified_execution=True)`
+from the same module. First confirm the inventory is nonempty. A damaged
+plan can return `()`. Then inspect each row’s `complete` and
+`completion_source`. Every file check rejects competing `.nii` and
+`.nii.gz` siblings. Keep only the intended product at its planned path.
+
+- `verified_execution` requires matching plan and job identities, attempts,
+  ordered command operands, successful outcomes and published path checks.
+  Execution hashes the three validated images before promotion. Verification
+  reads each planned product again and compares SHA-256 digests.
+- `filesystem` checks only for regular, nonempty files without links
+  at the planned locations. To inspect supplied derivatives intentionally,
+  omit the execution result argument entirely and leave
+  `require_verified_execution` at its default of `False`.
+  An explicit `None`, empty result or conflicting settings are errors.
+- `compact_unverified` requires exactly four fields, with `status="ok"`,
+  `executed=True`, `completed_job_rows` and `expected_output_check_rows`.
+  Every planned job must appear once as completed. Its three
+  `expected_outputs` must agree with the global checks and the planned
+  files. This form cannot verify execution. Keep a full
+  execution result intact. A per-job provenance file cannot replace it.
+- `planned_unchecked` means no result was supplied and
+  `check_filesystem=False`. No job is marked complete. When a result is
+  supplied, file checks always run.
+
+Use `require_verified_execution=True` to reject every fallback. A failed,
+skipped or incomplete batch cannot authorize matches or a preview. Check
+`errors` and `missing_ffx_output_rows`, restore the original products or
+rerun the affected analysis with a reviewed plan. Strict verification
+requires one complete result for that same plan. A separate retry plan
+cannot merge receipts with the partial batch. A missing provenance write
+may leave a warning after successful promotion.
+
+These checks assume trusted local records and stable files. Only the
+three products per job must remain at their original locations. Handoff
+does not reopen first-level FEAT images or require the temporary staging
+tree, merged stacks or designs. This is a local consistency check.
+It cannot authenticate a runner, distinguish a simulation from live FSL,
+validate fitted values scientifically or guarantee portability after moving
+the products.
 
 ## Example: Coordinate Sphere ROI
 

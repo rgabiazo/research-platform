@@ -301,14 +301,20 @@ def _plan_checksum(payload: Mapping[str, Any]) -> str:
     return sha256(encoded.encode()).hexdigest()
 
 
-def _replay_plan(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, list[dict[str, str]]]]:
-    """Rebuild an intact local plan and identify jobs blocked by vanished files."""
+def _checked_request(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Check a saved plan without accessing the original FEAT tree."""
     request = _mapping(payload.get("request"), "Saved planner request")
     checksum = payload.get("plan_sha256")
     if request.get("version") != 1 or not isinstance(checksum, str):
         raise ValueError("Unsupported localizer plan version or missing checksum.")
     if _plan_checksum(payload) != checksum:
         raise ValueError("Saved localizer plan was edited or damaged (checksum mismatch).")
+    return request
+
+
+def _replay_plan(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, list[dict[str, str]]]]:
+    """Rebuild an intact local plan and identify jobs blocked by vanished files."""
+    request = _checked_request(payload)
     document = _mapping(request.get("document"), "Saved localizer document")
     settings = _mapping(document.get("localizer_fixed_effects"), "Saved localizer selection")
     runs = settings.get("runs")
@@ -324,8 +330,9 @@ def _replay_plan(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, 
         if revision != previous.get(path):
             raise ValueError(f"Changed localizer input: {path}.")
     rebuilt = plan.to_dict()
-    if _plan_checksum(rebuilt) != checksum:
+    if _plan_checksum(rebuilt) != payload["plan_sha256"]:
         raise ValueError("Localizer plan differs from the current input inventory or regenerated jobs.")
+    rebuilt["plan_sha256"] = payload["plan_sha256"]
 
     blocked: dict[str, list[dict[str, str]]] = {}
     if paths.absent:
@@ -1271,6 +1278,19 @@ def _inventory_run(
     return tuple(rows), tuple(missing)
 
 
+def _product_paths(work_dir: Path, output_dir: Path) -> dict[str, Path]:
+    return {
+        "merged_cope": work_dir / "merged_cope.nii.gz",
+        "merged_varcope": work_dir / "merged_varcope.nii.gz",
+        "design_file": work_dir / "design.mat",
+        "t_contrast_file": work_dir / "design.con",
+        "cov_split_file": work_dir / "design.grp",
+        "output_cope": output_dir / "stats" / "cope1.nii.gz",
+        "output_varcope": output_dir / "stats" / "varcope1.nii.gz",
+        "output_mask": output_dir / "mask.nii.gz",
+    }
+
+
 def _plan_job(
     *,
     source_name: str,
@@ -1307,20 +1327,17 @@ def _plan_job(
     )
     output_dir = output_root / _render_template(output_dir_template, context)
     work_dir = output_root / _render_template(work_dir_template, context)
-    merged_cope = work_dir / "merged_cope.nii.gz"
-    merged_varcope = work_dir / "merged_varcope.nii.gz"
-    design_file = work_dir / "design.mat"
-    t_contrast_file = work_dir / "design.con"
+    products = _product_paths(work_dir, output_dir)
     plan = build_fixed_effects_command_plan(
         cope_inputs=[row.cope_path for row in rows if row.cope_path is not None],
         varcope_inputs=[row.varcope_path for row in rows if row.varcope_path is not None],
         mask_path=str(first.mask_path),
         work_dir=work_dir,
         output_dir=output_dir,
-        design_file=design_file,
-        t_contrast_file=t_contrast_file,
-        merged_cope_path=merged_cope,
-        merged_varcope_path=merged_varcope,
+        design_file=products["design_file"],
+        t_contrast_file=products["t_contrast_file"],
+        merged_cope_path=products["merged_cope"],
+        merged_varcope_path=products["merged_varcope"],
     )
     job_id = _job_id(source_name, subject_id, session_id, task_id, contrast_id)
     job = SubjectLevelFfxJobPlanRow(
@@ -1344,14 +1361,7 @@ def _plan_job(
     path_specs = (
         ("output_dir", output_dir),
         ("work_dir", work_dir),
-        ("merged_cope", merged_cope),
-        ("merged_varcope", merged_varcope),
-        ("design_file", design_file),
-        ("t_contrast_file", t_contrast_file),
-        ("cov_split_file", plan.cov_split_file),
-        ("output_cope", output_dir / "stats" / "cope1.nii.gz"),
-        ("output_varcope", output_dir / "stats" / "varcope1.nii.gz"),
-        ("output_mask", output_dir / "mask.nii.gz"),
+        *products.items(),
     )
     paths = tuple(
         PlannedOutputPathRow(

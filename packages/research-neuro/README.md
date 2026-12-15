@@ -76,6 +76,10 @@ before use. Regenerate older plans or plans whose inputs have changed.
 [Local execution](../../docs/roi-workflows.md#executing-a-localizer-job-in-python)
 checks image grids, mask support and merged volume order and stages the
 files for each job. Tests use a simulated FSL runner.
+Keep the plan and full result together for the
+[read-only product check](../../docs/roi-workflows.md#checking-completed-fixed-effects-products).
+Use `require_verified_execution=True` to require matching command records
+and product hashes before handoff.
 
 For a [standalone FEAT smoke check](../../docs/mvpa-crossnobis.md#standalone-feat-smoke-check),
 use the local command or `compute_manual_crossnobis_smoke` from

@@ -19,6 +19,7 @@ WORKSPACE_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(PACKAGE_ROOT / "src"))
 
 from research_platform.neuro.localizer_ffx import plan_localizer_fixed_effects
+from research_platform.neuro.roi_handoff import inventory_completed_subject_ffx_outputs, plan_loso_roi_handoff
 from research_platform.neuro.localizer_ffx_execution import (
     execute_localizer_fixed_effects_plan,
     select_executable_localizer_ffx_jobs,
@@ -193,6 +194,163 @@ class LocalizerFfxReplayTests(unittest.TestCase):
         self.payload = json.loads(json.dumps(self.plan.to_dict(), sort_keys=True))
         self.second = self.plan.inventory_rows[0]
 
+    def test_verified_jobs_allow_omitted_session_or_task(self):
+        for omit in (("session_id",), ("task_id",), ("session_id", "task_id")):
+            document = _document()
+            config = document["localizer_fixed_effects"]
+            source = config["feat_sources"][0]
+            source["feat_dir_template"] = "{participant_id}/session-a/task-alpha/{run_id}.feat"
+            for run in config["runs"]:
+                for field in omit:
+                    del run[field]
+            config["outputs"].update(output_dir_template="result", work_dir_template="work")
+            with self.subTest(omit=omit):
+                plan = plan_localizer_fixed_effects(document, roots=self.roots)
+                result = execute_localizer_fixed_effects_plan(plan, runner=FakeRunner(), overwrite=True)
+                self.assertEqual(result["status"], "ok", result["errors"])
+                for options in ({}, {"execution_result": result, "require_verified_execution": True}):
+                    rows = inventory_completed_subject_ffx_outputs(plan, **options)
+                    self.assertEqual(len(rows), 1)
+                    self.assertTrue(rows[0].complete, rows[0].errors)
+                    for field in omit:
+                        self.assertIsNone(getattr(rows[0], field))
+
+    def test_no_job_can_claim_a_source_or_other_jobs_staging_and_product_paths(self):
+        result = execute_localizer_fixed_effects_plan(self.plan, runner=FakeRunner())
+        first, other = result["completed_job_rows"]
+        source = self.payload["ffx_job_rows"][0]
+        for target in (
+            source["mask_path"], other["staged_paths"]["output_mask"], other["committed_paths"]["output_mask"],
+            source["cope_inputs"][0], other["staged_paths"]["output_cope"], other["committed_paths"]["output_cope"],
+        ):
+            changed = json.loads(json.dumps(result))
+            completed = changed["completed_job_rows"][0]
+            roles = ("output_mask",) if target.endswith("mask.nii.gz") else ("output_cope", "output_varcope")
+            for role in roles:
+                name = Path(first["staged_paths"][role]).name
+                new_path = str(Path(target).with_name(name))
+                completed["staged_paths"][role] = new_path
+                for row in completed["expected_outputs"] + changed["expected_output_check_rows"]:
+                    if row["job_id"] == first["job_id"] and row["path_kind"] == role:
+                        row["staged_path"] = new_path
+            if "output_cope" in roles:
+                changed["command_records"][2]["argv"][-1] = f"--ld={Path(target).parent}"
+            with self.subTest(target=target):
+                rows = inventory_completed_subject_ffx_outputs(self.plan, execution_result=changed)
+                self.assertTrue(rows)
+                self.assertTrue(all(not row.complete and row.errors for row in rows))
+
+    def test_staged_work_paths_cannot_claim_a_source_tree(self):
+        feat = Path(self.plan.inventory_rows[-1].feat_dir)
+        source = feat.with_name("resolved")
+        feat.rename(source)
+        feat.symlink_to(source, target_is_directory=True)
+        plan = plan_localizer_fixed_effects(self.document, roots=self.roots)
+        result = execute_localizer_fixed_effects_plan(plan, runner=FakeRunner())
+        self.assertEqual(result["status"], "ok", result["errors"])
+        job = result["completed_job_rows"][0]
+        for role in ("merged_cope", "design_file", "cov_split_file", "t_contrast_file"):
+            old = job["staged_paths"][role]
+            new = str(source / "nested" / Path(old).name)
+            job["staged_paths"][role] = new
+            for command in result["command_records"]:
+                command["argv"] = [token.replace(old, new) for token in command["argv"]]
+        rows = inventory_completed_subject_ffx_outputs(plan, execution_result=result)
+        self.assertTrue(rows)
+        self.assertTrue(all(not row.complete and row.errors for row in rows))
+
+    def test_provenance_record_and_missing_write_warning_are_job_specific(self):
+        result = execute_localizer_fixed_effects_plan(self.plan, runner=FakeRunner())
+        first, second = result["provenance_rows"]
+        for mutate in (
+            lambda r: r["provenance_rows"][0].update(path=str(Path(first["work_dir"]) / "design.mat")),
+            lambda r: r["provenance_rows"][0].update(errors=["error"]),
+            lambda r: r.update(status="warning", warnings=[" "]),
+            lambda r: r.update(status="warning", warnings=["staging cleanup"], provenance_rows=[second]),
+            lambda r: r.update(status="warning", provenance_rows=[second], warnings=[
+                "Could not write execution record for " + second["job_id"] + ": full",
+            ]),
+        ):
+            changed = json.loads(json.dumps(result))
+            mutate(changed)
+            with self.subTest(line=mutate.__code__.co_firstlineno):
+                rows = inventory_completed_subject_ffx_outputs(self.plan, execution_result=changed)
+                self.assertTrue(rows)
+                self.assertTrue(all(not row.complete and row.errors for row in rows))
+
+    def test_executor_receipt_verifies_consumed_files_without_source_tree(self):
+        result = execute_localizer_fixed_effects_plan(self.plan, runner=FakeRunner())
+        self.assertEqual(result["plan_sha256"], self.payload["plan_sha256"])
+        for row in result["expected_output_check_rows"]:
+            self.assertEqual(row["sha256"], sha256(Path(row["path"]).read_bytes()).hexdigest())
+        for row in result["provenance_rows"]:
+            record = json.loads(Path(row["path"]).read_text())
+            self.assertEqual(record["plan_sha256"], result["plan_sha256"])
+            self.assertEqual(len(record["outcome"]["committed_paths"]), 8)
+        self.roots["feat-root"].rename(self.root / "no-longer-mounted")
+        result = json.loads(json.dumps(result, sort_keys=True))
+        for key in ("execution_attempt_rows", "completed_job_rows", "command_records", "expected_output_check_rows"):
+            result[key].reverse()
+        for row in result["completed_job_rows"]:
+            row["expected_outputs"].reverse()
+        path = Path(result["expected_output_check_rows"][0]["path"])
+        path.touch()
+        roi_set = {
+            "name": "example", "backend": "fsl_flame1", "subjects": ["participant-a"], "model": "localizer",
+            "sessions": ["session-a", "session-b"], "task": "task-alpha", "space": "example",
+            "fixed_effects_inputs": {
+                "root_ref": "output-root", "cope_dir": "{subject_id}/{session_id}/{task_id}/{contrast_id}/ffx.feat",
+                "cope_image": "stats/cope1.nii.gz", "varcope_image": "stats/varcope1.nii.gz", "mask_image": "mask.nii.gz",
+            },
+            "contrasts": [{"id": "localizer-alpha", "cope_number": 1}],
+            "rois": [{"label": "example", "family": "loso_group_map", "contrast": "localizer-alpha"}],
+        }
+        options = dict(
+            localizer_ffx_plan=self.payload, localizer_ffx_execution_result=result,
+            require_verified_execution=True, check_filesystem=False, preview_existing_roi_build=False,
+            roots={"output-root": self.roots["output-root"]}, roi_set_document={"roi_set": roi_set},
+        )
+        handoff = plan_loso_roi_handoff(**options)
+        self.assertTrue(handoff.valid, handoff.errors)
+        self.assertEqual(handoff.source_spec.completion_check, "verified_execution")
+        self.assertEqual(len(handoff.handoff_rows), 2)
+        self.assertEqual([row.status for row in handoff.fixed_effects_input_mapping_rows], ["matched", "matched"])
+        _image(path, [3, 4, 0, 0])
+        changed = plan_loso_roi_handoff(**options)
+        self.assertFalse(changed.valid)
+        self.assertIn("sha256", str(changed.errors).lower())
+        self.assertFalse(changed.handoff_rows)
+
+    def test_inconsistent_execution_receipt_cannot_mark_jobs_complete(self):
+        result = execute_localizer_fixed_effects_plan(self.plan, runner=FakeRunner())
+        for mutate in (
+            lambda r: r.update(plan_sha256="abc"),
+            lambda r: r["validation"].update(valid=False),
+            lambda r: r.update(executed=1),
+            lambda r: r.update(selected_job_count=True),
+            lambda r: r["execution_attempt_rows"].pop(),
+            lambda r: r["execution_attempt_rows"].append(r["execution_attempt_rows"][0]),
+            lambda r: r["command_records"].pop(),
+            lambda r: r["command_records"][0].update(returncode=False),
+            lambda r: r["command_records"][1].update(returncode=23),
+            lambda r: r["command_records"][2].update(status="failed"),
+            lambda r: r["command_records"][0]["argv"].reverse(),
+            lambda r: r["command_records"][2]["argv"].__setitem__(-2, "--runmode=flame1"),
+            lambda r: r["command_records"][0]["planned_argv"].reverse(),
+            lambda r: r["provenance_rows"][0].update(job_id="unknown"),
+            lambda r: r.update(provenance_rows=[]),
+            lambda r: r.update(subject_id="other"),
+            lambda r: r["completed_job_rows"][0]["committed_paths"].update(output_cope="wrong"),
+            lambda r: r["completed_job_rows"][0]["expected_outputs"][0].update(published=False),
+            lambda r: r["expected_output_check_rows"][0].update(path="other.nii.gz"),
+            lambda r: r.pop("validation"),
+        ):
+            changed = json.loads(json.dumps(result))
+            mutate(changed)
+            with self.subTest(line=mutate.__code__.co_firstlineno):
+                rows = inventory_completed_subject_ffx_outputs(self.plan, execution_result=changed)
+                self.assertFalse(any(row.complete for row in rows))
+
     def assert_rejected(self, payload):
         runner = FakeRunner()
         self.assertFalse(validate_localizer_fixed_effects_execution_plan(payload)["valid"])
@@ -326,6 +484,8 @@ class LocalizerFfxReplayTests(unittest.TestCase):
         self.assertEqual(result["status"], "warning", result["errors"])
         self.assertEqual(len(result["skipped_job_rows"]), 2)
         self.assertEqual(len(result["completed_job_rows"]), 2)
+        rows = inventory_completed_subject_ffx_outputs(plan, execution_result=result)
+        self.assertFalse(any(row.complete for row in rows))
         self.assertTrue(all("session-b" not in str(command) for command in runner.calls))
 
     def test_output_link_after_planning_invalidates_before_overwrite(self):
@@ -337,6 +497,17 @@ class LocalizerFfxReplayTests(unittest.TestCase):
         self.assertEqual(result["status"], "error")
         self.assertFalse(runner.calls)
         self.assertTrue(output.is_symlink())
+
+    def test_missing_provenance_write_warns_without_claiming_a_failed_execution(self):
+        with patch("research_platform.neuro.localizer_ffx_execution._record_provenance", side_effect=OSError("full")):
+            result = execute_localizer_fixed_effects_plan(self.plan, runner=FakeRunner())
+        self.assertEqual(result["status"], "warning")
+        handoff = plan_loso_roi_handoff(
+            localizer_ffx_plan=self.plan, localizer_ffx_execution_result=result, require_verified_execution=True,
+        )
+        self.assertEqual(handoff.status, "warning", handoff.errors)
+        self.assertEqual(handoff.source_spec.completion_check, "verified_execution")
+        self.assertEqual(handoff.warnings, tuple(result["warnings"]))
 
     def test_changed_design_is_stale_even_when_titles_still_resolve(self):
         path = Path(self.second.design_path)

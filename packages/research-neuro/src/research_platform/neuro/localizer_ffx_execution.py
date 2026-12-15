@@ -17,6 +17,10 @@ import stat
 import subprocess
 
 from research_platform.neuro._roi_runtime_outputs import RoiRuntimeOutput, RoiRuntimeOutputTransaction
+from research_platform.neuro._localizer_ffx_receipts import (
+    IMAGE_ROLES, PROVENANCE_STEM, check_suffix as _check_suffix, image_sha256, provenance_warning,
+    regular_file as _regular_file,
+)
 from research_platform.neuro.fsl._process import process_returncode
 from research_platform.neuro.fsl.flame import (
     _fixed_effects_design_files,
@@ -27,21 +31,6 @@ from research_platform.neuro.localizer_ffx import LocalizerFixedEffectsPlan, _fi
 
 
 CommandRunner = Callable[[Sequence[str]], Any]
-
-_PLANNED_FILE_PATH_KINDS = frozenset(
-    {
-        "design_file",
-        "t_contrast_file",
-        "cov_split_file",
-        "merged_cope",
-        "merged_varcope",
-        "output_cope",
-        "output_varcope",
-        "output_mask",
-    }
-)
-_EXPECTED_OUTPUT_KINDS = frozenset({"output_cope", "output_varcope", "output_mask"})
-_PROVENANCE_BASENAME = "localizer_ffx_execution_provenance.json"
 
 
 def validate_localizer_fixed_effects_execution_plan(
@@ -132,6 +121,7 @@ def execute_localizer_fixed_effects_plan(
         overwrite=overwrite is True,
         root_ref_rows=validation["root_ref_rows"],
     )
+    result["plan_sha256"] = payload.get("plan_sha256")
 
     if runner is not None and not callable(runner):
         result["errors"].append("Supply a callable command runner.")
@@ -157,7 +147,7 @@ def execute_localizer_fixed_effects_plan(
 
     products: dict[str, dict[str, Path]] = {}
     for row in payload["output_path_rows"]:
-        if row["path_kind"] in _PLANNED_FILE_PATH_KINDS:
+        if row["path_kind"] not in {"output_dir", "work_dir"}:
             products.setdefault(row["job_id"], {})[row["path_kind"]] = Path(row["path"])
     inventory = {row["cope_path"]: row for row in payload["inventory_rows"]}
     revisions = payload["input_revisions"]
@@ -229,7 +219,7 @@ def execute_localizer_fixed_effects_plan(
         try:
             _record_provenance(result, job, attempt, records, checks, outcome)
         except (OSError, RuntimeError, ValueError) as exc:
-            result["warnings"].append(f"Could not write execution record for {job_id}: {exc}")
+            result["warnings"].append(provenance_warning(job_id) + str(exc))
 
     result["executed"] = bool(result["command_records"])
     result["status"] = _execution_status(result)
@@ -262,25 +252,6 @@ def _empty_execution_result(
         "provenance_rows": [],
         "root_ref_rows": list(root_ref_rows),
     }
-
-
-def _check_suffix(path: Path) -> None:
-    if path.name.endswith(".nii.gz"):
-        other = path.with_suffix("")
-    elif path.suffix == ".nii":
-        other = path.with_suffix(".nii.gz")
-    else:
-        return
-    if os.path.lexists(other):
-        raise ValueError(f"Remove the ambiguous alternate NIfTI path {other} before using {path}.")
-
-
-def _regular_file(path: Path) -> dict[str, Any]:
-    _check_suffix(path)
-    info = path.lstat()
-    if path.resolve() != path or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
-        raise ValueError(f"Expected a nonempty regular file without links at {path}.")
-    return _file_revision(path, path, info)
 
 
 def _require_fresh(path: Path) -> None:
@@ -395,7 +366,7 @@ def _stage_job(
         _require_fresh(staged["output_mask"])
         images.write_mask(staged["output_mask"], reference, support)
         _regular_file(staged["output_mask"])
-    for kind in sorted(_EXPECTED_OUTPUT_KINDS):
+    for kind in IMAGE_ROLES:
         checks.append({
             "job_id": job["job_id"], "path_kind": kind, "path": str(paths[kind]),
             "staged_path": str(staged[kind]), "published": False,
@@ -405,6 +376,8 @@ def _stage_job(
     if missing:
         return {"status": "failed", "reason": "missing_expected_outputs", "missing_expected_outputs": missing}
 
+    for check in checks:
+        check["sha256"] = image_sha256(staged[check["path_kind"]])
     _check_destinations(paths)
     for kind, path in staged.items():
         if path != candidates[kind]:
@@ -413,7 +386,11 @@ def _stage_job(
     transaction.promote()
     for check in checks:
         check["published"] = True
-    return {"status": "completed", "expected_outputs": checks}
+    return {
+        "status": "completed", "expected_outputs": checks,
+        "committed_paths": {kind: str(path) for kind, path in paths.items()},
+        "staged_paths": {kind: str(path) for kind, path in staged.items()},
+    }
 
 
 def _run_command(
@@ -469,11 +446,12 @@ def _record_provenance(
         raise ValueError(f"Redirected provenance directory {work_dir}.")
     work_dir.mkdir(parents=True, exist_ok=True)
     payload = {
+        "plan_sha256": result["plan_sha256"],
         "job": job, "attempt": attempt_row, "commands": command_records,
         "expected_output_checks": output_checks, "outcome": outcome,
     }
     text = json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n"
-    base = work_dir / _PROVENANCE_BASENAME
+    base = work_dir / f"{PROVENANCE_STEM}.json"
     for index in range(10000):
         path = base if index == 0 else base.with_stem(f"{base.stem}-{index}")
         try:

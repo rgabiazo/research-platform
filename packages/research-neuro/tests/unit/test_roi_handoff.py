@@ -203,6 +203,141 @@ def _snapshot(root: Path) -> tuple[tuple[str, str, int | None], ...]:
     return tuple(rows)
 
 
+class ReceiptHandoffTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.plan = _plan(self.root)
+        self.compact = _materialize_subject_ffx_outputs(self.plan)
+        _write_group_mask(self.root)
+
+    def reject(self, plan, result):
+        for check in (False, True):
+            with self.subTest(check=check):
+                rows = inventory_completed_subject_ffx_outputs(plan, execution_result=result, check_filesystem=check)
+                self.assertFalse(any(row.complete for row in rows))
+                handoff = plan_loso_roi_handoff(
+                    localizer_ffx_plan=plan, localizer_ffx_execution_result=result, check_filesystem=check,
+                    roi_set_document=_roi_document(), context=_context(self.root),
+                )
+                self.assertFalse(handoff.valid)
+                self.assertTrue(handoff.errors)
+                self.assertFalse(handoff.fixed_effects_input_mapping_rows)
+                self.assertFalse(handoff.existing_roi_build_preview_rows)
+
+    def test_compact_requires_complete_and_consistent_claims(self):
+        for change in (
+            lambda r: r.update(status="error"),
+            lambda r: r.update(executed=False),
+            lambda r: r.update(errors=["error"]),
+            lambda r: r.update(failed_job_rows=[r["completed_job_rows"][0]]),
+            lambda r: r.update(command_records=[]),
+            lambda r: r["completed_job_rows"].append(r["completed_job_rows"][0]),
+            lambda r: r["expected_output_check_rows"].append(r["expected_output_check_rows"][0]),
+            lambda r: r["completed_job_rows"][0]["expected_outputs"].pop(),
+            lambda r: r["expected_output_check_rows"][0].update(path_kind="other"),
+            lambda r: r["expected_output_check_rows"][0].update(path="elsewhere.nii.gz"),
+            lambda r: r["expected_output_check_rows"][0].update(status="missing"),
+            lambda r: r["completed_job_rows"][0]["expected_outputs"][0].update(path="other.nii.gz"),
+            lambda r: r["completed_job_rows"][0].update(subject_id="other"),
+        ):
+            result = json.loads(json.dumps(self.compact))
+            change(result)
+            with self.subTest(line=change.__code__.co_firstlineno):
+                self.reject(self.plan, result)
+
+    def test_edited_plan_does_not_authorize_files(self):
+        for change in (
+            lambda p: p["ffx_job_rows"].append(p["ffx_job_rows"][0]),
+            lambda p: p["ffx_job_rows"][0].update(subject_id="other"),
+            lambda p: p["ffx_job_rows"][0].update(run_ids=["other"]),
+            lambda p: p["output_path_rows"].append(p["output_path_rows"][0]),
+            lambda p: p["output_path_rows"][0].update(path="elsewhere"),
+        ):
+            plan = self.plan.to_dict()
+            change(plan)
+            with self.subTest(line=change.__code__.co_firstlineno):
+                self.reject(plan, self.compact)
+
+    def test_inventory_and_compact_are_explicitly_unverified(self):
+        (self.root / "feat").rename(self.root / "archived")
+        for source, options in (("filesystem", {}), ("compact_unverified", {"execution_result": self.compact})):
+            with self.subTest(source=source):
+                rows = inventory_completed_subject_ffx_outputs(self.plan, **options)
+                self.assertEqual([row.completion_source for row in rows if row.complete], [source] * 3)
+                strict = inventory_completed_subject_ffx_outputs(self.plan, require_verified_execution=True, **options)
+                self.assertFalse(any(row.complete for row in strict))
+        unchecked = plan_loso_roi_handoff(
+            localizer_ffx_plan=self.plan, check_filesystem=False, roi_set_document=_roi_document(),
+            context=_context(self.root),
+        )
+        self.assertFalse(unchecked.valid)
+        self.assertEqual(unchecked.source_spec.completion_check, "planned_unchecked")
+        self.assertFalse(unchecked.existing_roi_build_preview_rows)
+        self.reject(self.plan, None)
+
+    def test_no_evidence_precedence_or_fallback_in_config(self):
+        options = {"localizer_ffx_plan": self.plan, "context": _context(self.root), "roi_set_document": _roi_document()}
+        config = {"ffx_plan": self.plan.to_dict(), "ffx_execution_result": self.compact}
+        for wrap in (
+            lambda x: {"document": x},
+            lambda x: {"handoff_config": x},
+            lambda x: {"document": {"roi_handoff": x}},
+            lambda x: {"document": {"analysis_workflow": {"extensions": {"mvpa": {"loso_roi_handoff": x}}}}},
+        ):
+            valid = plan_loso_roi_handoff(**options, **wrap(config), preview_existing_roi_build=False)
+            self.assertEqual(valid.source_spec.completion_check, "compact_unverified")
+            self.assertTrue(valid.valid, valid.errors)
+            for update in (
+                {"ffx_execution_result": None}, {"ffx_execution_result": {}}, {"ffx_execution_result": False},
+                {"ffx_execution_result": "none"}, {"localizer_fixed_effects_execution_result": {"status": "error"}},
+                {"ffx_plan": {}}, {"require_verified_execution": True}, {"require_verified_execution": "false"},
+            ):
+                with self.subTest(line=wrap.__code__.co_firstlineno, update=update):
+                    handoff = plan_loso_roi_handoff(**options, **wrap({**config, **update}))
+                    self.assertFalse(handoff.valid)
+                    self.assertFalse(handoff.fixed_effects_input_mapping_rows)
+                    self.assertFalse(handoff.existing_roi_build_preview_rows)
+        for override in ({"require_verified_execution": False}, {"handoff_config": {"require_verified_execution": False}}):
+            handoff = plan_loso_roi_handoff({"roi_handoff": {"require_verified_execution": True}}, **options, **override)
+            self.assertFalse(handoff.valid)
+
+    def test_config_honors_keyword_spellings_and_filesystem_choice(self):
+        valid = plan_loso_roi_handoff(handoff_config={
+            "localizer_ffx_plan": self.plan, "localizer_ffx_execution_result": self.compact,
+        })
+        self.assertTrue(valid.valid, valid.errors)
+        self.assertEqual(valid.source_spec.completion_check, "compact_unverified")
+        for override in (
+            {"localizer_ffx_execution_result": {"status": "error", "executed": False}},
+            {"localizer_ffx_plan": {}}, {"check_filesystem": False}, {"check_filesystem": "false"},
+        ):
+            with self.subTest(override=override):
+                handoff = plan_loso_roi_handoff(
+                    {"roi_handoff": {"ffx_plan": self.plan}}, handoff_config=override,
+                )
+                self.assertFalse(handoff.valid)
+                self.assertTrue(handoff.errors)
+                self.assertFalse(handoff.handoff_rows)
+        conflict = plan_loso_roi_handoff(
+            {"loso_roi_handoff": {"check_filesystem": False}}, check_filesystem=True, localizer_ffx_plan=self.plan,
+        )
+        self.assertFalse(conflict.valid)
+
+    def test_file_inventory_rejects_empty_links_and_redirected_parents(self):
+        path = _planned_path(self.plan, self.plan.ffx_job_rows[0].job_id, "output_cope")
+        backup = self.root / "copy.nii.gz"
+        path.rename(backup)
+        for make in (path.touch, lambda: path.hardlink_to(backup), lambda: path.symlink_to(backup)):
+            make()
+            self.assertFalse(inventory_completed_subject_ffx_outputs(self.plan)[0].complete)
+            path.unlink()
+        backup.rename(path)
+        directory = path.parent
+        directory.rename(self.root / "stats")
+        directory.symlink_to(self.root / "stats", target_is_directory=True)
+        self.assertFalse(inventory_completed_subject_ffx_outputs(self.plan)[0].complete)
+
+
 class RoiHandoffTests(unittest.TestCase):
     def test_completed_ffx_outputs_map_to_existing_loso_fixed_effects_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
