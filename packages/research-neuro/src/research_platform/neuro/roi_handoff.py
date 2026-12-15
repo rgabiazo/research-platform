@@ -16,7 +16,7 @@ import copy
 import json
 
 from research_platform.neuro import _localizer_ffx_receipts as receipts
-from research_platform.neuro.localizer_ffx import LocalizerFixedEffectsPlan
+from research_platform.neuro.localizer_ffx import LocalizerFixedEffectsPlan, _choice, _job_id, _text
 from research_platform.neuro import roi_execution, roi_loso
 from research_platform.neuro.roi_execution import RoiExecutionContext
 from research_platform.utils.text import optional_text as _optional_text
@@ -414,83 +414,52 @@ def map_ffx_outputs_to_loso_fixed_effects_inputs(
 ) -> tuple[LosoFixedEffectsInputMappingRow, ...]:
     """Map completed FFX outputs to the existing LOSO fixed-effects input model."""
 
-    completed_rows = tuple(_completed_output_payload(row) for row in completed_outputs)
-    complete_rows = tuple(row for row in completed_rows if row.get("complete") is True)
-    if roi_set_document is None or context is None:
-        return tuple(_mapping_row_from_completed_output(row) for row in complete_rows)
-
-    aliases = tuple(_contrast_alias_payload(row) for row in contrast_aliases)
-    exact_index = {
-        _path_triple(row.get("cope_path"), row.get("varcope_path"), row.get("mask_path")): row
-        for row in complete_rows
-        if _path_triple(row.get("cope_path"), row.get("varcope_path"), row.get("mask_path")) is not None
-    }
-    entity_index: dict[tuple[str | None, str | None, str | None, str | None], list[Mapping[str, Any]]] = {}
-    for row in complete_rows:
-        key = (
-            _normalized_subject(row.get("subject_id")),
-            _optional_text(row.get("session_id")),
-            _optional_text(row.get("task_id")),
-            _optional_text(row.get("contrast_id")),
-        )
-        entity_index.setdefault(key, []).append(row)
-
-    mapped: list[LosoFixedEffectsInputMappingRow] = []
-    for item in roi_loso.discover_subject_fixed_effects_inputs(
-        roi_set_document,
-        context=context,
-        validate_personal_paths=validate_personal_paths,
-    ):
-        payload = item.to_dict()
-        expected = _path_triple(payload.get("cope_path"), payload.get("varcope_path"), payload.get("mask_path"))
-        matched = exact_index.get(expected)
-        warnings: list[str] = []
-        errors: list[str] = []
-        missing_paths = tuple(
-            _optional_text(payload.get(f"{kind}_path")) or str(kind)
-            for kind in payload.get("missing", ())
-            if kind
-        )
+    sources = _source_inventory(completed_outputs)
+    if roi_set_document is None:
+        return tuple(_mapping_row_from_completed_output(row) for row in sources.values())
+    if context is None:
+        raise ValueError("Supply an ROI execution context to match the configured input paths.")
+    crosswalk = _contrast_crosswalk(contrast_aliases)
+    mapped = []
+    used = set()
+    for item in _selected_inputs(roi_set_document, context, validate_personal_paths):
+        contrast = crosswalk.get(item.contrast_id, item.contrast_id)
+        key = (item.subject_id, item.session_id, item.task_id, contrast)
+        source = sources.get(key)
+        label = f"sub-{item.subject_id}, session {item.session_id}, task {item.task_id}, contrast {item.contrast_id}"
+        missing = tuple(str(getattr(item, f"{kind}_path")) for kind in item.missing)
         status = "matched"
-
-        if missing_paths:
+        errors = []
+        if missing:
             status = "missing_expected_input"
-            errors.append("Existing LOSO fixed-effects input discovery reports missing paths.")
-        elif matched is None:
-            candidates = _entity_candidates(entity_index, payload, aliases)
-            if candidates:
-                status = "path_mismatch"
-                errors.append("Completed localizer FFX output exists for the same entity but paths do not match the ROI set expectations.")
-            else:
-                status = "unmatched"
-                errors.append("No completed localizer FFX output matched the ROI set fixed-effects input expectation.")
-        else:
-            matched_contrast = _optional_text(matched.get("contrast_id"))
-            expected_contrast = _optional_text(payload.get("contrast_id"))
-            if matched_contrast and expected_contrast and not _contrast_equivalent(matched_contrast, expected_contrast, aliases):
-                warnings.append("Matched by path, but source and ROI contrast identifiers differ.")
-
-        mapped.append(
-            LosoFixedEffectsInputMappingRow(
-                subject_id=_optional_text(payload.get("subject_id")),
-                subject_dir=_optional_text(payload.get("subject_dir")),
-                session_id=_optional_text(payload.get("session_id")),
-                task_id=_optional_text(payload.get("task_id")),
-                model=_optional_text(payload.get("model")),
-                contrast_id=_optional_text(payload.get("contrast_id")),
-                cope_number=_optional_text(payload.get("cope_number")),
-                cope_dir=_optional_text(payload.get("cope_dir")),
-                cope_path=_optional_text(payload.get("cope_path")),
-                varcope_path=_optional_text(payload.get("varcope_path")),
-                mask_path=_optional_text(payload.get("mask_path")),
-                matched_source_job_id=_optional_text(matched.get("source_job_id")) if matched is not None else None,
-                status=status,
-                complete=bool(payload.get("complete")) and matched is not None,
-                warnings=tuple(_dedupe(warnings)),
-                errors=tuple(_dedupe(errors)),
-                missing_paths=missing_paths,
+            errors.append(f"Missing LOSO inputs for {label}: {', '.join(missing)}.")
+        elif item.cope_number != "1":
+            status = "index_mismatch"
+            errors.append(f"Select fixed-effects COPE 1 for {label}. Run-level indices can differ.")
+        elif source is None:
+            status = "unmatched"
+            errors.append(f"No completed job for {label}. Check IDs or declare a source-to-target contrast mapping.")
+        elif source.get("model") is not None and source["model"] != item.model:
+            status = "model_mismatch"
+            errors.append(f"The fixed-effects model differs for {label}.")
+        elif _paths(source) != (str(item.cope_path), str(item.varcope_path), str(item.mask_path)):
+            status = "path_mismatch"
+            errors.append(f"Check the COPE, VARCOPE and mask paths for {label} against job {source['source_job_id']}.")
+        elif key in used:
+            raise ValueError(
+                f"Repeated fixed-effects assignment for {label}. Select one model per source job. "
+                "For intentional reuse, make separate handoff calls."
             )
-        )
+        else:
+            used.add(key)
+        mapped.append(LosoFixedEffectsInputMappingRow(
+            subject_id=item.subject_id, subject_dir=item.subject_dir, session_id=item.session_id,
+            task_id=item.task_id, model=item.model, contrast_id=item.contrast_id,
+            cope_number=item.cope_number, cope_dir=str(item.cope_dir), cope_path=str(item.cope_path),
+            varcope_path=str(item.varcope_path), mask_path=str(item.mask_path),
+            matched_source_job_id=source["source_job_id"] if not errors else None,
+            status=status, complete=not errors, errors=tuple(errors), missing_paths=missing,
+        ))
     return tuple(mapped)
 
 
@@ -540,36 +509,28 @@ def plan_loso_roi_handoff(
 ) -> LosoRoiHandoffPlan:
     """Return a JSON-safe, no-write handoff plan for existing LOSO ROI builds."""
 
-    sections = _handoff_sections(document)
-    overrides = _handoff_sections(handoff_config)
-    config = {**sections[0], **overrides[0]}
-    roi_doc = roi_set_document or _mapping_or_none(config.get("roi_set_document") or config.get("roi_set"))
-    roi_reference = _optional_text(roi_set_reference) or _optional_text(
-        config.get("roi_set_reference") or config.get("roi_set_ref") or config.get("roi_set_path")
-    )
-    preview_build = _optional_bool(config.get("preview_existing_roi_build"))
-    if preview_existing_roi_build is not None:
-        preview_build = preview_existing_roi_build
-    if preview_build is None:
-        preview_build = roi_doc is not None
-    generate_object = _optional_bool(config.get("generate_plan_object"))
-    if generate_plan_object is not None:
-        generate_object = generate_plan_object
-    if generate_object is None:
-        generate_object = False
+    config = {}
+    roi_doc = None
+    roi_reference = None
+    preview_build = generate_object = False
+    inputs = _UNSET
 
     warnings: list[str] = []
     errors: list[str] = []
     plan = None
     completed_rows = ()
-    sources = sections + overrides
+    sources = []
     try:
+        sections = _handoff_sections(document, workflow_document=True)
+        overrides = _handoff_sections(handoff_config)
+        sources = sections + overrides
+        config = {**sections[0], **overrides[0]}
         plan = _evidence(sources, localizer_ffx_plan, "localizer_ffx_plan", "localizer_fixed_effects_plan", "ffx_plan")
         if plan is _UNSET:
             raise ValueError("A LocalizerFixedEffectsPlan object or compatible mapping is required.")
         result = _evidence(
             sources, localizer_ffx_execution_result, "localizer_ffx_execution_result",
-            "localizer_fixed_effects_execution_result", "ffx_execution_result",
+            "localizer_fixed_effects_execution_result", "ffx_execution_result", "execution_result",
         )
         strict = _evidence(sources, require_verified_execution, "require_verified_execution")
         check = _evidence(sources, check_filesystem, "check_filesystem")
@@ -588,31 +549,61 @@ def plan_loso_roi_handoff(
     errors.extend(row.message for row in missing_rows if row.severity == "error" and row.message)
     warnings.extend(row.message for row in missing_rows if row.severity == "warning" and row.message)
 
-    contrast_rows = _collect_contrast_alias_rows(config, _mapping_payload(plan), roi_doc)
+    contrast_rows = ()
+    try:
+        selected = _evidence(sources, _UNSET if roi_set_document is None else roi_set_document, "roi_set_document", "roi_set")
+        roi_doc = None if selected is _UNSET else selected
+        reference = _evidence(
+            sources, _UNSET if roi_set_reference is None else roi_set_reference,
+            "roi_set_reference", "roi_set_ref", "roi_set_path",
+        )
+        roi_reference = None if reference is _UNSET else reference
+        preview = _evidence(
+            sources, _UNSET if preview_existing_roi_build is None else preview_existing_roi_build,
+            "preview_existing_roi_build",
+        )
+        preview_build = roi_doc is not None if preview is _UNSET else preview
+        generate_object = _evidence(
+            sources, _UNSET if generate_plan_object is None else generate_plan_object, "generate_plan_object",
+        ) is True
+        inputs = _evidence(sources, _UNSET, "fixed_effects_inputs")
+        if inputs is not _UNSET:
+            current = roi_loso._fixed_effects_input_config(_roi_set_payload(roi_doc), required=False)
+            if current is None and not generate_object:
+                raise ValueError("Put fixed_effects_inputs in the ROI set or enable generate_plan_object.")
+            if current is not None and not roi_loso._same_settings(current, inputs):
+                raise ValueError("Conflicting fixed_effects_inputs. Supply a single consistent ROI input definition.")
+        contrast_rows = _collect_contrast_alias_rows(sources, _mapping_payload(plan), roi_doc)
+    except _INVALID_EVIDENCE as exc:
+        errors.append(f"Check the handoff settings and supply one complete ROI document: {exc}")
     roi_set_rows, roi_catalog_rows = _roi_set_summary_rows(roi_doc, roi_reference)
     errors.extend(error for row in roi_set_rows for error in row.errors)
     warnings.extend(warning for row in roi_set_rows for warning in row.warnings)
 
     generated_doc: dict[str, Any] | None = None
     planning_doc = roi_doc
-    if generate_object and ready:
+    if generate_object and ready and not errors:
         try:
             if roi_doc is None:
                 raise ValueError("Generated plan-object mode requires an existing ROI set document.")
             generated_doc = generate_loso_roi_set_plan_object(
                 roi_doc,
-                fixed_effects_inputs=_mapping_or_none(config.get("fixed_effects_inputs")),
+                fixed_effects_inputs=None if inputs is _UNSET else inputs,
                 validate_personal_paths=validate_personal_paths,
             )
             planning_doc = generated_doc
         except ValueError as exc:
             errors.append(str(exc))
 
-    roi_context = context or _context_from_roots(roots)
+    roi_context = None
+    try:
+        roi_context = _context_from_roots(roots, context)
+    except _INVALID_EVIDENCE + (OSError,) as exc:
+        errors.append(f"Check the ROI handoff roots: {exc}")
     mapping_rows: tuple[LosoFixedEffectsInputMappingRow, ...] = ()
     build_preview_rows: tuple[ExistingRoiBuildPreviewRow, ...] = ()
     package_rows: list[CommandPackagePlanPreviewRow] = []
-    if planning_doc is not None and ready:
+    if planning_doc is not None and ready and not errors:
         try:
             mapping_rows = map_ffx_outputs_to_loso_fixed_effects_inputs(
                 completed_rows,
@@ -623,17 +614,19 @@ def plan_loso_roi_handoff(
             )
             errors.extend(error for row in mapping_rows for error in row.errors)
             warnings.extend(warning for row in mapping_rows for warning in row.warnings)
-        except ValueError as exc:
-            errors.append(str(exc))
+        except _INVALID_EVIDENCE as exc:
+            errors.append(f"Check LOSO input declarations: {exc}")
 
-        if preview_build:
+        if preview_build and not errors:
             try:
                 build_plan = roi_execution.plan_roi_build(
                     planning_doc,
                     context=roi_context,
                     validate_personal_paths=validate_personal_paths,
                 )
+                _check_preview(build_plan, mapping_rows, planning_doc)
                 build_preview_rows = _roi_build_preview_rows(build_plan)
+                warnings.extend(message for row in build_preview_rows for message in row.warnings)
                 package_rows.append(
                     CommandPackagePlanPreviewRow(
                         preview_kind="package_api",
@@ -643,8 +636,8 @@ def plan_loso_roi_handoff(
                         package_api="research_platform.neuro.roi_execution.plan_roi_build",
                     )
                 )
-            except ValueError as exc:
-                errors.append(str(exc))
+            except _INVALID_EVIDENCE as exc:
+                errors.append(f"Cannot reconcile the LOSO build preview: {exc}")
                 package_rows.append(
                     CommandPackagePlanPreviewRow(
                         preview_kind="package_api",
@@ -658,9 +651,12 @@ def plan_loso_roi_handoff(
     elif roi_reference is not None and planning_doc is None:
         warnings.append("ROI set reference was preserved, but no ROI set document was supplied for fixed-effects input validation.")
 
-    matched_job_ids = {row.matched_source_job_id for row in mapping_rows if row.matched_source_job_id is not None}
+    if errors:
+        mapping_rows = tuple(row for row in mapping_rows if not row.complete)
+        generated_doc = None
+    matched_job_ids = {row.matched_source_job_id for row in mapping_rows if row.complete}
     handoff_rows = tuple(_handoff_row(row, matched=row.source_job_id in matched_job_ids) for row in completed_rows if ready)
-    root_rows = _root_ref_rows(_mapping_payload(plan), roots, roi_context)
+    root_rows = _root_ref_rows(_mapping_payload(plan), roi_context)
 
     modes = {row.completion_source for row in completed_rows}
     source_spec = LosoRoiHandoffSourceSpec(
@@ -700,17 +696,30 @@ def plan_loso_roi_handoff(
     )
 
 
-def _handoff_sections(document: Any) -> list[Mapping[str, Any]]:
-    if not isinstance(document, Mapping):
+def _handoff_mapping(key: str, value: Any) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"Supply {key} as a mapping or omit it.")
+    return value
+
+
+def _handoff_sections(document: Any, *, workflow_document=False) -> list[Mapping[str, Any]]:
+    if document is None:
         return [{}]
-    workflow = _mapping_or_none(document.get("analysis_workflow")) or {}
-    extensions = _mapping_or_none(workflow.get("extensions")) or {}
+    document = _handoff_mapping("document" if workflow_document else "handoff_config", document)
+    workflow = _handoff_mapping("analysis_workflow", document.get("analysis_workflow", {}))
+    extensions = _handoff_mapping("analysis_workflow.extensions", workflow.get("extensions", {}))
     sections = []
-    for parent in (extensions.get("mvpa"), workflow.get("mvpa"), document):
-        if isinstance(parent, Mapping):
-            for key in ("loso_roi_handoff", "roi_handoff", "step5_handoff"):
-                if isinstance(parent.get(key), Mapping):
-                    sections.append(parent[key])
+    for parent in (
+        _handoff_mapping("analysis_workflow.extensions.mvpa", extensions.get("mvpa", {})),
+        _handoff_mapping("analysis_workflow.mvpa", workflow.get("mvpa", {})),
+        document,
+    ):
+        for key in ("loso_roi_handoff", "roi_handoff", "step5_handoff"):
+            if key in parent:
+                sections.append(_handoff_mapping(key, parent[key]))
+    if workflow_document and "analysis_workflow" in document:
+        # Generic workflow metadata is not an explicit handoff declaration.
+        document = {k: v for k, v in document.items() if k not in ("execution_result", "contrast_aliases")}
     return [*sections, document]
 
 
@@ -724,10 +733,18 @@ def _evidence(sections, explicit, *keys):
     if keys[0] in ("require_verified_execution", "check_filesystem"):
         if not all(type(value) is bool for value in values):
             raise ValueError(f"{keys[0]} must be a boolean.")
+    elif keys[0] in ("preview_existing_roi_build", "generate_plan_object"):
+        values = [_optional_bool(value) for value in values]
+        if None in values:
+            raise ValueError(f"{keys[0]} must be a boolean.")
+    elif keys[0] == "roi_set_reference":
+        values = [_text(str(v) if isinstance(v, Path) else v, keys[0], label=False) for v in values]
     else:
         values = [_mapping_payload(value) for value in values]
         if not all(values):
             raise ValueError(f"Supply a nonempty {keys[0]} or omit the field.")
+        if keys[0] == "roi_set_document":
+            values = [v if "roi_set" in v else {"roi_set": v} for v in values]
     if len(values) > 1 and len({json.dumps(v, sort_keys=True, allow_nan=False) for v in values}) != 1:
         raise ValueError(f"Conflicting {keys[0]} declarations. Supply only one value.")
     return values[0]
@@ -746,10 +763,6 @@ def _mapping_payload(value: Any) -> Mapping[str, Any] | None:
         if isinstance(payload, Mapping):
             return payload
     return None
-
-
-def _mapping_or_none(value: Any) -> Mapping[str, Any] | None:
-    return value if isinstance(value, Mapping) else None
 
 
 def _mapping_rows(raw: Any) -> tuple[dict[str, Any], ...]:
@@ -818,23 +831,86 @@ def _path_kind_for_missing(item: CompletedSubjectFfxOutputInventoryRow, missing:
     return "output"
 
 
-def _completed_output_payload(value: CompletedSubjectFfxOutputInventoryRow | Mapping[str, Any]) -> Mapping[str, Any]:
-    if isinstance(value, CompletedSubjectFfxOutputInventoryRow):
-        return value.to_dict()
+def _paths(row: Mapping[str, Any]) -> tuple[str, str, str]:
+    return row["cope_path"], row["varcope_path"], row["mask_path"]
+
+
+def _selected_inputs(document, context, validate_personal_paths):
+    roi_set = roi_loso.load_loso_roi_set_config(document, validate_personal_paths=validate_personal_paths)
+    common = roi_loso._roi_set_common_fields(roi_set)
+    declared = roi_loso._fixed_effects_input_config(common, required=False)
+    if declared:
+        for roi in roi_set.rois:
+            if roi.family != "loso_group_map":
+                continue
+            effective = roi_loso._fixed_effects_input_config(roi_loso._merge_fields(common, roi.fields))
+            if any(not roi_loso._same_settings(value, effective.get(key)) for key, value in declared.items()):
+                raise ValueError(f"ROI {roi.label} replaces declared fixed-effects inputs. Keep one input definition.")
+    for group in roi_loso._discovery_groups(roi_set, context, selected_only=True):
+        yield from group.inputs
+
+
+def _inventory_label(row, name, *aliases, prefix="", optional=False):
+    def normalized(value):
+        if optional and value is None:
+            return None
+        label = _text(value, name)
+        return roi_loso._labels(label, name, prefix)[0] if prefix else label
+
+    value = normalized(row.get(name))
+    if any(normalized(row[k]) != value for k in aliases if k in row):
+        raise ValueError(f"Conflicting fixed-effects inventory labels for {name}.")
     return value
 
 
-def _contrast_alias_payload(value: ContrastAliasHandoffRow | Mapping[str, Any]) -> Mapping[str, Any]:
-    if isinstance(value, ContrastAliasHandoffRow):
-        return value.to_dict()
-    return value
-
-
-def _path_triple(cope_path: Any, varcope_path: Any, mask_path: Any) -> tuple[str, str, str] | None:
-    paths = (_optional_text(cope_path), _optional_text(varcope_path), _optional_text(mask_path))
-    if any(path is None for path in paths):
-        return None
-    return tuple(str(Path(str(path)).resolve()) for path in paths if path is not None)  # type: ignore[return-value]
+def _source_inventory(outputs):
+    """Check trusted inventory rows without re-reading their images."""
+    inventory = {}
+    job_ids = set()
+    estimates = set()
+    masks = set()
+    for item in outputs:
+        row = item.to_dict() if isinstance(item, CompletedSubjectFfxOutputInventoryRow) else item
+        if not isinstance(row, Mapping):
+            raise ValueError("Use rows returned by inventory_completed_subject_ffx_outputs or their dictionaries.")
+        job = _inventory_label(row, "source_job_id", "job_id")
+        if (row.get("complete") is not True or row.get("status") != "complete" or row.get("errors")
+                or row.get("missing_paths") or row.get("missing") or row.get("completion_source") not in
+                ("filesystem", "verified_execution", "compact_unverified")):
+            raise ValueError(f"Supply a complete, consistent inventory for {job}.")
+        runs = row.get("run_ids")
+        if not isinstance(runs, (tuple, list)) or not runs or len({_text(run, "run_id") for run in runs}) != len(runs):
+            raise ValueError(f"Supply the original distinct contributing run IDs for {job}.")
+        source = _inventory_label(row, "source_name", "source")
+        participant = _inventory_label(row, "subject_id", "subject", "participant_id", "participant", prefix="sub-")
+        visit = _inventory_label(row, "session_id", "session", prefix="ses-", optional=True)
+        task = _inventory_label(row, "task_id", "task", optional=True)
+        contrast = _inventory_label(row, "contrast_id", "contrast")
+        if row.get("model") is None and row.get("model_id") is not None:
+            row = dict(row, model=row["model_id"])
+        _inventory_label(row, "model", "model_id", optional=True)
+        key = participant, visit, task, contrast
+        if job in job_ids or key in inventory:
+            raise ValueError(f"Duplicate fixed-effects job or observation: {job}.")
+        original_id = _job_id(source, row["subject_id"], row.get("session_id"), task, contrast)
+        if job not in (original_id, _job_id(source, *key)):
+            raise ValueError(f"Job {job} disagrees with the declared source, participant, visit, task or contrast.")
+        job_ids.add(job)
+        directory = Path(_text(row.get("output_dir"), "output_dir", label=False))
+        paths = [Path(_text(row.get(k), k, label=False)) for k in ("cope_path", "varcope_path", "mask_path")]
+        cope, varcope, mask = paths
+        if (row.get("fixed_effects_cope_number") != "1" or cope != directory / "stats/cope1.nii.gz"
+                or varcope != directory / "stats/varcope1.nii.gz" or not mask.name.endswith((".nii", ".nii.gz"))
+                or any(not p.is_absolute() or ".." in p.parts for p in paths)):
+            raise ValueError(f"Use the planned COPE 1, VARCOPE 1 and mask paths for {job}.")
+        if cope in estimates or varcope in estimates:
+            raise ValueError(f"Repeated estimate path for {job}. Check participant and contrast assignments.")
+        estimates.update((cope, varcope))
+        masks.add(mask)
+        inventory[key] = row
+    if estimates.intersection(masks):
+        raise ValueError("A fixed-effects estimate cannot also serve as a mask.")
+    return inventory
 
 
 def _mapping_row_from_completed_output(row: Mapping[str, Any]) -> LosoFixedEffectsInputMappingRow:
@@ -850,75 +926,71 @@ def _mapping_row_from_completed_output(row: Mapping[str, Any]) -> LosoFixedEffec
         cope_path=_optional_text(row.get("cope_path")),
         varcope_path=_optional_text(row.get("varcope_path")),
         mask_path=_optional_text(row.get("mask_path")),
-        matched_source_job_id=_optional_text(row.get("source_job_id")),
+        matched_source_job_id=None,
         status="available_without_roi_set_validation",
         complete=True,
     )
 
 
-def _entity_candidates(
-    entity_index: Mapping[tuple[str | None, str | None, str | None, str | None], Sequence[Mapping[str, Any]]],
-    payload: Mapping[str, Any],
-    aliases: Sequence[Mapping[str, Any]],
-) -> tuple[Mapping[str, Any], ...]:
-    subject = _normalized_subject(payload.get("subject_id"))
-    session = _optional_text(payload.get("session_id"))
-    task = _optional_text(payload.get("task_id"))
-    contrast = _optional_text(payload.get("contrast_id"))
-    candidates: list[Mapping[str, Any]] = []
-    for key, rows in entity_index.items():
-        row_subject, row_session, row_task, row_contrast = key
-        if row_subject != subject or row_session != session or row_task != task:
+def _alias_fields(row):
+    if isinstance(row, ContrastAliasHandoffRow):
+        return row.source_contrast_id, row.target_contrast_id, row.source
+    if not isinstance(row, Mapping):
+        raise ValueError("Supply a list of source-to-target contrast mappings.")
+    source_keys = ("source_contrast_id", "from")
+    origin = "handoff_config"
+    if row.get("status") == "metadata_only" and row.get("source") in (
+        "metadata", "handoff_config", "localizer_fixed_effects_plan", "roi_set_document",
+    ):
+        origin = row["source"]
+    else:
+        source_keys += ("source",)
+    source = _choice(row, *source_keys)
+    target = _choice(row, "target_contrast_id", "target", "to", "contrast_id")
+    return source, target, origin
+
+
+def _contrast_crosswalk(rows):
+    by_target = {}
+    by_source = {}
+    for row in rows:
+        source, target, origin = _alias_fields(row)
+        if origin in ("localizer_fixed_effects_plan", "roi_set_document") or source is None or target is None:
             continue
-        if contrast is None or row_contrast is None or _contrast_equivalent(row_contrast, contrast, aliases):
-            candidates.extend(rows)
-    return tuple(candidates)
-
-
-def _contrast_equivalent(left: str, right: str, aliases: Sequence[Mapping[str, Any]]) -> bool:
-    if left == right:
-        return True
-    for row in aliases:
-        source = _optional_text(row.get("source_contrast_id"))
-        target = _optional_text(row.get("target_contrast_id"))
-        alias = _optional_text(row.get("alias"))
-        values = {value for value in (source, target, alias) if value is not None}
-        if left in values and right in values:
-            return True
-    return False
+        _text(source, "source_contrast_id")
+        _text(target, "target_contrast_id")
+        if by_target.setdefault(target, source) != source or by_source.setdefault(source, target) != target:
+            raise ValueError(f"Use one unambiguous source-to-target contrast mapping for {source} and {target}.")
+    return by_target
 
 
 def _collect_contrast_alias_rows(
-    config: Mapping[str, Any],
+    sections: Sequence[Mapping[str, Any]],
     plan_payload: Mapping[str, Any] | None,
     roi_doc: Mapping[str, Any] | None,
 ) -> tuple[ContrastAliasHandoffRow, ...]:
     rows: list[ContrastAliasHandoffRow] = []
-    for row in _mapping_rows(config.get("contrast_aliases") or config.get("contrast_handoffs") or config.get("contrast_mapping")):
-        source = _optional_text(row.get("source_contrast_id") or row.get("source") or row.get("from"))
-        target = _optional_text(row.get("target_contrast_id") or row.get("target") or row.get("to") or row.get("contrast_id"))
-        aliases = _string_sequence(row.get("aliases") or row.get("alias"))
-        if aliases:
-            for alias in aliases:
-                rows.append(
-                    ContrastAliasHandoffRow(
-                        source_contrast_id=source,
-                        target_contrast_id=target,
-                        alias=alias,
-                        desc=_optional_text(row.get("desc")),
-                        source="handoff_config",
-                    )
-                )
-        else:
-            rows.append(
-                ContrastAliasHandoffRow(
-                    source_contrast_id=source,
-                    target_contrast_id=target,
-                    alias=None,
-                    desc=_optional_text(row.get("desc")),
-                    source="handoff_config",
-                )
-            )
+    for section in sections:
+        for key in ("contrast_aliases", "contrast_handoffs", "contrast_mapping"):
+            if key not in section:
+                continue
+            declarations = section[key]
+            directional = key != "contrast_aliases"
+            if not isinstance(declarations, (tuple, list)) or (directional and not declarations):
+                raise ValueError(f"Use a list of source-to-target mappings for {key} or omit it.")
+            for row in declarations:
+                source, target, origin = _alias_fields(row)
+                if directional and (source is None or target is None):
+                    raise ValueError(f"Each {key} entry needs source_contrast_id and target_contrast_id.")
+                if isinstance(row, ContrastAliasHandoffRow):
+                    rows.append(row)
+                    continue
+                aliases = _string_sequence(row.get("aliases") or row.get("alias"))
+                for alias in aliases or (None,):
+                    rows.append(ContrastAliasHandoffRow(
+                        source_contrast_id=source, target_contrast_id=target, alias=alias,
+                        desc=_optional_text(row.get("desc")), source=origin,
+                    ))
 
     if plan_payload is not None:
         for row in _mapping_rows(plan_payload.get("contrast_aliases")):
@@ -985,7 +1057,7 @@ def _roi_set_summary_rows(
 
     try:
         roi_set = roi_loso.load_loso_roi_set_config(roi_doc, validate_personal_paths=False)
-    except ValueError as exc:
+    except _INVALID_EVIDENCE as exc:
         return (
             (
                 RoiSetReferenceDocumentRow(
@@ -994,7 +1066,7 @@ def _roi_set_summary_rows(
                     mode="existing_document",
                     preserved=True,
                     status="error",
-                    errors=(str(exc),),
+                    errors=(f"Supply a complete ROI set with a name and LOSO definitions: {exc}",),
                 ),
             ),
             (),
@@ -1050,8 +1122,26 @@ def _roi_set_name(document: Mapping[str, Any] | None) -> str | None:
     return None
 
 
-def _context_from_roots(roots: Mapping[str, str | Path | Mapping[str, Any]] | None) -> RoiExecutionContext:
-    root_refs = _root_ref_paths(roots)
+def _context_from_roots(
+    roots: Mapping[str, str | Path | Mapping[str, Any]] | None, context: RoiExecutionContext | None,
+) -> RoiExecutionContext:
+    if roots is not None and not isinstance(roots, Mapping):
+        raise ValueError("Supply a mapping of root names to paths.")
+    root_refs = {}
+    for name, raw in (roots or {}).items():
+        if context is not None and name not in context.root_refs:
+            continue
+        paths = [raw[k] for k in ("path", "root") if k in raw] if isinstance(raw, Mapping) else [raw]
+        if not paths or any(not isinstance(p, (str, Path)) or not str(p).strip() for p in paths):
+            raise ValueError(f"Supply a path for ROI root {name!r}.")
+        if context is not None:
+            paths.append(context.resolve_root_ref(name))
+        resolved = {Path(path).expanduser().resolve() for path in paths}
+        if len(resolved) != 1:
+            raise ValueError(f"Conflicting paths for {name!r}. Use the same root in roots and context.")
+        root_refs[name] = resolved.pop()
+    if context is not None:
+        return context
     workspace = root_refs.get("workspace_root") or Path.cwd()
     project = root_refs.get("project_root") or workspace
     artifacts = root_refs.get("artifacts_root") or root_refs.get("artifact_root") or workspace
@@ -1064,18 +1154,62 @@ def _context_from_roots(roots: Mapping[str, str | Path | Mapping[str, Any]] | No
     )
 
 
-def _root_ref_paths(roots: Mapping[str, str | Path | Mapping[str, Any]] | None) -> dict[str, Path]:
-    resolved: dict[str, Path] = {}
-    if roots is None:
-        return resolved
-    for name, raw in roots.items():
-        value: Any = raw
-        if isinstance(raw, Mapping):
-            value = raw.get("path", raw.get("root"))
-        if value is None:
+def _check_preview(build_plan, matched_rows, document):
+    """Bind the actual planned folds to inventory matches without another file scan."""
+    roi_set = roi_loso.load_loso_roi_set_config(document, validate_personal_paths=False)
+    common = roi_loso._roi_set_common_fields(roi_set)
+    selection = roi_loso._selection(common)
+    groups = {}
+    fields = ("subject_id", "subject_dir", "session_id", "task_id", "model", "contrast_id",
+              "cope_number", "cope_dir", "cope_path", "varcope_path", "mask_path")
+    for row in matched_rows:
+        key = row.session_id, row.task_id, row.model, row.contrast_id
+        evidence = {name: getattr(row, name) for name in fields}
+        groups.setdefault(key, {})[row.subject_id] = dict(evidence, complete=True, missing=[])
+
+    expected = set()
+    for roi in roi_set.rois:
+        if roi.family == "loso_group_map":
+            settings = roi_loso._merge_fields(common, roi.fields)
+            contrast = roi_loso._contrast_for_roi(settings, roi_loso._contrast_specs(settings))
+            expected.update((roi.label, target, group) for target in selection.heldouts
+                            for group in groups if group[-1] == contrast.contrast_id)
+
+    for action in build_plan.actions:
+        if action.family != "loso_group_map":
             continue
-        resolved[str(name)] = Path(value).expanduser().resolve()
-    return resolved
+        job = action.metadata["loso_group_job"]
+        target = job["heldout_subject"]
+        key = job["session_id"], job["task_id"], job["model"], job["contrast"]["contrast_id"]
+        fold = action.roi_label, target, key
+        if fold not in expected or job["contrast"]["cope_number"] != "1":
+            raise ValueError(f"Unexpected ROI fold or COPE index for {fold}.")
+        expected.remove(fold)
+        cohort = groups[key]
+        members = [subject for subject in selection.subjects if subject != target]
+        training = [cohort[subject] for subject in members]
+        entities = action.metadata["entities"]
+        design = job["design_config"]
+        if (entities["subject_id"] != target or design["cope_number"] != "1"
+                or any(entities[k] != job[k] or design[k] != job[k] for k in ("session_id", "task_id", "model"))):
+            raise ValueError(f"ROI action or design identifiers differ from the planned fold {fold}.")
+        if (job["training_subjects"] != members or design["training_subjects"] != members
+                or job["training_inputs"] != training or job["heldout_input"] != cohort.get(target)):
+            raise ValueError(f"Training members or inputs differ from the matched inventory for {fold}.")
+        paths = {f"{role}:sub-{subject}": cohort[subject][role + "_path"]
+                 for subject in members for role in ("cope", "varcope", "mask")}
+        if target in cohort:
+            paths["heldout_mask"] = cohort[target]["mask_path"]
+        actual = {name: str(path) for name, path in action.input_paths.items()
+                  if name == "heldout_mask" or name.startswith(("cope:", "varcope:", "mask:"))}
+        if actual != paths:
+            raise ValueError(f"ROI action uses unmatched image paths for {fold}.")
+        generated = job["generated_group_mask"]
+        if generated and (generated["included_subjects"] != members
+                          or generated["source_mask_paths"] != [row["mask_path"] for row in training]):
+            raise ValueError(f"Generated mask uses unmatched training inputs for {fold}.")
+    if expected:
+        raise ValueError(f"Missing ROI fold for {next(iter(expected))}.")
 
 
 def _roi_build_preview_rows(build_plan: Any) -> tuple[ExistingRoiBuildPreviewRow, ...]:
@@ -1132,8 +1266,7 @@ def _handoff_row(row: CompletedSubjectFfxOutputInventoryRow, *, matched: bool) -
 
 def _root_ref_rows(
     plan_payload: Mapping[str, Any] | None,
-    roots: Mapping[str, str | Path | Mapping[str, Any]] | None,
-    context: RoiExecutionContext,
+    context: RoiExecutionContext | None,
 ) -> tuple[ProvenanceRootRefSummaryRow, ...]:
     rows: list[ProvenanceRootRefSummaryRow] = []
     if plan_payload is not None:
@@ -1150,8 +1283,9 @@ def _root_ref_rows(
                     message=_optional_text(row.get("message")),
                 )
             )
-    supplied_roots = _root_ref_paths(roots)
-    for name, path in sorted({**supplied_roots, **dict(context.root_refs)}.items()):
+    if context is None:
+        return tuple(rows)
+    for name, path in sorted(context.root_refs.items()):
         rows.append(
             ProvenanceRootRefSummaryRow(
                 root_ref=str(name),
@@ -1181,13 +1315,6 @@ def _metadata_only(config: Mapping[str, Any]) -> Mapping[str, Any]:
         }
     }
     return _json_safe(allowed)
-
-
-def _normalized_subject(value: Any) -> str | None:
-    text = _optional_text(value)
-    if text is None:
-        return None
-    return text[4:] if text.startswith("sub-") else text
 
 
 def _optional_int(value: Any) -> int | None:

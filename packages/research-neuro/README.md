@@ -80,6 +80,10 @@ Keep the plan and full result together for the
 [read-only product check](../../docs/roi-workflows.md#checking-completed-fixed-effects-products).
 Use `require_verified_execution=True` to require matching command records
 and product hashes before handoff.
+For [LOSO matching](../../docs/roi-workflows.md#matching-localizer-products-to-a-loso-roi-set),
+provide the ROI document and confirm the participant subset, paths and
+contrasts selected by the ROIs. Check `handoff.valid` first. In a valid
+handoff, an available job has no matched ROI input.
 
 For a [standalone FEAT smoke check](../../docs/mvpa-crossnobis.md#standalone-feat-smoke-check),
 use the local command or `compute_manual_crossnobis_smoke` from

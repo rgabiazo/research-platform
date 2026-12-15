@@ -692,8 +692,9 @@ def _group_specs(
 
 
 def _discovery_groups(
-    roi_set: RoiSet, context: Any, session_id: str | None, task_id: str | None,
-    model: str | None, contrast_id: str | None, *, masks_only: bool = False,
+    roi_set: RoiSet, context: Any, session_id: str | None = None, task_id: str | None = None,
+    model: str | None = None, contrast_id: str | None = None, *, masks_only: bool = False,
+    selected_only: bool = False,
 ) -> Iterable[_Group]:
     common = _roi_set_common_fields(roi_set)
     for keys, value in ((_TASK_KEYS, task_id), (_MODEL_KEYS, model)):
@@ -704,7 +705,7 @@ def _discovery_groups(
     sessions = selection.sessions if session_id is None else _labels(session_id, "session", "ses-")
     tasks = selection.tasks if task_id is None else _labels(task_id, "task")
     models = selection.models if model is None else _labels(model, "model")
-    if _declarations(common, "contrasts"):
+    if not selected_only and _declarations(common, "contrasts"):
         contrasts = _contrast_specs(common)
     else:
         contrasts = tuple(contrast for contrast, _ in specs.values())

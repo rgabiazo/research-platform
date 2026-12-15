@@ -1016,6 +1016,74 @@ It cannot authenticate a runner, distinguish a simulation from live FSL,
 validate fitted values scientifically or guarantee portability after moving
 the products.
 
+### Matching localizer products to a LOSO ROI set
+
+Check `handoff.valid` before interpreting `handoff_rows`. On error, use
+`handoff.errors` to correct the declarations. Without an ROI document, a
+valid handoff reports available jobs only. For matches, pass one complete
+`roi_set_document` and its named `roots` or a `RoiExecutionContext`. If
+you supply both, shared names must resolve to the same paths. The context
+must include all required names.
+
+The handoff matches only the participants and contrasts selected by the
+LOSO ROIs. Other completed jobs remain `available`, including products for
+unused catalog contrasts. Each participant, session, task and source
+contrast must identify one job across the entire inventory, even outside
+the subset. Source names and model labels cannot disambiguate duplicates.
+
+Each match requires the same COPE, VARCOPE and mask paths. One optional
+`sub-` or `ses-` prefix is ignored for identity comparisons. Other spelling,
+case and leading zeros matter. Multiple ROIs can share a fit. If the source
+specifies a model, its label must match on every call. Only jobs without a
+source model label can be reused across different model labels, with a
+separate handoff call for each model. Reuse does not establish independent
+estimates.
+
+Adapt the LOSO YAML above by setting `fixed_effects_inputs.root` and
+`cope_dir` to locate each planned localizer output directory. Set
+`cope_image` to `stats/cope1.nii.gz`, `varcope_image` to
+`stats/varcope1.nii.gz` and `mask_image` to `mask.nii.gz`, all relative to
+that directory. Use `cope_number: 1` for these products even when the run
+contrasts have different indices. General LOSO inputs can use other indices.
+
+If your fixed-effects job calls the contrast `faces` and your ROI set
+calls it `faceResponse`, pass `handoff_config=contrast_settings` to
+`plan_loso_roi_handoff` with the following settings.
+
+```python
+contrast_settings = {
+    "contrast_mapping": [
+        {"source_contrast_id": "faces", "target_contrast_id": "faceResponse"}
+    ]
+}
+```
+
+The mapping is directional and one-to-one. In ROI paths, `{contrast_id}`
+expands to the target `faceResponse`. Use the literal source name `faces`
+in the template where it appears on disk. The mapping never renames files.
+Supply complete pairs in `contrast_mapping` or `contrast_handoffs`, or
+omit those keys. `contrast_aliases` also accepts explicit pairs. The
+supported alternative field names are `from` / `to` and
+`source` / `target`. Replace inferred or reversed aliases with explicit
+pairs. Descriptions, labels, design titles and filenames cannot establish
+equivalence. Check contrast direction and meaning independently.
+
+Use the same ROI definition across Python arguments and config, including
+any nested `loso_roi_handoff` section. The `roi_set` spelling also accepts
+the inner ROI mapping. Keep shared inputs consistent across ROIs.
+`generate_plan_object=True` can fill missing `fixed_effects_inputs` from
+the handoff config. Remove contradictory definitions before planning.
+`preview_existing_roi_build=False` skips fold previews while still checking
+the selected inputs. When enabled, the preview checks each fold’s
+contributors and paths against those matches and excludes its target.
+
+For direct use of `map_ffx_outputs_to_loso_fixed_effects_inputs`, pass
+complete inventory rows or their `to_dict()` results, the ROI document
+and a `RoiExecutionContext`. Supply explicit contrast pairs through
+`contrast_aliases`. Replace partial or hand-written rows with output from
+`inventory_completed_subject_ffx_outputs`. Direct mapping trusts these
+rows and does not repeat execution verification or hash the files.
+
 ## Example: Coordinate Sphere ROI
 
 For this example, use a project named `project-demo-roi`. Save the
