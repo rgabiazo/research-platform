@@ -1546,11 +1546,13 @@ This suppresses watcher/browser launch behavior while still generating the norma
 ### Model authoring
 
 `rp analysis model` manages first-level FEAT models in
-`project/<overlay>/config/analysis/models/<name>.yaml`. Each filename
-stem must match the nonempty string `model.name` exactly. Select a model
+`project/<overlay>/config/analysis/models/<name>.yaml`. Match the spelling
+and case of existing project and model names. Each filename stem must
+match the nonempty string `model.name` exactly. Select a model
 for a run with `rp run ... analysis bids --model <name>`. The CLI can
-infer `--tool` from `analysis.defaults.tool`. Higher-level FEAT settings
-stay outside this command.
+infer `--tool` from `analysis.defaults.tool`. Model commands use the local
+workspace and current environment without loading site defaults.
+Higher-level FEAT settings stay outside this command.
 
 Choose one way to create a model. Supply explicit EVs and contrasts,
 use `--interactive` for guided entry, or select a template with
@@ -1582,7 +1584,22 @@ Alternatively, `--template basic` starts with two conditions, temporal
 derivatives enabled for both and a contrast.
 `--template blank` creates a draft that needs EVs and contrasts before
 validation, copying or use. For ordinary models, `init` and `copy` check
-the model before writing, even with `--force`.
+the model before writing, even with `--force`. Copy to a different name.
+Use direct project and config directories with regular UTF-8 files,
+free of symbolic and hard links. New model files use mode `0600`.
+Replacing a model keeps its basic permission bits. Avoid simultaneous
+edits because the commands check for changes without locking the files.
+
+If a save reports a cleanup failure, inspect the named files in
+`config/analysis/models/` before retrying. Keep any independent edits.
+Remove a leftover temporary link only after confirming which file to keep.
+
+Use `${NAME}` or `${NAME:-default}` for environment placeholders. For
+models using them, `show --format summary` points to `show --format yaml`
+to inspect the saved text without printing expanded values. Validation
+and copying check the resolved model. A copy keeps literal placeholders
+and metadata, so validate it again in the intended environment. Use
+single-line values and keys without colons to preserve the model in YAML.
 
 ```bash
 rp analysis model copy example_glm example_glm_v2 \

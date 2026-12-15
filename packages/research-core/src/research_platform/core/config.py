@@ -1831,6 +1831,19 @@ def _resolve_env_in_data(value: Any) -> Any:
     return value
 
 
+def resolve_model_templates(value: Any) -> Any:
+    """Check placeholder syntax in authored models before using the normal environment resolver."""
+    if isinstance(value, dict):
+        return {key: resolve_model_templates(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [resolve_model_templates(item) for item in value]
+    if isinstance(value, str) and "${" in value:
+        if "${" in _ENV_PATTERN.sub("", value) or any("${" in (m[3] or "") for m in _ENV_PATTERN.finditer(value)):
+            raise ConfigurationParseError("Invalid model placeholder. Use ${NAME} or ${NAME:-default}.")
+        return _resolve_env(value)
+    return value
+
+
 def _first_env_value(keys: tuple[str, ...]) -> str | None:
     for key in keys:
         value = _optional_text(os.environ.get(key))

@@ -80,6 +80,7 @@ from .config import (
     ConfigurationParseError,
     ProjectOverlayNotFoundError,
     WorkspaceRootNotFoundError,
+    _require_project_overlay,
     analysis_default_stage,
     analysis_inline_root_declarations,
     analysis_inputs_with_root_refs,
@@ -110,6 +111,7 @@ from .config import (
     resolve_project_hpc_data_root_declarations,
     resolve_analysis_external_input_root_declarations,
     resolve_analysis_setup,
+    resolve_model_templates,
     resolve_analysis_tool,
     resolve_env_value,
     resolve_workspace_hpc_runtime_default,
@@ -249,6 +251,11 @@ def main(argv: list[str] | None = None) -> int:
         else parser.parse_args(command_args)
     )
     try:
+        if hasattr(args, "analysis_model_command"):
+            try:
+                return args.handler(args)
+            except (OSError, ValueError) as exc:
+                raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
         if args.handler is not _handle_analysis_design_configure_first_level and command_args[:2] not in (
             ["hpc", "setup"], ["hpc", "validate"]
         ):
@@ -1858,41 +1865,48 @@ def _handle_analysis_bundle_plan(args: argparse.Namespace) -> int:
     return 0 if resolution.ready_for_planning else 1
 
 
+def _model_validation_errors(adapter: Any, name: str, document: dict[str, Any]) -> list[str]:
+    effective = resolve_model_templates(document)
+    errors = adapter.validate_model_document(model_name=name, document=effective)
+    if errors and document.get("model") != effective.get("model"):
+        return ["Invalid model after environment substitution. Check model.name, EVs, contrasts and weights."]
+    return errors
+
+
 def _require_valid_analysis_model(adapter: Any, tool: str, name: str, document: dict[str, Any]) -> None:
-    errors = adapter.validate_model_document(model_name=name, document=document)
+    errors = _model_validation_errors(adapter, name, document)
     if errors:
         raise SystemExit(json.dumps({"valid": False, "tool": tool, "model": name, "errors": errors}, indent=2))
 
 
 def _handle_analysis_model_init(args: argparse.Namespace) -> int:
-    context = _build_analysis_model_project_context(_resolve_project_name(args.project))
+    context = _build_analysis_model_project_context(args.project)
     tool_name, _, adapter = _resolve_analysis_model_authoring_adapter(context=context, requested_tool=args.tool)
     model_name = _normalize_analysis_model_name(args.name)
     model_path = _analysis_model_path(context=context, model_name=model_name)
-    _ensure_analysis_model_destination(path=model_path, force=bool(args.force))
+    destination = _analysis_model_destination(model_path, force=args.force)
 
     options = _analysis_model_init_options(args)
-    try:
-        if args.interactive and args.template is not None:
-            raise ValueError("--interactive and --template cannot be combined.")
-        if (args.interactive or args.template is not None) and any(options.values()):
-            mode = "--interactive" if args.interactive else "--template"
-            raise ValueError(f"{mode} cannot be combined with explicit FEAT model flags.")
-        if args.interactive:
-            document = adapter.interactive_init_model_document(name=model_name, template=None)
-        else:
-            if args.template is None and (not options["ev_order"] or not options["contrasts"]):
-                raise ValueError(
-                    "Incomplete FEAT model input. Provide --ev-order and at least one --contrast, "
-                    "or re-run with --interactive or --template."
-                )
-            document = adapter.init_model_document(name=model_name, options=options, template=args.template)
-    except ValueError as exc:
-        raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
+    if args.interactive and args.template is not None:
+        raise ValueError("--interactive and --template cannot be combined.")
+    if (args.interactive or args.template is not None) and any(options.values()):
+        mode = "--interactive" if args.interactive else "--template"
+        raise ValueError(f"{mode} cannot be combined with explicit FEAT model flags.")
+    if args.interactive:
+        document = adapter.interactive_init_model_document(name=model_name, template=None)
+    else:
+        if args.template is None and (not options["ev_order"] or not options["contrasts"]):
+            raise ValueError(
+                "Incomplete FEAT model input. Provide --ev-order and at least one --contrast, "
+                "or re-run with --interactive or --template."
+            )
+        document = adapter.init_model_document(name=model_name, options=options, template=args.template)
 
     if args.template != "blank":
         _require_valid_analysis_model(adapter, tool_name, model_name, document)
-    write_yaml(model_path, document)
+    _publish_analysis_file(
+        destination, _model_yaml(document), *context["sources"], selected=(context["project_root"], model_path),
+    )
     print(
         json.dumps(
             {
@@ -1909,18 +1923,24 @@ def _handle_analysis_model_init(args: argparse.Namespace) -> int:
 
 
 def _handle_analysis_model_copy(args: argparse.Namespace) -> int:
-    context = _build_analysis_model_project_context(_resolve_project_name(args.project))
+    context = _build_analysis_model_project_context(args.project)
     tool_name, _, adapter = _resolve_analysis_model_authoring_adapter(context=context, requested_tool=args.tool)
     source_name = _normalize_analysis_model_name(args.source)
     dest_name = _normalize_analysis_model_name(args.dest)
     source_path = _analysis_model_path(context=context, model_name=source_name)
     dest_path = _analysis_model_path(context=context, model_name=dest_name)
-    document = _load_analysis_model_document(source_path)
-    _ensure_analysis_model_destination(path=dest_path, force=bool(args.force))
+    source = _read_analysis_file(source_path)
+    destination = _analysis_model_destination(dest_path, force=args.force)
+    if source.revision[:2] == destination.revision[:2]:
+        raise ValueError("Choose a different destination for the model copy.")
+    document = _analysis_mapping(source)
     _require_valid_analysis_model(adapter, tool_name, source_name, document)
     updated = adapter.rename_model_document(new_name=dest_name, document=document)
     _require_valid_analysis_model(adapter, tool_name, dest_name, updated)
-    write_yaml(dest_path, updated)
+    _publish_analysis_file(
+        destination, _model_yaml(updated), *context["sources"], source,
+        selected=(context["project_root"], source_path, dest_path),
+    )
     print(
         json.dumps(
             {
@@ -1938,21 +1958,25 @@ def _handle_analysis_model_copy(args: argparse.Namespace) -> int:
 
 
 def _handle_analysis_model_show(args: argparse.Namespace) -> int:
-    context = _build_analysis_model_project_context(_resolve_project_name(args.project))
+    context = _build_analysis_model_project_context(args.project)
     _, _, adapter = _resolve_analysis_model_authoring_adapter(context=context, requested_tool=args.tool)
     model_name = _normalize_analysis_model_name(args.name)
     model_path = _analysis_model_path(context=context, model_name=model_name)
+    source = _read_analysis_file(model_path)
     if args.format == "yaml":
-        print(model_path.read_text(encoding="utf-8"))
+        print(source.text(), end="")
         return 0
 
-    document = _load_analysis_model_document(model_path)
-    print(adapter.summarize_model_document(model_name=model_name, document=document))
+    document = _analysis_mapping(source)
+    if resolve_model_templates(document.get("model")) != document.get("model"):
+        print(f"Model {model_name} uses environment placeholders. Use --format yaml to inspect the saved values.")
+    else:
+        print(adapter.summarize_model_document(model_name=model_name, document=document))
     return 0
 
 
 def _handle_analysis_model_validate(args: argparse.Namespace) -> int:
-    context = _build_analysis_model_project_context(_resolve_project_name(args.project))
+    context = _build_analysis_model_project_context(args.project)
     tool_name, _, adapter = _resolve_analysis_model_authoring_adapter(context=context, requested_tool=args.tool)
     if args.all and args.name:
         raise SystemExit(json.dumps({"error": "Use either a model name or --all, not both."}, indent=2))
@@ -1960,7 +1984,12 @@ def _handle_analysis_model_validate(args: argparse.Namespace) -> int:
         raise SystemExit(json.dumps({"error": "Provide a model name or use --all."}, indent=2))
 
     if args.all:
-        model_paths = sorted(context["models_dir"].glob("*.yaml"))
+        directory = context["models_dir"]
+        _require_direct_analysis_path(directory)
+        try:
+            model_paths = sorted(path for path in directory.iterdir() if path.name.endswith(".yaml"))
+        except FileNotFoundError:
+            model_paths = []
         if not model_paths:
             raise SystemExit(json.dumps({"error": "No model files were found under config/analysis/models."}, indent=2))
     else:
@@ -1969,9 +1998,9 @@ def _handle_analysis_model_validate(args: argparse.Namespace) -> int:
 
     results: list[dict[str, Any]] = []
     for model_path in model_paths:
-        document = _load_analysis_model_document(model_path)
+        document = _analysis_mapping(_read_analysis_file(model_path))
         model_name = model_path.stem
-        errors = adapter.validate_model_document(model_name=model_name, document=document)
+        errors = _model_validation_errors(adapter, model_name, document)
         results.append(
             {
                 "model": model_name,
@@ -1986,40 +2015,122 @@ def _handle_analysis_model_validate(args: argparse.Namespace) -> int:
     return 0 if valid else 1
 
 
-def _read_first_level_config(path: Path) -> tuple[bytes, int]:
+@dataclass(frozen=True)
+class _AnalysisFile:
+    path: Path
+    data: bytes | None
+    mode: int = 0o600
+    revision: tuple[int, ...] = ()
+
+    def text(self) -> str:
+        if self.data is None:
+            raise ValueError(f"Missing {self.path.name}.")
+        try:
+            return self.data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{self.path.name} must contain UTF-8 text.") from exc
+
+
+def _require_direct_analysis_path(path: Path) -> None:
     if any(parent.is_symlink() for parent in reversed(path.parents)) or path.is_symlink():
-        raise ValueError("Use a direct project and config/analysis.yaml path without symbolic links.")
-    if not (path.parents[1] / "project.yaml").is_file() or not path.is_file():
-        raise ValueError("Expected an existing project with project.yaml and config/analysis.yaml.")
-    entry = path.lstat()
-    if entry.st_nlink != 1:
-        raise ValueError("Use a config/analysis.yaml file without hard links.")
-    return _stable_regular_file_bytes(path, label="config/analysis.yaml"), entry.st_mode & 0o777
+        raise ValueError(f"Use a direct path to {path.name} without symbolic links.")
 
 
-def _replace_first_level_config(path: Path, original: tuple[bytes, int], updated: str) -> None:
+def _read_analysis_file(path: Path, *, allow_missing: bool = False) -> _AnalysisFile:
+    _require_direct_analysis_path(path)
+    try:
+        entry = path.lstat()
+    except FileNotFoundError:
+        if allow_missing:
+            return _AnalysisFile(path, None)
+        raise ValueError(f"Missing {path.name}. Check the project and filename.") from None
+    if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+        raise ValueError(f"Use a regular {path.name} file without hard links.")
+    data = _stable_regular_file_bytes(path, label=path.name)
+    revision = _tabular_file_revision(entry)
+    if revision != _tabular_file_revision(path.lstat()):
+        raise ValueError(f"{path.name} changed while reading. Review the file and retry.")
+    return _AnalysisFile(path, data, entry.st_mode & 0o777, revision)
+
+
+def _require_exact_analysis_name(path: Path) -> None:
+    _require_direct_analysis_path(path)
+    if path.exists():
+        with os.scandir(path.parent) as entries:
+            if not any(entry.name == path.name for entry in entries):
+                raise ValueError(f"Use the exact spelling and case of the existing entry for {path.name!r}.")
+
+
+def _finish_model_link(path: Path, scratch: str, staged: _AnalysisFile) -> None:
+    def linked_revision() -> tuple[int, ...]:
+        _require_direct_analysis_path(path)
+        entry = path.lstat()
+        revision = _tabular_file_revision(entry)
+        # Creating the second name changes ctime, but leaves identity, size and mtime intact.
+        if entry.st_nlink != 2 or revision[:4] != staged.revision[:4] or not os.path.samestat(entry, os.lstat(scratch)):
+            raise ValueError("The model or temporary file changed.")
+        return revision
+
+    try:
+        linked = linked_revision()
+        for _ in range(2):
+            try:
+                os.unlink(scratch)
+                return
+            except OSError:
+                if linked_revision() != linked:
+                    raise
+        os.unlink(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"Cannot confirm the save. Inspect {path.name} and {Path(scratch).name} in {path.parent} before retrying."
+        ) from exc
+    raise ValueError(f"Rolled back {path.name}. Inspect the leftover temporary file {scratch} before retrying.")
+
+
+def _publish_analysis_file(
+    original: _AnalysisFile, updated: str, *sources: _AnalysisFile, selected: tuple[Path, ...],
+) -> None:
+    path = original.path
+    _require_direct_analysis_path(path)
+    if original.data is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, scratch = tempfile.mkstemp(dir=path.parent, prefix=".analysis.", suffix=".tmp")
     staged = os.fstat(descriptor)
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(updated.encode("utf-8"))
             handle.flush()
-            os.fchmod(handle.fileno(), original[1])
+            os.fchmod(handle.fileno(), original.mode)
             os.fsync(handle.fileno())
-        if _read_first_level_config(path) != original or not os.path.samestat(staged, os.lstat(scratch)):
-            raise ValueError("The configuration changed during editing. Review it before retrying.")
-        os.replace(scratch, path)
-    finally:
+        current = _read_analysis_file(Path(scratch))
+        if (
+            current.revision[:2] != (staged.st_dev, staged.st_ino)
+            or current.mode != original.mode
+            or current.text() != updated
+        ):
+            raise ValueError("The temporary file changed during editing. Retry the command.")
+        for selection in selected:
+            _require_exact_analysis_name(selection)
+        for expected in (*sources, original):
+            if _read_analysis_file(expected.path, allow_missing=True) != expected:
+                raise ValueError(f"{expected.path.name} changed during editing. Review the file and retry.")
+        if original.data is None:
+            # An exclusive link cannot replace a file that just arrived.
+            os.link(scratch, path)
+        else:
+            os.replace(scratch, path)
+    except BaseException:
         with suppress(FileNotFoundError):
+            _require_direct_analysis_path(path.parent)
             if os.path.samestat(staged, os.lstat(scratch)):
                 os.unlink(scratch)
+        raise
+    if original.data is None:
+        _finish_model_link(path, scratch, current)
 
 
-def _handle_analysis_design_configure_first_level(args: argparse.Namespace) -> int:
-    if args.dry_run > 1:
-        raise SystemExit("Supply --dry-run only once.")
-    root = workspace_root()
-    workspace = load_workspace_config(root)
+def _analysis_config_path(root: Path, workspace: dict[str, Any], project: str) -> Path:
     # Retain the lexical path so that a linked projects directory is visible.
     repos = workspace.get("repos", {})
     if not isinstance(repos, dict):
@@ -2031,10 +2142,22 @@ def _handle_analysis_design_configure_first_level(args: argparse.Namespace) -> i
         projects = Path(location).expanduser()
     except RuntimeError as exc:
         raise SystemExit("Cannot expand WORKSPACE.yaml repos.project_root. Check the configured path.") from exc
-    path = root / projects / _validate_project_init_name(args.project) / "config" / "analysis.yaml"
+    project_path = root / projects / _validate_project_init_name(project)
+    _require_exact_analysis_name(project_path)
+    return project_path / "config" / "analysis.yaml"
+
+
+def _handle_analysis_design_configure_first_level(args: argparse.Namespace) -> int:
+    if args.dry_run > 1:
+        raise SystemExit("Supply --dry-run only once.")
+    root = workspace_root()
+    workspace = load_workspace_config(root)
     try:
-        original = _read_first_level_config(path)
-        document = parse_yaml(original[0].decode("utf-8"), resolve_env=False)
+        path = _analysis_config_path(root, workspace, args.project)
+        original = _read_analysis_file(path)
+        if not (path.parents[1] / "project.yaml").is_file():
+            raise ValueError("Expected an existing project with project.yaml and config/analysis.yaml.")
+        document = parse_yaml(original.text(), resolve_env=False)
     except (OSError, ValueError) as exc:
         raise SystemExit(f"Cannot read config/analysis.yaml. {exc}") from exc
     if not isinstance(document, dict):
@@ -2075,7 +2198,7 @@ def _handle_analysis_design_configure_first_level(args: argparse.Namespace) -> i
             ):
                 # A suffix edit must not silently repair a contradictory legacy binding.
                 try:
-                    validate_analysis_stage(adapter, parse_yaml(original[0].decode("utf-8"))["analysis"], stage)
+                    validate_analysis_stage(adapter, parse_yaml(original.text())["analysis"], stage)
                 except ValueError as exc:
                     raise ValueError(
                         f"{exc} Set --confounds-root explicitly or remove a stale "
@@ -2103,7 +2226,7 @@ def _handle_analysis_design_configure_first_level(args: argparse.Namespace) -> i
         return 0
 
     try:
-        _replace_first_level_config(path, original, updated)
+        _publish_analysis_file(original, updated, selected=(path.parents[1],))
     except (OSError, ValueError) as exc:
         raise SystemExit(f"Cannot update config/analysis.yaml. {exc}") from exc
     print(
@@ -6325,32 +6448,35 @@ def _build_analysis_bundle_project_context(project_name: str) -> dict[str, Any]:
     }
 
 
-def _build_analysis_model_project_context(project_name: str) -> dict[str, Any]:
-    resolved_root = workspace_root()
-    apply_hpc_target_defaults(project_name=project_name, root=resolved_root)
-    record = load_project_record(project_name, resolved_root)
-    workspace = record["workspace"]
-    project_root_path = Path(record["project_root"])
-    analysis_path = project_root_path / "config" / "analysis.yaml"
-    if not analysis_path.exists():
-        raise SystemExit(
-            json.dumps(
-                {"error": f"Project {project_name!r} does not define config/analysis.yaml."},
-                indent=2,
-            )
-        )
-    analysis_document = load_yaml(analysis_path)
-    analysis = analysis_document.get("analysis")
+def _build_analysis_model_project_context(project_name: str | None) -> dict[str, Any]:
+    root = workspace_root()
+    workspace_file = _read_analysis_file(root / "WORKSPACE.yaml")
+    workspace = _analysis_mapping(workspace_file, resolve_env=True)
+    if project_name is None:
+        projects = workspace.get("projects")
+        project_name = projects.get("default") if isinstance(projects, dict) else None
+        if not isinstance(project_name, str) or not project_name or project_name != project_name.strip():
+            raise ValueError("Set a project name in WORKSPACE.yaml projects.default or supply --project.")
+    config_path = _analysis_config_path(root, workspace, project_name)
+    project = config_path.parents[1]
+    marker = project / "project.yaml"
+    _require_direct_analysis_path(marker)
+    _require_project_overlay(project_name, project, workspace_root=root)
+    project_file = _read_analysis_file(marker)
+    _analysis_mapping(project_file)
+    config = _read_analysis_file(config_path)
+    raw = _analysis_mapping(config).get("analysis")
+    analysis = _analysis_mapping(config, resolve_env=True).get("analysis")
     if not isinstance(analysis, dict):
-        raise SystemExit(json.dumps({"error": "config/analysis.yaml must contain a top-level analysis mapping."}, indent=2))
+        raise ValueError("config/analysis.yaml must contain a top-level analysis mapping.")
     return {
-        "workspace_root": resolved_root,
-        "workspace": workspace,
+        "workspace_root": root,
         "project_name": project_name,
-        "project_root": project_root_path,
+        "project_root": project,
         "analysis": analysis,
-        "analysis_path": analysis_path,
-        "models_dir": project_root_path / "config" / "analysis" / "models",
+        "sources": (workspace_file, project_file, config),
+        "substituted": raw != analysis,
+        "models_dir": project / "config" / "analysis" / "models",
     }
 
 
@@ -8540,57 +8666,57 @@ def _resolve_analysis_model_authoring_adapter(
     context: dict[str, Any],
     requested_tool: str | None,
 ) -> tuple[str, dict[str, Any], Any]:
-    tool_name, tool_entry, adapter = resolve_analysis_tool(context["analysis"], requested_tool)
     try:
+        tool_name, tool_entry, adapter = resolve_analysis_tool(context["analysis"], requested_tool)
         authoring_adapter = require_bids_analysis_model_authoring_adapter(adapter, tool_name=tool_name)
     except ValueError as exc:
+        if context.get("substituted"):
+            raise ValueError(
+                "Check the analysis tool and adapter after environment substitution in config/analysis.yaml."
+            ) from exc
         raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
     return tool_name, tool_entry, authoring_adapter
 
 
 def _normalize_analysis_model_name(name: str) -> str:
-    normalized = _normalize_optional_cli_value(name)
-    if normalized is None:
-        raise SystemExit(json.dumps({"error": "Model name must be a non-empty string."}, indent=2))
-    if normalized != Path(normalized).name or normalized.endswith(".yaml") or "/" in normalized or "\\" in normalized:
-        raise SystemExit(json.dumps({"error": f"Invalid model name {name!r}."}, indent=2))
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", normalized):
-        raise SystemExit(
-            json.dumps(
-                {
-                    "error": (
-                        f"Invalid model name {name!r}. Use only letters, numbers, dots, underscores, and hyphens."
-                    )
-                },
-                indent=2,
-            )
-        )
-    return normalized
+    if name in {".", ".."} or name.endswith(".yaml") or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+        raise ValueError("Use a model name without .yaml containing only letters, numbers, dots, underscores and hyphens.")
+    return name
 
 
 def _analysis_model_path(*, context: dict[str, Any], model_name: str) -> Path:
-    return Path(context["models_dir"]) / f"{model_name}.yaml"
+    path = context["models_dir"] / f"{model_name}.yaml"
+    _require_exact_analysis_name(path)
+    return path
 
 
-def _ensure_analysis_model_destination(*, path: Path, force: bool) -> None:
-    if path.exists() and not force:
-        raise SystemExit(
-            json.dumps(
-                {
-                    "error": f"Model file already exists: {path.name}. Re-run with --force to overwrite it."
-                },
-                indent=2,
-            )
-        )
+def _analysis_model_destination(path: Path, *, force: bool) -> _AnalysisFile:
+    destination = _read_analysis_file(path, allow_missing=True)
+    if destination.data is not None:
+        if not force:
+            raise ValueError(f"Model file already exists: {path.name}. Re-run with --force to overwrite it.")
+        destination.text()
+    return destination
 
 
-def _load_analysis_model_document(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        raise SystemExit(json.dumps({"error": f"Model file does not exist: {path.name}."}, indent=2))
-    document = load_yaml(path)
+def _analysis_mapping(source: _AnalysisFile, *, resolve_env: bool = False) -> dict[str, Any]:
+    try:
+        document = parse_yaml(source.text(), resolve_env=resolve_env)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"Cannot read {source.path.name} as UTF-8 YAML. {exc}") from exc
     if not isinstance(document, dict):
-        raise SystemExit(json.dumps({"error": f"Model file {path.name} must contain a mapping."}, indent=2))
+        raise ValueError(f"{source.path.name} must contain a mapping.")
     return document
+
+
+def _model_yaml(document: dict[str, Any]) -> str:
+    try:
+        text = dump_yaml(document)
+        if parse_yaml(text, resolve_env=False) == document:
+            return text
+    except (ValueError, RecursionError):
+        pass
+    raise ValueError("Cannot preserve the model in YAML. Use mapping keys without colons and single-line values.")
 
 
 def _analysis_model_init_options(args: argparse.Namespace) -> dict[str, list[str]]:
