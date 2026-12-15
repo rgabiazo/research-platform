@@ -8,14 +8,22 @@ read-only and consume the plan emitted by ``research_platform.neuro.localizer_ff
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 import json
+import os
+import stat
 import subprocess
 
-from research_platform.neuro.fsl.flame import write_fixed_effects_design
-from research_platform.neuro.localizer_ffx import LocalizerFixedEffectsPlan, _replay_plan
-from research_platform.utils.text import optional_text as _optional_text
+from research_platform.neuro._roi_runtime_outputs import RoiRuntimeOutput, RoiRuntimeOutputTransaction
+from research_platform.neuro.fsl._process import process_returncode
+from research_platform.neuro.fsl.flame import (
+    _fixed_effects_design_files,
+    build_fixed_effects_command_plan,
+    fixed_effects_design_paths,
+)
+from research_platform.neuro.localizer_ffx import LocalizerFixedEffectsPlan, _file_revision, _replay_plan
 
 
 CommandRunner = Callable[[Sequence[str]], Any]
@@ -24,6 +32,7 @@ _PLANNED_FILE_PATH_KINDS = frozenset(
     {
         "design_file",
         "t_contrast_file",
+        "cov_split_file",
         "merged_cope",
         "merged_varcope",
         "output_cope",
@@ -111,7 +120,7 @@ def execute_localizer_fixed_effects_plan(
 ) -> dict[str, Any]:
     """Execute planned subject-level fixed-effects jobs.
 
-    ``runner`` receives each planned command as an argv list. The default runner
+    ``runner`` receives the staged command as an argv list. The default runner
     uses ``subprocess.run`` with ``shell=False`` and captures stdout/stderr.
     """
 
@@ -120,14 +129,19 @@ def execute_localizer_fixed_effects_plan(
     result = _empty_execution_result(
         validation=validation,
         missing_input_policy=policy,
-        overwrite=bool(overwrite),
+        overwrite=overwrite is True,
         root_ref_rows=validation["root_ref_rows"],
     )
 
+    if runner is not None and not callable(runner):
+        result["errors"].append("Supply a callable command runner.")
+    if not isinstance(overwrite, bool):
+        result["errors"].append("overwrite must be a boolean.")
     if policy not in {"fail", "skip"}:
-        result["status"] = "error"
         result["errors"].append("missing_input_policy must be 'fail' or 'skip'.")
-        return _json_safe(result)
+    if result["errors"]:
+        result["status"] = "error"
+        return result
 
     blocked = validation["missing_inputs_by_job"]
     skip = policy == "skip"
@@ -139,131 +153,87 @@ def execute_localizer_fixed_effects_plan(
     if not validation["valid"]:
         result["status"] = "error"
         result["errors"].extend(validation["errors"])
-        return _json_safe(result)
+        return result
 
-    output_rows_by_job: dict[str, list[dict[str, Any]]] = {}
+    products: dict[str, dict[str, Path]] = {}
     for row in payload["output_path_rows"]:
-        output_rows_by_job.setdefault(row["job_id"], []).append(row)
-    command_runner = runner or _subprocess_runner
-    selected_jobs = [job for job in payload["ffx_job_rows"] if job["job_id"] not in blocked]
-    result["executed"] = bool(selected_jobs)
-    result["selected_job_count"] = len(selected_jobs)
+        if row["path_kind"] in _PLANNED_FILE_PATH_KINDS:
+            products.setdefault(row["job_id"], {})[row["path_kind"]] = Path(row["path"])
+    inventory = {row["cope_path"]: row for row in payload["inventory_rows"]}
+    revisions = payload["input_revisions"]
+    selected = [job for job in payload["ffx_job_rows"] if job["job_id"] not in blocked]
+    result["selected_job_count"] = len(selected)
 
-    for job in selected_jobs:
-        job_id = str(job["job_id"])
-        planned_output_rows = output_rows_by_job.get(job_id, ())
-        work_dir = Path(str(job["work_dir"])).resolve()
-        output_dir = Path(str(job["output_dir"])).resolve()
-        job_command_records: list[dict[str, Any]] = []
-        job_output_checks: list[dict[str, Any]] = []
-        attempt_row = {
-            "job_id": job_id,
-            "status": "attempted",
-            "work_dir": str(work_dir),
-            "output_dir": str(output_dir),
-            "overwrite": bool(overwrite),
-        }
-        result["execution_attempt_rows"].append(attempt_row)
-
-        existing_rows = _existing_planned_file_rows(job, planned_output_rows)
-        if existing_rows and not overwrite:
-            refusal = {
-                "job_id": job_id,
-                "status": "refused",
-                "reason": "planned_outputs_exist",
-                "paths": existing_rows,
-            }
-            failed = {
-                "job_id": job_id,
-                "status": "failed",
-                "reason": "overwrite_refused",
-                "overwrite_refusal": refusal,
-            }
-            result["overwrite_refusal_rows"].append(refusal)
-            result["failed_job_rows"].append(failed)
-            _record_provenance(result, job, attempt_row, job_command_records, job_output_checks, failed)
-            continue
-
-        if overwrite:
-            removal_error = _remove_existing_planned_files(job, planned_output_rows)
-            if removal_error is not None:
-                failed = {
-                    "job_id": job_id,
-                    "status": "failed",
-                    "reason": "overwrite_failed",
-                    "error": removal_error,
-                }
-                result["failed_job_rows"].append(failed)
-                _record_provenance(result, job, attempt_row, job_command_records, job_output_checks, failed)
-                continue
-
+    # The transaction constructor is read-only. Enter only after the whole batch passes.
+    ready = []
+    for job in selected:
+        job_id = job["job_id"]
+        paths = products[job_id]
+        inputs = [inventory[path] for path in job["cope_inputs"]]
         try:
-            work_dir.mkdir(parents=True, exist_ok=True)
-            output_dir.mkdir(parents=True, exist_ok=True)
-            write_fixed_effects_design(work_dir, n_inputs=len(job["cope_inputs"]))
-        except OSError as exc:
-            failed = {
-                "job_id": job_id,
-                "status": "failed",
-                "reason": "design_write_failed",
-                "error": _exception_summary(exc),
-            }
-            result["failed_job_rows"].append(failed)
-            _record_provenance(result, job, attempt_row, job_command_records, job_output_checks, failed)
-            continue
-
-        failed_command: dict[str, Any] | None = None
-        commands = job["commands"]
-        for command_index, command in enumerate(commands):
-            record = _run_command(
-                command,
-                command_index=command_index,
-                job_id=job_id,
-                runner=command_runner,
+            existing = _check_destinations(paths)
+            if existing and not overwrite:
+                refusal = {
+                    "job_id": job_id, "status": "refused", "reason": "planned_outputs_exist", "paths": existing,
+                }
+                result["overwrite_refusal_rows"].append(refusal)
+                result["failed_job_rows"].append({
+                    "job_id": job_id, "status": "failed", "reason": "overwrite_refused",
+                    "overwrite_refusal": refusal,
+                })
+                continue
+            transaction = RoiRuntimeOutputTransaction(
+                [RoiRuntimeOutput(path, kind) for kind, path in paths.items()],
+                existing_output="replace" if overwrite else "fail",
             )
-            job_command_records.append(record)
-            result["command_records"].append(record)
-            if record["status"] != "ok":
-                failed_command = record
-                break
+            _check_sources(inputs, revisions)
+            _validate_images(inputs)
+            ready.append((job, inputs, transaction))
+        except Exception as exc:
+            message = f"Preflight failed for {job_id}: {_exception_summary(exc)}"
+            result["errors"].append(message)
+            result["failed_job_rows"].append({
+                "job_id": job_id, "status": "failed", "reason": "preflight_failed", "error": message,
+            })
+    if result["failed_job_rows"]:
+        result["status"] = "error"
+        return result
 
-        if failed_command is not None:
-            failed = {
-                "job_id": job_id,
-                "status": "failed",
-                "reason": "command_failed",
-                "failed_command_index": failed_command["command_index"],
-                "failed_command": failed_command,
-                "skipped_command_count": len(commands) - int(failed_command["command_index"]) - 1,
-            }
-            result["failed_job_rows"].append(failed)
-            _record_provenance(result, job, attempt_row, job_command_records, job_output_checks, failed)
-            continue
-
-        job_output_checks = _expected_output_checks(job, planned_output_rows)
-        result["expected_output_check_rows"].extend(job_output_checks)
-        missing_expected = [row for row in job_output_checks if row["status"] != "present"]
-        if missing_expected:
-            failed = {
-                "job_id": job_id,
-                "status": "failed",
-                "reason": "missing_expected_outputs",
-                "missing_expected_outputs": missing_expected,
-            }
-            result["failed_job_rows"].append(failed)
-            _record_provenance(result, job, attempt_row, job_command_records, job_output_checks, failed)
-            continue
-
-        completed = {
-            "job_id": job_id,
-            "status": "completed",
-            "expected_outputs": job_output_checks,
+    command_runner = _subprocess_runner if runner is None else runner
+    for job, inputs, transaction in ready:
+        job_id = job["job_id"]
+        records = []
+        checks = []
+        attempt = {
+            "job_id": job_id, "status": "attempted", "work_dir": job["work_dir"],
+            "output_dir": job["output_dir"], "overwrite": overwrite,
         }
-        result["completed_job_rows"].append(completed)
-        _record_provenance(result, job, attempt_row, job_command_records, job_output_checks, completed)
+        result["execution_attempt_rows"].append(attempt)
+        outcome = None
+        try:
+            with transaction:
+                outcome = _stage_job(
+                    job, inputs, revisions, products[job_id], transaction, command_runner, records, checks,
+                )
+        except Exception as exc:
+            message = f"Fixed-effects job {job_id}: {_exception_summary(exc)}"
+            if outcome and outcome["status"] == "completed":
+                result["warnings"].append(f"Products committed but staging cleanup failed. {message}")
+            else:
+                result["errors"].append(message)
+                outcome = {"status": "failed", "reason": "job_failed", "error": message}
+        outcome["job_id"] = job_id
+        result["command_records"].extend(records)
+        result["expected_output_check_rows"].extend(checks)
+        result["completed_job_rows" if outcome["status"] == "completed" else "failed_job_rows"].append(outcome)
+        try:
+            _record_provenance(result, job, attempt, records, checks, outcome)
+        except (OSError, RuntimeError, ValueError) as exc:
+            result["warnings"].append(f"Could not write execution record for {job_id}: {exc}")
 
+    result["executed"] = bool(result["command_records"])
     result["status"] = _execution_status(result)
-    return _json_safe(result)
+    return result
 
 
 def _empty_execution_result(
@@ -294,57 +264,156 @@ def _empty_execution_result(
     }
 
 
-def _output_rows_by_kind(output_rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
-    rows: dict[str, dict[str, Any]] = {}
-    for row in output_rows:
-        kind = _optional_text(row.get("path_kind"))
-        if kind is not None:
-            rows[kind] = dict(row)
-    return rows
+def _check_suffix(path: Path) -> None:
+    if path.name.endswith(".nii.gz"):
+        other = path.with_suffix("")
+    elif path.suffix == ".nii":
+        other = path.with_suffix(".nii.gz")
+    else:
+        return
+    if os.path.lexists(other):
+        raise ValueError(f"Remove the ambiguous alternate NIfTI path {other} before using {path}.")
 
 
-def _existing_planned_file_rows(
-    job: Mapping[str, Any],
-    output_rows: Sequence[Mapping[str, Any]],
-) -> list[dict[str, str]]:
-    work_dir = Path(str(job["work_dir"])).resolve()
-    output_dir = Path(str(job["output_dir"])).resolve()
-    existing: list[dict[str, str]] = []
-    for row in output_rows:
-        kind = _optional_text(row.get("path_kind"))
-        path_text = _optional_text(row.get("path"))
-        if kind not in _PLANNED_FILE_PATH_KINDS or path_text is None:
-            continue
-        path = Path(path_text).resolve()
-        if not (_is_relative_to(path, work_dir) or _is_relative_to(path, output_dir)):
-            existing.append({"path_kind": str(kind), "path": str(path), "status": "outside_planned_directories"})
-        elif path.exists():
-            existing.append({"path_kind": str(kind), "path": str(path), "status": "exists"})
+def _regular_file(path: Path) -> dict[str, Any]:
+    _check_suffix(path)
+    info = path.lstat()
+    if path.resolve() != path or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+        raise ValueError(f"Expected a nonempty regular file without links at {path}.")
+    return _file_revision(path, path, info)
+
+
+def _require_fresh(path: Path) -> None:
+    _check_suffix(path)
+    if path.resolve() != path or os.path.lexists(path):
+        raise ValueError(f"Expected a fresh, unredirected staging path at {path}.")
+
+
+def _check_destinations(paths: Mapping[str, Path]) -> list[dict[str, str]]:
+    existing = []
+    for kind, path in paths.items():
+        _check_suffix(path)
+        if path.resolve() != path:
+            raise ValueError(f"Redirected fixed-effects destination: {path}.")
+        if os.path.lexists(path):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError(f"Unsafe fixed-effects destination: {path}.")
+            existing.append({"path_kind": kind, "path": str(path), "status": "exists"})
     return existing
 
 
-def _remove_existing_planned_files(
+def _check_sources(inputs: Sequence[Mapping[str, Any]], revisions: Mapping[str, Any]) -> None:
+    for row in inputs:
+        for key in ("design_path", "mask_path", "cope_path", "varcope_path"):
+            path = Path(row[key])
+            resolved = path.resolve()
+            previous = revisions[str(path)]
+            info = resolved.stat()
+            current = _file_revision(path, resolved, info)
+            if not stat.S_ISREG(info.st_mode) or previous.get("resolved", str(path)) != str(resolved):
+                raise ValueError(f"Replaced localizer input {path}. Regenerate the plan.")
+            if key == "design_path":
+                current["sha256"] = sha256(path.read_bytes()).hexdigest()
+                current["contrasts"] = previous["contrasts"]
+            else:
+                _check_suffix(path)
+                if path != resolved:
+                    _check_suffix(resolved)
+            if previous != current:
+                raise ValueError(f"Changed localizer input {path}. Regenerate the plan.")
+
+
+def _validate_images(inputs: Sequence[Mapping[str, Any]]) -> None:
+    from . import _localizer_ffx_images as images
+
+    reference, support = images.read_mask(Path(inputs[0]["mask_path"]))
+    for index, row in enumerate(inputs):
+        if index:
+            images.check_mask(Path(row["mask_path"]), reference, support)
+        images.estimate(Path(row["cope_path"]), reference, support, variance=False)
+        images.estimate(Path(row["varcope_path"]), reference, support, variance=True)
+
+
+def _stage_job(
     job: Mapping[str, Any],
-    output_rows: Sequence[Mapping[str, Any]],
-) -> str | None:
-    work_dir = Path(str(job["work_dir"])).resolve()
-    output_dir = Path(str(job["output_dir"])).resolve()
-    for row in output_rows:
-        kind = _optional_text(row.get("path_kind"))
-        path_text = _optional_text(row.get("path"))
-        if kind not in _PLANNED_FILE_PATH_KINDS or path_text is None:
-            continue
-        path = Path(path_text).resolve()
-        if not (_is_relative_to(path, work_dir) or _is_relative_to(path, output_dir)):
-            return f"Refusing to overwrite {path}; it is outside planned work/output directories."
-        if path.exists() and not path.is_file() and not path.is_symlink():
-            return f"Refusing to overwrite non-file planned path: {path}."
-        if path.exists():
-            try:
-                path.unlink()
-            except OSError as exc:
-                return _exception_summary(exc)
-    return None
+    inputs: Sequence[Mapping[str, Any]],
+    revisions: Mapping[str, Any],
+    paths: Mapping[str, Path],
+    transaction: RoiRuntimeOutputTransaction,
+    runner: CommandRunner,
+    records: list[dict[str, Any]],
+    checks: list[dict[str, Any]],
+) -> dict[str, Any]:
+    from . import _localizer_ffx_images as images
+
+    candidates = {kind: transaction.candidate_path(path) for kind, path in paths.items()}
+    work = candidates["design_file"].parent
+    output = candidates["output_cope"].parent
+    design = fixed_effects_design_paths(work)
+    for path, text in _fixed_effects_design_files(design, len(inputs)).items():
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(text)
+    plan = build_fixed_effects_command_plan(
+        cope_inputs=job["cope_inputs"], varcope_inputs=job["varcope_inputs"], mask_path=job["mask_path"],
+        work_dir=work, output_dir=output, design_file=design.design_mat, t_contrast_file=design.design_con,
+        merged_cope_path=candidates["merged_cope"], merged_varcope_path=candidates["merged_varcope"],
+    )
+    # The design writer and FLAMEO each produce siblings. Promote only named files.
+    staged = dict(candidates)
+    staged.update(
+        t_contrast_file=design.design_con, cov_split_file=design.design_grp,
+        output_cope=output / "stats/cope1.nii.gz", output_varcope=output / "stats/varcope1.nii.gz",
+    )
+    verified = {path: _regular_file(path) for path in (design.design_mat, design.design_con, design.design_grp)}
+    _check_sources(inputs, revisions)
+    reference, support = images.read_mask(Path(job["mask_path"]))
+    targets = (plan.merged_cope_path, plan.merged_varcope_path, output / "stats")
+    for index, command in enumerate(plan.commands):
+        _require_fresh(targets[index])
+        record = _run_command(command, command_index=index, job_id=job["job_id"], runner=runner)
+        record["planned_argv"] = job["commands"][index]
+        records.append(record)
+        if record["status"] != "ok":
+            return {
+                "status": "failed", "reason": "command_failed", "failed_command_index": index,
+                "failed_command": record, "skipped_command_count": len(plan.commands) - index - 1,
+            }
+        _check_sources(inputs, revisions)
+        for path, revision in verified.items():
+            if _regular_file(path) != revision:
+                raise ValueError(f"Staged file changed after validation: {path}.")
+        if index < 2:
+            stack = targets[index]
+            verified[stack] = _regular_file(stack)
+            images.check_stack(stack, command[3:], reference, support, variance=index == 1)
+
+    if all(staged[k].is_file() for k in ("output_cope", "output_varcope")):
+        for kind in ("output_cope", "output_varcope"):
+            _regular_file(staged[kind])
+            images.estimate(staged[kind], reference, support, variance=kind == "output_varcope")
+        _require_fresh(staged["output_mask"])
+        images.write_mask(staged["output_mask"], reference, support)
+        _regular_file(staged["output_mask"])
+    for kind in sorted(_EXPECTED_OUTPUT_KINDS):
+        checks.append({
+            "job_id": job["job_id"], "path_kind": kind, "path": str(paths[kind]),
+            "staged_path": str(staged[kind]), "published": False,
+            "status": "present" if staged[kind].is_file() else "missing",
+        })
+    missing = [row for row in checks if row["status"] == "missing"]
+    if missing:
+        return {"status": "failed", "reason": "missing_expected_outputs", "missing_expected_outputs": missing}
+
+    _check_destinations(paths)
+    for kind, path in staged.items():
+        if path != candidates[kind]:
+            _require_fresh(candidates[kind])
+            os.replace(path, candidates[kind])
+    transaction.promote()
+    for check in checks:
+        check["published"] = True
+    return {"status": "completed", "expected_outputs": checks}
 
 
 def _run_command(
@@ -354,57 +423,37 @@ def _run_command(
     job_id: str,
     runner: CommandRunner,
 ) -> dict[str, Any]:
-    argv = [str(part) for part in command]
+    argv = list(command)
+    returncode = None
+    stdout = stderr = error = ""
     try:
-        outcome = runner(argv)
-    except Exception as exc:  # pragma: no cover - exercised through tests, not branch-specific.
-        return {
-            "job_id": job_id,
-            "command_index": command_index,
-            "argv": argv,
-            "status": "failed",
-            "returncode": None,
-            "stdout": "",
-            "stderr": "",
-            "stdout_summary": "",
-            "stderr_summary": "",
-            "error": _exception_summary(exc),
-        }
-
-    returncode = _returncode(outcome)
-    stdout = _summary_text(getattr(outcome, "stdout", ""))
-    stderr = _summary_text(getattr(outcome, "stderr", ""))
+        sent = argv.copy()
+        outcome = runner(sent)
+        if sent != argv:
+            raise ValueError("Runner changed the supplied command.")
+        returncode = process_returncode(outcome, argv)
+        if isinstance(outcome, Mapping):
+            stdout = _summary_text(outcome.get("stdout"))
+            stderr = _summary_text(outcome.get("stderr"))
+        else:
+            stdout = _summary_text(getattr(outcome, "stdout", ""))
+            stderr = _summary_text(getattr(outcome, "stderr", ""))
+        if returncode:
+            error = f"Command returned non-zero exit status {returncode}."
+    except Exception as exc:
+        error = _exception_summary(exc)
     return {
         "job_id": job_id,
         "command_index": command_index,
         "argv": argv,
-        "status": "ok" if returncode == 0 else "failed",
+        "status": "failed" if error else "ok",
         "returncode": returncode,
         "stdout": stdout,
         "stderr": stderr,
         "stdout_summary": stdout,
         "stderr_summary": stderr,
-        "error": "" if returncode == 0 else f"Command returned non-zero exit status {returncode}.",
+        "error": error,
     }
-
-
-def _expected_output_checks(
-    job: Mapping[str, Any],
-    output_rows: Sequence[Mapping[str, Any]],
-) -> list[dict[str, str]]:
-    rows_by_kind = _output_rows_by_kind(output_rows)
-    checks: list[dict[str, str]] = []
-    for kind in sorted(_EXPECTED_OUTPUT_KINDS):
-        path = Path(str(rows_by_kind[kind]["path"])).resolve()
-        checks.append(
-            {
-                "job_id": str(job["job_id"]),
-                "path_kind": kind,
-                "path": str(path),
-                "status": "present" if path.is_file() else "missing",
-            }
-        )
-    return checks
 
 
 def _record_provenance(
@@ -415,39 +464,28 @@ def _record_provenance(
     output_checks: Sequence[Mapping[str, Any]],
     outcome: Mapping[str, Any],
 ) -> None:
-    work_dir = Path(str(job["work_dir"])).resolve()
+    work_dir = Path(job["work_dir"])
+    if work_dir.resolve() != work_dir:
+        raise ValueError(f"Redirected provenance directory {work_dir}.")
     work_dir.mkdir(parents=True, exist_ok=True)
-    path = _next_provenance_path(work_dir)
-    payload = _json_safe(
-        {
-            "job": dict(job),
-            "attempt": dict(attempt_row),
-            "commands": list(command_records),
-            "expected_output_checks": list(output_checks),
-            "outcome": dict(outcome),
-        }
-    )
-    path.write_text(json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    result["provenance_rows"].append(
-        {
-            "job_id": str(job["job_id"]),
-            "status": "written",
-            "path": str(path),
-            "work_dir": str(work_dir),
-        }
-    )
-
-
-def _next_provenance_path(work_dir: Path) -> Path:
+    payload = {
+        "job": job, "attempt": attempt_row, "commands": command_records,
+        "expected_output_checks": output_checks, "outcome": outcome,
+    }
+    text = json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n"
     base = work_dir / _PROVENANCE_BASENAME
-    if not base.exists():
-        return base
-    stem = base.name.removesuffix(".json")
-    for index in range(1, 10000):
-        candidate = work_dir / f"{stem}-{index}.json"
-        if not candidate.exists():
-            return candidate
-    raise RuntimeError("Could not allocate a provenance JSON path.")
+    for index in range(10000):
+        path = base if index == 0 else base.with_stem(f"{base.stem}-{index}")
+        try:
+            with path.open("x", encoding="utf-8") as stream:
+                stream.write(text)
+        except FileExistsError:
+            continue
+        result["provenance_rows"].append({
+            "job_id": job["job_id"], "status": "written", "path": str(path), "work_dir": str(work_dir),
+        })
+        return
+    raise RuntimeError(f"No unused provenance filename in {work_dir}.")
 
 
 def _execution_status(result: Mapping[str, Any]) -> str:
@@ -469,18 +507,6 @@ def _subprocess_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _returncode(outcome: Any) -> int:
-    if outcome is None:
-        return 0
-    if isinstance(outcome, int):
-        return outcome
-    value = getattr(outcome, "returncode", 0)
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 1
-
-
 def _summary_text(value: Any, *, limit: int = 4000) -> str:
     if value is None:
         return ""
@@ -494,29 +520,8 @@ def _summary_text(value: Any, *, limit: int = 4000) -> str:
 
 
 def _exception_summary(exc: BaseException) -> str:
-    return f"{type(exc).__name__}: {exc}"
-
-
-def _is_relative_to(path: Path, root: Path) -> bool:
-    try:
-        path.resolve().relative_to(root.resolve())
-    except ValueError:
-        return False
-    return True
-
-
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, Mapping):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, tuple):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, list):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, set):
-        return sorted(_json_safe(item) for item in value)
-    return value
+    cause = f" ({exc.__cause__})" if exc.__cause__ is not None else ""
+    return f"{type(exc).__name__}: {exc}{cause}"
 
 
 __all__ = [

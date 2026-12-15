@@ -9,6 +9,10 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
+
+import nibabel as nib
+import numpy as np
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE_ROOT = Path(__file__).resolve().parents[4]
@@ -60,14 +64,23 @@ def _feat_dir(root: Path, run_id: str, session_id: str = "session-a") -> Path:
     return root / "participant-a" / session_id / "task-alpha" / f"{run_id}.feat"
 
 
+def _image(path, data, *, dtype=np.float32, affine=None, unit="mm"):
+    values = np.array(data, dtype=dtype)
+    if values.ndim == 1:
+        values = values.reshape(2, 2, 1)
+    image = nib.Nifti1Image(values, np.eye(4) if affine is None else affine, dtype=dtype)
+    image.header.set_xyzt_units(unit)
+    nib.save(image, path)
+
+
 def _write_feat(root: Path, run_id: str, session_id: str = "session-a") -> Path:
     feat_dir = _feat_dir(root, run_id, session_id)
     stats_dir = feat_dir / "stats"
     stats_dir.mkdir(parents=True)
     (feat_dir / "design.fsf").write_text('set fmri(conname_real.1) "contrast-alpha"\n', encoding="utf-8")
-    (stats_dir / "cope1.nii.gz").write_text("synthetic cope\n", encoding="utf-8")
-    (stats_dir / "varcope1.nii.gz").write_text("synthetic varcope\n", encoding="utf-8")
-    (feat_dir / "mask.nii.gz").write_text("synthetic mask\n", encoding="utf-8")
+    _image(stats_dir / "cope1.nii.gz", [1, 2, 0, 0] if run_id == "run-a" else [9, 7, 0, 0])
+    _image(stats_dir / "varcope1.nii.gz", [1, 4, 0, 0] if run_id == "run-a" else [3, 1, 0, 0])
+    _image(feat_dir / "mask.nii.gz", [1, 1, 0, 0])
     return feat_dir
 
 
@@ -120,14 +133,23 @@ class FakeRunner:
         if argv[0] == "fslmerge":
             output_path = Path(argv[2])
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_text(f"merged {command_index}\n", encoding="utf-8")
+            _image(output_path, np.stack([nib.load(p).get_fdata() for p in argv[3:]], axis=3))
         if argv[0] == "flameo" and self.write_expected_outputs:
-            output_dir = _flag_path(argv, "--ld")
-            stats_dir = output_dir / "stats"
+            stats_dir = _flag_path(argv, "--ld")
             stats_dir.mkdir(parents=True, exist_ok=True)
-            (stats_dir / "cope1.nii.gz").write_text("fixed effects cope\n", encoding="utf-8")
-            (stats_dir / "varcope1.nii.gz").write_text("fixed effects varcope\n", encoding="utf-8")
-            (output_dir / "mask.nii.gz").write_text("fixed effects mask\n", encoding="utf-8")
+            mask = nib.load(_flag_path(argv, "--mask")).get_fdata() == 1
+            estimates = nib.load(_flag_path(argv, "--cope")).get_fdata()[mask]
+            variances = nib.load(_flag_path(argv, "--vc")).get_fdata()[mask]
+            for flag in ("--dm", "--cs"):
+                rows = _flag_path(argv, flag).read_text().split("/Matrix")[1].split()
+                if rows != ["1"] * estimates.shape[1]:
+                    raise AssertionError("Expected one intercept and one group for every volume.")
+            cope = np.zeros(mask.shape)
+            varcope = np.zeros(mask.shape)
+            varcope[mask] = 1 / np.sum(1 / variances, axis=1)
+            cope[mask] = np.sum(estimates / variances, axis=1) * varcope[mask]
+            _image(stats_dir / "cope1.nii.gz", cope)
+            _image(stats_dir / "varcope1.nii.gz", varcope)
         return subprocess.CompletedProcess(argv, 0, stdout="ok stdout", stderr="")
 
     @staticmethod
@@ -164,7 +186,8 @@ class LocalizerFfxReplayTests(unittest.TestCase):
                     'set fmri(conname_real.1) "other"\nset fmri(conname_real.2) "contrast-alpha"\n'
                 )
                 for kind in ("cope", "varcope"):
-                    (feat / f"stats/{kind}2.nii.gz").write_text(f"selected {kind}\n")
+                    (feat / f"stats/{kind}1.nii.gz").rename(feat / f"stats/{kind}2.nii.gz")
+                    _image(feat / f"stats/{kind}1.nii.gz", [99, 89, 0, 0])
         self.plan = plan_localizer_fixed_effects(self.document, roots=self.roots, min_complete_runs=2)
         self.assertTrue(self.plan.valid, self.plan.errors)
         self.payload = json.loads(json.dumps(self.plan.to_dict(), sort_keys=True))
@@ -202,10 +225,29 @@ class LocalizerFfxReplayTests(unittest.TestCase):
         runner = FakeRunner()
         result = execute_localizer_fixed_effects_plan(self.payload, runner=runner)
         self.assertEqual(result["status"], "ok", result["errors"])
+        for row in self.plan.output_path_rows:
+            if row.path_kind == "output_cope":
+                np.testing.assert_allclose(nib.load(row.path).get_fdata().ravel()[:2], [3, 6])
         for offset in (0, 3):
             for index, kind in enumerate(("cope", "varcope")):
                 self.assertEqual([Path(p).name for p in runner.calls[offset + index][3:]],
                                  [f"{kind}1.nii.gz", f"{kind}2.nii.gz"])
+
+    def test_preflight_every_visit_before_invocation(self):
+        def no_dispatch(plan):
+            runner = FakeRunner()
+            result = execute_localizer_fixed_effects_plan(plan, runner=runner)
+            self.assertEqual(result["status"], "error")
+            self.assertFalse(result["executed"])
+            self.assertFalse(runner.calls)
+
+        output = Path(self.plan.output_path_rows[-1].path)
+        output.parent.mkdir(parents=True)
+        output.touch()
+        no_dispatch(self.plan)
+        output.unlink()
+        _image(self.second.varcope_path, [1, 0, 0, 0])
+        no_dispatch(plan_localizer_fixed_effects(self.document, roots=self.roots))
 
     def test_edited_evidence_or_jobs_never_dispatch(self):
         for edit in (
@@ -275,7 +317,7 @@ class LocalizerFfxReplayTests(unittest.TestCase):
                 fsf = Path(row.design_path)
                 fsf.write_text(fsf.read_text() + 'set fmri(conname_real.2) "other"\n')
                 for kind in ("cope", "varcope"):
-                    (fsf.parent / f"stats/{kind}2.nii.gz").write_text("synthetic")
+                    _image(fsf.parent / f"stats/{kind}2.nii.gz", [3, 4, 0, 0])
         plan = plan_localizer_fixed_effects(self.document, roots=self.roots)
         self.assertTrue(plan.valid, plan.errors)
         Path(self.second.design_path).unlink()
@@ -323,7 +365,8 @@ class LocalizerFfxReplayTests(unittest.TestCase):
                 )
                 self.assertEqual(skipped["status"], "warning", skipped["errors"])
                 self.assertEqual(len(skipped["skipped_job_rows"]), 1)
-                self.assertEqual(runner.calls, payload["ffx_job_rows"][0]["commands"])
+                self.assertEqual([r["planned_argv"] for r in skipped["command_records"]],
+                                 payload["ffx_job_rows"][0]["commands"])
                 path.write_bytes(content)
 
     def test_skip_still_checks_missing_job_and_surviving_inputs(self):
@@ -339,7 +382,8 @@ class LocalizerFfxReplayTests(unittest.TestCase):
         runner = FakeRunner()
         result = execute_localizer_fixed_effects_plan(self.plan, runner=runner, missing_input_policy="skip")
         self.assertEqual(result["status"], "warning", result["errors"])
-        self.assertEqual(runner.calls, self.payload["ffx_job_rows"][0]["commands"])
+        self.assertEqual([r["planned_argv"] for r in result["command_records"]],
+                         self.payload["ffx_job_rows"][0]["commands"])
         before = _snapshot(self.roots["output-root"])
         Path(self.plan.inventory_rows[1].mask_path).write_text("changed")
         runner = FakeRunner()
@@ -369,6 +413,275 @@ class LocalizerFfxReplayTests(unittest.TestCase):
     def test_legacy_document_requires_regeneration(self):
         self.payload.pop("request", None)
         self.assert_rejected(self.payload)
+
+
+class LocalizerImageAndPublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.plan = _plan(self.root)
+        self.products = {
+            row.path_kind: Path(row.path) for row in self.plan.output_path_rows
+            if row.path_kind not in ("output_dir", "work_dir")
+        }
+
+    def seed_prior(self):
+        for kind, path in self.products.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("prior-" + kind)
+
+    def assert_prior(self):
+        for kind, path in self.products.items():
+            self.assertEqual(path.read_bytes(), ("prior-" + kind).encode())
+        self.assertFalse(list(self.root.rglob(".roi-runtime-*")))
+
+    def test_one_run_with_missing_exclusion_and_verified_mapping_status(self):
+        doc = _document()
+        doc["localizer_fixed_effects"]["run_exclusions"] = [{"id": "skip", "run_id": "run-b"}]
+        Path(self.plan.inventory_rows[1].design_path).unlink()
+        single = plan_localizer_fixed_effects(
+            doc, roots={"feat-root": self.root / "feat", "output-root": self.root / "output"},
+        )
+        fake = FakeRunner()
+
+        def run(args):
+            outcome = fake(args)
+            return {"returncode": outcome.returncode, "args": args, "argv": tuple(args)}
+
+        result = execute_localizer_fixed_effects_plan(single, runner=run)
+        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertEqual(len(fake.calls[0][3:]), 1)
+        self.assertEqual(len(fake.calls[1][3:]), 1)
+        self.assertEqual(single.excluded_run_rows[0].exclusion_id, "skip")
+        values = nib.load(self.products["output_cope"]).get_fdata()
+        np.testing.assert_array_equal(values.ravel(), [1, 2, 0, 0])
+
+    def test_scaled_integer_merge_compares_decoded_voxels_only_on_common_support(self):
+        fake = FakeRunner()
+
+        def scaled(args):
+            outcome = fake(args)
+            if args[0] == "fslmerge":
+                data = nib.load(args[2]).get_fdata()
+                data[1, :, :, :] = 11
+                image = nib.Nifti1Image((2 * data).astype(np.int16), np.eye(4))
+                image.header.set_xyzt_units("mm")
+                image.header.set_slope_inter(0.5, 0)
+                nib.save(image, args[2])
+            return outcome
+
+        result = execute_localizer_fixed_effects_plan(self.plan, runner=scaled)
+        self.assertEqual(result["status"], "ok", result["errors"])
+
+    def test_bad_input_geometry_support_and_data_fail_before_launch(self):
+        second = self.plan.inventory_rows[1]
+        for field, data, settings in (
+            ("mask_path", [1, 0, 0, 0], {}), ("mask_path", [1, .5, 0, 0], {}),
+            ("mask_path", [0, 0, 0, 0], {}), ("mask_path", [1, 1, 0, 0], {"dtype": np.complex64}),
+            ("cope_path", [1, 1, 0, 0], {"affine": np.diag([-1, 1, 1, 1])}),
+            ("cope_path", [1, 1, 0, 0], {"unit": "meter"}),
+            ("cope_path", [1, np.nan, 0, 0], {}), ("cope_path", np.ones((2, 2, 1, 1)), {}),
+            ("cope_path", [1, 2**53 + 1, 0, 0], {"dtype": np.int64}),
+            ("varcope_path", [0, 1, 0, 0], {}), ("varcope_path", [1, np.inf, 0, 0], {}),
+            ("varcope_path", [1, 1, 0, 0], {"dtype": np.complex64}),
+        ):
+            with self.subTest(field=field, data=data, settings=settings):
+                path = Path(getattr(second, field))
+                original = path.read_bytes()
+                _image(path, data, **settings)
+                plan = plan_localizer_fixed_effects(
+                    _document(), roots={"feat-root": self.root / "feat", "output-root": self.root / "output"},
+                )
+                runner = FakeRunner()
+                result = execute_localizer_fixed_effects_plan(plan, runner=runner)
+                path.write_bytes(original)
+                self.assertEqual(result["status"], "error")
+                self.assertFalse(runner.calls)
+                self.assertFalse(result["executed"])
+                self.assertFalse(self.products["design_file"].exists())
+
+    def test_every_command_failure_preserves_prior_products(self):
+        self.seed_prior()
+        for index in range(3):
+            with self.subTest(index=index):
+                result = execute_localizer_fixed_effects_plan(self.plan, runner=FakeRunner(fail_at=index), overwrite=True)
+                self.assertTrue(result["executed"])
+                self.assertEqual(result["failed_job_rows"][0]["failed_command_index"], index)
+                self.assert_prior()
+
+    def test_runner_status_and_invocation_must_be_verified(self):
+        result = execute_localizer_fixed_effects_plan(self.plan, runner=False)
+        self.assertEqual(result["status"], "error")
+        self.assertFalse(result["executed"])
+        self.assertFalse(result["command_records"])
+        for outcome in (False, None, 0.0, "0", object(), {"returncode": 1}, {"returncode": 0, "argv": ["other"]},
+                        subprocess.CompletedProcess(["other"], 0), subprocess.CompletedProcess([], False)):
+            with self.subTest(outcome=outcome):
+                result = execute_localizer_fixed_effects_plan(self.plan, runner=lambda args: outcome, overwrite=True)
+                self.assertEqual(result["status"], "error")
+                self.assertTrue(result["executed"])
+                self.assertEqual(len(result["command_records"]), 1)
+                self.assertEqual(result["command_records"][0]["status"], "failed")
+
+    def test_mapping_failure_preserves_diagnostics(self):
+        def failure(args):
+            return {"returncode": 42, "args": args, "stdout": "starting", "stderr": b"failed"}
+
+        result = execute_localizer_fixed_effects_plan(self.plan, runner=failure)
+        record = result["failed_job_rows"][0]["failed_command"]
+        self.assertEqual(record["returncode"], 42)
+        self.assertEqual(record["stdout_summary"], "starting")
+        self.assertEqual(record["stderr_summary"], "failed")
+
+    def test_single_file_masks_required_before_image_loading(self):
+        doc = _document()
+        roots = {"feat-root": self.root / "feat", "output-root": self.root / "output"}
+        source = doc["localizer_fixed_effects"]["feat_sources"][0]
+        for row in self.plan.inventory_rows:
+            folder = Path(row.feat_dir)
+            (folder / "pair.hdr").touch()
+            (folder / "linked.nii").symlink_to(folder / "pair.hdr")
+            _image(folder / "single.nii", [1, 1, 0, 0])
+            (folder / "valid.nii").symlink_to(folder / "single.nii")
+        for mask in ("pair.hdr", "linked.nii"):
+            with self.subTest(mask=mask), patch.object(nib, "load", side_effect=AssertionError) as load:
+                source["mask_file"] = mask
+                plan = plan_localizer_fixed_effects(doc, roots=roots)
+                self.assertFalse(plan.valid)
+                self.assertIn(".nii", str(plan.errors))
+                runner = FakeRunner()
+                execute_localizer_fixed_effects_plan(plan, runner=runner)
+                load.assert_not_called()
+                self.assertFalse(runner.calls)
+        source["mask_file"] = "valid.nii"
+        plan = plan_localizer_fixed_effects(doc, roots=roots)
+        result = execute_localizer_fixed_effects_plan(plan, runner=FakeRunner())
+        self.assertEqual(result["status"], "ok", result["errors"])
+
+    def test_runner_cannot_change_argv_in_place_or_report_conflicting_evidence(self):
+        def change(args):
+            args.append("--unexpected")
+            return subprocess.CompletedProcess(args, 0)
+
+        def conflict(args):
+            return {"argv": ["another"], "args": args, "returncode": 0}
+
+        for runner in (change, conflict):
+            result = execute_localizer_fixed_effects_plan(self.plan, runner=runner, overwrite=True)
+            self.assertEqual(result["command_records"][0]["status"], "failed")
+            self.assertNotIn("--unexpected", result["command_records"][0]["argv"])
+
+    def test_fresh_job_failing_after_writing_results_publishes_no_scientific_files(self):
+        fake = FakeRunner()
+
+        def late_failure(args):
+            outcome = fake(args)
+            if args[0] == "flameo":
+                outcome.returncode = 17
+            return outcome
+
+        result = execute_localizer_fixed_effects_plan(self.plan, runner=late_failure)
+        self.assertTrue(result["executed"])
+        self.assertEqual(result["failed_job_rows"][0]["failed_command_index"], 2)
+        self.assertEqual(result["completed_job_rows"], [])
+        self.assertFalse(any(path.exists() for path in self.products.values()))
+
+    def test_bad_merge_or_output_never_replaces_existing_files(self):
+        self.seed_prior()
+        for case in ("reverse_cope", "reverse_varcope", "merge_complex", "replace_after_merge",
+                     "bad_grid", "link", "hardlink", "empty", "zero_variance", "nan", "complex", "4d"):
+            fake = FakeRunner()
+
+            def corrupt(argv):
+                outcome = fake(argv)
+                if argv[0] == "fslmerge":
+                    path = Path(argv[2])
+                    if case == "merge_complex":
+                        _image(path, np.ones((2, 2, 1, 2)), dtype=np.complex64)
+                    elif case == "reverse_" + ("cope" if len(fake.calls) == 1 else "varcope"):
+                        _image(path, nib.load(path).get_fdata()[..., ::-1])
+                else:
+                    stats = _flag_path(argv, "--ld")
+                    path = stats / "cope1.nii.gz"
+                    if case == "replace_after_merge":
+                        _image(_flag_path(argv, "--cope"), np.ones((2, 2, 1, 2)))
+                    elif case == "bad_grid":
+                        _image(path, [1, 1, 0, 0], unit="meter")
+                    elif case in ("link", "hardlink"):
+                        path.unlink()
+                        other = stats / "varcope1.nii.gz"
+                        path.symlink_to(other) if case == "link" else path.hardlink_to(other)
+                    elif case == "zero_variance":
+                        _image(stats / "varcope1.nii.gz", [1, 0, 0, 0])
+                    elif case == "empty":
+                        path.write_bytes(b"")
+                    elif case == "nan":
+                        _image(path, [1, np.nan, 0, 0])
+                    elif case == "complex":
+                        _image(path, [1, 1, 0, 0], dtype=np.complex64)
+                    elif case == "4d":
+                        _image(path, np.ones((2, 2, 1, 1)))
+                return outcome
+
+            with self.subTest(case=case):
+                result = execute_localizer_fixed_effects_plan(self.plan, runner=corrupt, overwrite=True)
+                self.assertEqual(result["status"], "error")
+                self.assertFalse(result["completed_job_rows"])
+                if case.startswith("reverse") or case == "merge_complex":
+                    self.assertLess(len(fake.calls), 3)
+                self.assert_prior()
+
+    def test_changed_input_after_runner_return_stops_next_command(self):
+        fake = FakeRunner()
+
+        def change(args):
+            outcome = fake(args)
+            Path(self.plan.inventory_rows[1].mask_path).touch()
+            return outcome
+
+        result = execute_localizer_fixed_effects_plan(self.plan, runner=change)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(len(fake.calls), 1)
+        self.assertFalse(any(path.exists() for path in self.products.values()))
+
+    def test_preflight_alternate_suffix_and_strict_overwrite(self):
+        self.seed_prior()
+        source = Path(self.plan.inventory_rows[0].cope_path)
+        for alternate in (source.with_suffix(""), self.products["output_cope"].with_suffix(""), None):
+            with self.subTest(alternate=alternate):
+                if alternate:
+                    alternate.write_text("unrelated")
+                runner = FakeRunner()
+                result = execute_localizer_fixed_effects_plan(
+                    self.plan, runner=runner, overwrite=True if alternate else "false",
+                )
+                self.assertFalse(runner.calls)
+                self.assertFalse(result["executed"])
+                self.assert_prior()
+                if alternate:
+                    self.assertEqual(alternate.read_text(), "unrelated")
+                    alternate.unlink()
+
+    def test_promotion_failure_rolls_back_and_dangling_provenance_is_never_followed(self):
+        self.seed_prior()
+        provenance = self.products["design_file"].parent / "localizer_ffx_execution_provenance.json"
+        redirected = self.root / "redirected.json"
+        provenance.symlink_to(redirected)
+        replace = os.replace
+
+        def injected(source, target):
+            if Path(target) == self.products["merged_varcope"] and "candidate" in Path(source).parts:
+                raise OSError("promotion test")
+            return replace(source, target)
+
+        with patch("os.replace", side_effect=injected):
+            result = execute_localizer_fixed_effects_plan(self.plan, runner=FakeRunner(), overwrite=True)
+        self.assertEqual(result["status"], "error")
+        self.assertIn("promotion test", str(result))
+        self.assertTrue(result["expected_output_check_rows"])
+        self.assertFalse(any(check["published"] for check in result["expected_output_check_rows"]))
+        self.assertFalse(redirected.exists())
+        self.assertTrue(provenance.is_symlink())
+        self.assert_prior()
 
 
 class LocalizerFfxExecutionTests(unittest.TestCase):
@@ -405,13 +718,16 @@ class LocalizerFfxExecutionTests(unittest.TestCase):
             design_con = _path_by_kind(plan, "t_contrast_file")
             self.assertEqual(result["status"], "ok")
             self.assertEqual(len(result["completed_job_rows"]), 1)
+            self.assertTrue(all(check["published"] for check in result["expected_output_check_rows"]))
             self.assertEqual([call[0] for call in runner.calls], ["fslmerge", "fslmerge", "flameo"])
             self.assertTrue(output_cope.is_file())
             self.assertTrue(output_varcope.is_file())
             self.assertTrue(output_mask.is_file())
             self.assertIn("/NumPoints 2", design_mat.read_text(encoding="utf-8"))
             self.assertIn("/NumContrasts 1", design_con.read_text(encoding="utf-8"))
-            self.assertFalse((design_mat.parent / "design.grp").exists())
+            self.assertTrue((design_mat.parent / "design.grp").is_file())
+            for path, values in ((output_cope, [3, 6]), (output_varcope, [.75, .8]), (output_mask, [1, 1])):
+                np.testing.assert_allclose(nib.load(path).get_fdata().ravel()[:2], values)
             json.dumps(result, allow_nan=False, sort_keys=True)
 
     def test_command_vectors_are_passed_exactly_as_argv_lists_with_spaces(self) -> None:
@@ -420,11 +736,13 @@ class LocalizerFfxExecutionTests(unittest.TestCase):
             plan = _plan(root, spaces=True)
             runner = FakeRunner()
 
-            execute_localizer_fixed_effects_plan(plan, runner=runner)
+            result = execute_localizer_fixed_effects_plan(plan, runner=runner)
 
         expected = [list(command) for command in plan.ffx_job_rows[0].commands]
-        self.assertEqual(runner.calls, expected)
-        self.assertTrue(any("output root with spaces" in arg for call in runner.calls for arg in call))
+        self.assertEqual([r["argv"] for r in result["command_records"]], runner.calls)
+        self.assertEqual([r["planned_argv"] for r in result["command_records"]], expected)
+        self.assertTrue(any("output root with spaces" in arg for call in expected for arg in call))
+        self.assertNotEqual(runner.calls[0][2], expected[0][2])
         self.assertTrue(any("feat root with spaces" in arg for call in runner.calls for arg in call))
 
     def test_design_files_are_written_only_during_execution(self) -> None:
@@ -477,7 +795,7 @@ class LocalizerFfxExecutionTests(unittest.TestCase):
             result = execute_localizer_fixed_effects_plan(plan, runner=FakeRunner(), overwrite=True)
 
             self.assertEqual(result["status"], "ok")
-            self.assertEqual(output_cope.read_text(encoding="utf-8"), "fixed effects cope\n")
+            np.testing.assert_allclose(nib.load(output_cope).get_fdata().ravel()[:2], [3, 6])
             self.assertEqual(extra_output.read_text(encoding="utf-8"), "keep output\n")
             self.assertEqual(extra_work.read_text(encoding="utf-8"), "keep work\n")
 
@@ -496,6 +814,7 @@ class LocalizerFfxExecutionTests(unittest.TestCase):
         self.assertEqual(failed["failed_job_rows"][0]["reason"], "missing_inputs")
         self.assertEqual(fail_runner.calls, [])
         self.assertEqual(skipped["status"], "warning")
+        self.assertFalse(skipped["executed"])
         self.assertEqual(skipped["skipped_job_rows"][0]["reason"], "missing_inputs")
         self.assertEqual(skip_runner.calls, [])
 

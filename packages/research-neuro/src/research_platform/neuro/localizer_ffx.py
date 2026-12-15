@@ -997,6 +997,19 @@ _ESTIMATE_NAME = re.compile(r"(?:var)?cope[0-9]+\.nii(?:\.gz)?", re.IGNORECASE)
 _REVISION_FIELDS = ("dev", "ino", "size", "mtime_ns", "ctime_ns")
 
 
+def _file_revision(path: Path, resolved: Path, info: os.stat_result | None) -> dict[str, Any]:
+    revision = {k: getattr(info, f"st_{k}") for k in _REVISION_FIELDS} if info else {}
+    if path != resolved:
+        revision["resolved"] = str(resolved)
+        try:
+            link = path.lstat()
+        except FileNotFoundError:
+            return revision
+        if stat.S_ISLNK(link.st_mode):
+            revision["link"] = [link.st_dev, link.st_ino, link.st_ctime_ns]
+    return revision
+
+
 @dataclass
 class _PlanPaths:
     """Track physical observations and path prefixes without pairwise comparisons."""
@@ -1017,6 +1030,10 @@ class _PlanPaths:
 
     def inspect(self, path: Path, root: Path, role: str, *, required: bool = True) -> bool:
         resolved = self.reserve(path, root, role)
+        if required and role in {"mask", "COPE", "VARCOPE"}:
+            for image in (path, resolved):
+                if not image.name.endswith((".nii", ".nii.gz")):
+                    raise ValueError(f"Use a single-file .nii or .nii.gz {role}, including link targets: {image}.")
         record = required and role != "FEAT directory"
         name = str(path)
         try:
@@ -1030,7 +1047,7 @@ class _PlanPaths:
                 raise ValueError(f"Invalid saved revision for missing {role}: {path}.")
             self.absent.add(name)
             self.revisions[name] = {k: old[k] for k in _REVISION_FIELDS}
-            self._record_link(path, resolved)
+            self.revisions[name].update(_file_revision(path, resolved, None))
             return True
         expected = stat.S_ISDIR if role == "FEAT directory" else stat.S_ISREG
         if not expected(info.st_mode):
@@ -1042,21 +1059,8 @@ class _PlanPaths:
                 raise ValueError(f"{role} {path} reuses {other_role} {other_path}. Supply distinct observations.")
         self.owners[key] = (role, path)
         if record:
-            self.revisions[name] = {k: getattr(info, f"st_{k}") for k in _REVISION_FIELDS}
-            self._record_link(path, resolved)
+            self.revisions[name] = _file_revision(path, resolved, info)
         return True
-
-    def _record_link(self, path: Path, resolved: Path) -> None:
-        if path == resolved:
-            return
-        revision = self.revisions[str(path)]
-        revision["resolved"] = str(resolved)
-        try:
-            link = path.lstat()
-        except FileNotFoundError:
-            return
-        if stat.S_ISLNK(link.st_mode):
-            revision["link"] = [link.st_dev, link.st_ino, link.st_ctime_ns]
 
     def design(self, path: Path) -> FslContrastNameParseResult:
         revision = self.revisions[str(path)]
@@ -1344,6 +1348,7 @@ def _plan_job(
         ("merged_varcope", merged_varcope),
         ("design_file", design_file),
         ("t_contrast_file", t_contrast_file),
+        ("cov_split_file", plan.cov_split_file),
         ("output_cope", output_dir / "stats" / "cope1.nii.gz"),
         ("output_varcope", output_dir / "stats" / "varcope1.nii.gz"),
         ("output_mask", output_dir / "mask.nii.gz"),

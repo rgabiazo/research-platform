@@ -756,6 +756,7 @@ class LocalizerFfxPlanTests(unittest.TestCase):
             kinds,
             {
                 "design_file",
+                "cov_split_file",
                 "merged_cope",
                 "merged_varcope",
                 "output_cope",

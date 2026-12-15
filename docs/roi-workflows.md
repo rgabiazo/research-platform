@@ -771,7 +771,7 @@ entry with a unique `id`, optional `reason` and matching `selectors` such as
 exclusion lists. Keep the remaining selection nonempty.
 
 The positive integer `min_complete_runs` defaults to 1. Choose a higher
-minimum to require more independent runs per job. Inspect `inventory_rows`,
+minimum to require more runs per job. Inspect `inventory_rows`,
 `excluded_run_rows` and `missing_input_rows`. Missing inputs or other
 errors invalidate the plan and leave no jobs. One run can be planned when
 the minimum is 1. This says nothing about population effects.
@@ -838,6 +838,68 @@ The checks include design file hashes, resolved paths and local file
 metadata (device, inode, size, modification and status-change times).
 They cannot prove image contents or guard against concurrent changes.
 Copies on another filesystem need a fresh plan.
+
+### Executing a localizer job in Python
+
+Execution needs NumPy and NiBabel. Calling
+`execute_localizer_fixed_effects_plan(plan)` in the same module uses local
+FSL by default. Put `fslmerge` and `flameo` on `PATH` and set
+`FSLOUTPUTTYPE=NIFTI_GZ`. Synthetic tests use a simulated runner. Live FSL
+behavior remains unverified. Check the results with your FSL installation
+before scientific use. The estimates concern only the supplied runs. Degrees of
+freedom, t or z statistics, population inference and equivalence to a
+complete FEAT analysis are outside this contract.
+
+Execution checks all selected jobs before launching the first command.
+Use single-file NIfTI images (`.nii` or `.nii.gz`) for all masks and
+estimates, including link targets inside the source root. Paired
+`.hdr` and `.img` files are unsupported. Supply real scalar 3D images
+with matching shape, affine and spatial units. Every run mask must be
+binary and cover exactly the same nonempty
+set of voxels. On these voxels, COPE values must be finite and VARCOPE
+values finite and positive. Resolve grid or coverage differences explicitly
+before replanning. Grid agreement cannot establish registration, independent
+observations, common effect units or contrast direction.
+
+The two merges use the same sorted run order. Each merged volume must
+match the corresponding input exactly on the common support. The one-group
+design supplies `design.grp` via `--cs` to `flameo --runmode=fe`, with
+`--ld` pointing at a fresh `stats` directory. After checking both new
+estimates, the executor writes the common mask. A completed job publishes
+only these planned files plus an execution record when it can write one.
+
+- The work directory holds `design.mat`, `design.con`, `design.grp`,
+  `merged_cope.nii.gz` and `merged_varcope.nii.gz`.
+- The output directory holds `stats/cope1.nii.gz`, `stats/varcope1.nii.gz`
+  and `mask.nii.gz`.
+
+Existing planned files block the entire batch before launch unless you
+pass `overwrite=True`. Resolve competing `.nii` and `.nii.gz` names before
+running. Replacements are staged and rolled back together per job on
+ordinary failure. Earlier jobs remain published and later jobs can still
+succeed after a runtime error. For a retry, generate and review a fresh
+plan for just the failed jobs with all their original runs, or deliberately
+replace the full set with `overwrite=True`. If rollback fails, preserve
+the retained staging files for recovery and inspect the affected paths
+before retrying.
+
+An attempted job can leave a separate `localizer_ffx_execution_provenance*.json`
+in the work directory even on failure. The returned dictionary uses
+`command_records` and `expected_output_check_rows`. The saved record uses
+`commands` and `expected_output_checks`. In the command records, compare
+`planned_argv` with the actual staged `argv`. Temporary paths normally
+disappear. In `expected_output_check_rows`, `present` describes a staged
+file and `published` records successful promotion. Use
+`completed_job_rows` to identify published results and
+`failed_job_rows` to diagnose failures. `executed` only indicates that a
+runner was invoked.
+
+In `research_platform.neuro.fsl.flame`, the standalone
+`write_fixed_effects_design` creates three new files and has no overwrite
+option. Choose a fresh directory without symlink redirection. The
+`build_fixed_effects_command_plan` helper only prepares argument lists.
+Running them directly bypasses the executor's image checks, staging and
+rollback.
 
 ## Example: Coordinate Sphere ROI
 
