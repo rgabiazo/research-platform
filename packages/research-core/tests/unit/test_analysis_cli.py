@@ -32,6 +32,11 @@ from research_platform.core.config import (
 from research_platform.core.paths import run_path, workspace_paths
 
 
+def _successful_submit(plan, job="123"):
+    return {"command": plan["submit_command"], "returncode": 0, "stdout": job + "\n", "stderr": "",
+            "ok": True, "job_id": job, "cluster": ""}
+
+
 def _successful_stage(plan):
     commands = [*plan["prepare_commands"], *(entry["command"] for entry in plan["push_commands"])]
     return {"ok": True, "returncode": 0, "commands": [{"command": argv, "returncode": 0} for argv in commands]}
@@ -1145,6 +1150,23 @@ class AnalysisCliTests(unittest.TestCase):
                     self.assertFalse(runs.exists())
                     self.assertFalse(batch.with_name("new.tsv").exists())
 
+    def test_bids_submission_rejects_contradictory_feat_acknowledgement(self):
+        root, cli, _, _, _ = self._scope_fixture()
+
+        def mismatch(plan):
+            return _successful_submit(plan) | {"stdout": "517\n"}
+
+        with (
+            mock.patch("research_platform.core.cli.execute_stage_plan", side_effect=_successful_stage),
+            mock.patch("research_platform.core.cli.execute_submit_plan", side_effect=mismatch) as submit,
+        ):
+            code, output = cli("run", "submit", "analysis", "bids", "--run-id", "mismatch", "--execute")
+        submit.assert_called_once()
+        self.assertEqual(code, 1)
+        self.assertIn("scheduler", output)
+        status = load_yaml(root / "artifacts/runs/mismatch/status.yaml")
+        self.assertEqual((status["state"], status["job_id"]), ("submit-uncertain", ""))
+
     def test_bids_submission_keeps_the_reviewed_profile_when_omitted(self):
         root, cli, _, _, _ = self._scope_fixture()
         config = root / "synthetic.yaml"
@@ -1154,7 +1176,7 @@ class AnalysisCliTests(unittest.TestCase):
             cli(*base, "--config", str(config), "--role", "login")
         with (
             mock.patch("research_platform.core.cli.execute_stage_plan", side_effect=_successful_stage) as stage,
-            mock.patch("research_platform.core.cli.execute_submit_plan", return_value={"ok": True, "job_id": "123"}),
+            mock.patch("research_platform.core.cli.execute_submit_plan", side_effect=_successful_submit),
         ):
             self.assertEqual(cli(*base, "--execute")[0], 0)
         stage.assert_called_once()
@@ -1172,7 +1194,7 @@ class AnalysisCliTests(unittest.TestCase):
         with (
             mock.patch("research_platform.core.cli.build_stage_plan", side_effect=AssertionError),
             mock.patch("research_platform.core.cli.execute_stage_plan", side_effect=_successful_stage) as stage,
-            mock.patch("research_platform.core.cli.execute_submit_plan", return_value={"ok": True, "job_id": "123"}) as submit,
+            mock.patch("research_platform.core.cli.execute_submit_plan", side_effect=_successful_submit) as submit,
         ):
             code, _ = cli("run", "submit", *base, "--subject-id", "sub-007", "--row-run-id", "run-02",
                           "--task-id", "task-study", "--execute")

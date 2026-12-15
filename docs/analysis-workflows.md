@@ -155,7 +155,11 @@ Every other existing-root use fails closed before a subprocess or mutation. A
 second plan, second execution, cross-workflow collision, changed request,
 foreign or unexpected payload, malformed control file, modified script, or a
 root in `running`, `failed`, `succeeded`, `completed`, `staged`, `submitted`,
-stage/submit-failed, cancellation-related, or unknown state is never reused.
+`stage-failed`, `submit-failed`, `submit-uncertain`, cancellation-related, or
+unknown state is never reused. A submitted job still needs a separate
+completion check. For an uncertain submission, [reconcile scheduler
+records](how-to/hpc-troubleshooting.md#uncertain-slurm-submission) before
+planning any further work.
 There is no run overwrite, resume, retry, replace, force, or automatic takeover
 option.
 

@@ -61,6 +61,11 @@ from research_platform.core.config import (
 )
 
 
+def _successful_submit(plan, job="123"):
+    return {"command": plan["submit_command"], "returncode": 0, "stdout": job + "\n", "stderr": "",
+            "ok": True, "job_id": job, "cluster": ""}
+
+
 def _successful_stage(plan):
     commands = [*plan["prepare_commands"], *(entry["command"] for entry in plan["push_commands"])]
     return {"ok": True, "returncode": 0, "commands": [{"command": argv, "returncode": 0} for argv in commands]}
@@ -1140,7 +1145,7 @@ class CoreCliTests(unittest.TestCase):
 
                 with mock.patch("research_platform.core.cli.execute_stage_plan", side_effect=transfer) as stage:
                     if name == "success":
-                        with mock.patch("research_platform.core.cli.execute_submit_plan", return_value={"ok": True}) as submit:
+                        with mock.patch("research_platform.core.cli.execute_submit_plan", side_effect=_successful_submit) as submit:
                             self.assertEqual(cli("submit", name, "--subject-id", "sub-001", "--execute")[0], 0)
                             submit.assert_called_once()
                     else:
@@ -2832,14 +2837,7 @@ class CoreCliTests(unittest.TestCase):
             ) as stage_mock:
                 with mock.patch(
                     "research_platform.core.cli.execute_submit_plan",
-                    return_value={
-                        "ok": True,
-                        "returncode": 0,
-                        "command": ["ssh", "example-hpc", "cd remote/run && sbatch submit.sbatch"],
-                        "stdout": "Submitted batch job 12345\n",
-                        "stderr": "",
-                        "job_id": "12345",
-                    },
+                    side_effect=lambda plan: _successful_submit(plan, "12345"),
                 ) as submit_mock:
                     exit_code, output = self._run_cli(
                         ["run", "submit", "preprocess", "bids", "--run-id", "unit-submit-bids", "--execute"],
@@ -3018,7 +3016,7 @@ class CoreCliTests(unittest.TestCase):
                 with (
                     self.subTest(extra=extra), redirect_stderr(io.StringIO()),
                     mock.patch.object(core_cli, "execute_stage_plan", return_value={"ok": True}) as stage,
-                    mock.patch.object(core_cli, "execute_submit_plan", return_value={"ok": True}) as submit,
+                    mock.patch.object(core_cli, "execute_submit_plan", side_effect=_successful_submit) as submit,
                     mock.patch.object(core_cli.subprocess, "run", side_effect=AssertionError("unexpected process")),
                 ):
                     for run_id in ("review", "fresh"):
@@ -3068,6 +3066,58 @@ class CoreCliTests(unittest.TestCase):
             )
 
         return workspace / "artifacts/runs", workspace / table, spec, cli
+
+    def test_submit_acknowledgement_must_match_raw_command_and_job(self):
+        for workflow in ("preprocess", "tabular"):
+            if workflow == "preprocess":
+                runs, _, run_cli = self._bids_submission_fixture()
+
+                def cli(name):
+                    return run_cli("submit", name, "--execute")
+            else:
+                runs, _, _, run_cli = self._tabular_submit_fixture()
+
+                def cli(name):
+                    return run_cli(name, "--execute")
+
+            for name in ("success", "job", "cluster", "host", "code", "lost", "failure", "duplicate", "empty"):
+                def submit(plan):
+                    reply = {
+                        "command": plan["submit_command"], "returncode": 0, "ok": True,
+                        "stdout": "517;site", "stderr": "", "job_id": "517", "cluster": "site",
+                    }
+                    if name == "host":
+                        plan["submit_command"][1] = "different"
+                    elif name == "lost":
+                        return None
+                    elif name == "code":
+                        reply["returncode"] = 7
+                    elif name == "job":
+                        reply["job_id"] = "8877"
+                    elif name == "cluster":
+                        reply["cluster"] = "other"
+                    elif name == "failure":
+                        reply["stderr"] = "sbatch: error: Batch job submission failed: Invalid account"
+                    elif name == "duplicate":
+                        reply["stderr"] = "sbatch: 517;site"
+                    elif name == "empty":
+                        reply["stderr"] = "sbatch: error: Job script is empty!"
+                    return reply
+
+                with (
+                    self.subTest(workflow=workflow, name=name),
+                    mock.patch.object(core_cli, "execute_stage_plan", side_effect=_successful_stage),
+                    mock.patch.object(core_cli, "execute_submit_plan", side_effect=submit) as dispatch,
+                ):
+                    code, output = cli(name)
+                    dispatch.assert_called_once()
+                    status = load_yaml(runs / name / "status.yaml")
+                    if name == "success":
+                        self.assertEqual((code, status["state"], status["job_id"], status["cluster"]), (0, "submitted", "517", "site"))
+                    else:
+                        self.assertEqual(code, 7 if name == "code" else 1)
+                        self.assertEqual((status["state"], status["job_id"]), ("submit-uncertain", ""))
+                        self.assertIn("scheduler", output)
 
     def test_tabular_submit_resolves_absolute_aliases_and_rechecks_target(self):
         _, table, spec, cli = self._tabular_submit_fixture()
@@ -3173,7 +3223,7 @@ class CoreCliTests(unittest.TestCase):
                 self.subTest(kind=kind, missing=missing),
                 mock.patch.object(provision, "exclude_file_paths", side_effect=transient),
                 mock.patch.object(core_cli, "execute_stage_plan", side_effect=_successful_stage) as stage,
-                mock.patch.object(core_cli, "execute_submit_plan", return_value={"ok": True}) as submit,
+                mock.patch.object(core_cli, "execute_submit_plan", side_effect=_successful_submit) as submit,
             ):
                 with self.assertRaisesRegex(SystemExit, "exclusion"):
                     cli("submit", f"{kind}-{missing}", "--execute")
@@ -3196,7 +3246,7 @@ class CoreCliTests(unittest.TestCase):
                 self.subTest(builder=builder.__name__),
                 mock.patch.object(builder, "_normalize_exclude_files", side_effect=omit_global),
                 mock.patch.object(core_cli, "execute_stage_plan", side_effect=_successful_stage) as stage,
-                mock.patch.object(core_cli, "execute_submit_plan", return_value={"ok": True}) as submit,
+                mock.patch.object(core_cli, "execute_submit_plan", side_effect=_successful_submit) as submit,
             ):
                 with self.assertRaisesRegex(SystemExit, "exclusion"):
                     cli(f"argv-{len(flags)}", *flags, "--execute")
@@ -3212,7 +3262,7 @@ class CoreCliTests(unittest.TestCase):
             with (
                 self.subTest(name=name),
                 mock.patch.object(core_cli, "execute_stage_plan", side_effect=_successful_stage) as stage,
-                mock.patch.object(core_cli, "execute_submit_plan", return_value={"ok": True}),
+                mock.patch.object(core_cli, "execute_submit_plan", side_effect=_successful_submit),
             ):
                 if name == "exclude.common.txt":
                     with self.assertRaises(SystemExit):
@@ -3250,7 +3300,7 @@ class CoreCliTests(unittest.TestCase):
                 self.subTest(timing=timing),
                 mock.patch.object(core_cli, "execute_stage_plan", side_effect=transfer) as stage,
                 mock.patch.object(core_cli, "write_status", side_effect=write),
-                mock.patch.object(core_cli, "execute_submit_plan", return_value={"ok": True}) as submit,
+                mock.patch.object(core_cli, "execute_submit_plan", side_effect=_successful_submit) as submit,
             ):
                 with self.assertRaises(SystemExit):
                     cli("submit", timing, "--execute")
@@ -3271,7 +3321,7 @@ class CoreCliTests(unittest.TestCase):
         with (
             mock.patch.object(core_cli, "execute_stage_plan", wraps=execute_stage_plan),
             mock.patch("subprocess.run", side_effect=prepare) as child,
-            mock.patch.object(core_cli, "execute_submit_plan", return_value={"ok": True}) as submit,
+            mock.patch.object(core_cli, "execute_submit_plan", side_effect=_successful_submit) as submit,
         ):
             self.assertEqual(cli("changed", "--execute")[0], 1)
             self.assertTrue(child.called)
@@ -3407,7 +3457,7 @@ class CoreCliTests(unittest.TestCase):
                         self.subTest(reuse=reuse, timing=timing, item=item),
                         mock.patch.object(core_cli, "write_status", side_effect=write),
                         mock.patch.object(core_cli, "execute_stage_plan", side_effect=transfer) as stage,
-                        mock.patch.object(core_cli, "execute_submit_plan", return_value={"ok": True}) as submit,
+                        mock.patch.object(core_cli, "execute_submit_plan", side_effect=_successful_submit) as submit,
                     ):
                         with self.assertRaises(SystemExit):
                             cli(name, "--execute")
@@ -3439,7 +3489,7 @@ class CoreCliTests(unittest.TestCase):
             with (
                 self.subTest(fault=fault),
                 mock.patch.object(core_cli, "execute_stage_plan", side_effect=transfer),
-                mock.patch.object(core_cli, "execute_submit_plan", return_value={"ok": True}) as submit,
+                mock.patch.object(core_cli, "execute_submit_plan", side_effect=_successful_submit) as submit,
             ):
                 self.assertEqual(cli(name, "--execute")[0], 7 if fault == 7 else 1)
                 submit.assert_not_called()
@@ -3511,7 +3561,7 @@ class CoreCliTests(unittest.TestCase):
                 self.subTest(reuse=reuse),
                 mock.patch.object(core_cli.remote_run.ReviewedTable, "read", wraps=read) as hashed,
                 mock.patch.object(core_cli, "execute_stage_plan", side_effect=stage) as staged,
-                mock.patch.object(core_cli, "execute_submit_plan", return_value={"ok": True, "job_id": "123"}) as submit,
+                mock.patch.object(core_cli, "execute_submit_plan", side_effect=_successful_submit) as submit,
             ):
                 self.assertEqual(cli(name, "--execute")[0], 0)
                 hashed.assert_called_once_with(table)
@@ -3562,7 +3612,7 @@ class CoreCliTests(unittest.TestCase):
             with (
                 self.subTest(timing=timing),
                 mock.patch.object(core_cli, "execute_stage_plan", side_effect=change_port) as stage,
-                mock.patch.object(core_cli, "execute_submit_plan", return_value={"ok": True}) as submit,
+                mock.patch.object(core_cli, "execute_submit_plan", side_effect=_successful_submit) as submit,
             ):
                 if timing == "unchanged":
                     self.assertEqual(cli(timing, *options, "--execute")[0], 0)
@@ -3633,18 +3683,13 @@ class CoreCliTests(unittest.TestCase):
                     self.assertTrue(payload["submission"]["submit_command"])
 
     def test_run_submit_analysis_variants_execute_each_remote_boundary_once(self) -> None:
-        submit_result = {
-            "ok": True,
-            "returncode": 0,
-            "command": ["ssh", "example-hpc", "cd remote/run && sbatch submit.sbatch"],
-            "stdout": "Submitted batch job 24680\n",
-            "stderr": "",
-            "job_id": "24680",
-        }
+        def submit_result(plan):
+            return _successful_submit(plan, "24680")
+
         with tempfile.TemporaryDirectory() as tmp_dir:
             artifact_root = Path(tmp_dir) / "artifacts"
             with mock.patch("research_platform.core.cli.execute_stage_plan", side_effect=_successful_stage) as stage_mock:
-                with mock.patch("research_platform.core.cli.execute_submit_plan", return_value=submit_result) as submit_mock:
+                with mock.patch("research_platform.core.cli.execute_submit_plan", side_effect=submit_result) as submit_mock:
                     exit_code, _ = self._run_cli(
                         ["run", "submit", "analysis", "bids", "--run-id", "unit-submit-analysis-execute", "--execute"],
                         artifact_root,
@@ -3674,7 +3719,7 @@ class CoreCliTests(unittest.TestCase):
                 },
             )
             with mock.patch("research_platform.core.cli.execute_stage_plan", side_effect=_successful_stage) as stage_mock:
-                with mock.patch("research_platform.core.cli.execute_submit_plan", return_value=submit_result) as submit_mock:
+                with mock.patch("research_platform.core.cli.execute_submit_plan", side_effect=submit_result) as submit_mock:
                     exit_code, _ = self._run_cli_for_workspace(
                         [
                             "run",
@@ -3809,14 +3854,7 @@ class CoreCliTests(unittest.TestCase):
             ) as stage_mock:
                 with mock.patch(
                     "research_platform.core.cli.execute_submit_plan",
-                    return_value={
-                        "ok": True,
-                        "returncode": 0,
-                        "command": ["ssh", "example-hpc", "cd remote/run && sbatch submit.sbatch"],
-                        "stdout": "Submitted batch job 98765\n",
-                        "stderr": "",
-                        "job_id": "98765",
-                    },
+                    side_effect=lambda plan: _successful_submit(plan, "98765"),
                 ) as submit_mock:
                     exit_code, output = self._run_cli_for_workspace(
                         [
@@ -3904,14 +3942,7 @@ class CoreCliTests(unittest.TestCase):
             ):
                 with mock.patch(
                     "research_platform.core.cli.execute_submit_plan",
-                    return_value={
-                        "ok": True,
-                        "returncode": 0,
-                        "command": ["ssh", "example-hpc", "cd remote/run && sbatch submit.sbatch"],
-                        "stdout": "Submitted batch job 24680\n",
-                        "stderr": "",
-                        "job_id": "24680",
-                    },
+                    side_effect=lambda plan: _successful_submit(plan, "24680"),
                 ):
                     exit_code, _ = self._run_cli_for_workspace(
                         ["run", "submit", "preprocess", "bids", "--run-id", "unit-submit-shebang", "--execute"],
@@ -3971,14 +4002,7 @@ class CoreCliTests(unittest.TestCase):
             ):
                 with mock.patch(
                     "research_platform.core.cli.execute_submit_plan",
-                    return_value={
-                        "ok": True,
-                        "returncode": 0,
-                        "command": ["ssh", "example-hpc", "cd remote/run && sbatch submit.sbatch"],
-                        "stdout": "Submitted batch job 24680\n",
-                        "stderr": "",
-                        "job_id": "24680",
-                    },
+                    side_effect=lambda plan: _successful_submit(plan, "24680"),
                 ):
                     exit_code, _ = self._run_cli_for_workspace(
                         ["run", "submit", "preprocess", "bids", "--run-id", "unit-submit-setup", "--execute"],
@@ -4344,14 +4368,7 @@ class CoreCliTests(unittest.TestCase):
             ) as stage_mock:
                 with mock.patch(
                     "research_platform.core.cli.execute_submit_plan",
-                    return_value={
-                        "ok": True,
-                        "returncode": 0,
-                        "command": ["ssh", "alice@cluster.example", "cd remote/run && sbatch submit.sbatch"],
-                        "stdout": "Submitted batch job 54321\n",
-                        "stderr": "",
-                        "job_id": "54321",
-                    },
+                    side_effect=lambda plan: _successful_submit(plan, "54321"),
                 ) as submit_mock:
                     os.chdir(project_root / "config")
                     try:
@@ -6401,14 +6418,9 @@ class CoreCliTests(unittest.TestCase):
             self.assertEqual(_filesystem_snapshot(run_root), before)
 
     def test_remote_tabular_analysis_plan_transitions_once_to_mocked_submit(self) -> None:
-        submit_result = {
-            "ok": True,
-            "returncode": 0,
-            "command": ["ssh", "example-hpc", "cd remote/run && sbatch submit.sbatch"],
-            "stdout": "Submitted batch job 24680\n",
-            "stderr": "",
-            "job_id": "24680",
-        }
+        def submit_result(plan):
+            return _successful_submit(plan, "24680")
+
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir) / "workspace"
             artifact_root = workspace_root / "artifacts"
@@ -6471,7 +6483,7 @@ class CoreCliTests(unittest.TestCase):
                 "research_platform.core.cli.execute_stage_plan", side_effect=_successful_stage
             ) as stage_mock:
                 with mock.patch(
-                    "research_platform.core.cli.execute_submit_plan", return_value=submit_result
+                    "research_platform.core.cli.execute_submit_plan", side_effect=submit_result
                 ) as submit_mock:
                     execute_exit, _ = self._run_cli_for_workspace(
                         [*args, "--execute"],
@@ -6623,14 +6635,9 @@ class CoreCliTests(unittest.TestCase):
             submit_mock.assert_not_called()
 
     def test_bids_submit_preserves_existing_plan_to_execute_transition(self) -> None:
-        submit_result = {
-            "ok": True,
-            "returncode": 0,
-            "command": ["ssh", "example-hpc", "cd remote/run && sbatch submit.sbatch"],
-            "stdout": "Submitted batch job 13579\n",
-            "stderr": "",
-            "job_id": "13579",
-        }
+        def submit_result(plan):
+            return _successful_submit(plan, "13579")
+
         with tempfile.TemporaryDirectory() as tmp_dir:
             artifact_root = Path(tmp_dir) / "artifacts"
             args = [
@@ -6652,7 +6659,7 @@ class CoreCliTests(unittest.TestCase):
                 "research_platform.core.cli.execute_stage_plan", side_effect=_successful_stage
             ) as stage_mock:
                 with mock.patch(
-                    "research_platform.core.cli.execute_submit_plan", return_value=submit_result
+                    "research_platform.core.cli.execute_submit_plan", side_effect=submit_result
                 ) as submit_mock:
                     execute_exit, _ = self._run_cli([*args, "--execute"], artifact_root, extra_env=SLURM_ROOTS)
             self.assertEqual(plan_exit, 0)

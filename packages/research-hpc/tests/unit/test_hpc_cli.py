@@ -8,6 +8,7 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -665,11 +666,11 @@ class HpcCliTests(unittest.TestCase):
             self.assertEqual(child.call_args_list[0].args[0], preview["prepare_commands"][0])
             self.assertEqual(child.call_args_list[1].args[0][0], "rsync")
             child.reset_mock()
-            child.return_value = mock.Mock(returncode=0, stdout="Submitted batch job 123\n", stderr="")
+            child.return_value = SimpleNamespace(args=preview["submit_command"], returncode=0, stdout="123\n", stderr="")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["submit", "--run-root", str(run), "--execute"]), 0)
             child.assert_called_once()
-            self.assertEqual(child.call_args.args[0][-1], f"cd {remote} && sbatch submit.sbatch")
+            self.assertEqual(child.call_args.args[0][-1], f"cd {remote} && sbatch --parsable submit.sbatch")
 
     def test_stage_destination_failures_stop_and_identify_remote_directory(self):
         _, cli = self._stage_destination_fixture()
@@ -843,20 +844,53 @@ class HpcCliTests(unittest.TestCase):
             self.assertNotIn("execution", report)
             run_mock.assert_not_called()
 
+    def test_submit_acknowledgement_rechecked_by_standalone_cli(self):
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("subprocess.run", side_effect=AssertionError))
+        self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        command = ["ssh", "example", "cd /run && sbatch --parsable submit.sbatch"]
+        write_run_manifest(root, {"run_id": "run", "hpc": {"submit_command": command}})
+        write_status(root, {"run_id": "run", "state": "staged"})
+        valid = {"command": command, "job_id": "517", "cluster": "site", "ok": True,
+                 "stdout": "517;site", "stderr": "", "returncode": 0}
+        for reply in (valid, None, [], OSError("lost reply"), valid | {"stdout": b"517;site"},
+                      valid | {"stderr": "sbatch: 517;site\n"},
+                      valid | {"stderr": "sbatch: error: Job script is empty!"},
+                      valid | {"job_id": 517}, valid | {"error": "the command failed"},
+                      valid | {"cluster": "other"}, valid | {"ok": 1}, valid | {"returncode": 256},
+                      valid | {"returncode": False}, valid | {"command": command[:-1]}):
+            output = io.StringIO()
+            with (
+                self.subTest(reply=reply),
+                mock.patch("research_platform.hpc.cli.execute_submit_plan", side_effect=[reply]) as dispatch,
+                contextlib.redirect_stdout(output),
+            ):
+                code = main(["submit", "--run-root", str(root), "--execute"])
+                dispatch.assert_called_once()
+                execution = json.loads(output.getvalue())["execution"]
+                self.assertEqual(execution["command"], command)
+                if reply is valid:
+                    self.assertEqual((code, execution["job_id"], execution["cluster"]), (0, "517", "site"))
+                else:
+                    self.assertEqual((code, execution["job_id"], execution["cluster"]), (1, "", ""))
+                    self.assertIn("scheduler", execution["error"])
+
     def test_submit_execute_runs_manifest_command_once_and_extracts_job_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             run_root = Path(tmp_dir) / "run"
+            command = ["ssh", "example-hpc", "cd remote/run && sbatch submit.sbatch"]
             write_run_manifest(
                 run_root,
                 {
                     "run_id": "unit-submit",
                     "execution": {"mode": "slurm"},
-                    "hpc": {"submit_command": ["ssh", "example-hpc", "cd remote/run && sbatch submit.sbatch"]},
+                    "hpc": {"submit_command": command},
                 },
             )
             write_status(run_root, {"run_id": "unit-submit", "state": "staged"})
             stdout = io.StringIO()
-            completed = mock.Mock(returncode=0, stdout="Submitted batch job 12345\n", stderr="")
+            completed = mock.Mock(args=command, returncode=0, stdout="Submitted batch job 12345\n", stderr="")
             with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed) as run_mock:
                 with contextlib.redirect_stdout(stdout):
                     exit_code = main(["submit", "--run-root", str(run_root), "--execute"])

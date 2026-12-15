@@ -67,6 +67,24 @@ field of the result. The helper executes the supplied command arguments.
 Its destination checks do not authenticate a report or validate arbitrary
 replacement commands. Regenerate stale plans from trusted inputs.
 
+## SLURM acknowledgement
+
+Generated submission plans use `sbatch --parsable submit.sbatch`.
+A successful reply requires exit code zero and one job ID on stdout,
+optionally followed by `;cluster`. A second acknowledgement on stderr
+invalidates the reply even if it repeats the same ID. The helper rejects
+`sbatch` errors and fatal messages except for three recognized retry
+notices about a full queue, temporary job refusal or disabled job creation.
+Ordinary warnings are allowed. Explicit older
+`sbatch submit.sbatch` commands use SLURM's corresponding
+`Submitted batch job` message.
+
+Review the returned command, job ID and cluster before checking job status.
+The standalone command reports the result without updating Core's run status.
+If the reply is missing or ambiguous, preserve the output and check the
+scheduler and remote directory before any further submission. The job may
+already exist. Acceptance alone does not establish execution or completion.
+
 ## Install from a source checkout
 
 The alpha packages are not published on PyPI. From the repository root, use a

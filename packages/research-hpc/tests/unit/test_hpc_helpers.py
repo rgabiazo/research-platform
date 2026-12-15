@@ -327,7 +327,7 @@ class HpcHelperTests(unittest.TestCase):
             status={},
         )
 
-        self.assertEqual(plan["submit_command"], ["ssh", "example-hpc", "cd remote/run && sbatch submit.sbatch"])
+        self.assertEqual(plan["submit_command"], ["ssh", "example-hpc", "cd remote/run && sbatch --parsable submit.sbatch"])
 
     def test_build_stage_plan_prefers_manifest_ssh_host_over_env_profile_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

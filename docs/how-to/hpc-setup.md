@@ -369,9 +369,9 @@ target, uses relative remote paths or came from `--dry-run`, check local
 status, scheduler jobs and remote files before replanning with a fresh
 ID. Do the same if a claim remains or a transfer fails.
 
-Planning reserves no remote space. Executing `run submit` or `rp hpc stage`
-first creates the remote run directory with `mkdir` without `-p` on
-that final directory. If it already exists or SSH loses the reply,
+Planning reserves no remote space. Only with `--execute` does `rp run submit`
+or `rp hpc stage` reserve the remote run directory. The SSH command uses
+plain `mkdir` without `-p` on that final directory. If it already exists or SSH loses the reply,
 transfers stop. Keep the workspace outside the run. The workspace can
 contain the run, but no shared file or directory transfer may target it,
 an ancestor or a descendant. For example, keep the artifacts root out
@@ -398,6 +398,15 @@ or table, scripts, manifest, staging files, commands and rules before
 submission. Each planned transfer step must report success in order.
 Checks cover local files at those points. They do not evaluate filter
 patterns, verify remote contents or identify the host behind an SSH alias.
+
+`rp run submit` and generated `research-hpc submit` plans use
+`sbatch --parsable`. Notebook jobs follow a separate submission path.
+The `submitted` run status records the acknowledged job ID and, when
+supplied, the cluster. It confirms scheduler acceptance only. Check
+execution and completion separately.
+If the CLI reports `submit-uncertain` or loses the reply, [check the
+scheduler and remote run](hpc-troubleshooting.md#uncertain-slurm-submission)
+before considering another submission.
 
 After local HPC setup, `rp hpc stage`, `rp hpc pull`, and `rp run submit preprocess bids` can usually omit
 `--profile`, `--role`, and `--config`. Those defaults resolve from the selected local target, matching env

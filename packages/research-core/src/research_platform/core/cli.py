@@ -61,6 +61,7 @@ from research_platform.hpc.ssh_profiles import (
     resolve_ssh_profile_config_path,
     upsert_ssh_profile_document,
 )
+from research_platform.hpc.submission import checked_submission
 from research_platform.hpc.sync import build_rsync_push_command as build_basic_rsync_push_command
 from research_platform.hpc.slurm import (
     build_slurm_command_script,
@@ -12060,11 +12061,12 @@ def _submit_remote_run(args: argparse.Namespace) -> int:
         status = status | {"state": "staged", "last_updated": _timestamp()}
         write_status(root, status)
         verify_handoff()
-        submitted = execute_submit_plan(submit_plan)
+        submitted = checked_submission(submit_plan, execute_submit_plan)
         final_status = status | {
             "last_updated": _timestamp(),
-            "state": "submitted" if submitted.get("ok") else "submit-failed",
-            "job_id": submitted.get("job_id") or "",
+            "state": "submitted" if submitted["ok"] else "submit-uncertain",
+            "job_id": submitted["job_id"],
+            "cluster": submitted["cluster"],
         }
         verify_controls()
         write_status(root, final_status)
@@ -12079,7 +12081,15 @@ def _submit_remote_run(args: argparse.Namespace) -> int:
                 f"Stage return code: {transfer.get('returncode')}",
                 f"Submit return code: {submitted.get('returncode')}",
             ]))
-        return int(submitted.get("returncode", 0))
+        if submitted["ok"]:
+            print(f"Submit job id: {submitted['job_id']}")
+            if submitted["cluster"]:
+                print(f"Submit cluster: {submitted['cluster']}")
+        else:
+            print(submitted["error"])
+            if submitted["stderr"]:
+                print(submitted["stderr"])
+        return submitted["returncode"]
     except RunLifecycleError:
         raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -15413,8 +15423,7 @@ def _print_bids_submit_summary(manifest: dict, submitted: dict, discovery: dict 
         print(f"Discovered rows: {discovery['row_count']}")
     print(f"Run id: {manifest['run_id']}")
     print("Stage result: staged")
-    print("Submit result: submitted" if submitted.get("ok") else "Submit result: submit-failed")
-    print(f"Submit job id: {submitted.get('job_id') or '(none)'}")
+    print("Submit result: submitted" if submitted["ok"] else "Submit result: submit-uncertain")
 
 
 def _read_tsv(path: Path) -> list[dict[str, str]]:

@@ -32,6 +32,7 @@ from .ssh_profiles import (
     resolve_ssh_profile_config_path,
     upsert_ssh_profile_document,
 )
+from .submission import checked_submission
 from .transfers import build_rsync_pull_command, build_rsync_push_command, run_rsync_command
 from ._yaml import dump_yaml, load_yaml, parse_yaml
 
@@ -201,7 +202,8 @@ def _handle_run_manifest_command(args: argparse.Namespace) -> dict[str, Any]:
             )
             report["executed"] = bool(getattr(args, "execute", False))
             if getattr(args, "execute", False):
-                report["execution"] = execute_submit_plan(report)
+                report["execution"] = checked_submission(report, execute_submit_plan)
+                report["executed"] = report["execution"].get("executed", True)
                 report["returncode"] = report["execution"]["returncode"]
             return report
         if args.command == "bootstrap":

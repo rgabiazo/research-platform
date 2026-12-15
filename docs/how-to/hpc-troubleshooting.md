@@ -158,6 +158,22 @@ any new attempt. If a shared transfer overlaps the run, move the
 configured artifacts root outside that transfer's destination and
 review a new plan before execution.
 
+## Uncertain SLURM submission
+
+Stop if submission exits without an unambiguous job ID. A lost SSH reply,
+a login banner mixed with the job ID or conflicting output can leave
+`submit-uncertain` even when SLURM accepted the job. An interruption after
+submission can leave local status at `staged`. In either case, keep the
+plan, status, terminal output and remote directory. Do not repeat the
+submission.
+
+Compare the run ID, job name, owner, cluster, working directory and
+submission time with the site's queue and accounting records. Use site
+tools to check the acknowledged cluster directly. Live status queries
+do not automatically target that cluster. If the evidence is incomplete,
+ask the site operator to check for a job before planning another attempt.
+A job ID alone does not establish completion.
+
 ## Missing Run-Local Filtered Batch
 
 Symptom:
@@ -172,9 +188,12 @@ with the local file. Check that `batch.path` and the job's `batch_manifest`
 point to the TSV in the remote run's `inputs/` directory.
 
 First create a matching local `rp run slurm` plan under a separate
-`<inspection-id>`. Repeat the project, workflow, batch and original
-filters. The command below writes a local stage plan for that inspection
-ID and changes its status to `stage-prepared`.
+`<inspection-id>`. Repeat the project, workflow and batch. Match the
+original manifest's effective `batch.filters`, including project and stage
+defaults. For session selection, use the original configuration. Run
+commands have no `--session-id` flag. Use `--row-run-id` for the acquisition
+and `--run-id` for the separate inspection ID. The command below writes a
+local stage plan and changes its status to `stage-prepared`.
 
 ```bash
 rp hpc stage \

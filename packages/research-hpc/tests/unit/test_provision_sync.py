@@ -57,7 +57,7 @@ class ProvisionSyncTests(unittest.TestCase):
         )
         submit = build_submit_plan(manifest=manifest, status={})
         self.assertEqual(submit["submit_command"], reviewed["submit_command"])
-        self.assertEqual(submit["submit_command"][-1], "cd '/cluster/root with spaces' && sbatch submit.sbatch")
+        self.assertEqual(submit["submit_command"][-1], "cd '/cluster/root with spaces' && sbatch --parsable submit.sbatch")
         self.assertEqual(reviewed["prepare_commands"][0][-1], "mkdir -p /cluster && mkdir '/cluster/root with spaces'")
 
     def test_stage_reservation_rejects_legacy_and_incomplete_preparation(self):

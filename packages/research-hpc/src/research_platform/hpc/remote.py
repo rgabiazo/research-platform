@@ -17,13 +17,13 @@ from typing import Any, Callable
 from ._yaml import write_yaml
 from .connection import ResolvedHpcConnection, build_manifest_hpc_connection_hint, resolve_hpc_connection
 from .ssh import build_ssh_command
+from .submission import checked_submission, render_submit_command
 from .sync import (
     build_rsync_pull_command as build_host_rsync_pull_command,
     build_rsync_push_command as build_host_rsync_push_command,
 )
 from .transfers import build_rsync_pull_command as build_profile_rsync_pull_command, build_rsync_push_command as build_profile_rsync_push_command
 
-_SBATCH_SUBMITTED_JOB_PATTERN = re.compile(r"Submitted batch job (\d+)")
 _INVALID_VERIFICATION = "Invalid remote path verification reply. Check SSH output and retry verification."
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -160,7 +160,7 @@ def render_stage_commands(
                     review_exclusions=run_files is not None,
                 )
             )
-    submit_command = _build_remote_command(connection, f"cd {shlex.quote(remote_run_root)} && sbatch submit.sbatch")
+    submit_command = _build_remote_command(connection, render_submit_command(remote_run_root))
     return {
         "connection": _render_connection_report(connection),
         "remote_roots": roots,
@@ -390,7 +390,7 @@ def build_submit_plan(
                 config_path=config_path,
                 workspace_root=workspace_root,
             ),
-            f"cd {shlex.quote(_require_remote_run_root(manifest))} && sbatch submit.sbatch",
+            render_submit_command(_require_remote_run_root(manifest)),
         )
     return {
         "run_id": manifest["run_id"],
@@ -497,17 +497,9 @@ def verify_remote_paths(
 
 
 def execute_submit_plan(plan: dict[str, Any]) -> dict[str, Any]:
-    result = _run_command(plan.get("submit_command", []), capture_output=True)
-    stdout = result.get("stdout", "")
-    match = _SBATCH_SUBMITTED_JOB_PATTERN.search(stdout)
-    return {
-        "ok": result["returncode"] == 0,
-        "returncode": result["returncode"],
-        "command": result["command"],
-        "stdout": stdout,
-        "stderr": result.get("stderr", ""),
-        "job_id": match.group(1) if match else "",
-    }
+    return checked_submission(
+        plan, lambda issued: _run_command(issued["submit_command"], capture_output=True), raw=True,
+    )
 
 
 def _timestamp() -> str:
@@ -1048,8 +1040,8 @@ def _run_command(
     return {
         "scope": scope or "",
         "label": label or "",
-        "command": command,
+        "command": getattr(completed, "args", None) if capture_output else command,
         "returncode": getattr(completed, "returncode", None),
-        "stdout": completed.stdout if capture_output else "",
-        "stderr": completed.stderr if capture_output else "",
+        "stdout": getattr(completed, "stdout", None) if capture_output else "",
+        "stderr": getattr(completed, "stderr", None) if capture_output else "",
     }
