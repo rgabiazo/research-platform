@@ -59,6 +59,47 @@ class ProvisionSyncTests(unittest.TestCase):
         self.assertEqual(submit["submit_command"], reviewed["submit_command"])
         self.assertEqual(submit["submit_command"][-1], "cd '/cluster/root with spaces' && sbatch submit.sbatch")
 
+    def test_reviewed_stage_limits_exclusions_to_declared_active_files_in_order(self):
+        _, manifest, local, _ = self._filtered_batch()
+        run = local.parents[1]
+        workspace = run.parents[2]
+        root = workspace / "ops/sync/rsync"
+        root.mkdir(parents=True)
+        names = ["ops/sync/rsync/exclude.txt", "ops/sync/rsync/exclude.common.txt"]
+        for name in names:
+            (workspace / name).touch()
+        entry = {"label": "demo", "kind": "directory", "source": "ops", "destination": "ops", "exclude_files": names}
+        manifest["provision"] = {"scopes": [{"name": "common", "entries": [entry]}]}
+        options = dict(workspace_root=workspace, run_root=run, manifest=manifest, exclude_file=None,
+                       run_files=("run-manifest.yaml",))
+        with self.assertRaisesRegex(ValueError, "lacks per-transfer exclusion"):
+            render_stage_commands(**options)
+        entry["exclude_candidates"] = [*names, "ops/sync/rsync/exclude.optional.txt"]
+        for incorrect in (names[:1], names[::-1], entry["exclude_candidates"]):
+            entry["exclude_files"] = incorrect
+            with self.subTest(incorrect=incorrect), self.assertRaisesRegex(ValueError, "exclusion files changed"):
+                render_stage_commands(**options)
+        entry["exclude_files"] = names
+        commands = render_stage_commands(**options)
+        self.assertEqual(commands["push_commands"][1]["exclude_files"], names)
+
+    def test_reviewed_stage_limits_sources_and_exclusion_paths(self):
+        _, manifest, local, _ = self._filtered_batch()
+        run = local.parents[1]
+        workspace = run.parents[2]
+        options = dict(workspace_root=workspace, run_root=run, manifest=manifest, exclude_file=None)
+        for names in ((), ("../file",), ("/absolute",), (".",)):
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                render_stage_commands(**options, run_files=names)
+        directory = workspace / "ops/sync"
+        directory.mkdir(parents=True)
+        (directory / "rsync").symlink_to(workspace, target_is_directory=True)
+        for path in ("../exclude.txt", "settings.yaml", "ops/sync/rsync/exclude.txt"):
+            entry = {"label": "demo", "destination": "demo", "exclude_candidates": [path], "exclude_files": []}
+            manifest["provision"] = {"scopes": [{"name": "common", "entries": [entry]}]}
+            with self.subTest(path=path), self.assertRaises((ValueError, OSError)):
+                render_stage_commands(**options, run_files=("run-manifest.yaml",))
+
     def test_stage_command_review_is_read_only_and_new_stage_rejects_residue(self):
         _, manifest, source, target = self._filtered_batch()
         run = source.parents[1]
@@ -250,6 +291,8 @@ class ProvisionSyncTests(unittest.TestCase):
                 exclude_file=workspace_root / "ops" / "sync" / "rsync" / "exclude.txt",
             )["report"]
 
+        self.assertIn("--exclude-from", plan["push_command"])
+        self.assertNotIn("--relative", plan["push_command"])
         self.assertEqual(len(plan["push_commands"]), 2)
         scope_push = next(push for push in plan["push_commands"] if push["scope"] == "common")
         rendered = " ".join(scope_push["command"])

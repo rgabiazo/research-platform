@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
@@ -41,6 +42,7 @@ def render_stage_commands(
     run_root: str | Path,
     manifest: dict[str, Any],
     exclude_file: str | Path | None,
+    run_files: tuple[str, ...] | None = None,
     profile_name: str | None = None,
     role: str | None = None,
     config_path: str | Path | None = None,
@@ -68,6 +70,22 @@ def render_stage_commands(
     )
     if prepare_directories:
         prepare_commands.append(_build_remote_command(connection, "mkdir -p " + " ".join(shlex.quote(path) for path in prepare_directories)))
+    policies = []
+    run_command = _build_push_command(
+        connection=connection, source=stage_dir, destination=remote_run_root, exclude_file=exclude_file,
+    )
+    if run_files is not None:
+        if exclude_file is not None or not run_files or any(
+            not name or name == "." or ".." in Path(name).parts or Path(name).is_absolute() or str(Path(name)) != name
+            for name in run_files
+        ):
+            raise ValueError("An explicit run transfer requires relative file names and no exclusion file.")
+        policies = _review_exclusions(workspace_root_path, provision)
+        # Keep the destination and SSH options. /./ marks where rsync starts preserving subdirectories.
+        run_command[-2:-1] = [
+            "--relative", "--no-recursive", "--no-links", "--no-devices", "--no-specials", "--",
+            *(f"{stage_dir}/./{name}" for name in run_files),
+        ]
     push_commands.append(
         {
             "scope": "run",
@@ -76,12 +94,7 @@ def render_stage_commands(
             "source": str(stage_dir),
             "destination": remote_run_root,
             "exclude_files": [str(exclude_file)] if exclude_file and Path(exclude_file).exists() else [],
-            "command": _build_push_command(
-                connection=connection,
-                source=stage_dir,
-                destination=remote_run_root,
-                exclude_file=exclude_file,
-            ),
+            "command": run_command,
         }
     )
     for scope in provision.get("scopes", []):
@@ -93,12 +106,14 @@ def render_stage_commands(
                     remote_workspace_root=remote_workspace_root,
                     scope_name=str(scope["name"]),
                     entry=entry,
+                    review_exclusions=run_files is not None,
                 )
             )
     submit_command = _build_remote_command(connection, f"cd {shlex.quote(remote_run_root)} && sbatch submit.sbatch")
     return {
         "connection": _render_connection_report(connection),
         "prepare_commands": prepare_commands,
+        **({"exclude_policies": policies} if policies else {}),
         "push_command": push_commands[0]["command"] if push_commands else [],
         "push_commands": push_commands,
         "submit_command": submit_command,
@@ -112,6 +127,7 @@ def build_stage_plan(
     manifest: dict[str, Any],
     status: dict[str, Any],
     exclude_file: str | Path | None,
+    run_files: tuple[str, ...] | None = None,
     profile_name: str | None = None,
     role: str | None = None,
     config_path: str | Path | None = None,
@@ -129,7 +145,8 @@ def build_stage_plan(
     stage_dir = run_root_path / "hpc" / "stage"
     commands = render_stage_commands(
         workspace_root=workspace_root_path, run_root=run_root_path, manifest=manifest,
-        exclude_file=exclude_file, profile_name=profile_name, role=role, config_path=config_path,
+        exclude_file=exclude_file, run_files=run_files,
+        profile_name=profile_name, role=role, config_path=config_path,
     )
     if require_new_stage:
         stage_dir.parent.mkdir()
@@ -221,18 +238,44 @@ def build_cancel_plan(*, manifest: dict[str, Any], status: dict[str, Any]) -> di
     return {"report": report, "status": next_status}
 
 
+def _stage_step_succeeded(record: Any) -> bool:
+    return (
+        isinstance(record, dict) and type(record.get("returncode")) is int
+        and record["returncode"] == 0 and record.get("ok", True) is True
+    )
+
+
+def stage_failure_code(result: Any) -> int:
+    code = result.get("returncode") if isinstance(result, dict) else None
+    return code if type(code) is int and 1 <= code <= 255 else 1
+
+
+def transfer_succeeded(stage: dict, result: Any) -> bool:
+    if not _stage_step_succeeded(result) or result.get("ok") is not True:
+        return False
+    expected = [*stage["prepare_commands"], *(entry["command"] for entry in stage["push_commands"])]
+    actual = result.get("commands")
+    if not expected or not isinstance(actual, list) or len(actual) != len(expected):
+        return False
+    return all(_stage_step_succeeded(record) and record.get("command") == argv for record, argv in zip(actual, expected))
+
+
 def execute_stage_plan(plan: dict[str, Any]) -> dict[str, Any]:
-    executed: list[dict[str, Any]] = []
-    for command in plan.get("prepare_commands", []):
-        result = _run_command(command)
-        executed.append(result)
-        if result["returncode"] != 0:
-            return {"ok": False, "returncode": result["returncode"], "commands": executed}
-    for entry in plan.get("push_commands", []):
+    executed = []
+    steps = [{"command": argv} for argv in plan.get("prepare_commands", [])]
+    for entry in [*steps, *plan.get("push_commands", [])]:
+        if entry.get("scope") and entry["scope"] != "run":
+            try:
+                for policy in plan.get("exclude_policies", []):
+                    path = Path(policy["path"])
+                    if _policy_digest(path) != policy["sha256"]:
+                        raise ValueError(f"Transfer exclusion file changed: {path}")
+            except (OSError, ValueError) as exc:
+                return {"ok": False, "returncode": 1, "error": str(exc), "commands": executed}
         result = _run_command(entry.get("command", []), scope=entry.get("scope"), label=entry.get("label"))
         executed.append(result)
-        if result["returncode"] != 0:
-            return {"ok": False, "returncode": result["returncode"], "commands": executed}
+        if not _stage_step_succeeded(result):
+            return {"ok": False, "returncode": stage_failure_code(result), "commands": executed}
     return {"ok": True, "returncode": 0, "commands": executed}
 
 
@@ -584,6 +627,54 @@ def _command_part_path_candidates(command_part: str) -> list[str]:
     return candidates
 
 
+def _review_exclusions(workspace: Path, provision: dict) -> list[dict]:
+    entries = [entry for scope in provision.get("scopes", []) for entry in scope["entries"]]
+    if any(not isinstance(entry.get("exclude_candidates"), list) for entry in entries):
+        raise ValueError("The plan lacks per-transfer exclusion rules. Review the workspace and replan.")
+    policies = {}
+    for name in sorted({name for entry in entries for name in entry["exclude_candidates"]}):
+        path = workspace / name
+        if path.parent != workspace / "ops/sync/rsync" or str(path.relative_to(workspace)) != name:
+            raise ValueError(f"Expected a workspace exclusion file: {name}")
+        policies[name] = {"path": str(path), "sha256": _policy_digest(path)}
+    for entry in entries:
+        active = [name for name in entry["exclude_candidates"] if policies[name]["sha256"]]
+        if entry.get("exclude_files") != active:
+            raise ValueError(f"Transfer exclusion files changed for {entry['label']}. Review the workspace and replan.")
+    return list(policies.values())
+
+
+def _policy_digest(path: Path) -> str:
+    """Read a workspace rsync policy without following links in the policy tree."""
+    if (
+        not path.is_absolute() or ".." in path.parts or path.parent.parts[-3:] != ("ops", "sync", "rsync")
+        or not re.fullmatch(r"exclude(?:\.[A-Za-z0-9_-]+)*\.txt", path.name)
+    ):
+        raise ValueError(f"Expected a workspace exclusion file under ops/sync/rsync: {path}")
+    with ExitStack() as stack:
+        directory = None
+        try:
+            for part in (path.parents[3], "ops", "sync", "rsync"):
+                directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                stack.callback(os.close, directory)
+            info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return ""
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"Expected a single regular exclusion file: {path}")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            if not os.path.samestat(info, os.fstat(fd)):
+                raise ValueError(f"Exclusion file changed while opening {path}")
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+            current = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            if not os.path.samestat(info, current) or current.st_nlink != 1 or current.st_ctime_ns != info.st_ctime_ns:
+                raise ValueError(f"Exclusion file changed while reading {path}")
+            return digest.hexdigest()
+
+
 def _build_scope_push_command(
     *,
     workspace_root: Path,
@@ -591,19 +682,25 @@ def _build_scope_push_command(
     remote_workspace_root: str,
     scope_name: str,
     entry: dict[str, Any],
+    review_exclusions: bool,
 ) -> dict[str, Any]:
     source_path = (workspace_root / entry["source"]).resolve()
     destination_path = _resolve_remote_destination_path(
         remote_workspace_root=remote_workspace_root,
         destination=entry["destination"],
     )
+    filters = [workspace_root / path for path in entry.get("exclude_files", [])]
     command = _build_push_command(
         connection=connection,
         source=source_path,
         destination=destination_path,
-        exclude_files=[workspace_root / path for path in entry.get("exclude_files", [])],
+        exclude_files=filters,
         source_is_directory=entry.get("kind", "directory") == "directory",
     )
+    if review_exclusions:
+        applied = [value for flag, value in zip(command, command[1:]) if flag == "--exclude-from"]
+        if applied != [str(path) for path in filters]:
+            raise ValueError(f"Rendered transfer exclusion files differ for {entry['label']}. Review the workspace and replan.")
     return {
         "scope": scope_name,
         "label": entry["label"],
@@ -864,7 +961,7 @@ def _run_command(
         "scope": scope or "",
         "label": label or "",
         "command": command,
-        "returncode": completed.returncode,
+        "returncode": getattr(completed, "returncode", None),
         "stdout": completed.stdout if capture_output else "",
         "stderr": completed.stderr if capture_output else "",
     }

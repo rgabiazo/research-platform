@@ -345,31 +345,44 @@ When planning a BIDS or tabular run with a plain SSH host, omit `--role`
 and `--config`. These options require an SSH profile selected with
 `--profile` or through configured defaults.
 
-For BIDS preprocessing and analysis, configure absolute POSIX remote
-workspace and run paths and an SSH connection before planning. Use letters,
-digits and `/._-+@` in these remote paths. With a fresh ID, `run submit`
-creates a local plan. Adding `--execute` on that first call also stages and
-submits the new plan immediately. To review it first, omit `--execute` on
-the first call and authorize the saved ID with `--execute` later.
+For all three submission workflows, configure an SSH connection and
+absolute POSIX paths for the remote workspace and any separate artifacts
+root before planning. Use named directories below `/`, with letters, digits
+and `/._-+@` only. Avoid `..` components, repeated separators and trailing
+slashes. With a fresh ID, `run submit` creates a local plan. Adding
+`--execute` on that first call also stages and submits immediately. To
+review it first, omit `--execute` and authorize the saved ID later.
 
-Use `--discover` only on the first call. Omit it when authorizing a saved ID.
-Omitted options keep the reviewed settings, including the batch, filters
-and SSH profile. Any explicit options must agree. To change a
-setting, start a new plan with a fresh run ID.
+- For BIDS, use `--discover` only on the first call. Omit it when
+  authorizing a saved ID. Omitted options keep the reviewed settings,
+  including the batch, filters and SSH profile. Explicit options must
+  agree. You can also submit a reviewed BIDS `run slurm` ID directly with
+  `run submit ... --execute` if `work/`, `logs/` and `outputs/` are empty
+  and there is no `hpc/` directory.
+- For tabular analysis, start with `run submit` and repeat the same
+  project, analysis and connection options when adding `--execute`.
 
-Only a planned, jobless SLURM run is eligible. A reviewed `run slurm` ID
-can also be submitted directly with `run submit ... --execute` if its
-`work/`, `logs/` and `outputs/` directories are empty and it has no `hpc/`
-directory. Use a fresh ID for older plans without review records,
-relative remote paths, `--dry-run` plans or a separate `rp hpc stage` check.
-If a claim remains or a transfer fails, inspect the local status, scheduler
-and remote files before starting a new run.
+Only a planned, jobless SLURM run is eligible. Keep a separate ID for
+`rp hpc stage` inspections. Even without `--execute`, staging changes the
+status to `stage-prepared`. If the plan lacks reviewed commands or an SSH
+target, uses relative remote paths or came from `--dry-run`, check local
+status, scheduler jobs and remote files before replanning with a fresh
+ID. Do the same if a claim remains or a transfer fails.
 
-The CLI checks the effective TSV, script, manifest, rendered commands and
-local staging files before transfer and again before submission. The staged
-manifest omits the local `submission_identity` that covers the staged files.
-These checks do not cover the whole project, the remote copies or the
-destination behind an SSH alias.
+For `run submit`, the run transfer lists the reviewed manifest and SLURM
+script, plus `execute.sh` for tabular analysis or the filtered TSV for a
+filtered BIDS run. Shared exclusion rules do not apply to this file list.
+The staged manifest omits the local `submission_identity` that covers the
+staged files. Keep these files and run controls free of links.
+
+Shared transfers still use their own `--exclude-from` files under
+`ops/sync/rsync/`. Review the rules for any required code or data they
+might omit. Keep these files unchanged and free of links. The CLI checks
+the reviewed rules before shared transfers and rechecks the local batch
+or table, scripts, manifest, staging files, commands and rules before
+submission. Each planned transfer step must report success in order.
+Checks cover local files at those points. They do not evaluate filter
+patterns, verify remote contents or identify the host behind an SSH alias.
 
 After local HPC setup, `rp hpc stage`, `rp hpc pull`, and `rp run submit preprocess bids` can usually omit
 `--profile`, `--role`, and `--config`. Those defaults resolve from the selected local target, matching env

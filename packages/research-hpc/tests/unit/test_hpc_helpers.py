@@ -29,6 +29,21 @@ from research_platform.core.config import write_yaml
 
 
 class HpcHelperTests(unittest.TestCase):
+    def test_stage_stops_on_invalid_or_nonzero_child_exit(self):
+        from research_platform.hpc.remote import execute_stage_plan
+
+        plan = {"prepare_commands": [["prepare"]], "push_commands": [{"command": ["push"]}, {"command": ["last"]}]}
+        for index in (0, 1):
+            for code in (False, 0.0, "0", None, 256, -1, 7, 255):
+                replies = [{"returncode": 0}] * index + [{"returncode": code}, {"returncode": 0}, {"returncode": 0}]
+                with self.subTest(index=index, code=code), patch(
+                    "research_platform.hpc.remote._run_command", side_effect=replies
+                ) as child:
+                    result = execute_stage_plan(plan)
+                    self.assertIs(result["ok"], False)
+                    self.assertEqual(result["returncode"], code if code in (7, 255) else 1)
+                    self.assertEqual(child.call_count, index + 1)
+
     def test_hpc_source_is_compatible_with_supported_python_grammar(self) -> None:
         for source_path in sorted((HPC_PACKAGE_ROOT / "src").rglob("*.py")):
             source = source_path.read_text(encoding="utf-8")

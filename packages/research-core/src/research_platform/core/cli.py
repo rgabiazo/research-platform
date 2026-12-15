@@ -44,6 +44,8 @@ from research_platform.hpc.remote import (
     execute_stage_plan,
     execute_submit_plan,
     resolve_remote_run_root,
+    stage_failure_code,
+    transfer_succeeded,
     verification_paths,
     verified_path_status,
     verify_remote_paths,
@@ -121,7 +123,7 @@ from .hpc_projects import (
     selected_source_identity,
     selected_sync_entries,
 )
-from . import bids_batches, bids_run, manifests
+from . import bids_batches, bids_run, manifests, remote_run
 from .manifests import filter_manifest_rows, normalize_filter_values
 from .paths import dataset_path, ensure_dir, pipeline_path, project_path, run_path, to_workspace_relative, workspace_paths
 from .publish_back import build_publish_back_plan, build_publish_back_scaffold
@@ -4364,10 +4366,8 @@ def _handle_run_slurm(args: argparse.Namespace) -> int:
 
 
 def _handle_run_submit(args: argparse.Namespace) -> int:
-    if args.run_action in {"preprocess", "analysis"} and args.run_target == "bids":
-        return _submit_bids_run(args)
-    if args.run_action == "analysis" and args.run_target == "tabular":
-        return _submit_tabular_analysis_run(args)
+    if (args.run_action, args.run_target) in {("preprocess", "bids"), ("analysis", "bids"), ("analysis", "tabular")}:
+        return _submit_remote_run(args)
     raise SystemExit(json.dumps({"error": "run submit currently supports preprocess bids, analysis bids, and analysis tabular."}, indent=2))
 
 
@@ -11896,10 +11896,11 @@ def _plan_new_bids_submission(
     return discovery
 
 
-def _submit_bids_run(args: argparse.Namespace) -> int:
-    if args.run_action == "analysis":
+def _submit_remote_run(args: argparse.Namespace) -> int:
+    bids = args.run_target == "bids"
+    if bids and args.run_action == "analysis":
         _validate_analysis_run_cli_overrides(args)
-    run_id = validate_run_id(args.run_id if args.run_id is not None else _default_run_id("submit", args.run_action, "bids"))
+    run_id = validate_run_id(args.run_id if args.run_id is not None else _default_run_id("submit", args.run_action, args.run_target))
     args.run_id = run_id
     context = _workspace_context()
     artifacts = context["paths"]["artifacts_root"]
@@ -11908,23 +11909,34 @@ def _submit_bids_run(args: argparse.Namespace) -> int:
     existing = path_entry_exists(root)
     if path_entry_exists(claim_path(artifacts, run_id)):
         raise RunLifecycleError.for_reuse(run_id, "an execution claim already exists")
-    if existing and args.discover:
+    if existing and bids and args.discover:
         raise RunLifecycleError.for_reuse(run_id, "discovery needs a fresh run id. Omit --discover to submit a reviewed run")
     if existing and not args.execute:
         raise RunLifecycleError.for_reuse(run_id, "the run root already exists")
     manifest = {}
     discovery = None
     claim = None
+    table = None
     try:
         if not existing:
-            project = _resolve_project_name(args.project)
-            if not args.profile and (args.role or args.config):
-                apply_hpc_target_defaults(project_name=project, root=workspace)
-                _manifest_hpc_connection_hint(args)
+            if bids:
+                project = _resolve_project_name(args.project)
+                if not args.profile and (args.role or args.config):
+                    apply_hpc_target_defaults(project_name=project, root=workspace)
+                    _manifest_hpc_connection_hint(args)
+            else:
+                manifest, script, slurm, table = _tabular_submission_request(args, root, None)
             claim = acquire_execution_claim(artifacts, run_id)
             if path_entry_exists(root):
                 raise RunLifecycleError.for_reuse(run_id, "the run root already exists")
-            discovery = _plan_new_bids_submission(args, project, manifest, claim)
+            if bids:
+                discovery = _plan_new_bids_submission(args, project, manifest, claim)
+            else:
+                claim.verify_ownership()
+                _write_new_tabular_run(
+                    run_root_path=root, manifest=manifest, execute_script=script, slurm_script=slurm,
+                    initial_state="planned", mode="slurm",
+                )
         identity = _real_directory_identity(root, label="Run root")
         if existing:
             manifest = parse_yaml(_require_real_file(
@@ -11949,61 +11961,84 @@ def _submit_bids_run(args: argparse.Namespace) -> int:
 
         reviewed_batch = None
 
-        def verify_review(*, preparing: bool = False) -> None:
-            nonlocal reviewed_batch
+        def verify_review(*, preparing: bool = False) -> tuple[dict, dict] | None:
+            nonlocal reviewed_batch, table
             verify_controls()
+            persisted = "submission_identity" in manifest
+            remote_run.check_inventory(root, manifest, staged=persisted or preparing)
+            execute_script = None
+            if bids:
+                reviewed_batch = bids_run.check_inputs(context, root, manifest, reviewed_batch=reviewed_batch)
+            else:
+                execute_script = _require_real_file(root / "execute.sh", run_id=run_id, label="execution script")
+                requested, _, _, table = _tabular_submission_request(args, root, table)
+                if requested["plan_identity"] != manifest.get("plan_identity"):
+                    raise RunLifecycleError.for_reuse(run_id, "the requested configuration or reviewed command plan has changed")
             script = _require_real_file(root / "submit.sbatch", run_id=run_id, label="SLURM script")
             try:
-                verify_plan_identity(manifest, execute_script=None, slurm_script=script)
+                verify_plan_identity(manifest, execute_script=execute_script, slurm_script=script)
             except RunLifecycleError as exc:
                 raise RunLifecycleError.for_reuse(run_id, str(exc)) from exc
-            persisted = "submission_identity" in manifest
-            reviewed_batch = bids_run.check_inputs(
-                context, root, manifest, staged=persisted or preparing, reviewed_batch=reviewed_batch,
-            )
-            if persisted or preparing:
-                bids_run.check_stage(root, manifest, persisted=persisted)
+            if preparing:
+                remote_run.check_stage(root, manifest, persisted=False)
+            plans = None
             if persisted:
-                _verify_reviewed_submission_identity(
-                    run_root_path=root, run_id=run_id, manifest=manifest, execute_script=None, slurm_script=script,
+                plans = _verify_reviewed_submission_identity(
+                    run_root_path=root, run_id=run_id, manifest=manifest, execute_script=execute_script, slurm_script=script,
                 )
+            if table is not None:
+                table.verify(table.path)
             verify_controls()
+            return plans
 
-        bids_run.check_request(
-            manifest, status, action=args.run_action, options=vars(args),
-            filters=_normalized_bids_filter_manifest(_bids_run_batch_filters(args)),
-        )
-        verify_review()
+        if bids:
+            bids_run.check_request(
+                manifest, action=args.run_action, options=vars(args),
+                filters=_normalized_bids_filter_manifest(_bids_run_batch_filters(args)),
+            )
+        elif existing and "submission_identity" not in manifest:
+            raise RunLifecycleError.for_reuse(run_id, "the reviewed remote submission identity is incomplete")
+        remote_run.check_submission(manifest, status, execute=args.execute)
+        reviewed = verify_review()
         if existing:
             claim = acquire_execution_claim(artifacts, run_id)
-            verify_review()
-        if "submission_identity" in manifest:
-            stage, submit_plan = _load_reviewed_submission_plans(run_root_path=root, run_id=run_id, status=status)
+        if reviewed is not None:
+            stage_report, submit_plan = reviewed
         else:
+            if existing:
+                verify_review()
             stage = build_stage_plan(
-                manifest=manifest, status=status, require_new_stage=True, **bids_run.stage_options(workspace, root),
+                manifest=manifest, status=status, require_new_stage=True, **remote_run.stage_options(workspace, root, manifest),
             )
+            stage_report = stage["report"]
             submit_plan = build_submit_plan(manifest=manifest, status=stage["status"], workspace_root=workspace)
-        bids_run.verify_commands(workspace, root, manifest, stage["report"], submit_plan)
-        if "submission_identity" not in manifest:
+            remote_run.verify_commands(workspace, root, manifest, stage_report, submit_plan)
             verify_review(preparing=True)
-            _persist_reviewed_submission_identity(
-                run_root_path=root, manifest=manifest, stage_report=stage["report"], submit_plan=submit_plan,
+            submission_identity = _record_submission_plans(
+                run_root_path=root, manifest=manifest, stage_report=stage_report, submit_plan=submit_plan,
             )
-        verify_review()
+            verify_controls()
+            manifest["submission_identity"] = submission_identity
+            write_run_manifest(root, manifest)
+
+        def verify_handoff() -> None:
+            remote_run.verify_commands(workspace, root, manifest, stage_report, submit_plan)
+            verify_review()
+
+        verify_handoff()
         if not args.execute:
             _print_remote_submission_plan(
-                run_id=run_id, run_root_path=root, dry_run=args.dry_run, stage_report=stage["report"],
+                run_id=run_id, run_root_path=root, dry_run=args.dry_run, stage_report=stage_report,
                 submit_plan=submit_plan,
                 additional_local_files=[_resolve_reference_path(workspace, discovery["batch_path"])] if discovery else None,
             )
             return 0
 
         try:
-            transfer = execute_stage_plan(deepcopy(stage["report"]))
+            transfer = execute_stage_plan(deepcopy(stage_report))
         except OSError as exc:
             transfer = {"ok": False, "returncode": 1, "error": str(exc)}
-        if not bids_run.transfer_succeeded(stage["report"], transfer):
+        if not transfer_succeeded(stage_report, transfer):
             print(json.dumps({"run_id": run_id, "error": "Stage failed", "stage_execution": transfer}, indent=2, default=str))
             verify_controls()
             status = status | {"state": "stage-failed", "last_updated": _timestamp()}
@@ -12012,15 +12047,12 @@ def _submit_bids_run(args: argparse.Namespace) -> int:
                 verify_controls()
             except (OSError, RunLifecycleError) as exc:
                 raise RunLifecycleError(f"Stage failed and could not persist stage-failed for {run_id}. {exc}") from exc
-            code = transfer.get("returncode") if isinstance(transfer, dict) else None
-            return code if type(code) is int and code else 1
+            return stage_failure_code(transfer)
 
-        bids_run.verify_commands(workspace, root, manifest, stage["report"], submit_plan)
-        verify_review()
+        verify_handoff()
         status = status | {"state": "staged", "last_updated": _timestamp()}
         write_status(root, status)
-        bids_run.verify_commands(workspace, root, manifest, stage["report"], submit_plan)
-        verify_review()
+        verify_handoff()
         submitted = execute_submit_plan(submit_plan)
         final_status = status | {
             "last_updated": _timestamp(),
@@ -12029,175 +12061,25 @@ def _submit_bids_run(args: argparse.Namespace) -> int:
         }
         verify_controls()
         write_status(root, final_status)
-        _print_bids_submit_summary(manifest, submitted, discovery)
+        if bids:
+            _print_bids_submit_summary(manifest, submitted, discovery)
+        else:
+            print("\n".join([
+                "Tabular analysis submit summary",
+                f"Project: {manifest['project']['name']}",
+                f"Analysis: {args.analysis}",
+                f"Run id: {run_id}",
+                f"Stage return code: {transfer.get('returncode')}",
+                f"Submit return code: {submitted.get('returncode')}",
+            ]))
         return int(submitted.get("returncode", 0))
     except RunLifecycleError:
         raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        raise RunLifecycleError.for_reuse(run_id, f"the BIDS submission could not be verified. {exc}") from exc
+        raise RunLifecycleError.for_reuse(run_id, f"the {args.run_target} submission could not be verified. {exc}") from exc
     finally:
         if claim is not None:
             claim.release()
-
-
-def _submit_tabular_analysis_run(args: argparse.Namespace) -> int:
-    project_name = _resolve_project_name(args.project)
-    context = _build_project_hpc_context_for_tabular_analysis(project_name)
-    run_id = args.run_id if args.run_id is not None else _default_run_id("submit", "analysis", "tabular")
-    submit_args = argparse.Namespace(**vars(args))
-    submit_args.run_id = run_id
-    submit_args.dry_run = bool(getattr(args, "dry_run", False))
-    workspace_context = _workspace_context()
-    execute = bool(getattr(args, "execute", False))
-    existing_root = run_path(workspace_context["paths"]["artifacts_root"], run_id)
-    reuse_reviewed_submission = execute and path_entry_exists(existing_root)
-    review_result: dict[str, Any] = {}
-    _plan_tabular_analysis_run(
-        submit_args,
-        context=context,
-        mode="slurm",
-        execute=False,
-        quiet=True,
-        allow_existing_review=reuse_reviewed_submission,
-        review_result=review_result,
-    )
-
-    manifest, status, run_root_path = _load_run(workspace_context, run_id)
-    reviewed_stage: dict[str, Any] | None = None
-    reviewed_submit_plan: dict[str, Any] | None = None
-    if reuse_reviewed_submission:
-        reviewed_stage, reviewed_submit_plan = _load_reviewed_submission_plans(
-            run_root_path=run_root_path,
-            run_id=run_id,
-            status=status,
-        )
-        try:
-            requested_submit_plan = build_submit_plan(
-                manifest=manifest,
-                status=reviewed_stage["status"],
-                profile_name=getattr(args, "profile", None),
-                role=getattr(args, "role", None),
-                config_path=getattr(args, "config", None),
-                workspace_root=workspace_context["workspace_root"],
-            )
-        except ValueError as exc:
-            raise RunLifecycleError.for_reuse(run_id, "the requested remote connection is no longer valid") from exc
-        if requested_submit_plan != reviewed_submit_plan:
-            raise RunLifecycleError.for_reuse(run_id, "the requested remote target or submission command has changed")
-    claim = None
-    if execute:
-        claim = acquire_execution_claim(workspace_context["paths"]["artifacts_root"], run_id)
-        try:
-            manifest, status, run_root_path = _inspect_tabular_reviewed_plan(
-                context=workspace_context,
-                run_id=run_id,
-                requested_identity=review_result["plan_identity"],
-                expected_workflow=review_result["workflow"],
-                allow_claim=True,
-                allow_remote_material=reuse_reviewed_submission,
-            )
-        except BaseException:
-            claim.release()
-            raise
-    if reuse_reviewed_submission:
-        stage, submit_plan = _load_reviewed_submission_plans(
-            run_root_path=run_root_path,
-            run_id=run_id,
-            status=status,
-        )
-        try:
-            requested_submit_plan = build_submit_plan(
-                manifest=manifest,
-                status=stage["status"],
-                profile_name=getattr(args, "profile", None),
-                role=getattr(args, "role", None),
-                config_path=getattr(args, "config", None),
-                workspace_root=workspace_context["workspace_root"],
-            )
-        except ValueError as exc:
-            assert claim is not None
-            claim.release()
-            raise RunLifecycleError.for_reuse(run_id, "the requested remote connection is no longer valid") from exc
-        if requested_submit_plan != submit_plan:
-            assert claim is not None
-            claim.release()
-            raise RunLifecycleError.for_reuse(run_id, "the requested remote target or submission command has changed")
-    else:
-        try:
-            stage = build_stage_plan(
-                workspace_root=workspace_context["workspace_root"],
-                run_root=run_root_path,
-                manifest=manifest,
-                status=status,
-                exclude_file=workspace_context["workspace_root"] / "ops" / "sync" / "rsync" / "exclude.txt",
-                profile_name=getattr(args, "profile", None),
-                role=getattr(args, "role", None),
-                config_path=getattr(args, "config", None),
-            )
-            submit_plan = build_submit_plan(
-                manifest=manifest,
-                status=stage["status"],
-                profile_name=getattr(args, "profile", None),
-                role=getattr(args, "role", None),
-                config_path=getattr(args, "config", None),
-                workspace_root=workspace_context["workspace_root"],
-            )
-        except ValueError as exc:
-            if claim is not None:
-                claim.release()
-            raise SystemExit(str(exc)) from exc
-        _persist_reviewed_submission_identity(
-            run_root_path=run_root_path,
-            manifest=manifest,
-            stage_report=stage["report"],
-            submit_plan=submit_plan,
-        )
-    if not execute:
-        _print_remote_submission_plan(
-            run_id=run_id,
-            run_root_path=run_root_path,
-            dry_run=submit_args.dry_run,
-            stage_report=stage["report"],
-            submit_plan=submit_plan,
-        )
-        return 0
-    stage_execution = execute_stage_plan(stage["report"])
-    if not stage_execution.get("ok"):
-        next_status = dict(stage["status"])
-        next_status["last_updated"] = _timestamp()
-        next_status["state"] = "stage-failed"
-        write_status(run_root_path, next_status)
-        print(json.dumps({"run_id": run_id, "stage": stage["report"], "stage_execution": stage_execution}, indent=2))
-        assert claim is not None
-        claim.release()
-        return int(stage_execution.get("returncode", 1))
-
-    stage_status = dict(stage["status"])
-    stage_status["last_updated"] = _timestamp()
-    stage_status["state"] = "staged"
-    write_status(run_root_path, stage_status)
-    submit_execution = execute_submit_plan(submit_plan)
-    final_status = dict(stage_status)
-    final_status["last_updated"] = _timestamp()
-    final_status["state"] = "submitted" if submit_execution.get("ok") else "submit-failed"
-    if submit_execution.get("job_id"):
-        final_status["job_id"] = submit_execution["job_id"]
-    write_status(run_root_path, final_status)
-    assert claim is not None
-    claim.release()
-    print(
-        "\n".join(
-            [
-                "Tabular analysis submit summary",
-                f"Project: {context['project']['name']}",
-                f"Analysis: {args.analysis}",
-                f"Run id: {run_id}",
-                f"Stage return code: {stage_execution.get('returncode')}",
-                f"Submit return code: {submit_execution.get('returncode')}",
-            ]
-        )
-    )
-    return int(submit_execution.get("returncode", 0))
 
 
 def _validate_analysis_run_cli_overrides(args: argparse.Namespace) -> None:
@@ -13146,14 +13028,33 @@ def _plan_tabular_analysis_run(
     mode: str,
     execute: bool,
     quiet: bool = False,
-    allow_existing_review: bool = False,
-    review_result: dict[str, Any] | None = None,
 ) -> int:
     analysis_name = _validate_simple_scaffold_name(args.analysis, label="--analysis")
     analysis_spec = _load_tabular_analysis_spec(context=context, analysis_name=analysis_name)
-    context = dict(context)
-    context["slice"] = "tabular"
-    context["feature_table_path"] = analysis_spec["input_table_path"]
+    run_root_path, manifest, execute_script, slurm_script, command = _render_tabular_analysis(
+        args, context=context, mode=mode, analysis_name=analysis_name, analysis_spec=analysis_spec,
+        source_table_sha256=_file_sha256(analysis_spec["input_table_path"]),
+    )
+    context = dict(context, slice="tabular", feature_table_path=analysis_spec["input_table_path"])
+    return _finalize_tabular_run(
+        context=context,
+        tsv_memo=_TsvParseMemo(),
+        run_root_path=run_root_path,
+        manifest=manifest,
+        execute_script=execute_script,
+        slurm_script=slurm_script,
+        command=command,
+        mode=mode,
+        execute=execute,
+        quiet=quiet,
+    )
+
+
+def _render_tabular_analysis(
+    args: argparse.Namespace, *, context: dict, mode: str, analysis_name: str, analysis_spec: dict,
+    source_table_sha256: str,
+) -> tuple[Path, dict, bytes, bytes | None, list[str]]:
+    context = dict(context, slice="tabular", feature_table_path=analysis_spec["input_table_path"])
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "analysis", "tabular")
     run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _run_paths(context, run_id)
     slurm_run_paths = _resolve_slurm_run_paths(context=context, run_id=run_id) if mode == "slurm" else None
@@ -13167,7 +13068,6 @@ def _plan_tabular_analysis_run(
         output_dir=output_dir_value,
         filename=report_filename,
     )
-    source_table_sha256 = _file_sha256(analysis_spec["input_table_path"])
     stats_command = _tabular_analysis_command(analysis_spec=analysis_spec, output_path=report_path_value)
     stats_command.extend(["--expected-table-sha256", source_table_sha256])
     execute_script = _render_run_shell_script(
@@ -13225,21 +13125,31 @@ def _plan_tabular_analysis_run(
         mode=mode,
         job_name=f"analysis-tabular-{run_id}",
         hpc_connection=_manifest_hpc_connection_hint(args),
+        review_exclusions=getattr(args, "run_command", None) == "submit",
     )
-    return _finalize_tabular_run(
-        context=context,
-        tsv_memo=_TsvParseMemo(),
-        run_root_path=run_root_path,
-        manifest=manifest,
-        execute_script=execute_script,
-        slurm_script=slurm_script,
-        command=command,
-        mode=mode,
-        execute=execute,
-        quiet=quiet,
-        allow_existing_review=allow_existing_review,
-        review_result=review_result,
+    return run_root_path, manifest, execute_script, slurm_script, command
+
+
+def _tabular_submission_request(
+    args: argparse.Namespace, root: Path, table: remote_run.ReviewedTable | None,
+) -> tuple[dict, bytes, bytes, remote_run.ReviewedTable]:
+    context = _build_project_hpc_context_for_tabular_analysis(_resolve_project_name(args.project))
+    name = _validate_simple_scaffold_name(args.analysis, label="--analysis")
+    spec = _load_tabular_analysis_spec(context=context, analysis_name=name)
+    table_path = context["workspace_root"] / spec["analysis"]["input_table"]
+    spec["input_table_path"] = table_path
+    if table is None:
+        table = remote_run.ReviewedTable.read(table_path)
+    else:
+        table.verify(table_path)
+    requested_root, manifest, script, slurm, _ = _render_tabular_analysis(
+        args, context=context, mode="slurm", analysis_name=name, analysis_spec=spec, source_table_sha256=table.digest,
     )
+    if requested_root != root or slurm is None:
+        raise RunLifecycleError.for_reuse(root.name, "the requested SLURM run changed")
+    remote_run.bind_commands(context["workspace_root"], root, manifest)
+    manifest["plan_identity"] = build_plan_identity(manifest, execute_script=script, slurm_script=slurm)
+    return manifest, script, slurm, table
 
 
 def _load_tabular_analysis_spec(*, context: dict[str, Any], analysis_name: str) -> dict[str, Any]:
@@ -13510,6 +13420,7 @@ def _complete_run_manifest(
     mode: str,
     job_name: str,
     hpc_connection: dict[str, str] | None = None,
+    review_exclusions: bool = False,
 ) -> tuple[dict[str, Any], bytes | None]:
     completed_manifest = dict(manifest)
     slurm_script_bytes: bytes | None = None
@@ -13551,7 +13462,9 @@ def _complete_run_manifest(
         }
         if hpc_connection is not None:
             completed_manifest["hpc"]["connection"] = dict(hpc_connection)
-        completed_manifest["provision"] = build_provision_plan(context=context, manifest=completed_manifest)
+        completed_manifest["provision"] = build_provision_plan(
+            context=context, manifest=completed_manifest, review_exclusions=review_exclusions,
+        )
         bootstrap = build_bootstrap_manifest(context=context, manifest=completed_manifest)
         if bootstrap is not None:
             completed_manifest["bootstrap"] = bootstrap
@@ -13576,16 +13489,6 @@ def _complete_run_manifest(
         publish_back=publish_back_payload,
     )
     return completed_manifest, slurm_script_bytes
-
-
-def _read_run_control_mapping(path: Path, *, run_id: str, label: str) -> dict[str, Any]:
-    try:
-        value = load_yaml(path, resolve_env=False)
-    except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
-        raise RunLifecycleError.for_reuse(run_id, f"{label} is missing or malformed") from exc
-    if not isinstance(value, dict):
-        raise RunLifecycleError.for_reuse(run_id, f"{label} is not a mapping")
-    return value
 
 
 def _require_real_directory(path: Path, *, run_id: str, label: str) -> None:
@@ -13635,7 +13538,6 @@ def _inspect_tabular_reviewed_plan(
     requested_identity: dict[str, Any],
     expected_workflow: dict[str, Any],
     allow_claim: bool,
-    allow_remote_material: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], Path]:
     run_root_path, work_dir, output_dir, log_dir, _, _ = _run_paths(context, run_id)
     _require_real_directory(run_root_path, run_id=run_id, label="run root")
@@ -13679,14 +13581,6 @@ def _inspect_tabular_reviewed_plan(
         expected_names.add("outputs")
         slurm_bytes = _require_real_file(run_root_path / "submit.sbatch", run_id=run_id, label="reviewed SLURM script")
         expected_names.add("submit.sbatch")
-        if allow_remote_material:
-            _require_real_directory(
-                run_root_path / "hpc",
-                run_id=run_id,
-                label="reviewed HPC plan directory",
-            )
-            _validate_reviewed_stage_material(run_root_path=run_root_path, run_id=run_id)
-            expected_names.add("hpc")
     actual_names = {entry.name for entry in run_root_path.iterdir()}
     if actual_names != expected_names:
         raise RunLifecycleError.for_reuse(run_id, "the run root contains unexpected execution residue")
@@ -13717,108 +13611,54 @@ def _inspect_tabular_reviewed_plan(
         raise RunLifecycleError.for_reuse(run_id, "the persisted plan identity or reviewed script is invalid") from exc
     if manifest.get("plan_identity") != requested_identity:
         raise RunLifecycleError.for_reuse(run_id, "the requested configuration or reviewed command plan has changed")
-    if allow_remote_material:
-        _verify_reviewed_submission_identity(
-            run_root_path=run_root_path,
-            run_id=run_id,
-            manifest=manifest,
-            execute_script=execute_bytes,
-            slurm_script=slurm_bytes,
-        )
     return manifest, status, run_root_path
 
 
-def _validate_reviewed_stage_material(*, run_root_path: Path, run_id: str) -> None:
-    import stat
-
-    hpc_dir = run_root_path / "hpc"
-    stage_dir = hpc_dir / "stage"
-    stage_plan_path = hpc_dir / "stage-plan.yaml"
-    submit_plan_path = hpc_dir / "submit-plan.json"
-    _require_real_directory(hpc_dir, run_id=run_id, label="HPC plan directory")
-    _require_real_directory(stage_dir, run_id=run_id, label="HPC stage directory")
-    _require_real_file(stage_plan_path, run_id=run_id, label="HPC stage plan")
-    plan = _read_run_control_mapping(stage_plan_path, run_id=run_id, label="HPC stage plan")
-    if plan.get("run_id") != run_id or not isinstance(plan.get("staged_files"), list):
-        raise RunLifecycleError.for_reuse(run_id, "the HPC stage plan is incomplete")
-    expected_files = {stage_plan_path.resolve()}
-    if path_entry_exists(submit_plan_path):
-        _require_real_file(submit_plan_path, run_id=run_id, label="HPC submit plan")
-        expected_files.add(submit_plan_path.resolve())
-    for value in plan["staged_files"]:
-        if not isinstance(value, str):
-            raise RunLifecycleError.for_reuse(run_id, "the HPC stage plan contains an invalid file reference")
-        candidate = Path(value).resolve()
-        try:
-            candidate.relative_to(stage_dir.resolve())
-        except ValueError as exc:
-            raise RunLifecycleError.for_reuse(run_id, "the HPC stage plan escapes its stage directory") from exc
-        expected_files.add(candidate)
-    actual_files: set[Path] = set()
-    for entry in hpc_dir.rglob("*"):
-        mode = entry.lstat().st_mode
-        if stat.S_ISLNK(mode) or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
-            raise RunLifecycleError.for_reuse(run_id, "the HPC plan contains an unsafe filesystem entry")
-        if stat.S_ISREG(mode):
-            actual_files.add(entry.resolve())
-    if actual_files != expected_files:
-        raise RunLifecycleError.for_reuse(run_id, "the HPC plan contains unexpected or missing files")
-
-
-def _reviewed_submission_extra_files(*, run_root_path: Path, run_id: str) -> dict[str, bytes]:
-    _validate_reviewed_stage_material(run_root_path=run_root_path, run_id=run_id)
-    stage_plan_path = run_root_path / "hpc" / "stage-plan.yaml"
-    submit_plan_path = run_root_path / "hpc" / "submit-plan.json"
-    stage_plan = _read_run_control_mapping(stage_plan_path, run_id=run_id, label="HPC stage plan")
-    extra_files = {
-        "hpc/stage-plan.yaml": _require_real_file(stage_plan_path, run_id=run_id, label="HPC stage plan"),
-        "hpc/submit-plan.json": _require_real_file(submit_plan_path, run_id=run_id, label="HPC submit plan"),
+def _reviewed_submission_files(root: Path, manifest: dict) -> tuple[dict[str, bytes], dict, dict]:
+    staged = remote_run.check_stage(root, manifest, persisted=True)
+    files = {
+        name: _require_real_file(root / name, run_id=root.name, label=name)
+        for name in staged | {"hpc/stage-plan.yaml", "hpc/submit-plan.json"}
     }
-    stage_dir = (run_root_path / "hpc" / "stage").resolve()
-    for raw_path in stage_plan["staged_files"]:
-        candidate = Path(raw_path).resolve()
-        try:
-            relative = candidate.relative_to(run_root_path.resolve())
-            candidate.relative_to(stage_dir)
-        except ValueError as exc:
-            raise RunLifecycleError.for_reuse(run_id, "the HPC stage plan escapes the run root") from exc
-        label = relative.as_posix()
-        extra_files[label] = _require_real_file(candidate, run_id=run_id, label=f"reviewed staged file {label}")
-    return extra_files
+    plan = parse_yaml(files["hpc/stage-plan.yaml"].decode(), resolve_env=False)
+    if (
+        plan["run_id"] != root.name or plan["stage_dir"] != str(root / "hpc/stage")
+        or sorted(plan["staged_files"]) != sorted(str(root / name) for name in staged)
+        or plan["local_files_written"] != [*plan["staged_files"], str(root / "hpc/stage-plan.yaml")]
+    ):
+        raise RunLifecycleError.for_reuse(root.name, "the HPC stage plan contains unexpected files")
+    submit = parse_yaml(files["hpc/submit-plan.json"].decode(), resolve_env=False)
+    if not isinstance(submit, dict):
+        raise RunLifecycleError.for_reuse(root.name, "the HPC submit plan is not a mapping")
+    return files, plan, submit
 
 
-def _persist_reviewed_submission_identity(
+def _record_submission_plans(
     *,
     run_root_path: Path,
     manifest: dict[str, Any],
     stage_report: dict[str, Any],
     submit_plan: dict[str, Any],
-) -> None:
+) -> dict:
     run_id = str(manifest["run_id"])
-    stage_plan_path = run_root_path / "hpc" / "stage-plan.yaml"
-    stored_stage_plan = _read_run_control_mapping(stage_plan_path, run_id=run_id, label="HPC stage plan")
-    if stored_stage_plan != stage_report:
-        raise RunLifecycleError.for_reuse(run_id, "the persisted HPC stage plan differs from the rendered plan")
     submit_plan_path = run_root_path / "hpc" / "submit-plan.json"
     submit_plan_bytes = (json.dumps(submit_plan, ensure_ascii=True, sort_keys=True, indent=2) + "\n").encode("utf-8")
-    if manifest["slice"] == "bids":
-        with submit_plan_path.open("xb") as stream:
-            stream.write(submit_plan_bytes)
-        execute_script = None
-    else:
-        submit_plan_path.write_bytes(submit_plan_bytes)
+    with submit_plan_path.open("xb") as stream:
+        stream.write(submit_plan_bytes)
+    execute_script = None
+    if manifest["slice"] == "tabular":
         execute_script = _require_real_file(run_root_path / "execute.sh", run_id=run_id, label="reviewed execution script")
     slurm_script = _require_real_file(run_root_path / "submit.sbatch", run_id=run_id, label="reviewed SLURM script")
-    extra_files = _reviewed_submission_extra_files(run_root_path=run_root_path, run_id=run_id)
-    if execute_script is None:
-        bids_run.verify_payload(manifest, slurm_script, extra_files)
-    manifest["submission_identity"] = build_plan_identity(
+    extra_files, stage, submit = _reviewed_submission_files(run_root_path, manifest)
+    if stage != stage_report or submit != submit_plan:
+        raise RunLifecycleError.for_reuse(run_id, "the persisted HPC plans differ from the rendered plans")
+    remote_run.verify_payload(manifest, slurm_script, execute_script, extra_files)
+    return build_plan_identity(
         manifest,
         execute_script=execute_script,
         slurm_script=slurm_script,
         extra_files=extra_files,
     )
-    write_run_manifest(run_root_path, manifest)
 
 
 def _verify_reviewed_submission_identity(
@@ -13828,13 +13668,12 @@ def _verify_reviewed_submission_identity(
     manifest: dict[str, Any],
     execute_script: bytes | None,
     slurm_script: bytes | None,
-) -> None:
+) -> tuple[dict, dict]:
     stored = manifest.get("submission_identity")
     if not isinstance(stored, dict) or slurm_script is None:
         raise RunLifecycleError.for_reuse(run_id, "the reviewed remote submission identity is incomplete")
-    extra_files = _reviewed_submission_extra_files(run_root_path=run_root_path, run_id=run_id)
-    if execute_script is None:
-        bids_run.verify_payload(manifest, slurm_script, extra_files)
+    extra_files, stage, submit = _reviewed_submission_files(run_root_path, manifest)
+    remote_run.verify_payload(manifest, slurm_script, execute_script, extra_files)
     expected = build_plan_identity(
         manifest,
         execute_script=execute_script,
@@ -13843,32 +13682,7 @@ def _verify_reviewed_submission_identity(
     )
     if stored != expected:
         raise RunLifecycleError.for_reuse(run_id, "the reviewed remote stage or submission plan has changed")
-
-
-def _load_reviewed_submission_plans(
-    *,
-    run_root_path: Path,
-    run_id: str,
-    status: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    stage_report = _read_run_control_mapping(
-        run_root_path / "hpc" / "stage-plan.yaml",
-        run_id=run_id,
-        label="HPC stage plan",
-    )
-    submit_plan_bytes = _require_real_file(
-        run_root_path / "hpc" / "submit-plan.json",
-        run_id=run_id,
-        label="HPC submit plan",
-    )
-    try:
-        submit_plan = json.loads(submit_plan_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RunLifecycleError.for_reuse(run_id, "the reviewed HPC submit plan is malformed") from exc
-    if not isinstance(submit_plan, dict):
-        raise RunLifecycleError.for_reuse(run_id, "the reviewed HPC submit plan is not a mapping")
-    next_status = dict(status) | {"state": "stage-prepared", "last_updated": _timestamp()}
-    return {"report": stage_report, "status": next_status}, submit_plan
+    return stage, submit
 
 
 def _write_new_tabular_run(
@@ -14350,8 +14164,6 @@ def _finalize_tabular_run(
     mode: str,
     execute: bool,
     quiet: bool,
-    allow_existing_review: bool = False,
-    review_result: dict[str, Any] | None = None,
 ) -> int:
     run_id = str(manifest["run_id"])
     expected_workflow = dict(manifest["workflow"])
@@ -14363,27 +14175,10 @@ def _finalize_tabular_run(
         slurm_script=slurm_script,
     )
     requested_identity = dict(manifest["plan_identity"])
-    if review_result is not None:
-        review_result.update(
-            {
-                "plan_identity": requested_identity,
-                "workflow": expected_workflow,
-            }
-        )
     exists = path_entry_exists(run_root_path)
 
     if not execute:
         if exists:
-            if allow_existing_review:
-                _inspect_tabular_reviewed_plan(
-                    context=context,
-                    run_id=run_id,
-                    requested_identity=requested_identity,
-                    expected_workflow=expected_workflow,
-                    allow_claim=False,
-                    allow_remote_material=True,
-                )
-                return 0
             raise RunLifecycleError.for_reuse(run_id, "the run root already exists")
         if path_entry_exists(claim_path(context["paths"]["artifacts_root"], run_id)):
             raise RunLifecycleError.for_reuse(run_id, "an execution claim already exists")
@@ -14885,11 +14680,12 @@ def _finalize_run(
         mode=mode,
         job_name=job_name,
         hpc_connection=hpc_connection,
+        review_exclusions=manifest["slice"] == "bids",
     )
     if slurm_script_bytes is not None:
         if manifest["slice"] == "bids":
             try:
-                bids_run.bind_commands(context["workspace_root"], run_root_path, manifest)
+                remote_run.bind_commands(context["workspace_root"], run_root_path, manifest)
             except (OSError, ValueError) as exc:
                 raise RunLifecycleError(f"Cannot review the SLURM connection. {exc}") from exc
             manifest["plan_identity"] = build_plan_identity(

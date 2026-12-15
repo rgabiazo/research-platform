@@ -378,6 +378,33 @@ class ProvisionPlanTests(unittest.TestCase):
             [WORKSPACE_ROOT / "ops" / "sync" / "rsync" / "exclude.workspace.txt"],
         )
 
+    def test_reviewed_provision_preserves_only_applicable_filters_per_entry(self):
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        project = workspace / "project/demo"
+        project.mkdir(parents=True)
+        folder = workspace / "ops/sync/rsync"
+        folder.mkdir(parents=True)
+        global_rule = "ops/sync/rsync/exclude.txt"
+        common_rule = "ops/sync/rsync/exclude.common.txt"
+        (workspace / global_rule).touch()
+        (workspace / common_rule).touch()
+        table = workspace / "table.tsv"
+        table.touch()
+        context = {"workspace_root": workspace, "project_root": project, "feature_table_path": table}
+        for reviewed in (False, True):
+            plan = build_provision_plan(context=context, manifest={"slice": "tabular"}, review_exclusions=reviewed)
+            entries = {entry["label"]: entry for scope in plan["scopes"] for entry in scope["entries"]}
+            self.assertEqual(entries["project-overlay"]["exclude_files"], [global_rule])
+            self.assertEqual(entries["ops-root"]["exclude_files"], [global_rule, common_rule])
+            self.assertEqual(entries["feature-table"]["exclude_files"], [global_rule])
+            if reviewed:
+                self.assertEqual(entries["project-overlay"]["exclude_candidates"],
+                                 [global_rule, "ops/sync/rsync/exclude.project-overlay.txt"])
+                self.assertEqual(entries["ops-root"]["exclude_candidates"], [global_rule, common_rule])
+                self.assertEqual(entries["feature-table"]["exclude_candidates"], [global_rule])
+            else:
+                self.assertTrue(all("exclude_candidates" not in entry for entry in entries.values()))
+
     def test_project_sync_plan_uses_project_overlay_excludes_for_project_entry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir)

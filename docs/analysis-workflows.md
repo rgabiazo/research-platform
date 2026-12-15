@@ -131,14 +131,21 @@ rp run submit analysis tabular \
 ```
 
 The first command plans without SSH, transfer or scheduler execution.
-Review the plan, then repeat the same request with the same run ID and add
-`--execute`. Remote staging and submission have yet to be validated on a
-live cluster for this alpha.
+Review the input table, generated scripts and transfer and submission
+commands. Repeat the same request with the same run ID and add
+`--execute`. Repeat any explicit `--profile`, `--role` and `--config` options.
+Configure [absolute remote paths](how-to/hpc-setup.md) before planning.
+Remote staging and submission have yet to be validated on a live cluster.
 
-If an older SLURM plan lacks the `packages/research-utils` transfer, regenerate
-it from a complete checkout with a fresh run ID. Review the new stage plan
-before refreshing the remote packages. Reviewed tabular submission also checks
-the exact script bytes against the plan.
+The CLI checks the local input table against its reviewed SHA-256 digest
+and checks for file changes through staging. The staged analysis command
+also supplies this digest for the execution-time check. Keep the table
+and configuration unchanged until the job finishes. A `--dry-run`
+preview, a tabular `run slurm` plan or an older plan may lack the reviewed
+commands or SSH target needed for submission. Check local status, the
+scheduler and remote files for earlier work. Once you have reconciled
+them, replan with `run submit` and a fresh ID. Check that the new plan
+includes `packages/research-utils` before refreshing remote packages.
 
 Every other existing-root use fails closed before a subprocess or mutation. A
 second plan, second execution, cross-workflow collision, changed request,
@@ -1181,18 +1188,25 @@ prove data or infrastructure readiness.
 For filtered SLURM runs, `batch.local_path` identifies the workstation copy.
 `batch.path` and `batch_manifest` identify the TSV under the remote run's
 `inputs/` directory, even when artifacts live outside the workspace. Use
-absolute remote roots for execution. The non-execute form below makes no remote call, but it can write a
-reported local stage plan and status under the run root. Its local stage plan
-should show the file under `hpc/stage/inputs/`:
+absolute remote roots for execution.
+
+To inspect local staging separately, create a `run slurm` plan with an
+inspection-only ID. The example below makes no remote call. It writes
+the local stage plan and changes the status to `stage-prepared`, which
+makes that ID ineligible for `run submit`. Look for the filtered file
+under `hpc/stage/inputs/`.
 
 ```bash
 rp hpc stage \
-  --run-id <run-id> \
+  --run-id <inspection-id> \
   --profile <profile> \
   --role login
 
-find "artifacts/runs/<run-id>/hpc/stage" -maxdepth 3 -type f
+find "artifacts/runs/<inspection-id>/hpc/stage" -maxdepth 3 -type f
 ```
+
+For submission, use a separate fresh ID with `rp run submit`. You can
+review that command's local stage plan before adding `--execute`.
 
 If an older filtered plan lacks `batch.local_path` or uses a workstation
 path for the job, replan under a fresh run ID. Check the local and staged TSV
