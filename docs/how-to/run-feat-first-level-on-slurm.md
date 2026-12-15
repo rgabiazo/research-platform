@@ -261,7 +261,8 @@ For a filtered SLURM plan, compare the TSV at `batch.local_path` with the
 copy under the local run's `hpc/stage/inputs/` directory. Use absolute
 remote roots for execution and check that `batch.path` and the command's
 `batch_manifest` both name the file under the remote run's `inputs/`.
-Replan with a fresh run ID if an older plan lacks this mapping.
+Keep `$CHECK_ID` for inspection only. Its separate `rp hpc stage` files
+prevent using that ID for `run submit`.
 
 ## Submit and monitor
 
@@ -279,8 +280,10 @@ rp run submit analysis bids \
   --run-id "$RUN_ID"
 ```
 
-Inspect the rendered stage and submission plans and the local files reported by the command. Once they
-match the reviewed SLURM bundle, repeat the submission with explicit authorization:
+Inspect the reported local files, transfer commands and submission plan.
+Use the same run ID to authorize the reviewed selection. Omit `--discover`
+if you used it when planning. For a different selection, changed SSH
+destination or an older plan without review records, plan a fresh run ID.
 
 ```bash
 rp run submit analysis bids \

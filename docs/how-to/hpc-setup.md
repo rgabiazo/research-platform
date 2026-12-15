@@ -307,9 +307,35 @@ For a first run on a fresh remote, the beginner-facing sequence is:
    `rp hpc doctor` only when credentials and host access are ready.
 4. Sync workspace, project, and data as needed for your project.
 5. Render the stage and submission plan with `rp run submit ...`.
-6. Review it, then repeat with `--execute` to authorize remote staging and scheduler submission.
+6. Review it, then use the same `--run-id` with `--execute` to authorize remote staging and scheduler submission.
 7. Inspect recorded local state with `rp hpc status`; use the SSH-active `--live` query only when you intend to contact the cluster.
 8. Establish terminal state separately, then retrieve into a reviewed private destination with `rp hpc pull --execute` and inspect the returned files.
+
+For BIDS preprocessing and analysis, configure absolute POSIX remote
+workspace and run paths and an SSH connection before planning. Use letters,
+digits and `/._-+@` in these remote paths. With a fresh ID, `run submit`
+creates a local plan. Adding `--execute` on that first call also stages and
+submits the new plan immediately. To review it first, omit `--execute` on
+the first call and authorize the saved ID with `--execute` later.
+
+Use `--discover` only on the first call. Omit it when authorizing a saved ID.
+Omitted options keep the reviewed settings, including the batch, filters
+and SSH profile. Any explicit options must agree. To change a
+setting, start a new plan with a fresh run ID.
+
+Only a planned, jobless SLURM run is eligible. A reviewed `run slurm` ID
+can also be submitted directly with `run submit ... --execute` if its
+`work/`, `logs/` and `outputs/` directories are empty and it has no `hpc/`
+directory. Use a fresh ID for older plans without review records,
+relative remote paths, `--dry-run` plans or a separate `rp hpc stage` check.
+If a claim remains or a transfer fails, inspect the local status, scheduler
+and remote files before starting a new run.
+
+The CLI checks the effective TSV, script, manifest, rendered commands and
+local staging files before transfer and again before submission. The staged
+manifest omits the local `submission_identity` that covers the staged files.
+These checks do not cover the whole project, the remote copies or the
+destination behind an SSH alias.
 
 After local HPC setup, `rp hpc stage`, `rp hpc pull`, and `rp run submit preprocess bids` can usually omit
 `--profile`, `--role`, and `--config`. Those defaults resolve from the selected local target, matching env
@@ -426,7 +452,7 @@ submission explicitly:
 env PATH="/tmp/research-platform-venv/bin:$PATH" \
     RESEARCH_PLATFORM_ROOT="$PWD" \
     ARTIFACTS_ROOT=/tmp/rp-hpc-artifacts \
-    rp run submit preprocess bids --project project-demo-bids --discover --run-id aroma-demo --execute
+    rp run submit preprocess bids --project project-demo-bids --run-id aroma-demo --execute
 
 env PATH="/tmp/research-platform-venv/bin:$PATH" \
     RESEARCH_PLATFORM_ROOT="$PWD" \
@@ -541,10 +567,11 @@ env PATH="/tmp/research-platform-venv/bin:$PATH" \
     rp run slurm preprocess bids --run-id demo-slurm
 ```
 
-That SLURM generation step writes `artifacts/runs/demo-slurm/submit.sbatch` and records the planned runtime helper artifacts in the run manifest:
+This writes `/tmp/rp-hpc-artifacts/runs/demo-slurm/submit.sbatch` locally.
+The run manifest records the planned remote helper paths as follows.
 
-- `artifacts/runs/demo-slurm/outputs/fmripost-aroma-plan.json`
-- `artifacts/runs/demo-slurm/outputs/run-fmripost-aroma.sh`
+- `/remote/workspace/artifacts/runs/demo-slurm/outputs/fmripost-aroma-plan.json`
+- `/remote/workspace/artifacts/runs/demo-slurm/outputs/run-fmripost-aroma.sh`
 
 Command inventory, not a local verification script:
 
@@ -568,7 +595,7 @@ env PATH="/tmp/research-platform-venv/bin:$PATH" RESEARCH_PLATFORM_ROOT="$PWD" A
 env PATH="/tmp/research-platform-venv/bin:$PATH" RESEARCH_PLATFORM_ROOT="$PWD" ARTIFACTS_ROOT=/tmp/rp-hpc-artifacts rp hpc sync project --project project-demo-bids
 env PATH="/tmp/research-platform-venv/bin:$PATH" RESEARCH_PLATFORM_ROOT="$PWD" ARTIFACTS_ROOT=/tmp/rp-hpc-artifacts rp hpc sync project --project project-demo-bids --execute
 env PATH="/tmp/research-platform-venv/bin:$PATH" RESEARCH_PLATFORM_ROOT="$PWD" ARTIFACTS_ROOT=/tmp/rp-hpc-artifacts RP_REMOTE_WORKSPACE_ROOT=/remote/workspace RP_REMOTE_ARTIFACTS_ROOT=/remote/workspace/artifacts rp run submit preprocess bids --project project-demo-bids --discover --run-id demo-submit
-env PATH="/tmp/research-platform-venv/bin:$PATH" RESEARCH_PLATFORM_ROOT="$PWD" ARTIFACTS_ROOT=/tmp/rp-hpc-artifacts RP_REMOTE_WORKSPACE_ROOT=/remote/workspace RP_REMOTE_ARTIFACTS_ROOT=/remote/workspace/artifacts rp run submit preprocess bids --project project-demo-bids --discover --run-id demo-submit --execute
+env PATH="/tmp/research-platform-venv/bin:$PATH" RESEARCH_PLATFORM_ROOT="$PWD" ARTIFACTS_ROOT=/tmp/rp-hpc-artifacts RP_REMOTE_WORKSPACE_ROOT=/remote/workspace RP_REMOTE_ARTIFACTS_ROOT=/remote/workspace/artifacts rp run submit preprocess bids --project project-demo-bids --run-id demo-submit --execute
 env PATH="/tmp/research-platform-venv/bin:$PATH" RESEARCH_PLATFORM_ROOT="$PWD" ARTIFACTS_ROOT=/tmp/rp-hpc-artifacts rp hpc sync data --project project-demo-bids
 env PATH="/tmp/research-platform-venv/bin:$PATH" RESEARCH_PLATFORM_ROOT="$PWD" ARTIFACTS_ROOT=/tmp/rp-hpc-artifacts rp hpc sync data --project project-demo-bids --execute
 env PATH="/tmp/research-platform-venv/bin:$PATH" RESEARCH_PLATFORM_ROOT="$PWD" ARTIFACTS_ROOT=/tmp/rp-hpc-artifacts rp hpc verify data --project project-demo-bids --profile target-a

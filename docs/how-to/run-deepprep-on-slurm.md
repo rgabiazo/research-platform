@@ -241,8 +241,10 @@ rp run submit preprocess bids \
   --run-id "$RUN_ID"
 ```
 
-Inspect the rendered stage and submission plans and the local files reported by the command. Once they
-match the reviewed SLURM bundle, repeat the submission with explicit authorization:
+Inspect the reported local files, transfer commands and submission plan.
+Use the same run ID to authorize the reviewed selection. Omit `--discover`
+if you used it when planning. For a different selection, changed SSH
+destination or an older plan without review records, plan a fresh run ID.
 
 ```bash
 rp run submit preprocess bids \
@@ -254,7 +256,7 @@ rp run submit preprocess bids \
   --execute
 ```
 
-After that unit fans out successfully, omit `--subject-id` to use the
+For a new run after that unit fans out successfully, omit `--subject-id` to use the
 configured subject selection. With no subject default, all subjects
 matching the other filters remain eligible.
 Use the platform status command to monitor the recorded controller and child jobs:

@@ -19,8 +19,10 @@ sys.path.insert(0, str(CORE_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(HPC_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(NEURO_PACKAGE_ROOT / "src"))
 
+from research_platform.core import bids_batches
 from research_platform.core.cli import main
 from research_platform.core.config import (
+    dump_yaml,
     load_project_bundle,
     load_yaml,
     resolve_analysis_external_input_root_declarations,
@@ -28,6 +30,11 @@ from research_platform.core.config import (
     write_yaml,
 )
 from research_platform.core.paths import run_path, workspace_paths
+
+
+def _successful_stage(plan):
+    commands = [*plan["prepare_commands"], *(entry["command"] for entry in plan["push_commands"])]
+    return {"ok": True, "returncode": 0, "commands": [{"command": argv, "returncode": 0} for argv in commands]}
 
 
 class AnalysisCliTests(unittest.TestCase):
@@ -237,6 +244,10 @@ class AnalysisCliTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(errors, [])
         self.assertIn("Initialized BIDS analysis project: project-new-analysis", output)
+        self.assertIn(
+            "rp run submit analysis bids --project project-new-analysis --stage first_level "
+            "--run-id project-new-analysis-submit --execute", output,
+        )
         self.assertIn("project/project-new-analysis/config/analysis.yaml", output)
         self.assertIn(
             "project/project-new-analysis/config/analysis/models/task_glm.yaml",
@@ -1000,6 +1011,90 @@ class AnalysisCliTests(unittest.TestCase):
             self.assertEqual(sentinel.read_text(), "preserve")
             self.assertFalse((root / "artifacts/runs" / run_id / "run-manifest.yaml").exists())
 
+    def test_bids_submission_reuses_reviewed_selection_without_current_defaults(self):
+        root, cli, _, batch, config = self._scope_fixture()
+        base = ("analysis", "bids", "--run-id", "review")
+        cli("run", "submit", *base, "--subject-id", "007", "--output-desc", "Demo", "--empty-ev-policy", "fail")
+        for flag, value in (("--subject-id", "009"), ("--row-run-id", "2"), ("--task-id", "rest"),
+                            ("--output-desc", "Other"), ("--empty-ev-policy", "as_zero"), ("--input-run", "other")):
+            with self.subTest(flag=flag), self.assertRaises(SystemExit):
+                cli("run", "submit", *base, flag, value, "--execute")
+        config.write_text("analysis: {}\n")
+        batch.unlink()
+        with (
+            mock.patch("research_platform.core.cli.build_stage_plan", side_effect=AssertionError),
+            mock.patch("research_platform.core.cli.execute_stage_plan", side_effect=_successful_stage) as stage,
+            mock.patch("research_platform.core.cli.execute_submit_plan", return_value={"ok": True, "job_id": "123"}) as submit,
+        ):
+            code, _ = cli("run", "submit", *base, "--subject-id", "sub-007", "--row-run-id", "run-02",
+                          "--task-id", "task-study", "--execute")
+        self.assertEqual(code, 0)
+        stage.assert_called_once()
+        submit.assert_called_once()
+        self.assertEqual(load_yaml(root / "artifacts/runs/review/status.yaml")["state"], "submitted")
+
+    def test_bids_submission_discovery_requires_unused_id(self):
+        root, cli, _, batch, _ = self._scope_fixture()
+        cli("run", "slurm", "analysis", "bids", "--run-id", "existing")
+        (root / "artifacts/runs/.claimed.claim").mkdir()
+        for run_id in ("../invalid", "existing", "claimed"):
+            with self.subTest(run_id=run_id):
+                with self.assertRaises(SystemExit):
+                    cli("run", "submit", "analysis", "bids", "--run-id", run_id, "--discover", "--batch", "new")
+                self.assertFalse(batch.with_name("new.tsv").exists())
+
+    def test_bids_submission_reserves_run_id_during_discovery(self):
+        root, cli, _, batch, _ = self._scope_fixture()
+        command = ("run", "submit", "analysis", "bids", "--discover", "--run-id", "same")
+        publish = bids_batches.publish
+
+        def overlap(path, *args, **kwargs):
+            if path.name == "first.tsv":
+                with self.assertRaisesRegex(SystemExit, "claim"):
+                    cli(*command, "--batch", "second")
+            return publish(path, *args, **kwargs)
+
+        with mock.patch.object(bids_batches, "publish", side_effect=overlap):
+            self.assertEqual(cli(*command, "--batch", "first")[0], 0)
+        self.assertTrue(batch.with_name("first.tsv").is_file())
+        self.assertFalse(batch.with_name("second.tsv").exists())
+        self.assertFalse((root / "artifacts/runs/.same.claim").exists())
+
+    def test_bids_submission_checks_transfer_and_saved_identity_before_dispatch(self):
+        root, cli, _, _, _ = self._scope_fixture()
+        for name, result in (("nonzero", {"ok": True, "returncode": 7}), ("bool", {"ok": True, "returncode": False}),
+                             ("missing", {"ok": True}), ("invalid", None), ("io", OSError("transfer failed")),
+                             ("no-evidence", {"ok": True, "returncode": 0}),
+                             ("changed", None), ("failed-command", None), ("wrong-order", None), ("missing-command", None)):
+            run = root / "artifacts/runs" / name
+
+            def transfer(plan):
+                if name == "changed":
+                    (run / "hpc/stage/submit.sbatch").write_bytes(b"changed")
+                    return _successful_stage(plan)
+                if name in {"failed-command", "wrong-order", "missing-command"}:
+                    report = _successful_stage(plan)
+                    if name == "failed-command":
+                        report["commands"][-1]["returncode"] = 5
+                    elif name == "wrong-order":
+                        report["commands"].reverse()
+                    else:
+                        report["commands"].pop()
+                    return report
+                if isinstance(result, Exception):
+                    raise result
+                return result
+
+            with self.subTest(name=name), mock.patch("research_platform.core.cli.execute_stage_plan", side_effect=transfer):
+                try:
+                    code, _ = cli("run", "submit", "analysis", "bids", "--run-id", name, "--execute")
+                except SystemExit as exc:
+                    code = exc.code
+                self.assertNotEqual(code, 0)
+                self.assertFalse((run.parent / f".{name}.claim").exists())
+                state = load_yaml(run / "status.yaml")["state"]
+                self.assertEqual(state, "planned" if name == "changed" else "stage-failed")
+
     def test_slurm_analysis_batch_tracks_staged_input_in_separate_remote_root(self):
         root, _, _, batch, _ = self._scope_fixture()
         name = "étude 007"
@@ -1024,7 +1119,9 @@ class AnalysisCliTests(unittest.TestCase):
             if mode == "submit":
                 stage = run / "hpc/stage"
                 self.assertEqual((stage / "inputs" / local.name).read_bytes(), local.read_bytes())
-                self.assertEqual((stage / "run-manifest.yaml").read_bytes(), (run / "run-manifest.yaml").read_bytes())
+                self.assertIn("submission_identity", saved)
+                saved.pop("submission_identity")
+                self.assertEqual((stage / "run-manifest.yaml").read_bytes(), dump_yaml(saved).encode())
 
     def test_effective_scope_discovery_plan_slurm_and_verify(self):
         root, cli, verify, batch, config = self._scope_fixture()

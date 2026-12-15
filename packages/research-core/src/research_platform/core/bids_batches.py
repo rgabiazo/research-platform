@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
+import hashlib
 from itertools import combinations
 import os
 from pathlib import Path
@@ -266,8 +267,16 @@ def read_rows(path: Path, *, expected: manifests.ManifestTable | None = None) ->
     return list(table.rows) if table else []
 
 
+def verify_digest(path: Path, expected: str) -> None:
+    """Recheck an already parsed batch without materializing its rows again."""
+    with _directory(path, create=False) as directory:
+        _, raw = _read_file(directory, path.name)
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise BatchError(f"BIDS batch SHA-256 digest changed: {path}. Review the batch and replan.")
+
+
 def read_runtime_table(
-    path: Path, batch: Mapping, *, compact: Sequence[str] = ()
+    path: Path, batch: Mapping, *, compact: Sequence[str] | None = ()
 ) -> manifests.ManifestTable:
     """Check a staged table against any evidence recorded by its planner."""
     try:

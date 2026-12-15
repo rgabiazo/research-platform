@@ -35,25 +35,20 @@ def resolve_remote_run_root(*, run_id: str, remote_workspace_root: str | None, r
     return ""
 
 
-def build_stage_plan(
+def render_stage_commands(
     *,
     workspace_root: str | Path,
     run_root: str | Path,
     manifest: dict[str, Any],
-    status: dict[str, Any],
     exclude_file: str | Path | None,
     profile_name: str | None = None,
     role: str | None = None,
     config_path: str | Path | None = None,
 ) -> dict[str, Any]:
+    """Render transfer and submission commands together without writing a stage."""
     workspace_root_path = Path(workspace_root).resolve()
     provision = manifest.get("provision", {})
     remote_workspace_root = provision.get("remote_workspace_root") or manifest.get("hpc", {}).get("remote_workspace_root", "")
-    _validate_workspace_package_transfers(
-        workspace_root=workspace_root_path,
-        remote_workspace_root=remote_workspace_root,
-        provision=provision,
-    )
     run_root_path = Path(run_root)
     stage_dir = run_root_path / "hpc" / "stage"
     connection = resolve_hpc_connection(
@@ -64,7 +59,6 @@ def build_stage_plan(
         workspace_root=workspace_root_path,
     )
     remote_run_root = _require_remote_run_root(manifest)
-    staged_files = _stage_scope_payload(workspace_root=workspace_root_path, run_root=run_root_path, manifest=manifest, stage_dir=stage_dir)
     prepare_commands: list[list[str]] = []
     push_commands: list[dict[str, Any]] = []
     prepare_directories = _required_remote_directories(
@@ -101,18 +95,52 @@ def build_stage_plan(
                     entry=entry,
                 )
             )
-    submit_command = _build_remote_command(connection, f"cd {remote_run_root} && sbatch submit.sbatch")
-    plan_path = run_root_path / "hpc" / "stage-plan.yaml"
-
-    plan = {
-        "run_id": manifest["run_id"],
+    submit_command = _build_remote_command(connection, f"cd {shlex.quote(remote_run_root)} && sbatch submit.sbatch")
+    return {
         "connection": _render_connection_report(connection),
-        "stage_dir": str(stage_dir),
-        "staged_files": staged_files,
         "prepare_commands": prepare_commands,
         "push_command": push_commands[0]["command"] if push_commands else [],
         "push_commands": push_commands,
         "submit_command": submit_command,
+    }
+
+
+def build_stage_plan(
+    *,
+    workspace_root: str | Path,
+    run_root: str | Path,
+    manifest: dict[str, Any],
+    status: dict[str, Any],
+    exclude_file: str | Path | None,
+    profile_name: str | None = None,
+    role: str | None = None,
+    config_path: str | Path | None = None,
+    require_new_stage: bool = False,
+) -> dict[str, Any]:
+    workspace_root_path = Path(workspace_root).resolve()
+    provision = manifest.get("provision", {})
+    remote_workspace_root = provision.get("remote_workspace_root") or manifest.get("hpc", {}).get("remote_workspace_root", "")
+    _validate_workspace_package_transfers(
+        workspace_root=workspace_root_path,
+        remote_workspace_root=remote_workspace_root,
+        provision=provision,
+    )
+    run_root_path = Path(run_root)
+    stage_dir = run_root_path / "hpc" / "stage"
+    commands = render_stage_commands(
+        workspace_root=workspace_root_path, run_root=run_root_path, manifest=manifest,
+        exclude_file=exclude_file, profile_name=profile_name, role=role, config_path=config_path,
+    )
+    if require_new_stage:
+        stage_dir.parent.mkdir()
+    staged_files = _stage_scope_payload(workspace_root=workspace_root_path, run_root=run_root_path, manifest=manifest, stage_dir=stage_dir)
+    plan_path = run_root_path / "hpc" / "stage-plan.yaml"
+
+    plan = {
+        "run_id": manifest["run_id"],
+        "stage_dir": str(stage_dir),
+        "staged_files": staged_files,
+        **commands,
         "local_files_written": [*staged_files, str(plan_path)],
     }
     write_yaml(plan_path, plan)
@@ -240,7 +268,7 @@ def build_submit_plan(
                 config_path=config_path,
                 workspace_root=workspace_root,
             ),
-            f"cd {_require_remote_run_root(manifest)} && sbatch submit.sbatch",
+            f"cd {shlex.quote(_require_remote_run_root(manifest))} && sbatch submit.sbatch",
         )
     return {
         "run_id": manifest["run_id"],

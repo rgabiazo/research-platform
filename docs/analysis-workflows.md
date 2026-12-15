@@ -1022,12 +1022,15 @@ The run commands also accept a one-off override:
 rp run submit analysis bids \
   --project project-demo-bids-feat \
   --stage first_level \
-  --output-desc modelA
+  --output-desc modelA \
+  --run-id feat-model-a
 ```
 
-That command renders the local stage and submission plans without contacting the remote system. Review
-the reported files and commands, then repeat it with `--execute` to authorize remote staging and scheduler
-submission.
+Review the reported local files and commands before authorizing staging and
+submission with `rp run submit analysis bids --run-id feat-model-a --execute`.
+Omitted options keep the reviewed selection. Explicit options must match
+the saved stage, model, output descriptor, empty-EV policy, batch, selectors
+and remote connection. Use a new run ID to change any of these settings.
 
 The label must contain only letters and numbers, matching the usual BIDS label style. The resolved
 descriptor is recorded in the run manifest so local planning and remote SLURM execution agree on
@@ -1073,7 +1076,9 @@ project batch unchanged.
 Discovery, including `rp run submit analysis bids --discover`, writes to the
 project batch before planning. It can fill the untouched four-column starter
 header or reuse the same columns and ordered rows. Choose a fresh `--batch`
-to change the selection and a fresh `--run-id` for the new plan.
+to change the selection and a fresh `--run-id` for the new plan. Omit
+`--discover` when authorizing a saved plan. Older plans without a reviewed
+script and destination, or plans marked `--dry-run`, need a new run ID.
 
 With no active selectors, the plan uses the original project TSV. In either
 case `batch.source_sha256` covers the bytes of the TSV named by `batch.path`.

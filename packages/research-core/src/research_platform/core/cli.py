@@ -116,11 +116,12 @@ from .hpc_projects import (
     default_notebook_launch_path,
     notebook_launch_target,
 )
-from . import bids_batches, manifests
+from . import bids_batches, bids_run, manifests
 from .manifests import filter_manifest_rows, normalize_filter_values
 from .paths import dataset_path, ensure_dir, pipeline_path, project_path, run_path, to_workspace_relative, workspace_paths
 from .publish_back import build_publish_back_plan, build_publish_back_scaffold
 from .run_lifecycle import (
+    ExecutionClaim,
     RunLifecycleError,
     acquire_execution_claim,
     build_plan_identity,
@@ -414,7 +415,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Batch name without .tsv. Defaults to analysis.stages.<stage>.default_batch.",
     )
-    batch_discover_analysis_bids.add_argument("--stage", default=None, help="Analysis stage. Defaults to analysis.defaults.stage.")
+    batch_discover_analysis_bids.add_argument("--stage", action=_BidsSelector, default=None, help="Analysis stage. Defaults to analysis.defaults.stage.")
     _add_bids_selector_args(batch_discover_analysis_bids)
     batch_discover_analysis_bids.set_defaults(handler=_handle_batch_discover_analysis_bids)
 
@@ -920,16 +921,16 @@ def _build_parser() -> argparse.ArgumentParser:
         analysis_bids = analysis_targets.add_parser("bids", help="Minimal BIDS analysis slice.")
         _add_run_common_args(analysis_bids, mode=mode, bids=True)
         _add_bids_run_filter_args(analysis_bids)
-        analysis_bids.add_argument("--stage", default=None, help="Analysis stage. Defaults to analysis.defaults.stage.")
-        analysis_bids.add_argument("--model", default=None, help="Analysis model ref override.")
-        analysis_bids.add_argument("--input-run", default=None, help="Upstream run id for future higher-level analysis stages.")
+        analysis_bids.add_argument("--stage", action=_BidsSelector, default=None, help="Analysis stage. Defaults to analysis.defaults.stage.")
+        analysis_bids.add_argument("--model", action=_BidsSelector, default=None, help="Analysis model ref override.")
+        analysis_bids.add_argument("--input-run", action=_BidsSelector, default=None, help="Upstream run id for future higher-level analysis stages.")
         analysis_bids.add_argument(
-            "--output-desc",
+            "--output-desc", action=_BidsSelector,
             default=None,
             help="Optional BIDS-style desc label to append to generated analysis output names.",
         )
         analysis_bids.add_argument(
-            "--empty-ev-policy",
+            "--empty-ev-policy", action=_BidsSelector,
             choices=("as_zero", "fail"),
             default=None,
             help="Override first-level FEAT empty EV handling for this run.",
@@ -1194,14 +1195,18 @@ def _build_parser() -> argparse.ArgumentParser:
 class _BidsSelector(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         labels = values if isinstance(values, list) else [values]
-        key = "run_id" if self.dest in ("selector_run_id", "row_run_id") else self.dest
+        key = self.dest
+        if key in ("selector_run_id", "row_run_id"):
+            key = "run_id"
+        elif key == "run_id":
+            key = "workflow_id"
 
         def label(value):
             return bids_batches.selector_label(key, value) if key in bids_batches.COLUMNS else value
 
         for value in labels:
             normalized = label(value)
-            if not normalized or normalized != normalized.strip():
+            if key != "batch" and (not normalized or normalized != normalized.strip()):
                 raise argparse.ArgumentError(self, "provide a nonempty BIDS label without outer whitespace")
         previous = getattr(namespace, self.dest, None)
         if self.dest == "subject_id":
@@ -1214,9 +1219,9 @@ class _BidsSelector(argparse.Action):
 
 def _add_run_common_args(parser: argparse.ArgumentParser, *, mode: str, bids: bool = False) -> None:
     action = _BidsSelector if bids else "store"
-    parser.add_argument("--project", default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
-    parser.add_argument("--batch", default=None, help="Batch name without .tsv.")
-    parser.add_argument("--run-id", default=None, help="Workflow run ID (default: timestamp). For a BIDS run label use --row-run-id.")
+    parser.add_argument("--project", action=action, default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
+    parser.add_argument("--batch", action=action, default=None, help="Batch name without .tsv.")
+    parser.add_argument("--run-id", action=action, default=None, help="Workflow run ID (default: timestamp). For a BIDS run label use --row-run-id.")
     parser.add_argument("--task-id", action=action, default=None, help="Optional BIDS task label for preprocessing or analysis.")
     parser.add_argument("--row-run-id", dest="row_run_id", action=action, default=None, help="BIDS run label to select, e.g. 02 or run-02. Preserve zero padding.")
     authorization = parser.add_mutually_exclusive_group()
@@ -1226,7 +1231,7 @@ def _add_run_common_args(parser: argparse.ArgumentParser, *, mode: str, bids: bo
     elif mode == "submit":
         authorization.add_argument("--execute", action="store_true", help="Stage the planned run remotely and submit it to SLURM.")
     if mode in {"slurm", "submit"}:
-        _add_hpc_profile_args(parser)
+        _add_hpc_profile_args(parser, bids=bids)
     if mode == "submit":
         parser.add_argument(
             "--discover",
@@ -4326,10 +4331,8 @@ def _handle_run_slurm(args: argparse.Namespace) -> int:
 
 
 def _handle_run_submit(args: argparse.Namespace) -> int:
-    if args.run_action == "preprocess" and args.run_target == "bids":
+    if args.run_action in {"preprocess", "analysis"} and args.run_target == "bids":
         return _submit_bids_run(args)
-    if args.run_action == "analysis" and args.run_target == "bids":
-        return _submit_analysis_bids_run(args)
     if args.run_action == "analysis" and args.run_target == "tabular":
         return _submit_tabular_analysis_run(args)
     raise SystemExit(json.dumps({"error": "run submit currently supports preprocess bids, analysis bids, and analysis tabular."}, indent=2))
@@ -9113,10 +9116,11 @@ def _add_hpc_tunnel_mode_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_hpc_profile_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--profile", default=None, help="Named SSH profile.")
-    parser.add_argument("--role", choices=("login", "robot"), default=None, help="Named role within a profile family.")
-    parser.add_argument("--config", default=None, help="SSH profile config path.")
+def _add_hpc_profile_args(parser: argparse.ArgumentParser, *, bids: bool = False) -> None:
+    action = _BidsSelector if bids else "store"
+    parser.add_argument("--profile", action=action, default=None, help="Named SSH profile.")
+    parser.add_argument("--role", choices=("login", "robot"), action=action, default=None, help="Named role within a profile family.")
+    parser.add_argument("--config", action=action, default=None, help="SSH profile config path.")
 
 
 def _load_hpc_profile(args: argparse.Namespace) -> tuple[Any, Path, str]:
@@ -11911,323 +11915,169 @@ def _print_remote_submission_plan(
     )
 
 
-def _inspect_shared_planned_run(
-    *,
-    context: dict[str, Any],
-    run_id: str,
-    expected_slice: str,
-    expected_workflow: dict[str, str],
-    expected_project: str,
-    allow_claim: bool,
-) -> tuple[dict[str, Any], dict[str, Any], Path]:
-    run_root_path = run_path(context["paths"]["artifacts_root"], run_id)
-    _require_real_directory(run_root_path, run_id=run_id, label="run root")
-    if not allow_claim and path_entry_exists(claim_path(context["paths"]["artifacts_root"], run_id)):
-        raise RunLifecycleError.for_reuse(run_id, "an execution claim already exists")
-    manifest = _read_run_control_mapping(run_root_path / "run-manifest.yaml", run_id=run_id, label="run manifest")
-    status = _read_run_control_mapping(run_root_path / "status.yaml", run_id=run_id, label="run status")
-    if manifest.get("run_id") != run_id or status.get("run_id") != run_id:
-        raise RunLifecycleError.for_reuse(run_id, "run control files identify a different run")
-    required_status_keys = {"run_id", "state", "last_updated", "job_id", "mode"}
-    if not required_status_keys.issubset(status):
-        raise RunLifecycleError.for_reuse(run_id, "the run status is incomplete")
-    if not all(isinstance(status.get(key), str) for key in ("state", "last_updated", "job_id", "mode")):
-        raise RunLifecycleError.for_reuse(run_id, "the run status contains invalid metadata")
-    if manifest.get("slice") != expected_slice or manifest.get("workflow") != expected_workflow:
-        raise RunLifecycleError.for_reuse(run_id, "the run is owned by a different workflow")
-    project = manifest.get("project")
-    if not isinstance(project, dict) or project.get("name") != expected_project:
-        raise RunLifecycleError.for_reuse(run_id, "the run belongs to a different project")
-    if status.get("state") != "planned":
-        raise RunLifecycleError.for_reuse(run_id, f"status is {status.get('state')!r}, not 'planned'")
-    return manifest, status, run_root_path
+def _plan_new_bids_submission(args: argparse.Namespace, manifest: dict, claim: ExecutionClaim) -> dict | None:
+    project = _resolve_project_name(args.project)
+    discovery = expected = selectors = None
+    if args.run_action == "analysis":
+        options = {"batch_name": args.batch, "stage_name": args.stage, "model_ref": args.model}
+        if args.discover:
+            context = _build_analysis_context(project, **options, allow_missing_batch=True, require_default_batch=False)
+            discovery, expected = _discover_analysis_bids_batch_for_submit(args, context=context)
+        context = _build_analysis_context(project, **options, expected_batch_rows=expected)
+        _plan_bids_analysis_run(
+            args, context=context, mode="slurm", execute=False, quiet=True, claim=claim, review_result=manifest,
+        )
+    else:
+        if args.discover:
+            context = _build_context(project, batch_name=args.batch, allow_missing_batch=True, require_default_batch=False)
+            selectors = _resolve_bids_selection(_bids_run_batch_filters(args), context)
+            discovery, expected = _discover_bids_batch_for_submit(context, selectors)
+        context = _build_context(project, batch_name=args.batch, expected_batch=expected)
+        _plan_bids_run(
+            args, context=context, mode="slurm", execute=False, quiet=True, selectors=selectors,
+            claim=claim, review_result=manifest,
+        )
+    return discovery
 
 
 def _submit_bids_run(args: argparse.Namespace) -> int:
-    project_name = _resolve_project_name(args.project)
-    discovery_report: dict[str, Any] | None = None
-    expected_batch = None
-    selectors = None
-    if getattr(args, "discover", False):
-        discovery_context = _build_context(
-            project_name,
-            batch_name=args.batch,
-            allow_missing_batch=True,
-            require_default_batch=False,
-        )
-        selectors = _resolve_bids_selection(_bids_run_batch_filters(args), discovery_context)
-        discovery_report, expected_batch = _discover_bids_batch_for_submit(discovery_context, selectors)
-    context = _build_context(project_name, batch_name=args.batch, expected_batch=expected_batch)
-    run_id = args.run_id if args.run_id is not None else _default_run_id("submit", "preprocess", "bids")
-    submit_args = argparse.Namespace(**vars(args))
-    submit_args.run_id = run_id
-    submit_args.dry_run = bool(getattr(args, "dry_run", False))
-    workspace_context = _workspace_context()
-    execute = bool(getattr(args, "execute", False))
-    existing_root = run_path(workspace_context["paths"]["artifacts_root"], run_id)
-    if execute and path_entry_exists(existing_root):
-        _inspect_shared_planned_run(
-            context=workspace_context,
-            run_id=run_id,
-            expected_slice="bids",
-            expected_workflow={"action": "preprocess", "target": "bids"},
-            expected_project=context["project"]["name"],
-            allow_claim=False,
-        )
-    else:
-        _plan_bids_run(submit_args, context=context, mode="slurm", execute=False, quiet=True, selectors=selectors)
-
-    manifest, status, run_root_path = _load_run(workspace_context, run_id)
+    if args.run_action == "analysis":
+        _validate_analysis_run_cli_overrides(args)
+    run_id = validate_run_id(args.run_id if args.run_id is not None else _default_run_id("submit", args.run_action, "bids"))
+    args.run_id = run_id
+    context = _workspace_context()
+    artifacts = context["paths"]["artifacts_root"]
+    workspace = context["workspace_root"]
+    root = run_path(artifacts, run_id)
+    existing = path_entry_exists(root)
+    if path_entry_exists(claim_path(artifacts, run_id)):
+        raise RunLifecycleError.for_reuse(run_id, "an execution claim already exists")
+    if existing and args.discover:
+        raise RunLifecycleError.for_reuse(run_id, "discovery needs a fresh run id. Omit --discover to submit a reviewed run")
+    if existing and not args.execute:
+        raise RunLifecycleError.for_reuse(run_id, "the run root already exists")
+    manifest = {}
+    discovery = None
     claim = None
-    if execute:
-        claim = acquire_execution_claim(workspace_context["paths"]["artifacts_root"], run_id)
-        try:
-            manifest, status, run_root_path = _inspect_shared_planned_run(
-                context=workspace_context,
-                run_id=run_id,
-                expected_slice="bids",
-                expected_workflow={"action": "preprocess", "target": "bids"},
-                expected_project=context["project"]["name"],
-                allow_claim=True,
-            )
-        except BaseException:
-            claim.release()
-            raise
     try:
-        stage = build_stage_plan(
-            workspace_root=workspace_context["workspace_root"],
-            run_root=run_root_path,
-            manifest=manifest,
-            status=status,
-            exclude_file=workspace_context["workspace_root"] / "ops" / "sync" / "rsync" / "exclude.txt",
-            profile_name=getattr(args, "profile", None),
-            role=getattr(args, "role", None),
-            config_path=getattr(args, "config", None),
+        if not existing:
+            claim = acquire_execution_claim(artifacts, run_id)
+            if path_entry_exists(root):
+                raise RunLifecycleError.for_reuse(run_id, "the run root already exists")
+            discovery = _plan_new_bids_submission(args, manifest, claim)
+        identity = _real_directory_identity(root, label="Run root")
+        if existing:
+            manifest = parse_yaml(_require_real_file(
+                root / "run-manifest.yaml", run_id=run_id, label="run manifest"
+            ).decode(), resolve_env=False)
+        status = parse_yaml(_require_real_file(
+            root / "status.yaml", run_id=run_id, label="run status"
+        ).decode(), resolve_env=False)
+        if not isinstance(manifest, dict) or manifest.get("run_id") != run_id or not isinstance(status, dict):
+            raise RunLifecycleError.for_reuse(run_id, "the run control files are invalid")
+
+        def verify_controls() -> None:
+            if claim is not None:
+                claim.verify_ownership()
+                if any(claim.path.iterdir()):
+                    raise RunLifecycleError.for_reuse(run_id, "the execution claim is no longer empty")
+            _require_unchanged_real_directory(root, expected_identity=identity, label="Run root")
+            for name, data in (("run-manifest.yaml", manifest), ("status.yaml", status)):
+                path = root / name
+                if path.lstat().st_nlink != 1 or _require_real_file(path, run_id=run_id, label=name) != dump_yaml(data).encode():
+                    raise RunLifecycleError.for_reuse(run_id, f"{name} changed")
+
+        reviewed_batch = None
+
+        def verify_review(*, preparing: bool = False) -> None:
+            nonlocal reviewed_batch
+            verify_controls()
+            script = _require_real_file(root / "submit.sbatch", run_id=run_id, label="SLURM script")
+            try:
+                verify_plan_identity(manifest, execute_script=None, slurm_script=script)
+            except RunLifecycleError as exc:
+                raise RunLifecycleError.for_reuse(run_id, str(exc)) from exc
+            persisted = "submission_identity" in manifest
+            reviewed_batch = bids_run.check_inputs(
+                context, root, manifest, staged=persisted or preparing, reviewed_batch=reviewed_batch,
+            )
+            if persisted or preparing:
+                bids_run.check_stage(root, manifest, persisted=persisted)
+            if persisted:
+                _verify_reviewed_submission_identity(
+                    run_root_path=root, run_id=run_id, manifest=manifest, execute_script=None, slurm_script=script,
+                )
+            verify_controls()
+
+        bids_run.check_request(
+            manifest, status, action=args.run_action, options=vars(args),
+            filters=_normalized_bids_filter_manifest(_bids_run_batch_filters(args)),
         )
-    except ValueError as exc:
+        verify_review()
+        if existing:
+            claim = acquire_execution_claim(artifacts, run_id)
+            verify_review()
+        if "submission_identity" in manifest:
+            stage, submit_plan = _load_reviewed_submission_plans(run_root_path=root, run_id=run_id, status=status)
+        else:
+            stage = build_stage_plan(
+                manifest=manifest, status=status, require_new_stage=True, **bids_run.stage_options(workspace, root),
+            )
+            submit_plan = build_submit_plan(manifest=manifest, status=stage["status"], workspace_root=workspace)
+        bids_run.verify_commands(workspace, root, manifest, stage["report"], submit_plan)
+        if "submission_identity" not in manifest:
+            verify_review(preparing=True)
+            _persist_reviewed_submission_identity(
+                run_root_path=root, manifest=manifest, stage_report=stage["report"], submit_plan=submit_plan,
+            )
+        verify_review()
+        if not args.execute:
+            _print_remote_submission_plan(
+                run_id=run_id, run_root_path=root, dry_run=args.dry_run, stage_report=stage["report"],
+                submit_plan=submit_plan,
+                additional_local_files=[_resolve_reference_path(workspace, discovery["batch_path"])] if discovery else None,
+            )
+            return 0
+
+        try:
+            transfer = execute_stage_plan(deepcopy(stage["report"]))
+        except OSError as exc:
+            transfer = {"ok": False, "returncode": 1, "error": str(exc)}
+        if not bids_run.transfer_succeeded(stage["report"], transfer):
+            print(json.dumps({"run_id": run_id, "error": "Stage failed", "stage_execution": transfer}, indent=2, default=str))
+            verify_controls()
+            status = status | {"state": "stage-failed", "last_updated": _timestamp()}
+            try:
+                write_status(root, status)
+                verify_controls()
+            except (OSError, RunLifecycleError) as exc:
+                raise RunLifecycleError(f"Stage failed and could not persist stage-failed for {run_id}. {exc}") from exc
+            code = transfer.get("returncode") if isinstance(transfer, dict) else None
+            return code if type(code) is int and code else 1
+
+        bids_run.verify_commands(workspace, root, manifest, stage["report"], submit_plan)
+        verify_review()
+        status = status | {"state": "staged", "last_updated": _timestamp()}
+        write_status(root, status)
+        bids_run.verify_commands(workspace, root, manifest, stage["report"], submit_plan)
+        verify_review()
+        submitted = execute_submit_plan(submit_plan)
+        final_status = status | {
+            "last_updated": _timestamp(),
+            "state": "submitted" if submitted.get("ok") else "submit-failed",
+            "job_id": submitted.get("job_id") or "",
+        }
+        verify_controls()
+        write_status(root, final_status)
+        _print_bids_submit_summary(manifest, submitted, discovery)
+        return int(submitted.get("returncode", 0))
+    except RunLifecycleError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise RunLifecycleError.for_reuse(run_id, f"the BIDS submission could not be verified. {exc}") from exc
+    finally:
         if claim is not None:
             claim.release()
-        raise SystemExit(str(exc)) from exc
-    if not execute:
-        try:
-            submit_plan = build_submit_plan(
-                manifest=manifest,
-                status=stage["status"],
-                profile_name=getattr(args, "profile", None),
-                role=getattr(args, "role", None),
-                config_path=getattr(args, "config", None),
-                workspace_root=workspace_context["workspace_root"],
-            )
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
-        _print_remote_submission_plan(
-            run_id=run_id,
-            run_root_path=run_root_path,
-            dry_run=submit_args.dry_run,
-            stage_report=stage["report"],
-            submit_plan=submit_plan,
-            additional_local_files=(
-                [_resolve_reference_path(workspace_context["workspace_root"], discovery_report["batch_path"])]
-                if discovery_report is not None
-                else None
-            ),
-        )
-        return 0
-    stage_execution = execute_stage_plan(stage["report"])
-    if not stage_execution.get("ok"):
-        next_status = dict(stage["status"])
-        next_status["last_updated"] = _timestamp()
-        next_status["state"] = "stage-failed"
-        write_status(run_root_path, next_status)
-        print(json.dumps({"run_id": run_id, "stage": stage["report"], "stage_execution": stage_execution}, indent=2))
-        assert claim is not None
-        claim.release()
-        return int(stage_execution.get("returncode", 1))
-
-    stage_status = dict(stage["status"])
-    stage_status["last_updated"] = _timestamp()
-    stage_status["state"] = "staged"
-    write_status(run_root_path, stage_status)
-
-    try:
-        submit_plan = build_submit_plan(
-            manifest=manifest,
-            status=stage_status,
-            profile_name=getattr(args, "profile", None),
-            role=getattr(args, "role", None),
-            config_path=getattr(args, "config", None),
-            workspace_root=workspace_context["workspace_root"],
-        )
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
-    submit_execution = execute_submit_plan(submit_plan)
-    final_status = dict(stage_status)
-    final_status["last_updated"] = _timestamp()
-    final_status["state"] = "submitted" if submit_execution.get("ok") else "submit-failed"
-    if submit_execution.get("job_id"):
-        final_status["job_id"] = submit_execution["job_id"]
-    write_status(run_root_path, final_status)
-    assert claim is not None
-    claim.release()
-    print(
-        "\n".join(
-            _render_bids_submit_summary(
-                context=context,
-                run_id=run_id,
-                stage_execution=stage_execution,
-                submit_execution=submit_execution,
-                discovery_report=discovery_report,
-            )
-        )
-    )
-    return int(submit_execution.get("returncode", 0))
-
-
-def _submit_analysis_bids_run(args: argparse.Namespace) -> int:
-    _validate_analysis_run_cli_overrides(args)
-    project_name = _resolve_project_name(args.project)
-    discovery_report: dict[str, Any] | None = None
-    discovered_rows = None
-    if getattr(args, "discover", False):
-        discovery_context = _build_analysis_context(
-            project_name,
-            batch_name=args.batch,
-            stage_name=getattr(args, "stage", None),
-            model_ref=getattr(args, "model", None),
-            allow_missing_batch=True,
-            require_default_batch=False,
-        )
-        discovery_report, discovered_rows = _discover_analysis_bids_batch_for_submit(args, context=discovery_context)
-    context = _build_analysis_context(
-        project_name,
-        batch_name=args.batch,
-        stage_name=getattr(args, "stage", None),
-        model_ref=getattr(args, "model", None),
-        expected_batch_rows=discovered_rows,
-    )
-    run_id = args.run_id if args.run_id is not None else _default_run_id("submit", "analysis", "bids")
-    submit_args = argparse.Namespace(**vars(args))
-    submit_args.run_id = run_id
-    submit_args.dry_run = bool(getattr(args, "dry_run", False))
-    workspace_context = _workspace_context()
-    execute = bool(getattr(args, "execute", False))
-    existing_root = run_path(workspace_context["paths"]["artifacts_root"], run_id)
-    if execute and path_entry_exists(existing_root):
-        _inspect_shared_planned_run(
-            context=workspace_context,
-            run_id=run_id,
-            expected_slice="bids",
-            expected_workflow={"action": "analysis", "target": "bids"},
-            expected_project=context["project"]["name"],
-            allow_claim=False,
-        )
-    else:
-        _plan_bids_analysis_run(submit_args, context=context, mode="slurm", execute=False, quiet=True)
-
-    manifest, status, run_root_path = _load_run(workspace_context, run_id)
-    claim = None
-    if execute:
-        claim = acquire_execution_claim(workspace_context["paths"]["artifacts_root"], run_id)
-        try:
-            manifest, status, run_root_path = _inspect_shared_planned_run(
-                context=workspace_context,
-                run_id=run_id,
-                expected_slice="bids",
-                expected_workflow={"action": "analysis", "target": "bids"},
-                expected_project=context["project"]["name"],
-                allow_claim=True,
-            )
-        except BaseException:
-            claim.release()
-            raise
-    try:
-        stage = build_stage_plan(
-            workspace_root=workspace_context["workspace_root"],
-            run_root=run_root_path,
-            manifest=manifest,
-            status=status,
-            exclude_file=workspace_context["workspace_root"] / "ops" / "sync" / "rsync" / "exclude.txt",
-            profile_name=getattr(args, "profile", None),
-            role=getattr(args, "role", None),
-            config_path=getattr(args, "config", None),
-        )
-    except ValueError as exc:
-        if claim is not None:
-            claim.release()
-        raise SystemExit(str(exc)) from exc
-    if not execute:
-        try:
-            submit_plan = build_submit_plan(
-                manifest=manifest,
-                status=stage["status"],
-                profile_name=getattr(args, "profile", None),
-                role=getattr(args, "role", None),
-                config_path=getattr(args, "config", None),
-                workspace_root=workspace_context["workspace_root"],
-            )
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
-        _print_remote_submission_plan(
-            run_id=run_id,
-            run_root_path=run_root_path,
-            dry_run=submit_args.dry_run,
-            stage_report=stage["report"],
-            submit_plan=submit_plan,
-            additional_local_files=(
-                [_resolve_reference_path(workspace_context["workspace_root"], discovery_report["batch_path"])]
-                if discovery_report is not None
-                else None
-            ),
-        )
-        return 0
-    stage_execution = execute_stage_plan(stage["report"])
-    if not stage_execution.get("ok"):
-        next_status = dict(stage["status"])
-        next_status["last_updated"] = _timestamp()
-        next_status["state"] = "stage-failed"
-        write_status(run_root_path, next_status)
-        print(json.dumps({"run_id": run_id, "stage": stage["report"], "stage_execution": stage_execution}, indent=2))
-        assert claim is not None
-        claim.release()
-        return int(stage_execution.get("returncode", 1))
-
-    stage_status = dict(stage["status"])
-    stage_status["last_updated"] = _timestamp()
-    stage_status["state"] = "staged"
-    write_status(run_root_path, stage_status)
-
-    try:
-        submit_plan = build_submit_plan(
-            manifest=manifest,
-            status=stage_status,
-            profile_name=getattr(args, "profile", None),
-            role=getattr(args, "role", None),
-            config_path=getattr(args, "config", None),
-            workspace_root=workspace_context["workspace_root"],
-        )
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
-    submit_execution = execute_submit_plan(submit_plan)
-    final_status = dict(stage_status)
-    final_status["last_updated"] = _timestamp()
-    final_status["state"] = "submitted" if submit_execution.get("ok") else "submit-failed"
-    if submit_execution.get("job_id"):
-        final_status["job_id"] = submit_execution["job_id"]
-    write_status(run_root_path, final_status)
-    assert claim is not None
-    claim.release()
-    print(
-        "\n".join(
-            _render_analysis_bids_submit_summary(
-                context=context,
-                run_id=run_id,
-                stage_execution=stage_execution,
-                submit_execution=submit_execution,
-                discovery_report=discovery_report,
-            )
-        )
-    )
-    return int(submit_execution.get("returncode", 0))
 
 
 def _submit_tabular_analysis_run(args: argparse.Namespace) -> int:
@@ -12391,6 +12241,8 @@ def _submit_tabular_analysis_run(args: argparse.Namespace) -> int:
 
 
 def _validate_analysis_run_cli_overrides(args: argparse.Namespace) -> None:
+    if getattr(args, "input_run", None) is not None:
+        raise SystemExit("--input-run is not supported for first-level BIDS analysis.")
     output_desc = _normalize_optional_cli_value(getattr(args, "output_desc", None))
     if output_desc is not None:
         _validate_bids_label(output_desc, label="--output-desc")
@@ -12399,12 +12251,13 @@ def _validate_analysis_run_cli_overrides(args: argparse.Namespace) -> None:
 def _plan_bids_run(
     args: argparse.Namespace, *, context: dict[str, Any], mode: str, execute: bool,
     quiet: bool = False, selectors: dict[str, object] | None = None,
+    claim: ExecutionClaim | None = None, review_result: dict | None = None,
 ) -> int:
     if selectors is None:
         selectors = _resolve_bids_selection(_bids_run_batch_filters(args), context)
     rows = _select_preprocessing_rows(context, context["batch"]["rows"], selectors)
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "preprocess", "bids")
-    run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _prepare_run_dirs(context, run_id)
+    run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _prepare_run_dirs(context, run_id, claim=claim)
     if selectors:
         context = _render_filtered_bids_batch(context, run_root_path, rows, selectors)
     profile_name = context["preprocessing"]["local_profile"] if mode in {"plan", "local"} else context["preprocessing"]["slurm_profile"]
@@ -12523,6 +12376,7 @@ def _plan_bids_run(
         job_name=f"{context['preprocessing']['tool']}-{run_id}",
         hpc_connection=_manifest_hpc_connection_hint(args),
         quiet=quiet,
+        review_result=review_result,
     )
 
 
@@ -12533,6 +12387,7 @@ def _plan_bids_analysis_run(
     mode: str,
     execute: bool,
     quiet: bool = False,
+    claim: ExecutionClaim | None = None, review_result: dict | None = None,
 ) -> int:
     context = _analysis_context_with_run_overrides(
         context=context,
@@ -12544,7 +12399,7 @@ def _plan_bids_analysis_run(
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "analysis", "bids")
     selection = _resolve_analysis_selection(_bids_run_batch_filters(args), context)
     selected_rows = _filter_bids_rows(context["batch"]["rows"], selection)
-    run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _prepare_run_dirs(context, run_id)
+    run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _prepare_run_dirs(context, run_id, claim=claim)
     if any(selection.values()):
         context = _render_filtered_bids_batch(context, run_root_path, selected_rows, selection)
     profile_name = context["analysis"]["local_profile"] if mode in {"plan", "local"} else context["analysis"]["slurm_profile"]
@@ -12664,6 +12519,7 @@ def _plan_bids_analysis_run(
         job_name=f"{context['analysis_tool_name']}-{run_id}",
         hpc_connection=_manifest_hpc_connection_hint(args),
         quiet=quiet,
+        review_result=review_result,
     )
 
 
@@ -13495,12 +13351,19 @@ def _run_paths(context: dict[str, Any], run_id: str) -> tuple[Path, Path, Path, 
     return run_root_path, work_dir, output_dir, log_dir, run_root_path / "status.yaml", run_root_path / "run-manifest.yaml"
 
 
-def _prepare_run_dirs(context: dict[str, Any], run_id: str) -> tuple[Path, Path, Path, Path, Path, Path]:
+def _prepare_run_dirs(
+    context: dict[str, Any], run_id: str, *, claim: ExecutionClaim | None = None,
+) -> tuple[Path, Path, Path, Path, Path, Path]:
     paths = _run_paths(context, run_id)
     run_root_path, work_dir, output_dir, log_dir, _, _ = paths
     runs_root = run_root_path.parent
     ensure_dir(runs_root)
-    if path_entry_exists(claim_path(context["paths"]["artifacts_root"], run_id)):
+    expected_claim = claim_path(context["paths"]["artifacts_root"], run_id)
+    if claim is not None:
+        if claim.path != expected_claim:
+            raise RunLifecycleError.for_reuse(run_id, "the reserved run path changed")
+        claim.verify_ownership()
+    elif path_entry_exists(expected_claim):
         raise RunLifecycleError.for_reuse(run_id, "an execution claim already exists")
     try:
         run_root_path.mkdir()
@@ -13967,10 +13830,17 @@ def _persist_reviewed_submission_identity(
         raise RunLifecycleError.for_reuse(run_id, "the persisted HPC stage plan differs from the rendered plan")
     submit_plan_path = run_root_path / "hpc" / "submit-plan.json"
     submit_plan_bytes = (json.dumps(submit_plan, ensure_ascii=True, sort_keys=True, indent=2) + "\n").encode("utf-8")
-    submit_plan_path.write_bytes(submit_plan_bytes)
-    execute_script = _require_real_file(run_root_path / "execute.sh", run_id=run_id, label="reviewed execution script")
+    if manifest["slice"] == "bids":
+        with submit_plan_path.open("xb") as stream:
+            stream.write(submit_plan_bytes)
+        execute_script = None
+    else:
+        submit_plan_path.write_bytes(submit_plan_bytes)
+        execute_script = _require_real_file(run_root_path / "execute.sh", run_id=run_id, label="reviewed execution script")
     slurm_script = _require_real_file(run_root_path / "submit.sbatch", run_id=run_id, label="reviewed SLURM script")
     extra_files = _reviewed_submission_extra_files(run_root_path=run_root_path, run_id=run_id)
+    if execute_script is None:
+        bids_run.verify_payload(manifest, slurm_script, extra_files)
     manifest["submission_identity"] = build_plan_identity(
         manifest,
         execute_script=execute_script,
@@ -13985,13 +13855,15 @@ def _verify_reviewed_submission_identity(
     run_root_path: Path,
     run_id: str,
     manifest: dict[str, Any],
-    execute_script: bytes,
+    execute_script: bytes | None,
     slurm_script: bytes | None,
 ) -> None:
     stored = manifest.get("submission_identity")
     if not isinstance(stored, dict) or slurm_script is None:
         raise RunLifecycleError.for_reuse(run_id, "the reviewed remote submission identity is incomplete")
     extra_files = _reviewed_submission_extra_files(run_root_path=run_root_path, run_id=run_id)
+    if execute_script is None:
+        bids_run.verify_payload(manifest, slurm_script, extra_files)
     expected = build_plan_identity(
         manifest,
         execute_script=execute_script,
@@ -15032,6 +14904,7 @@ def _finalize_run(
     job_name: str,
     hpc_connection: dict[str, str] | None = None,
     quiet: bool = False,
+    review_result: dict | None = None,
 ) -> int:
     manifest, slurm_script_bytes = _complete_run_manifest(
         context=context,
@@ -15043,6 +14916,16 @@ def _finalize_run(
         hpc_connection=hpc_connection,
     )
     if slurm_script_bytes is not None:
+        if manifest["slice"] == "bids":
+            try:
+                bids_run.bind_commands(context["workspace_root"], run_root_path, manifest)
+            except (OSError, ValueError) as exc:
+                raise RunLifecycleError(f"Cannot review the SLURM connection. {exc}") from exc
+            manifest["plan_identity"] = build_plan_identity(
+                manifest, execute_script=None, slurm_script=slurm_script_bytes,
+            )
+            if review_result is not None:
+                review_result.update(manifest)
         script_path = run_root_path / "submit.sbatch"
         script_path.write_bytes(slurm_script_bytes)
     write_run_manifest(run_root_path, manifest)
@@ -15638,7 +15521,7 @@ def _render_project_init_summary(payload: dict[str, Any]) -> list[str]:
             f"- rp run submit preprocess bids --project {project_name} --discover --run-id {project_name}-submit",
             "- Review the rendered sync and submission plans before authorizing remote changes.",
             f"- rp hpc sync data --project {project_name} --profile <profile> --execute",
-            f"- rp run submit preprocess bids --project {project_name} --discover --run-id {project_name}-submit --execute",
+            f"- rp run submit preprocess bids --project {project_name} --run-id {project_name}-submit --execute",
         ]
     )
     return lines
@@ -15668,7 +15551,7 @@ def _render_analysis_project_init_summary(payload: dict[str, Any]) -> list[str]:
             f"- rp batch discover analysis bids --project {project_name} --stage first_level",
             f"- rp run submit analysis bids --project {project_name} --stage first_level --discover --run-id {project_name}-submit",
             "- Review the rendered submission plan before authorizing remote changes.",
-            f"- rp run submit analysis bids --project {project_name} --stage first_level --discover --run-id {project_name}-submit --execute",
+            f"- rp run submit analysis bids --project {project_name} --stage first_level --run-id {project_name}-submit --execute",
         ]
     )
     return lines
@@ -15713,65 +15596,20 @@ def _write_tabular_batch_manifest_template(path: Path) -> None:
     path.write_text("feature_table\ttarget_column\n", encoding="utf-8")
 
 
-def _render_bids_submit_summary(
-    *,
-    context: dict[str, Any],
-    run_id: str,
-    stage_execution: dict[str, Any],
-    submit_execution: dict[str, Any],
-    discovery_report: dict[str, Any] | None,
-) -> list[str]:
-    stage_result = "staged" if stage_execution.get("ok") else "stage-failed"
-    submit_result = "submitted" if submit_execution.get("ok") else "submit-failed"
-    lines = [
-        "BIDS submit summary",
-        f"Project: {context['project']['name']}",
-        f"Tool: {context['preprocessing']['tool']}",
-        f"Adapter: {context['preprocessing']['tool_adapter']}",
-        f"Batch: {to_workspace_relative(Path(context['batch']['path']), context['workspace_root'])}",
-    ]
-    if discovery_report is not None:
-        lines.append(f"Discovered rows: {discovery_report['row_count']}")
-    lines.extend(
-        [
-            f"Run id: {run_id}",
-            f"Stage result: {stage_result}",
-            f"Submit result: {submit_result}",
-            f"Submit job id: {submit_execution.get('job_id') or '(none)'}",
-        ]
-    )
-    return lines
-
-
-def _render_analysis_bids_submit_summary(
-    *,
-    context: dict[str, Any],
-    run_id: str,
-    stage_execution: dict[str, Any],
-    submit_execution: dict[str, Any],
-    discovery_report: dict[str, Any] | None,
-) -> list[str]:
-    stage_result = "staged" if stage_execution.get("ok") else "stage-failed"
-    submit_result = "submitted" if submit_execution.get("ok") else "submit-failed"
-    lines = [
-        "BIDS analysis submit summary",
-        f"Project: {context['project']['name']}",
-        f"Stage: {context['analysis_stage_name']}",
-        f"Tool: {context['analysis_tool_name']}",
-        f"Adapter: {context['analysis_tool']['adapter']}",
-        f"Batch: {to_workspace_relative(Path(context['batch']['path']), context['workspace_root'])}",
-    ]
-    if discovery_report is not None:
-        lines.append(f"Discovered rows: {discovery_report['row_count']}")
-    lines.extend(
-        [
-            f"Run id: {run_id}",
-            f"Stage result: {stage_result}",
-            f"Submit result: {submit_result}",
-            f"Submit job id: {submit_execution.get('job_id') or '(none)'}",
-        ]
-    )
-    return lines
+def _print_bids_submit_summary(manifest: dict, submitted: dict, discovery: dict | None) -> None:
+    print("BIDS analysis submit summary" if "analysis" in manifest else "BIDS submit summary")
+    print(f"Project: {manifest['project']['name']}")
+    if "analysis" in manifest:
+        print(f"Stage: {manifest['analysis']['stage']}")
+    print(f"Tool: {manifest['tool']['name']}")
+    print(f"Adapter: {manifest['tool']['adapter']}")
+    print(f"Batch: {manifest['batch']['path']}")
+    if discovery:
+        print(f"Discovered rows: {discovery['row_count']}")
+    print(f"Run id: {manifest['run_id']}")
+    print("Stage result: staged")
+    print("Submit result: submitted" if submitted.get("ok") else "Submit result: submit-failed")
+    print(f"Submit job id: {submitted.get('job_id') or '(none)'}")
 
 
 def _read_tsv(path: Path) -> list[dict[str, str]]:

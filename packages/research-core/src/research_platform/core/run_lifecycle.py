@@ -108,11 +108,9 @@ class ExecutionClaim:
 
         return self._released
 
-    def release(self) -> None:
-        """Remove only the same, still-empty directory this instance created."""
+    def verify_ownership(self) -> None:
+        """Require the directory created by this claim to still be visible."""
 
-        if self._released:
-            return
         try:
             current = os.lstat(self.path)
         except FileNotFoundError as exc:
@@ -127,6 +125,13 @@ class ExecutionClaim:
             raise RunLifecycleError(
                 f"Execution claim was replaced and will not be removed: {self.path}"
             )
+
+    def release(self) -> None:
+        """Remove only the same, still-empty directory this instance created."""
+
+        if self._released:
+            return
+        self.verify_ownership()
         try:
             self.path.rmdir()
         except OSError as exc:
@@ -167,7 +172,7 @@ def acquire_execution_claim(artifacts_root: str | Path, run_id: str) -> Executio
 
 def build_plan_identity(
     manifest: Mapping[str, Any],
-    execute_script: bytes,
+    execute_script: bytes | None,
     slurm_script: bytes | None = None,
     *,
     extra_files: Mapping[str, bytes] | None = None,
@@ -175,6 +180,11 @@ def build_plan_identity(
     """Build a deterministic identity for stable plan semantics and reviewed bytes."""
 
     canonical_manifest = _canonical_manifest(manifest)
+    if execute_script is None and (
+        manifest.get("slice") != "bids" or slurm_script is None
+        or not isinstance(manifest.get("execution"), Mapping) or manifest["execution"].get("mode") != "slurm"
+    ):
+        raise RunLifecycleError("Reviewed file 'execute.sh' must be supplied as bytes.")
     files = _identity_file_records(
         execute_script=execute_script,
         slurm_script=slurm_script,
@@ -204,7 +214,7 @@ def build_plan_identity(
 
 def verify_plan_identity(
     manifest: Mapping[str, Any],
-    execute_script: bytes,
+    execute_script: bytes | None,
     slurm_script: bytes | None = None,
     *,
     extra_files: Mapping[str, bytes] | None = None,
@@ -256,11 +266,13 @@ def _canonical_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
 
 def _identity_file_records(
     *,
-    execute_script: bytes,
+    execute_script: bytes | None,
     slurm_script: bytes | None,
     extra_files: Mapping[str, bytes] | None,
 ) -> dict[str, dict[str, Any]]:
-    records: dict[str, bytes] = {"execute.sh": _require_bytes(execute_script, label="execute.sh")}
+    records: dict[str, bytes] = {}
+    if execute_script is not None:
+        records["execute.sh"] = _require_bytes(execute_script, label="execute.sh")
     if slurm_script is not None:
         records["submit.sbatch"] = _require_bytes(slurm_script, label="submit.sbatch")
     if extra_files is not None:

@@ -14,7 +14,7 @@ CORE_PACKAGE_ROOT = WORKSPACE_ROOT / "packages" / "research-core"
 sys.path.insert(0, str(HPC_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(CORE_PACKAGE_ROOT / "src"))
 
-from research_platform.hpc.remote import build_pull_plan, build_stage_plan
+from research_platform.hpc.remote import build_pull_plan, build_stage_plan, build_submit_plan, render_stage_commands
 
 
 class ProvisionSyncTests(unittest.TestCase):
@@ -48,6 +48,29 @@ class ProvisionSyncTests(unittest.TestCase):
             )["report"]
 
         return stage, manifest, local, run / "hpc/stage/inputs" / local.name
+
+    def test_remote_submission_quotes_run_directory_in_both_plans(self):
+        _, manifest, source, _ = self._filtered_batch()
+        manifest["hpc"]["remote_run_root"] = "/cluster/root with spaces"
+        reviewed = render_stage_commands(
+            workspace_root=source.parents[4], run_root=source.parents[1], manifest=manifest, exclude_file=None,
+        )
+        submit = build_submit_plan(manifest=manifest, status={})
+        self.assertEqual(submit["submit_command"], reviewed["submit_command"])
+        self.assertEqual(submit["submit_command"][-1], "cd '/cluster/root with spaces' && sbatch submit.sbatch")
+
+    def test_stage_command_review_is_read_only_and_new_stage_rejects_residue(self):
+        _, manifest, source, target = self._filtered_batch()
+        run = source.parents[1]
+        options = dict(workspace_root=run.parents[2], run_root=run, manifest=manifest, exclude_file=None)
+        commands = render_stage_commands(**options)
+        self.assertFalse((run / "hpc").exists())
+        report = build_stage_plan(**options, status={}, require_new_stage=True)["report"]
+        self.assertEqual({key: report[key] for key in commands}, commands)
+        target.write_bytes(b"keep")
+        with self.assertRaises(FileExistsError):
+            build_stage_plan(**options, status={}, require_new_stage=True)
+        self.assertEqual(target.read_bytes(), b"keep")
 
     def test_filtered_input_is_staged_without_probing_the_remote_path(self):
         stage, manifest, source, target = self._filtered_batch()

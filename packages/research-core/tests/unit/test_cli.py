@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -20,6 +21,7 @@ CORE_PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE_ROOT = Path(__file__).resolve().parents[4]
 HPC_PACKAGE_ROOT = WORKSPACE_ROOT / "packages" / "research-hpc"
 NEURO_PACKAGE_ROOT = WORKSPACE_ROOT / "packages" / "research-neuro"
+SLURM_ROOTS = {"RP_REMOTE_WORKSPACE_ROOT": "/remote/workspace", "RP_REMOTE_ARTIFACTS_ROOT": "/remote/workspace/artifacts"}
 PUBLIC_PROJECT_OVERLAYS = (
     "project-example",
     "project-pilot-bids",
@@ -48,6 +50,7 @@ from research_platform.core.cli import (
 )
 from research_platform.core.manifests import read_manifest_table
 from research_platform.core.config import (
+    dump_yaml,
     load_project_bundle,
     load_yaml,
     parse_yaml,
@@ -56,6 +59,11 @@ from research_platform.core.config import (
     validate_project_bundle,
     write_yaml,
 )
+
+
+def _successful_stage(plan):
+    commands = [*plan["prepare_commands"], *(entry["command"] for entry in plan["push_commands"])]
+    return {"ok": True, "returncode": 0, "commands": [{"command": argv, "returncode": 0} for argv in commands]}
 
 
 def _analysis_cli_commands(script_text: str) -> list[list[str]]:
@@ -1052,6 +1060,206 @@ class CoreCliTests(unittest.TestCase):
             ],
         )
 
+    def _bids_submission_fixture(self):
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("shutil.which", return_value=None))
+        for target in ("subprocess.run", "subprocess.Popen", "research_platform.core.cli.execute_stage_plan",
+                       "research_platform.core.cli.execute_submit_plan"):
+            self.enterContext(mock.patch(target, side_effect=AssertionError))
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        project = self._write_bids_discovery_workspace(workspace)
+        batch = project / "manifests/batches/discovered_batch.tsv"
+        batch.write_text("subject_id\tsession_id\nsub-001\tses-01\nsub-002\tses-01\n")
+
+        def cli(mode, run_id, *options, roots=SLURM_ROOTS):
+            return self._run_cli_for_workspace(
+                ["run", mode, "preprocess", "bids", "--run-id", run_id, *options],
+                workspace_root=workspace, artifact_root=workspace / "artifacts", extra_env=roots,
+            )
+
+        return workspace / "artifacts/runs", batch, cli
+
+    def test_bids_submission_preprocessing_rejects_unreviewed_inputs(self):
+        runs, batch, cli = self._bids_submission_fixture()
+        for name in ("unfiltered", "dry", "relative", "residue", "linked", "script", "legacy"):
+            with self.subTest(name=name):
+                cli("slurm", name, *(["--dry-run"] if name == "dry" else []), roots={} if name == "relative" else SLURM_ROOTS)
+                run = runs / name
+                original = batch.read_bytes()
+                if name == "unfiltered":
+                    batch.write_bytes(original.replace(b"sub-001", b"sub-003"))
+                elif name == "residue":
+                    (run / "hpc").mkdir()
+                elif name == "linked":
+                    (run / "hpc").symlink_to(runs)
+                elif name == "script":
+                    os.link(run / "submit.sbatch", runs / "copy")
+                elif name == "legacy":
+                    manifest = load_yaml(run / "run-manifest.yaml")
+                    manifest.pop("plan_identity")
+                    write_yaml(run / "run-manifest.yaml", manifest)
+                with self.assertRaises(SystemExit):
+                    cli("submit", name, "--execute")
+                batch.write_bytes(original)
+                self.assertFalse((run / "hpc/stage").exists())
+                self.assertFalse((runs / f".{name}.claim").exists())
+
+    def test_bids_submission_preprocessing_claim_and_status_rechecked(self):
+        runs, _, cli = self._bids_submission_fixture()
+        for name in ("claim", "job", "failure", "root", "success"):
+            with self.subTest(name=name):
+                cli("slurm", name, "--subject-id", "001")
+                run = runs / name
+                claim = runs / f".{name}.claim"
+
+                def transfer(plan):
+                    self.assertTrue(claim.is_dir())
+                    if name == "claim":
+                        claim.rename(runs / "original-claim")
+                        claim.mkdir()
+                    if name in ("job", "failure"):
+                        status = load_yaml(run / "status.yaml")
+                        write_yaml(run / "status.yaml", status | {"job_id": "456"})
+                    if name == "root":
+                        run.rename(runs / "original-root")
+                        shutil.copytree(runs / "original-root", run)
+                    return _successful_stage(plan) | {"ok": name != "failure"}
+
+                with mock.patch("research_platform.core.cli.execute_stage_plan", side_effect=transfer) as stage:
+                    if name == "success":
+                        with mock.patch("research_platform.core.cli.execute_submit_plan", return_value={"ok": True}) as submit:
+                            self.assertEqual(cli("submit", name, "--subject-id", "sub-001", "--execute")[0], 0)
+                            submit.assert_called_once()
+                    else:
+                        with self.assertRaises(SystemExit):
+                            cli("submit", name, "--execute")
+                stage.assert_called_once()
+                self.assertEqual(claim.exists(), name == "claim")
+                if name in ("job", "failure"):
+                    self.assertEqual(load_yaml(run / "status.yaml")["job_id"], "456")
+
+    def test_bids_submission_parses_once_and_rechecks_unfiltered_bytes_after_transfer(self):
+        runs, batch, cli = self._bids_submission_fixture()
+        cli("submit", "changed")
+
+        def edit_batch(plan):
+            batch.write_bytes(batch.read_bytes().replace(b"sub-001", b"sub-003"))
+            return _successful_stage(plan)
+
+        with (
+            mock.patch.object(core_cli.bids_batches, "read_runtime_table", wraps=core_cli.bids_batches.read_runtime_table) as read,
+            mock.patch.object(core_cli, "execute_stage_plan", side_effect=edit_batch),
+        ):
+            with self.assertRaisesRegex(SystemExit, "digest changed"):
+                cli("submit", "changed", "--execute")
+            read.assert_called_once()
+        self.assertEqual(load_yaml(runs / "changed/status.yaml")["state"], "planned")
+
+    def test_bids_submission_rechecks_status_after_verifying_reviewed_files(self):
+        runs, _, cli = self._bids_submission_fixture()
+        verify = core_cli._verify_reviewed_submission_identity
+        for timing in ("before", "after"):
+            path = runs / timing / "status.yaml"
+
+            def record_job(**kwargs):
+                verify(**kwargs)
+                if stage.called == (timing == "after"):
+                    write_yaml(path, load_yaml(path) | {"job_id": "456", "state": "submitted"})
+
+            with (
+                self.subTest(timing=timing),
+                mock.patch.object(core_cli, "execute_stage_plan", side_effect=_successful_stage) as stage,
+                mock.patch.object(core_cli, "_verify_reviewed_submission_identity", side_effect=record_job),
+            ):
+                with self.assertRaises(SystemExit):
+                    cli("submit", timing, "--execute")
+                self.assertEqual(stage.call_count, int(timing == "after"))
+                self.assertEqual(load_yaml(path)["job_id"], "456")
+
+    def test_bids_submission_rechecks_scripts_after_writing_staged_status(self):
+        _, _, cli = self._bids_submission_fixture()
+        write = core_cli.write_status
+        for location in ("local", "staged"):
+            def edit_script(run, status):
+                write(run, status)
+                if status["state"] == "staged":
+                    base = run if location == "local" else run / "hpc/stage"
+                    (base / "submit.sbatch").write_bytes(b"changed")
+
+            with (
+                self.subTest(location=location),
+                mock.patch.object(core_cli, "execute_stage_plan", side_effect=_successful_stage),
+                mock.patch.object(core_cli, "write_status", side_effect=edit_script),
+                self.assertRaises(SystemExit),
+            ):
+                cli("submit", location, "--execute")
+
+    def test_bids_submission_rejects_unsafe_remote_roots(self):
+        _, _, cli = self._bids_submission_fixture()
+        for index, path in enumerate(("/remote/with space", "/remote/with$variable", "/remote/a;b")):
+            with self.subTest(path=path), self.assertRaisesRegex(SystemExit, "remote_workspace_root"):
+                cli("submit", f"invalid-{index}", "--execute", roots=SLURM_ROOTS | {"RP_REMOTE_WORKSPACE_ROOT": path})
+
+    def test_bids_submission_rejects_another_valid_plan_during_claim(self):
+        runs, _, cli = self._bids_submission_fixture()
+        cli("slurm", "swap")
+        root = runs / "swap"
+        acquire = core_cli.acquire_execution_claim
+
+        def replace_plan(*args):
+            claim = acquire(*args)
+            manifest = load_yaml(root / "run-manifest.yaml", resolve_env=False)
+            manifest["tool"]["name"] = "different"
+            manifest["plan_identity"] = core_cli.build_plan_identity(
+                manifest, execute_script=None, slurm_script=(root / "submit.sbatch").read_bytes(),
+            )
+            write_yaml(root / "run-manifest.yaml", manifest)
+            return claim
+
+        with mock.patch.object(core_cli, "acquire_execution_claim", side_effect=replace_plan):
+            with self.assertRaisesRegex(SystemExit, "run-manifest.yaml changed"):
+                cli("submit", "swap", "--execute")
+        self.assertFalse((root / "hpc").exists())
+        self.assertFalse((runs / ".swap.claim").exists())
+
+    def test_bids_submission_reports_failure_to_persist_stage_error(self):
+        runs, _, cli = self._bids_submission_fixture()
+        cli("submit", "review")
+        with (
+            mock.patch.object(core_cli, "execute_stage_plan", side_effect=OSError("transfer failed")),
+            mock.patch.object(core_cli, "write_status", side_effect=OSError("disk full")),
+            self.assertRaisesRegex(SystemExit, "could not persist stage-failed"),
+        ):
+            cli("submit", "review", "--execute")
+        self.assertFalse((runs / ".review.claim").exists())
+        self.assertEqual(load_yaml(runs / "review/status.yaml")["state"], "planned")
+
+    def test_bids_submission_checks_profile_at_review_and_after_transfer(self):
+        runs, _, cli = self._bids_submission_fixture()
+        config = runs.parents[1] / "synthetic.yaml"
+        for mode in ("slurm", "submit"):
+            for timing in ("before", "during"):
+                name = f"{mode}-{timing}"
+                profile = {"host": "cluster.example", "user": "researcher", "port": 2222}
+                write_yaml(config, {"profiles": {"site": profile}})
+                cli(mode, name, "--profile", "site", "--config", str(config))
+
+                def change_port(plan=None):
+                    write_yaml(config, {"profiles": {"site": profile | {"port": 2223}}})
+                    if plan:
+                        return _successful_stage(plan)
+
+                if timing == "before":
+                    change_port()
+                with (
+                    self.subTest(mode=mode, timing=timing),
+                    mock.patch("research_platform.core.cli.execute_stage_plan", side_effect=change_port) as stage,
+                    self.assertRaises(SystemExit),
+                ):
+                    cli("submit", name, "--execute")
+                self.assertEqual(stage.call_count, int(timing == "during"))
+                self.assertFalse((runs / f".{name}.claim").exists())
+
     def test_slurm_preprocessing_batch_tracks_staged_input_outside_workspace(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         workspace = root / "workspace"
@@ -1081,7 +1289,9 @@ class CoreCliTests(unittest.TestCase):
             self.assertEqual(code, 0)
             saved = load_yaml(run / "run-manifest.yaml")
             stage = run / "hpc/stage"
-            self.assertEqual((stage / "run-manifest.yaml").read_bytes(), (run / "run-manifest.yaml").read_bytes())
+            self.assertIn("submission_identity", saved)
+            saved.pop("submission_identity")
+            self.assertEqual((stage / "run-manifest.yaml").read_bytes(), dump_yaml(saved).encode())
             expected = str(shadow) if filters else str(source.relative_to(workspace))
             self.assertEqual(saved["batch"]["path"], expected)
             self.assertIn(f"batch_manifest={expected}", saved["execution"]["command"])
@@ -1452,6 +1662,7 @@ class CoreCliTests(unittest.TestCase):
         self.assertIn("Created files", output)
         self.assertIn("project/project-new-bids/config/preprocessing.yaml", output)
         self.assertIn("rp run submit preprocess bids --project project-new-bids --discover --run-id project-new-bids-submit", output)
+        self.assertIn("rp run submit preprocess bids --project project-new-bids --run-id project-new-bids-submit --execute", output)
         self.assertEqual(batch_text, "subject_id\tsession_id\ttask_id\trun_id\n")
         self.assertEqual(bundle["dataset"]["dataset"]["remote_bids_root"], "/remote/studies/demo")
         self.assertEqual(
@@ -2604,7 +2815,7 @@ class CoreCliTests(unittest.TestCase):
             artifact_root = Path(tmp_dir) / "artifacts"
             with mock.patch(
                 "research_platform.core.cli.execute_stage_plan",
-                return_value={"ok": True, "returncode": 0, "commands": [{"command": ["rsync"]}]},
+                side_effect=_successful_stage,
             ) as stage_mock:
                 with mock.patch(
                     "research_platform.core.cli.execute_submit_plan",
@@ -2621,6 +2832,7 @@ class CoreCliTests(unittest.TestCase):
                         ["run", "submit", "preprocess", "bids", "--run-id", "unit-submit-bids", "--execute"],
                         artifact_root,
                         extra_env={
+                            **SLURM_ROOTS,
                             "RP_HPC_PROFILE": "",
                             "RESEARCH_HPC_PROFILE": "",
                             "RP_SSH_CONFIG": "",
@@ -2763,11 +2975,12 @@ class CoreCliTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp_dir:
             artifact_root = Path(tmp_dir) / "artifacts"
-            with mock.patch("research_platform.core.cli.execute_stage_plan", return_value=stage_result) as stage_mock:
+            with mock.patch("research_platform.core.cli.execute_stage_plan", side_effect=_successful_stage) as stage_mock:
                 with mock.patch("research_platform.core.cli.execute_submit_plan", return_value=submit_result) as submit_mock:
                     exit_code, _ = self._run_cli(
                         ["run", "submit", "analysis", "bids", "--run-id", "unit-submit-analysis-execute", "--execute"],
                         artifact_root,
+                        extra_env=SLURM_ROOTS,
                     )
 
             self.assertEqual(exit_code, 0)
@@ -2923,7 +3136,7 @@ class CoreCliTests(unittest.TestCase):
             project_root = self._write_bids_discovery_workspace(workspace_root)
             with mock.patch(
                 "research_platform.core.cli.execute_stage_plan",
-                return_value={"ok": True, "returncode": 0, "commands": [{"command": ["rsync"]}]},
+                side_effect=_successful_stage,
             ) as stage_mock:
                 with mock.patch(
                     "research_platform.core.cli.execute_submit_plan",
@@ -2949,6 +3162,7 @@ class CoreCliTests(unittest.TestCase):
                         ],
                         workspace_root=workspace_root,
                         artifact_root=artifact_root,
+                        extra_env=SLURM_ROOTS,
                     )
             batch_text = (project_root / "manifests" / "batches" / "discovered_batch.tsv").read_text(encoding="utf-8")
 
@@ -3017,7 +3231,7 @@ class CoreCliTests(unittest.TestCase):
             )
             with mock.patch(
                 "research_platform.core.cli.execute_stage_plan",
-                return_value={"ok": True, "returncode": 0, "commands": [{"command": ["rsync"]}]},
+                side_effect=_successful_stage,
             ):
                 with mock.patch(
                     "research_platform.core.cli.execute_submit_plan",
@@ -3034,6 +3248,7 @@ class CoreCliTests(unittest.TestCase):
                         ["run", "submit", "preprocess", "bids", "--run-id", "unit-submit-shebang", "--execute"],
                         workspace_root=workspace_root,
                         artifact_root=artifact_root,
+                        extra_env=SLURM_ROOTS,
                     )
 
             local_submit_script = artifact_root / "runs" / "unit-submit-shebang" / "submit.sbatch"
@@ -3083,7 +3298,7 @@ class CoreCliTests(unittest.TestCase):
             write_yaml(compute_path, compute_config)
             with mock.patch(
                 "research_platform.core.cli.execute_stage_plan",
-                return_value={"ok": True, "returncode": 0, "commands": [{"command": ["rsync"]}]},
+                side_effect=_successful_stage,
             ):
                 with mock.patch(
                     "research_platform.core.cli.execute_submit_plan",
@@ -3100,13 +3315,14 @@ class CoreCliTests(unittest.TestCase):
                         ["run", "submit", "preprocess", "bids", "--run-id", "unit-submit-setup", "--execute"],
                         workspace_root=workspace_root,
                         artifact_root=artifact_root,
+                        extra_env=SLURM_ROOTS,
                     )
 
             submit_script = artifact_root / "runs" / "unit-submit-setup" / "submit.sbatch"
             script_text = submit_script.read_text(encoding="utf-8")
 
         self.assertEqual(exit_code, 0)
-        self.assertIn("cd remote/workspace", script_text)
+        self.assertIn("cd /remote/workspace", script_text)
         self.assertIn("module load StdEnv/2023 python/3.11", script_text)
         self.assertIn("module load arrow/23.0.1", script_text)
         self.assertIn('export APPTAINER_CACHEDIR="$SCRATCH/apptainer-cache"', script_text)
@@ -3123,7 +3339,7 @@ class CoreCliTests(unittest.TestCase):
         )
         self.assertNotIn("--set-threads fmripost_aroma=4", script_text)
         self.assertNotIn("fmripost_aroma:mem_mb=16384", script_text)
-        self.assertLess(script_text.index("cd remote/workspace"), script_text.index("module load StdEnv/2023 python/3.11"))
+        self.assertLess(script_text.index("cd /remote/workspace"), script_text.index("module load StdEnv/2023 python/3.11"))
         self.assertLess(
             script_text.index("module load StdEnv/2023 python/3.11"),
             script_text.index("module load arrow/23.0.1"),
@@ -3455,7 +3671,7 @@ class CoreCliTests(unittest.TestCase):
             )
             with mock.patch(
                 "research_platform.core.cli.execute_stage_plan",
-                return_value={"ok": True, "returncode": 0, "commands": [{"command": ["rsync"]}]},
+                side_effect=_successful_stage,
             ) as stage_mock:
                 with mock.patch(
                     "research_platform.core.cli.execute_submit_plan",
@@ -3475,6 +3691,7 @@ class CoreCliTests(unittest.TestCase):
                             workspace_root=workspace_root,
                             artifact_root=artifact_root,
                             extra_env={
+                                **SLURM_ROOTS,
                                 "RESEARCH_PLATFORM_ROOT": None,
                                 "RP_HPC_HOST": None,
                                 "RP_HPC_PROFILE": "interactive-login",
@@ -3499,6 +3716,11 @@ class CoreCliTests(unittest.TestCase):
 
     def test_hpc_stage_reports_clean_error_when_saved_profile_config_is_missing(self) -> None:
         original_cwd = Path.cwd()
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("shutil.which", return_value=None))
+        for target in ("subprocess.run", "subprocess.Popen", "research_platform.core.cli.execute_stage_plan",
+                       "research_platform.core.cli.execute_submit_plan"):
+            self.enterContext(mock.patch(target, side_effect=AssertionError))
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir) / "workspace"
             artifact_root = workspace_root / "artifacts"
@@ -3507,6 +3729,8 @@ class CoreCliTests(unittest.TestCase):
                 "subject_id\tsession_id\ttask_id\trun_id\nsub-001\tses-01\ttask-rest\trun-01\n",
                 encoding="utf-8",
             )
+            config = workspace_root / "synthetic-profile.yaml"
+            write_yaml(config, {"profiles": {"interactive-login": {"host": "cluster.example", "user": "researcher"}}})
             os.chdir(project_root / "config")
             try:
                 run_exit, _ = self._run_cli_for_workspace(
@@ -3517,10 +3741,11 @@ class CoreCliTests(unittest.TestCase):
                         "RESEARCH_PLATFORM_ROOT": None,
                         "RP_HPC_HOST": None,
                         "RP_HPC_PROFILE": "interactive-login",
-                        "RP_SSH_CONFIG": "secrets/hpc/missing.yaml",
-                        "RESEARCH_HPC_SSH_CONFIG": "secrets/hpc/missing.yaml",
+                        "RP_SSH_CONFIG": config.name,
+                        "RESEARCH_HPC_SSH_CONFIG": config.name,
                     },
                 )
+                config.unlink()
                 message = self._run_cli_system_exit_for_workspace(
                     ["hpc", "stage", "--run-id", "unit-stage-missing-config"],
                     workspace_root=workspace_root,
@@ -3529,8 +3754,8 @@ class CoreCliTests(unittest.TestCase):
                         "RESEARCH_PLATFORM_ROOT": None,
                         "RP_HPC_HOST": None,
                         "RP_HPC_PROFILE": "interactive-login",
-                        "RP_SSH_CONFIG": "secrets/hpc/missing.yaml",
-                        "RESEARCH_HPC_SSH_CONFIG": "secrets/hpc/missing.yaml",
+                        "RP_SSH_CONFIG": config.name,
+                        "RESEARCH_HPC_SSH_CONFIG": config.name,
                     },
                 )
             finally:
@@ -3538,7 +3763,7 @@ class CoreCliTests(unittest.TestCase):
 
         self.assertEqual(run_exit, 0)
         self.assertIn("SSH profile config was not found:", message)
-        self.assertIn(str((workspace_root / "secrets" / "hpc" / "missing.yaml").resolve()), message)
+        self.assertIn(str(config.resolve()), message)
 
     def test_cli_reports_clean_error_when_workspace_root_cannot_be_discovered(self) -> None:
         original_cwd = Path.cwd()
@@ -5592,7 +5817,6 @@ class CoreCliTests(unittest.TestCase):
             submit_mock.assert_not_called()
 
     def test_bids_submit_preserves_existing_plan_to_execute_transition(self) -> None:
-        stage_result = {"ok": True, "returncode": 0, "commands": [{"command": ["rsync"]}]}
         submit_result = {
             "ok": True,
             "returncode": 0,
@@ -5615,16 +5839,16 @@ class CoreCliTests(unittest.TestCase):
             ]
             with mock.patch("research_platform.core.cli.execute_stage_plan") as stage_mock:
                 with mock.patch("research_platform.core.cli.execute_submit_plan") as submit_mock:
-                    plan_exit, _ = self._run_cli(args, artifact_root)
+                    plan_exit, _ = self._run_cli(args, artifact_root, extra_env=SLURM_ROOTS)
             stage_mock.assert_not_called()
             submit_mock.assert_not_called()
             with mock.patch(
-                "research_platform.core.cli.execute_stage_plan", return_value=stage_result
+                "research_platform.core.cli.execute_stage_plan", side_effect=_successful_stage
             ) as stage_mock:
                 with mock.patch(
                     "research_platform.core.cli.execute_submit_plan", return_value=submit_result
                 ) as submit_mock:
-                    execute_exit, _ = self._run_cli([*args, "--execute"], artifact_root)
+                    execute_exit, _ = self._run_cli([*args, "--execute"], artifact_root, extra_env=SLURM_ROOTS)
             self.assertEqual(plan_exit, 0)
             self.assertEqual(execute_exit, 0)
             stage_mock.assert_called_once()
