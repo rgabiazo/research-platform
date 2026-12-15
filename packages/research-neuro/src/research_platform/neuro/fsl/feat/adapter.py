@@ -17,7 +17,7 @@ from .authoring import (
     validate_model_document,
 )
 from .runtime import build_runtime_plan
-from .settings import design_settings, update_design_settings
+from .settings import design_settings, empty_ev_policy, update_design_settings
 from .selection import (
     discover_batch_rows,
     expected_remote_input_files,
@@ -46,7 +46,9 @@ class FeatAnalysisAdapter:
 
     def validate_analysis_stage(self, *, stage: Mapping[str, Any], inputs: Mapping[str, Any]) -> None:
         design_settings(stage.get("settings", {}))
-        validate_input_patterns(inputs, stage.get("validation", {}))
+        validation = stage.get("validation", {})
+        empty_ev_policy(validation)
+        validate_input_patterns(inputs, validation)
 
     def configure_first_level_settings(
         self, *, settings: dict[str, Any], changes: dict[str, Any]

@@ -4,15 +4,17 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
-from typing import Any
+from typing import Any, TextIO
 
 from .authoring import FSF_TEXT_RULE, is_fsf_literal, require_valid_model
-from .settings import design_settings, validate_design_tr, validate_volume_count
+from .settings import design_settings, nonzero_significand, validate_design_tr, validate_volume_count
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,9 @@ class FeatFirstLevelModel:
     derivative_on: list[str]
     contrasts: list[FeatContrast]
     nonconvolved: list[str] = field(default_factory=list)
+
+    def real_ev_count(self, empty_evs: list[str]) -> int:
+        return len(self.ev_order) + len(set(self.derivative_on).difference(empty_evs))
 
 
 @dataclass(frozen=True)
@@ -85,7 +90,7 @@ def render_first_level_fsf(
     derivative_on = set(model.derivative_on)
     nonconvolved = set(model.nonconvolved)
     empty_evs = set(plan.empty_evs)
-    evs_real = evs_orig + sum(1 for ev_name in model.ev_order if ev_name in derivative_on and ev_name not in empty_evs)
+    evs_real = model.real_ev_count(plan.empty_evs)
     ncon = len(model.contrasts)
 
     lines: list[str] = [
@@ -248,41 +253,87 @@ def render_first_level_fsf(
     return "\n".join(lines)
 
 
-def validate_ev_files(ev_paths_by_name: dict[str, Path], *, ev_order: list[str]) -> list[str]:
-    problems: list[str] = []
-    for ev_name in ev_order:
-        path = ev_paths_by_name.get(ev_name)
-        if path is None:
-            problems.append(f"Missing EV file for {ev_name}.")
+_INVALID_NUMERIC_TEXT = re.compile(r"[^0-9.+\-eE \t\v\f\r\n]")
+
+
+def _numeric_shape(
+    stream: TextIO, *, columns: int | None = None, events: bool = False, first_line: int = 1,
+) -> tuple[int, int]:
+    """Return row and column counts after checking each token without retaining the matrix."""
+    count = 0
+    for line_number, line in enumerate(stream, first_line):
+        # Screen a row once. float() also accepts underscores and non-ASCII digits.
+        if _INVALID_NUMERIC_TEXT.search(line):
+            raise ValueError(f"Line {line_number} must contain only ASCII decimal numbers and whitespace.")
+        tokens = line.split()
+        if not tokens:
             continue
-        tokens = _read_first_data_line(path)
-        if not tokens or len(tokens) < 3:
-            problems.append(f"EV file is not 3-column: {path}")
+        if columns is None:
+            columns = len(tokens)
+        if len(tokens) != columns:
+            raise ValueError(f"Line {line_number} has {len(tokens)} columns. Expected {columns}.")
+        for column, token in enumerate(tokens, 1):
+            try:
+                value = float(token)
+            except ValueError as exc:
+                raise ValueError(f"Invalid number at line {line_number}, column {column}.") from exc
+            if not math.isfinite(value) or (value == 0 and nonzero_significand(token)):
+                raise ValueError(f"Number out of range at line {line_number}, column {column}.")
+            if events and column == 2 and value < 0:
+                raise ValueError(f"Negative duration at line {line_number}.")
+        count += 1
+    return count, columns or 0
+
+
+def inspect_ev_files(
+    ev_paths_by_name: dict[str, Path], *, ev_order: list[str], allow_empty: bool,
+) -> tuple[list[str], list[str]]:
+    empty: list[str] = []
+    problems: list[str] = []
+    for name in ev_order:
+        path = ev_paths_by_name.get(name)
+        if path is None or not path.is_file():
+            problems.append(f"Missing EV file for {name}.")
             continue
         try:
-            float(tokens[0])
-            float(tokens[1])
-            float(tokens[2])
-        except Exception:
-            problems.append(f"EV file contains non-numeric values: {path}")
+            with path.open(encoding="utf-8") as stream:
+                rows, _ = _numeric_shape(stream, columns=3, events=True)
+        except (OSError, ValueError) as exc:
+            problems.append(f"Invalid 3-column EV file {path}: {exc}")
+            continue
+        if rows == 0:
+            if allow_empty:
+                empty.append(name)
+            else:
+                problems.append(f"EV file is empty: {path}")
+    return empty, problems
+
+
+def validate_ev_files(ev_paths_by_name: dict[str, Path], *, ev_order: list[str]) -> list[str]:
+    _, problems = inspect_ev_files(ev_paths_by_name, ev_order=ev_order, allow_empty=False)
     return problems
 
 
-def validate_confounds_rows(confounds_path: Path | None, *, npts: int) -> tuple[bool, str | None]:
+def validated_confound_width(confounds_path: Path | None, *, npts: int) -> int:
     if confounds_path is None:
-        return True, None
-    if not confounds_path.exists():
-        return False, f"Confounds file is missing: {confounds_path}"
-    row_count = 0
+        return 0
+    if not confounds_path.is_file():
+        raise ValueError(f"Confounds file is missing: {confounds_path}")
     try:
-        with confounds_path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                if line.strip():
-                    row_count += 1
-    except Exception as exc:
-        return False, f"Could not read confounds file {confounds_path}: {exc}"
-    if row_count != npts:
-        return False, f"Confounds rows ({row_count}) do not match npts ({npts})."
+        with confounds_path.open(encoding="utf-8") as stream:
+            rows, columns = _numeric_shape(stream)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Invalid confounds file {confounds_path}: {exc}") from exc
+    if not rows or rows != npts:
+        raise ValueError(f"Confounds rows ({rows}) must match the retained volumes ({npts}): {confounds_path}")
+    return columns
+
+
+def validate_confounds_rows(confounds_path: Path | None, *, npts: int) -> tuple[bool, str | None]:
+    try:
+        validated_confound_width(confounds_path, npts=npts)
+    except ValueError as exc:
+        return False, str(exc)
     return True, None
 
 
@@ -301,52 +352,73 @@ def feat_results_complete(out_dir: Path) -> bool:
     return (out_dir / "report.html").exists()
 
 
-def preflight_feat_model(fsf_path: Path, *, fsf_text: str | None = None) -> tuple[bool, str]:
+def _check_design_matrix(path: Path, expected_points: int | None, expected_waves: int | None) -> None:
+    entry = path.lstat()
+    if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+        raise ValueError(f"Expected a newly generated regular design matrix: {path.name}")
+    sizes: dict[str, int] = {}
+    with path.open(encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            fields = line.split()
+            if not fields:
+                continue
+            key = fields[0]
+            if key == "/Matrix":
+                if len(fields) != 1:
+                    raise ValueError("Expected /Matrix on its own line.")
+                break
+            if key in ("/NumWaves", "/NumPoints"):
+                if key in sizes or len(fields) != 2 or not re.fullmatch(r"[0-9]+", fields[1]):
+                    raise ValueError(f"Invalid or duplicate {key} in design matrix.")
+                sizes[key] = int(fields[1])
+        else:
+            raise ValueError("Missing /Matrix in design matrix.")
+        if not sizes.get("/NumWaves") or not sizes.get("/NumPoints"):
+            raise ValueError("Design matrix requires positive /NumWaves and /NumPoints.")
+        points = sizes["/NumPoints"]
+        if expected_points is not None and points != expected_points:
+            raise ValueError(f"Design /NumPoints ({points}) must match the retained volumes ({expected_points}).")
+        waves = sizes["/NumWaves"]
+        if expected_waves is not None and waves != expected_waves:
+            raise ValueError(f"Design /NumWaves ({waves}) must match EV and confound columns ({expected_waves}).")
+        rows, _ = _numeric_shape(stream, columns=waves, first_line=line_number + 1)
+        if rows != points:
+            raise ValueError(f"Design matrix rows ({rows}) must match /NumPoints ({points}).")
+
+
+def preflight_feat_model(
+    fsf_path: Path, *, fsf_text: str | None = None, confounds_path: Path | None = None,
+    expected_points: int | None = None, expected_waves: int | None = None,
+) -> tuple[bool, str]:
     feat_model_path = shutil.which("feat_model")
     if not feat_model_path:
-        return True, "feat_model not found; skipping preflight."
+        return True, "feat_model not found on the planning host, skipping preflight."
 
     try:
         # feat_model writes matrices and other sidecars beside its design.
         with tempfile.TemporaryDirectory(prefix="feat-model-") as scratch:
-            design = Path(scratch) / fsf_path.name
+            design = Path(scratch) / f"{fsf_path.stem}.fsf"
             if fsf_text is None:
                 shutil.copyfile(fsf_path, design)
             else:
                 design.write_text(fsf_text, encoding="utf-8")
-            completed = subprocess.run(
-                [feat_model_path, design.stem],
-                cwd=design.parent,
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-    except Exception as exc:
+            command = [feat_model_path, design.stem]
+            if confounds_path is not None:
+                command.append(str(confounds_path.resolve()))
+            completed = subprocess.run(command, cwd=design.parent, check=False, capture_output=True, text=True)
+            if completed.returncode != 0:
+                tail = "\n".join((completed.stderr or completed.stdout or "").strip().splitlines()[-12:])
+                return False, f"feat_model exited with code {completed.returncode}.\n{tail}"
+            _check_design_matrix(design.with_suffix(".mat"), expected_points, expected_waves)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         return False, f"feat_model preflight failed: {exc}"
-
-    if completed.returncode == 0:
-        return True, "feat_model ok"
-
-    tail = "\n".join((completed.stderr or completed.stdout or "").strip().splitlines()[-12:])
-    return False, f"feat_model exited with code {completed.returncode}.\n{tail}"
+    return True, "Host feat_model generated a finite matrix of the declared shape for the supplied inputs."
 
 
 def write_text_file(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
-
-
-def _read_first_data_line(path: Path) -> list[str] | None:
-    try:
-        with path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                stripped = line.strip()
-                if stripped and not stripped.startswith("#"):
-                    return stripped.split()
-    except Exception:
-        return None
-    return None
 
 
 def _feat_header_version() -> str:

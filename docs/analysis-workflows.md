@@ -897,6 +897,12 @@ root. Use `--events-root` or `--confounds-root` to point either search
 at a separate directory. An explicit confounds root makes those files
 required. Keep the subject, optional session and `func/` layout there.
 
+If a confound file matches, it must be a prepared headerless
+[numeric matrix](#event-timing-and-confound-rows). If the generic pattern
+matches a labelled TSV, prepare a separate matrix. After initialization,
+use `--confounds-pattern` with `rp analysis design configure first-level`
+to select it. This makes confounds required.
+
 For fMRIPost-AROMA first-level FEAT inputs, provide the EV root during project creation:
 
 ```bash
@@ -1159,11 +1165,34 @@ TR, cutoff and smoothing. Outside `tr`, quoted decimal numbers also
 work for cutoff and smoothing, and quoted integers work for counts
 and codes. Nonzero values that round to zero are rejected.
 
+#### Event timing and confound rows
+
+Use plain numeric text for the files supplied directly to FEAT. Separate
+values with spaces or tabs. Blank lines are ignored. Omit headings and
+comments. Resolve missing values before preparing the files. Use finite
+decimal numbers with ASCII digits, optionally signed or in scientific
+notation. A nonzero value must remain nonzero after conversion.
+
+- For each EV, supply exactly three values per row in order. Give the
+  onset in seconds, duration in seconds and amplitude. Negative onsets,
+  zero durations and signed amplitudes are allowed. A duration cannot be
+  negative. A zero-amplitude event still counts as a row.
+- For confounds, use the same number of columns on every row and one
+  row per retained BOLD volume, in acquisition order. Prepare this
+  numeric matrix separately from any labelled confounds table.
+
+With five input volumes and `delete_vols: 2`, the FSF still specifies
+`npts` of five. Provide three confound rows, starting with the third
+volume. Event time zero is the start of that first retained volume.
+The planner uses the supplied rows and onsets unchanged. See the
+[FEAT user guide](https://fsl.fmrib.ox.ac.uk/fsl/docs/task_fmri/feat/user_guide.html)
+and [FSL motion outlier guidance](https://fsl.fmrib.ox.ac.uk/fsl/docs/registration/motion_outliers.html).
+
 #### Empty EV policy
 
-First-level FEAT models describe the intended EVs for a task, but whether an EV has rows is a
-per-run data property. FEAT analysis projects can declare how empty EV text files are handled under
-the first-level validation block:
+An EV file can be empty in one run and contain events in another.
+The FEAT project initializer writes `as_zero`. Omitting the policy
+defaults to `fail`. Use one of those exact strings.
 
 ```yaml
 analysis:
@@ -1173,11 +1202,10 @@ analysis:
         empty_ev_policy: as_zero
 ```
 
-Supported values:
-
-- `as_zero`: an existing empty EV file is rendered as FEAT's `Empty (all zeros)` shape. The EV's
-  temporal derivative is disabled for that run, and no custom EV file is attached for that EV.
-- `fail`: an existing empty EV file is treated as a validation error.
+With `as_zero`, an existing blank file produces FEAT's `Empty (all zeros)`
+shape without a custom file or temporal derivative for that run.
+With `fail`, a blank file stops planning. A comment-only file is invalid
+under either policy.
 
 Every EV in `ev_order` needs a file, even when `allow_missing_evs` is set.
 Use an empty file with `as_zero` only when the run truly had zero events
@@ -1193,8 +1221,12 @@ rp run plan analysis bids \
   --empty-ev-policy fail
 ```
 
-The resolved policy is written into the run manifest so remote SLURM execution uses the same behavior
-as local planning.
+The run manifest carries the policy to SLURM. In each runtime plan step,
+`empty_evs` names EVs with blank files. `affected_contrasts` lists only
+contrasts assigning those EVs a nonzero weight. Weights are unchanged.
+A file with only zero-amplitude events still has rows and can yield an
+all-zero regressor without triggering either list. Check estimability
+before interpreting any contrast.
 
 #### Output descriptors
 

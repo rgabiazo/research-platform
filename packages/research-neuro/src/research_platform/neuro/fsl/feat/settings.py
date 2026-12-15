@@ -10,6 +10,10 @@ from typing import Any, Mapping
 _DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
+def nonzero_significand(token: str) -> bool:
+    return token not in ("0", "0.0") and bool(re.search("[1-9]", token.lower().partition("e")[0]))
+
+
 def finite_decimal(key: str, value: object) -> float:
     message = f"FEAT {key} must be a finite decimal number."
     if isinstance(value, str):
@@ -21,7 +25,7 @@ def finite_decimal(key: str, value: object) -> float:
         number = float(value)
     except OverflowError as exc:
         raise ValueError(message) from exc
-    if number == 0 and isinstance(value, str) and re.search("[1-9]", value.lower().partition("e")[0]):
+    if number == 0 and isinstance(value, str) and nonzero_significand(value):
         raise ValueError(f"FEAT {key} is too small to represent without rounding to zero.")
     if not math.isfinite(number):
         raise ValueError(message)
@@ -42,6 +46,15 @@ def _integer(key: str, value: object) -> int:
     if type(value) is not int or value < 0:
         raise ValueError(f"FEAT {key} must be a nonnegative integer.")
     return value
+
+
+def empty_ev_policy(validation: Mapping[str, Any]) -> str:
+    if not isinstance(validation, Mapping):
+        raise ValueError("FEAT first_level.validation must be a mapping.")
+    policy = validation.get("empty_ev_policy", "fail")
+    if policy not in ("as_zero", "fail"):
+        raise ValueError("FEAT validation.empty_ev_policy must be 'as_zero' or 'fail'.")
+    return policy
 
 
 def design_settings(settings: Mapping[str, Any]) -> dict[str, Any]:

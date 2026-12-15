@@ -15,18 +15,18 @@ from ....core.bids_batches import read_runtime_table
 from ....core.manifests import filter_manifest_rows, normalize_filter_values
 from ....core.runtime_plan import execute_runtime_plan_steps
 from ..._bold import RUN_FIELDS
-from ...events.files import inspect_numeric_event_file
 from .models import (
     FeatFirstLevelPlan,
     feat_results_complete,
+    inspect_ev_files,
     load_model_spec,
     preflight_feat_model,
     render_first_level_fsf,
-    validate_confounds_rows,
+    validated_confound_width,
     write_text_file,
 )
 from .selection import _file_key, resolve_first_level_inputs
-from .settings import design_settings, validate_volume_count
+from .settings import design_settings, empty_ev_policy, validate_volume_count
 from ..timing import resolve_timing
 from ..common import (
     FslRuntimeBackendSpec,
@@ -53,7 +53,7 @@ def build_runtime_plan(
         raise ValueError("FEAT runtime planning supports only analysis stage first_level.")
 
     stage_config = dict(analysis_block.get("stage_config", {}))
-    validation_config = dict(stage_config.get("validation", {}))
+    policy = empty_ev_policy(stage_config.get("validation", {}))
     settings = design_settings(stage_config.get("settings", {}))
     model = load_model_spec(analysis_block.get("model_ref"), analysis_block.get("model"))
     output_config = dict(stage_config.get("outputs", {}))
@@ -125,10 +125,6 @@ def build_runtime_plan(
     sidecars = {path for timing in timings for path, _ in timing.metadata}
     outputs.check_inputs(sidecars | {path.resolve() for path in sidecars})
 
-    output_data_root.mkdir(parents=True, exist_ok=True)
-    fsf_root.mkdir(parents=True, exist_ok=True)
-    unit_marker_root.mkdir(parents=True, exist_ok=True)
-
     backend_spec = _resolve_feat_runtime_backend(manifest)
     bind_roots = collect_fsl_bind_roots(
         manifest=manifest,
@@ -143,19 +139,16 @@ def build_runtime_plan(
     steps: list[dict[str, Any]] = []
     units: list[dict[str, Any]] = []
     runtime_environment = build_fsl_headless_env(backend_spec.environment)
-    empty_ev_policy = _resolve_empty_ev_policy(validation_config.get("empty_ev_policy"))
+    designs: list[tuple[Path, str]] = []
     overwrite_results = bool(stage_config.get("overwrite", {}).get("results", False))
 
     for resolved, timing, (unit_label, out_dir, fsf_path) in zip(resolved_inputs, timings, targets, strict=True):
-        out_dir.parent.mkdir(parents=True, exist_ok=True)
-        fsf_path.parent.mkdir(parents=True, exist_ok=True)
-
         nvols, tr = timing.nvols, timing.tr_seconds
         ev_paths_by_name = {name: Path(path).resolve() for name, path in resolved["ev_paths_by_name"].items()}
-        empty_evs, ev_problems = _inspect_ev_inputs(
+        empty_evs, ev_problems = inspect_ev_files(
             ev_paths_by_name=ev_paths_by_name,
             ev_order=model.ev_order,
-            empty_ev_policy=empty_ev_policy,
+            allow_empty=policy == "as_zero",
         )
         plan = FeatFirstLevelPlan(
             row=dict(resolved["row"]),
@@ -175,9 +168,11 @@ def build_runtime_plan(
         if ev_problems:
             raise ValueError(f"Invalid EV files for {plan.bids_base}: {'; '.join(ev_problems)}")
 
-        confounds_ok, confounds_message = validate_confounds_rows(plan.confounds_path, npts=nvols)
-        if not confounds_ok:
-            raise ValueError(f"Invalid confounds for {plan.bids_base}: {confounds_message}")
+        retained = nvols - settings["delete_vols"]
+        try:
+            confound_columns = validated_confound_width(plan.confounds_path, npts=retained)
+        except ValueError as exc:
+            raise ValueError(f"Invalid confounds for {plan.bids_base}: {exc}") from exc
 
         if feat_results_complete(out_dir) and not overwrite_results:
             skipped_rows.append(
@@ -198,10 +193,13 @@ def build_runtime_plan(
             npts=nvols,
             settings=settings | {"overwrite_design": bool(stage_config.get("overwrite", {}).get("design", False))},
         )
-        preflight_ok, preflight_message = preflight_feat_model(fsf_path, fsf_text=fsf_text)
+        preflight_ok, preflight_message = preflight_feat_model(
+            fsf_path, fsf_text=fsf_text, confounds_path=plan.confounds_path, expected_points=retained,
+            expected_waves=model.real_ev_count(empty_evs) + confound_columns,
+        )
         if not preflight_ok:
             raise ValueError(f"FEAT preflight failed for {plan.bids_base}: {preflight_message}")
-        write_text_file(fsf_path, fsf_text)
+        designs.append((fsf_path, fsf_text))
 
         marker_path = unit_marker_root / f"{unit_label}.txt"
         command = _build_feat_runtime_command(
@@ -210,6 +208,8 @@ def build_runtime_plan(
             fsf_path=fsf_path,
             runtime_environment=runtime_environment,
         )
+        empty_names = set(empty_evs)
+        empty_columns = [index for index, name in enumerate(model.ev_order) if name in empty_names]
         step = {
             "unit_id": unit_label,
             "row": plan.row,
@@ -219,6 +219,11 @@ def build_runtime_plan(
             "settings": settings | {"tr": tr},
             "confounds_path": str(plan.confounds_path) if plan.confounds_path else None,
             "ev_paths_by_name": {name: str(path) for name, path in plan.ev_paths_by_name.items()},
+            "empty_evs": empty_evs,
+            "affected_contrasts": [
+                contrast.name for contrast in model.contrasts
+                if any(contrast.weights[index] for index in empty_columns)
+            ],
             "output_dir": str(out_dir),
             "fsf_path": str(fsf_path),
             "command": command,
@@ -261,6 +266,14 @@ def build_runtime_plan(
         "units": units,
         "skipped_rows": skipped_rows,
     }
+    # A later input or host preflight failure must leave earlier designs untouched.
+    output_data_root.mkdir(parents=True, exist_ok=True)
+    fsf_root.mkdir(parents=True, exist_ok=True)
+    unit_marker_root.mkdir(parents=True, exist_ok=True)
+    for _, out_dir, _ in targets:
+        out_dir.parent.mkdir(parents=True, exist_ok=True)
+    for fsf_path, fsf_text in designs:
+        write_text_file(fsf_path, fsf_text)
     write_runtime_plan(plan, plan_path)
     write_command_script(plan, command_script_path)
     return plan
@@ -502,13 +515,6 @@ def _feat_output_stem(bids_base: str, *, output_desc: str | None) -> str:
     return f"{bids_base}_desc-{output_desc}"
 
 
-def _resolve_empty_ev_policy(value: Any) -> str:
-    policy = str(value or "fail").strip()
-    if policy not in {"as_zero", "fail"}:
-        raise ValueError(f"Unsupported empty_ev_policy {policy!r}; expected 'as_zero' or 'fail'.")
-    return policy
-
-
 def _resolve_output_desc(value: Any) -> str | None:
     if value in (None, ""):
         return None
@@ -516,33 +522,3 @@ def _resolve_output_desc(value: Any) -> str | None:
     if not re.fullmatch(r"[A-Za-z0-9]+", desc):
         raise ValueError(f"Unsupported output desc {desc!r}; use only letters and numbers.")
     return desc
-
-
-def _inspect_ev_inputs(
-    *,
-    ev_paths_by_name: dict[str, Path],
-    ev_order: list[str],
-    empty_ev_policy: str,
-) -> tuple[list[str], list[str]]:
-    empty_evs: list[str] = []
-    problems: list[str] = []
-    for ev_name in ev_order:
-        path = ev_paths_by_name.get(ev_name)
-        if path is None:
-            problems.append(f"Missing EV file for {ev_name}.")
-            continue
-        inspection = inspect_numeric_event_file(path, min_columns=3)
-        if inspection.status == "valid":
-            continue
-        if inspection.status == "empty" and empty_ev_policy == "as_zero":
-            empty_evs.append(ev_name)
-            continue
-        if inspection.status == "empty":
-            problems.append(f"EV file is empty: {path}")
-            continue
-        if inspection.status == "missing":
-            problems.append(f"Missing EV file for {ev_name}: {path}")
-            continue
-        detail = f": {inspection.message}" if inspection.message else ""
-        problems.append(f"EV file is not a valid numeric 3-column file: {path}{detail}")
-    return empty_evs, problems

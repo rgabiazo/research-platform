@@ -22,7 +22,7 @@ This package owns:
   neuroimaging-specific exact-unit runtime handoff;
 - DeepPrep, fMRIPost-AROMA, FSL FEAT, Featquery, and related tool-specific
   adapters and command construction;
-- the FSL FEAT numeric event-file inspection helper.
+- general event-file inspection and FEAT-specific event and confound checks.
 
 It does not own:
 
@@ -72,6 +72,12 @@ run labels on both the supplied and resolved paths.
 Explicit intervals must agree with effective sidecar values. See
 [BOLD timing and volume count](../../docs/analysis-workflows.md#bold-timing-and-volume-count)
 for supported locations, units, overrides and runtime evidence.
+
+FEAT validation reads every numeric row. Event files require exactly
+three columns and nonnegative durations. For `validate_confounds_rows`,
+pass the retained volume count as `npts`. The FSF itself retains the
+full input count. See [event timing and confound rows](../../docs/analysis-workflows.md#event-timing-and-confound-rows)
+for the timing origin and file format.
 
 ## Install from a source checkout
 

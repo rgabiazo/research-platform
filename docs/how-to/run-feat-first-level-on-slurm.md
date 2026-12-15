@@ -166,9 +166,20 @@ python pipelines/analysis-bids/scripts/run_bids_analysis.py \
   --plan-only
 ```
 
-When available, `feat_model` checks each design in a temporary directory
-before the planner writes its FSF. The plan records skipped checks when
-the tool is unavailable.
+Check [event timing and confound rows](../analysis-workflows.md#event-timing-and-confound-rows)
+against the retained volumes in each run. The planner validates inputs
+even for runs skipped because prior results appear complete.
+
+For newly rendered designs, the planner runs `feat_model` in a temporary
+directory if available on the planning host. It supplies the design and
+the path to any confound matrix. The generated `.mat` must contain finite
+values, one row per retained volume and one column per original EV,
+active temporal derivative and supplied confound column.
+
+Each step's `preflight` records the result or a skip if the host lacks
+the tool. The planner waits for all checks before writing the FSFs and
+runtime plan. These checks cannot verify the cluster environment, later
+motion regressors, model fit or contrast estimability.
 
 The run manifest records the SHA-256 digest of the selected TSV. If
 the batch changes, or an older plan lacks `batch.source_sha256`, review
@@ -193,6 +204,8 @@ settings before syncing. Compare `con_orig` weights with the
 [model](../analysis-workflows.md#model-authoring) in EV order. In
 `con_real`, expect an extra zero after each EV with `deriv_yn` set to 1.
 An empty EV keeps its original position and adds no derivative column.
+Review each step's `empty_evs` and `affected_contrasts` for weights on
+absent conditions.
 
 Make the same BOLD JSON files listed in `timing.metadata` available under
 the corresponding dataset roots on the cluster. Stage them separately

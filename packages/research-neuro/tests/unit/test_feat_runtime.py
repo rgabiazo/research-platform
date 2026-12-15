@@ -19,6 +19,7 @@ sys.path.insert(0, str(CORE_PACKAGE_ROOT / "src"))
 
 from research_platform.neuro.fsl.feat.models import (
     FeatContrast, FeatFirstLevelModel, FeatFirstLevelPlan, preflight_feat_model, render_first_level_fsf,
+    validate_confounds_rows, validate_ev_files,
 )
 from research_platform.neuro.fsl.feat.runtime import _feat_output_parent, _feat_output_stem, build_runtime_plan
 
@@ -50,6 +51,226 @@ class FeatRuntimeBackendTests(unittest.TestCase):
         design = plan.parent / "fsf/sub-001/ses-01/sub-001_ses-01_task-rest_run-01.fsf"
         args = dict(manifest=manifest, workspace_root=str(root), plan_path=str(plan), command_script_path=str(script))
         return args, sidecar, design
+
+    def test_numeric_files_validate_all_rows_and_preserve_signed_values(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "test.txt"
+        for token in ("-1.25e+2", "+.1", "-0e-999", "5e-324", "1.", "1.7976931348623157e308"):
+            with self.subTest(token=token):
+                path.write_bytes(f"\r\n{token}\t0\t{token}\r\n1 2 3\n".encode())
+                self.assertEqual(validate_ev_files({"a": path}, ev_order=["a"]), [])
+                self.assertEqual(validate_confounds_rows(path, npts=2), (True, None))
+        for row in (
+            "1 2", "1 2 3 4", "1.0 0 NaN", "1 -inf 0", "1 1_0 0", "1 1 ２", "0 1 -1e-900",
+            "1e+500 0 0", "1 1 2#late", "# comment", "1 2 3 # comment", "1\u00a02 3", "1\x1c2 3",
+        ):
+            with self.subTest(row=row):
+                path.write_text(f"0 1 1\n{row}\n")
+                self.assertTrue(validate_ev_files({"a": path}, ev_order=["a"]))
+                self.assertFalse(validate_confounds_rows(path, npts=2)[0])
+        path.write_text("0 1 1\n0 -1 1\n")
+        self.assertTrue(validate_ev_files({"a": path}, ev_order=["a"]))
+        self.assertEqual(validate_confounds_rows(path, npts=2), (True, None))
+
+    def test_empty_ev_policy_is_literal_in_config_and_runtime(self):
+        from research_platform.neuro.fsl.feat.adapter import FeatAnalysisAdapter
+
+        args, _, _ = self.timing_batch()
+        analysis = args["manifest"]["analysis"]
+        stage = analysis["stage_config"]
+        for value in (None, False, 0, [], {}, "", " as_zero", "fail ", "skip"):
+            stage["validation"]["empty_ev_policy"] = value
+            with self.subTest(value=value, path="config"), self.assertRaisesRegex(ValueError, "empty_ev_policy"):
+                FeatAnalysisAdapter().validate_analysis_stage(stage=stage, inputs=analysis["inputs"])
+            with self.subTest(value=value, path="runtime"), self.assertRaisesRegex(ValueError, "empty_ev_policy"):
+                build_runtime_plan(**args)
+
+    def test_empty_evs_disclose_nonzero_contrasts_without_changing_weights(self):
+        args, _, design = self.timing_batch()
+        analysis = args["manifest"]["analysis"]
+        root = Path(analysis["input_roots"]["evs"]["path"])
+        first = next(root.rglob("*run-01_desc-condition_a_events.txt"))
+        first.write_text(" \t\n")
+        with self.assertRaisesRegex(ValueError, "EV file is empty"):
+            build_runtime_plan(**args)
+        validation = analysis["stage_config"]["validation"]
+        validation["empty_ev_policy"] = "as_zero"
+        analysis["model"]["contrasts"] = [
+            {"name": "diff", "weights": [0.5, -1, 0]},
+            {"name": "absent", "weights": [1e-220, 0, 0]},
+            {"name": "other", "weights": [0, 1, 0]},
+        ]
+        next(root.rglob("*run-02_desc-condition_a_events.txt")).write_text("-1 0 0\n")
+        steps = build_runtime_plan(**args)["steps"]
+        self.assertEqual(steps[0]["empty_evs"], ["condition_a"])
+        self.assertEqual(steps[0]["affected_contrasts"], ["diff", "absent"])
+        self.assertEqual(steps[1]["empty_evs"], [])
+        self.assertEqual(steps[1]["affected_contrasts"], [])
+        self.assertIn("set fmri(con_real1.1) 0.5\n", design.read_text())
+        self.assertIn("set fmri(con_real1.2) -1.0\n", design.read_text())
+        first.write_text("# timing not available\n")
+        with self.assertRaisesRegex(ValueError, "EV"):
+            build_runtime_plan(**args)
+
+    def confound_batch(self, *, delete=0):
+        args, _, design = self.timing_batch()
+        analysis = args["manifest"]["analysis"]
+        analysis["stage_config"]["settings"]["delete_vols"] = delete
+        root = Path(args["workspace_root"]) / "motion files"
+        root.mkdir()
+        analysis["inputs"]["confounds"] = {
+            "required": True, "root": str(root), "patterns": ["{input_root}/{bids_base}_motion.txt"],
+        }
+        paths = []
+        for run in ("01", "02"):
+            path = root / f"sub-001_ses-01_task-rest_run-{run}_motion.txt"
+            path.write_text("".join(f"{i} 0\n" for i in range(10 + delete, 15)))
+            paths.append(path)
+        return args, paths, design
+
+    def test_later_input_or_preflight_error_preserves_every_design(self):
+        args, confounds, first = self.confound_batch()
+        second = first.with_name(first.name.replace("run-01", "run-02"))
+        root = Path(args["manifest"]["analysis"]["input_roots"]["evs"]["path"])
+        timing = next(root.rglob("*run-02_desc-condition_b_events.txt"))
+        outputs = [first, second, Path(args["plan_path"]), Path(args["command_script_path"])]
+        for source, text in (
+            (timing, "0 1 1\n1 1 nan\n"), (timing, "0 1 1\n1 -2 0\n"), (timing, ""),
+            (confounds[1], "1 2\n" * 4 + "3 bad\n"), (confounds[1], "1 2\n" * 4), (None, ""),
+        ):
+            original = source.read_text() if source else None
+            if source:
+                source.write_text(text)
+            with self.subTest(text=text, source=source), mock.patch(
+                "research_platform.neuro.fsl.feat.runtime.preflight_feat_model",
+                side_effect=[(True, "ok"), (True, "ok") if source else (False, "bad model")],
+            ):
+                with self.assertRaisesRegex(ValueError, "EV|confounds|preflight"):
+                    build_runtime_plan(**args)
+                for path in outputs:
+                    self.assertFalse(path.exists())
+                if source:
+                    self.assertEqual(source.read_text(), text)
+            if source:
+                source.write_text(original)
+        for path in outputs:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("original")
+        with mock.patch(
+            "research_platform.neuro.fsl.feat.runtime.preflight_feat_model",
+            side_effect=[(True, "ok"), (False, "bad model")],
+        ):
+            with self.assertRaisesRegex(ValueError, "bad model"):
+                build_runtime_plan(**args)
+        self.assertTrue(all(path.read_text() == "original" for path in outputs))
+
+    def test_confound_alignment_and_host_matrix_use_retained_volumes(self):
+        args, confounds, design = self.confound_batch(delete=2)
+        content = "12 0\n13 0\n14 0\n"
+
+        def host(command, *, cwd, **kwargs):
+            (Path(cwd) / f"{command[1]}.mat").write_text(
+                "/NumWaves 7\n/NumPoints 3\n/PPheights 1 2 1 1 1 1 1\n\n/Matrix\n"
+                "1 0 0 1 0 12 0\n0 -2e+2 0 0 1 13 0\n.5 1 0 1 0 14 0\n"
+            )
+            return mock.Mock(returncode=0)
+
+        with (
+            mock.patch("shutil.which", return_value="/mock/feat_model"),
+            mock.patch("subprocess.run", side_effect=host) as run,
+        ):
+            steps = build_runtime_plan(**args)["steps"]
+        self.assertEqual(len(steps), 2)
+        self.assertEqual(len(run.call_args_list), 2)
+        for call, step, path in zip(run.call_args_list, steps, confounds, strict=True):
+            self.assertEqual(call.args[0], ["/mock/feat_model", Path(step["fsf_path"]).stem, str(path)])
+            self.assertFalse(Path(call.kwargs["cwd"]).exists())
+            self.assertEqual(path.read_text(), content)
+            self.assertEqual(Path(step["ev_paths_by_name"]["condition_a"]).read_text(), "0 1 1\n")
+        self.assertIn("set fmri(npts) 5\n", design.read_text())
+        self.assertIn("set fmri(ndelete) 2\n", design.read_text())
+        confounds[1].write_text("10 0\n11 0\n" + content)
+        with self.assertRaisesRegex(ValueError, "confounds.*3"):
+            build_runtime_plan(**args)
+
+    def test_preflight_width_includes_only_active_derivatives_and_supplied_confounds(self):
+        def host(command, *, cwd, **kwargs):
+            width = expected + offset
+            (Path(cwd) / f"{command[1]}.mat").write_text(
+                f"/NumWaves {width}\n/NumPoints 5\n/Matrix\n" + ("1 " * width + "\n") * 5
+            )
+            return mock.Mock(returncode=0)
+
+        for nuisance, empty, expected in ((0, False, 5), (0, True, 4), (1, False, 6), (3, True, 7)):
+            if nuisance:
+                args, files, design = self.confound_batch()
+                for path in files:
+                    path.write_text(("1 " * nuisance + "\n") * 5)
+            else:
+                args, _, design = self.timing_batch()
+            if empty:
+                analysis = args["manifest"]["analysis"]
+                analysis["stage_config"]["validation"]["empty_ev_policy"] = "as_zero"
+                for path in Path(analysis["input_roots"]["evs"]["path"]).rglob("*condition_b_events.txt"):
+                    path.write_text("")
+            for offset in (-1, 1, 0):
+                with (
+                    self.subTest(nuisance=nuisance, empty=empty, offset=offset),
+                    mock.patch("shutil.which", return_value="/mock/feat_model"),
+                    mock.patch("subprocess.run", side_effect=host),
+                ):
+                    if offset:
+                        with self.assertRaisesRegex(ValueError, "NumWaves"):
+                            build_runtime_plan(**args)
+                        self.assertFalse(design.exists())
+                    else:
+                        self.assertEqual(len(build_runtime_plan(**args)["steps"]), 2)
+                        self.assertIn(f"set fmri(evs_real) {expected - nuisance}\n", design.read_text())
+
+    def test_host_preflight_requires_fresh_rectangular_matrix(self):
+        args, _, design = self.timing_batch()
+        header = "/NumPoints 5\n/NumWaves 5\n/Matrix\n"
+        row = "1 2 0 0 1\n"
+        rows = row * 5
+
+        def host(command, *, cwd, **kwargs):
+            matrix = Path(cwd) / f"{command[1]}.mat"
+            if data in ("symlink", "hardlink"):
+                reference = Path(cwd) / "reference.mat"
+                reference.write_text(header + rows)
+                if data == "symlink":
+                    matrix.symlink_to(reference)
+                else:
+                    matrix.hardlink_to(reference)
+            elif data is not None:
+                matrix.write_text(data)
+            return mock.Mock(returncode=0)
+
+        for data in (
+            None, "symlink", "hardlink", "", header, header + rows + row, header + rows + "3\n",
+            header + rows.replace("1", "NaN"), header + rows.replace("2", "1e-999"),
+            header.replace("/Matrix", "") + rows, header.replace("Waves 5", "Waves 0") + rows,
+            "/NumWaves 5\n" + header + rows, "/NumPoints 5\n" + header + rows,
+            header.replace("Points 5", "Points 4") + row * 4, header.replace("Points 5", "Points 5.0") + rows,
+        ):
+            with (
+                self.subTest(data=data),
+                mock.patch("shutil.which", return_value="/mock/feat_model"),
+                mock.patch("subprocess.run", side_effect=host) as run,
+            ):
+                with self.assertRaisesRegex(ValueError, "preflight"):
+                    build_runtime_plan(**args)
+                self.assertFalse(design.exists())
+                self.assertEqual(len(run.call_args.args[0]), 2)
+                self.assertFalse(Path(run.call_args.kwargs["cwd"]).exists())
+
+    def test_preflight_cannot_mistake_the_input_for_host_output(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "from elsewhere.mat"
+        path.write_text("/NumWaves 1\n/NumPoints 2\n/Matrix\n1\n0\n")
+        with mock.patch("shutil.which", return_value="/mock/feat_model"), mock.patch("subprocess.run") as run:
+            run.return_value = mock.Mock(returncode=0)
+            self.assertFalse(preflight_feat_model(path)[0])
+            run.side_effect = RuntimeError("mock error")
+            self.assertFalse(preflight_feat_model(path)[0])
 
     def test_invalid_model_stops_planning_before_selection(self):
         args, _, design = self.timing_batch()
@@ -311,7 +532,9 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 def fake_model(command, *, cwd, **kwargs):
                     directory = Path(cwd)
                     designs.append((directory / f"{command[1]}.fsf").read_text())
-                    (directory / f"{command[1]}.mat").write_text("generated")
+                    (directory / f"{command[1]}.mat").write_text(
+                        "/NumWaves 5\n/NumPoints 120\n/Matrix\n" + "1 0 0 1 0\n" * 120
+                    )
                     return mock.Mock(returncode=0)
 
                 with (
