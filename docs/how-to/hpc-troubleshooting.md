@@ -144,6 +144,20 @@ must separately apply and verify any site-approved scheduler action. The
 command does not run `scancel`; local `cancel-requested` state is not proof of
 remote cancellation.
 
+## Remote run directory or transfer failure
+
+If staging fails, preserve the local plan, status and reported remote
+path. Compare the run ID, SSH target, remote manifest if present and
+scheduler history. Ask the site operator to confirm ownership if needed.
+An existing directory may belong to another client. A lost SSH reply
+can leave a directory behind even if no files were transferred.
+
+Do not delete or adopt the directory or repeat staging in place. Once
+you know whether a job or partial transfer exists, use a fresh ID for
+any new attempt. If a shared transfer overlaps the run, move the
+configured artifacts root outside that transfer's destination and
+review a new plan before execution.
+
 ## Missing Run-Local Filtered Batch
 
 Symptom:
@@ -152,28 +166,33 @@ Symptom:
 FileNotFoundError: .../artifacts/runs/<run-id>/inputs/<batch>-filtered.tsv
 ```
 
-Cause: the run was planned with a subject filter, but the run-local `inputs/` file was not staged to
-the remote run directory.
+A batch filtered by subject, session, task or run may be missing if
+staging failed or the job used the wrong path. Compare `batch.local_path`
+with the local file. Check that `batch.path` and the job's `batch_manifest`
+point to the TSV in the remote run's `inputs/` directory.
 
-Check local staging:
+First create a matching local `rp run slurm` plan under a separate
+`<inspection-id>`. Repeat the project, workflow, batch and original
+filters. The command below writes a local stage plan for that inspection
+ID and changes its status to `stage-prepared`.
 
 ```bash
 rp hpc stage \
-  --run-id <run-id> \
+  --run-id <inspection-id> \
   --profile <profile> \
   --role login
 
-find "artifacts/runs/<run-id>/hpc/stage" -maxdepth 3 -type f
+find "artifacts/runs/<inspection-id>/hpc/stage" -maxdepth 3 -type f
 ```
 
-Expected:
+Look for the filtered file at this path.
 
 ```text
-artifacts/runs/<run-id>/hpc/stage/inputs/<batch>-filtered.tsv
+artifacts/runs/<inspection-id>/hpc/stage/inputs/<batch>-filtered.tsv
 ```
 
-If the file is missing, fix staging locally and submit a fresh run. Failed remote run directories can
-usually be left in place because each submission uses a separate run id.
+If the file is missing, reconcile the failed run first. Fix staging
+locally, then plan a fresh submission with a different ID.
 
 ## Container Prep Takes A Long Time
 

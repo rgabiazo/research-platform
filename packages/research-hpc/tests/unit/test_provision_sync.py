@@ -58,6 +58,38 @@ class ProvisionSyncTests(unittest.TestCase):
         submit = build_submit_plan(manifest=manifest, status={})
         self.assertEqual(submit["submit_command"], reviewed["submit_command"])
         self.assertEqual(submit["submit_command"][-1], "cd '/cluster/root with spaces' && sbatch submit.sbatch")
+        self.assertEqual(reviewed["prepare_commands"][0][-1], "mkdir -p /cluster && mkdir '/cluster/root with spaces'")
+
+    def test_stage_reservation_rejects_legacy_and_incomplete_preparation(self):
+        from research_platform.hpc.remote import execute_stage_plan
+
+        _, manifest, local, _ = self._filtered_batch()
+        options = dict(workspace_root=local.parents[4], run_root=local.parents[1], manifest=manifest, exclude_file=None)
+        plan = render_stage_commands(**options)
+        legacy = dict(plan)
+        del legacy["remote_roots"]
+        manifest["hpc"]["remote_run_root"] = "relative"
+        preview = render_stage_commands(**options)
+        for report in (legacy, plan | {"prepare_commands": []}, preview):
+            with self.subTest(report=report["prepare_commands"]):
+                self.assertFalse(execute_stage_plan(report)["ok"])
+
+    def test_stage_reservation_rechecks_runtime_paths_on_rendered_previews(self):
+        from research_platform.hpc.remote import execute_stage_plan
+
+        _, manifest, local, _ = self._filtered_batch()
+        for field, settings in (
+            ("work_dir", {"execution": {"work_dir": "relative/work"}}),
+            ("log_out", {"slurm": {"jobspec": {"log_out": "/peer/logs/slurm-%j.out"}}}),
+        ):
+            with self.subTest(field=field):
+                preview = render_stage_commands(
+                    workspace_root=local.parents[4], run_root=local.parents[1],
+                    manifest=manifest | settings, exclude_file=None,
+                )
+                failure = execute_stage_plan(preview)
+                self.assertFalse(failure["ok"])
+                self.assertIn(field, failure["error"])
 
     def test_reviewed_stage_limits_exclusions_to_declared_active_files_in_order(self):
         _, manifest, local, _ = self._filtered_batch()

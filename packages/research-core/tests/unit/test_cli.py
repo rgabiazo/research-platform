@@ -3133,6 +3133,9 @@ class CoreCliTests(unittest.TestCase):
                     args = ("submit", name, "--subject-id", "001") if bids else (name,)
                     _, output = cli(*args, *options)
                     report = json.loads(output)["stage"]
+                    prepare, = report["prepare_commands"]
+                    parent = "/remote/workspace/artifacts/runs"
+                    self.assertTrue(prepare[-1].startswith(f"mkdir -p {parent} && mkdir {parent}/{name} && mkdir -p "))
                     reviewed = {item["path"]: item["sha256"] for item in report["exclude_policies"]}
                     self.assertEqual(reviewed[str(policy)], hashlib.sha256(policy.read_bytes()).hexdigest())
                     bundle, *shared = report["push_commands"]
@@ -3302,6 +3305,51 @@ class CoreCliTests(unittest.TestCase):
                 policy.rmdir()
             else:
                 policy.unlink(missing_ok=True)
+
+    def test_tabular_submit_rejects_overlapping_remote_pushes_before_ssh(self):
+        runs, _, _, cli = self._tabular_submit_fixture()
+        for index, roots in enumerate((
+            {"RP_REMOTE_ARTIFACTS_ROOT": "/remote/workspace/ops"},
+            {"RP_REMOTE_WORKSPACE_ROOT": "/remote/workspace/artifacts/runs/demo1"},
+            {"RP_REMOTE_WORKSPACE_ROOT": "/remote/workspace/artifacts/runs/demo2/nested"},
+        )):
+            name = f"demo{index}"
+            settings = SLURM_ROOTS | roots
+            with self.subTest(name=name), self.assertRaisesRegex(SystemExit, "overlap"):
+                cli(name, "--execute", roots=settings)
+            self.assertFalse((runs / f".{name}.claim").exists())
+
+    def test_tabular_submit_reconciles_remote_stage_failure(self):
+        runs, _, _, cli = self._tabular_submit_fixture()
+        with mock.patch.object(core_cli, "execute_stage_plan", side_effect=OSError("no reply")):
+            code, output = cli("lost", "--execute")
+        self.assertEqual(code, 1)
+        self.assertIn("/remote/workspace/artifacts/runs/lost", output)
+        self.assertIn("inspect", output.lower())
+        self.assertEqual(load_yaml(runs / "lost/status.yaml")["state"], "stage-failed")
+
+    def test_bids_submission_standalone_stage_rejects_peer_log_directory(self):
+        runs, _, cli = self._bids_submission_fixture()
+        cli("slurm", "unit")
+        path = runs / "unit/run-manifest.yaml"
+        manifest = load_yaml(path)
+        manifest["slurm"]["jobspec"]["log_err"] = "/remote/workspace/artifacts/runs/peer/logs/slurm-%j.err"
+        write_yaml(path, manifest)
+        with self.assertRaisesRegex(SystemExit, "log_err"):
+            self._run_cli_for_workspace(
+                ["hpc", "stage", "--run-id", "unit", "--execute"],
+                workspace_root=runs.parents[1], artifact_root=runs.parent, extra_env=SLURM_ROOTS,
+            )
+
+    def test_bids_submission_standalone_stage_requires_disjoint_targets(self):
+        runs, _, cli = self._bids_submission_fixture()
+        roots = SLURM_ROOTS | {"RP_REMOTE_ARTIFACTS_ROOT": "/remote/workspace/ops"}
+        cli("slurm", "collision", roots=roots)
+        with self.assertRaisesRegex(SystemExit, "overlap"):
+            self._run_cli_for_workspace(
+                ["hpc", "stage", "--run-id", "collision", "--execute"],
+                workspace_root=runs.parents[1], artifact_root=runs.parent, extra_env=roots,
+            )
 
     def test_tabular_submit_checks_staging_before_and_after_status_write(self):
         runs, table, spec, cli = self._tabular_submit_fixture()

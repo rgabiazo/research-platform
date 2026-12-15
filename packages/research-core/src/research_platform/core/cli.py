@@ -45,7 +45,9 @@ from research_platform.hpc.remote import (
     execute_submit_plan,
     resolve_remote_run_root,
     stage_failure_code,
+    stage_recovery,
     transfer_succeeded,
+    validate_stage_destinations,
     verification_paths,
     verified_path_status,
     verify_remote_paths,
@@ -4375,6 +4377,8 @@ def _handle_hpc_stage(args: argparse.Namespace) -> int:
     context = _workspace_context()
     manifest, status, run_root_path = _load_run(context, args.run_id)
     try:
+        if args.execute:
+            validate_stage_destinations(manifest)
         plan = build_stage_plan(
             workspace_root=context["workspace_root"],
             run_root=run_root_path,
@@ -12039,7 +12043,10 @@ def _submit_remote_run(args: argparse.Namespace) -> int:
         except OSError as exc:
             transfer = {"ok": False, "returncode": 1, "error": str(exc)}
         if not transfer_succeeded(stage_report, transfer):
-            print(json.dumps({"run_id": run_id, "error": "Stage failed", "stage_execution": transfer}, indent=2, default=str))
+            print(json.dumps({
+                "run_id": run_id, "error": "Stage failed", "recovery": stage_recovery(stage_report),
+                "stage_execution": transfer,
+            }, indent=2, default=str))
             verify_controls()
             status = status | {"state": "stage-failed", "last_updated": _timestamp()}
             try:

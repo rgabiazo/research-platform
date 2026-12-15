@@ -369,6 +369,21 @@ target, uses relative remote paths or came from `--dry-run`, check local
 status, scheduler jobs and remote files before replanning with a fresh
 ID. Do the same if a claim remains or a transfer fails.
 
+Planning reserves no remote space. Executing `run submit` or `rp hpc stage`
+first creates the remote run directory with `mkdir` without `-p` on
+that final directory. If it already exists or SSH loses the reply,
+transfers stop. Keep the workspace outside the run. The workspace can
+contain the run, but no shared file or directory transfer may target it,
+an ancestor or a descendant. For example, keep the artifacts root out
+of the provisioned `ops/` tree. Keep work, output and log directories,
+including the parents of SLURM output and error files, at or below the
+remote run directory. Use canonical absolute paths for each directory.
+
+After a staging failure, [inspect the remote directory and scheduler
+records](hpc-troubleshooting.md#remote-run-directory-or-transfer-failure)
+before attempting another run. Regenerate older plans that used
+`mkdir -p` for the final directory with a fresh ID.
+
 For `run submit`, the run transfer lists the reviewed manifest and SLURM
 script, plus `execute.sh` for tabular analysis or the filtered TSV for a
 filtered BIDS run. Shared exclusion rules do not apply to this file list.

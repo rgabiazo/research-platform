@@ -605,6 +605,139 @@ class HpcCliTests(unittest.TestCase):
             selected = updated["profiles"]["reviewed-site"]
             self.assertEqual(selected["defaults"]["host"], "changed.synthetic.invalid")
 
+    def _stage_destination_fixture(self):
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        run = workspace / "local"
+        run.mkdir()
+        write_status(run, {"run_id": "demo", "state": "planned"})
+        write_run_manifest(run, {
+            "run_id": "demo", "execution": {"mode": "slurm", "command": []},
+            "hpc": {"ssh_host": "example-hpc", "remote_run_root": "/remote/runs/demo"},
+        })
+
+        def cli(*options):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = main(["stage", "--run-root", str(run), "--workspace-root", str(workspace), *options])
+            return code, json.loads(output.getvalue())
+
+        return run, cli
+
+    def test_stage_destination_checks_runtime_paths_before_ssh(self):
+        run, cli = self._stage_destination_fixture()
+        manifest = load_yaml(run / "run-manifest.yaml")
+        remote = manifest["hpc"]["remote_run_root"]
+        for field in ("log_dir", "work_dir", "output_dir", "log_out", "log_err"):
+            log_file = field in {"log_out", "log_err"}
+            for value in (
+                "--help", "relative", "/", remote + "-other/logs", remote + "/../peer",
+                remote + "//logs", remote + "/./logs", " " + remote, [remote], True, "", None,
+            ):
+                path = value + "/slurm-%j.out" if log_file and isinstance(value, str) and value else value
+                changed = {"slurm": {"jobspec": {field: path}}} if log_file else {"execution": {field: path}}
+                write_run_manifest(run, manifest | changed)
+                with self.subTest(field=field, value=value), mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as child:
+                    code, report = cli("--execute")
+                    self.assertEqual(code, 1)
+                    self.assertIn(field, report["error"])
+                    child.assert_not_called()
+
+        write_run_manifest(run, manifest | {
+            "execution": {"log_dir": remote, "output_dir": remote + "/outputs", "work_dir": remote + "/work"},
+            "slurm": {"jobspec": {"log_out": remote + "/logs/slurm-%j.out", "log_err": remote + "/slurm-%j.err"}},
+        })
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)):
+            code, report = cli("--execute")
+        self.assertEqual(code, 0)
+        self.assertIn(f"{remote}/logs", report["prepare_commands"][0][-1])
+
+    def test_stage_destination_must_be_reserved_before_any_transfer(self):
+        run, cli = self._stage_destination_fixture()
+        remote = "/remote/runs/demo"
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as child:
+            code, preview = cli()
+            self.assertEqual(code, 0)
+            child.assert_not_called()
+            self.assertEqual(preview["prepare_commands"][0][-1], f"mkdir -p /remote/runs && mkdir {remote}")
+            self.assertEqual(cli("--execute")[0], 0)
+            self.assertEqual(child.call_args_list[0].args[0], preview["prepare_commands"][0])
+            self.assertEqual(child.call_args_list[1].args[0][0], "rsync")
+            child.reset_mock()
+            child.return_value = mock.Mock(returncode=0, stdout="Submitted batch job 123\n", stderr="")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["submit", "--run-root", str(run), "--execute"]), 0)
+            child.assert_called_once()
+            self.assertEqual(child.call_args.args[0][-1], f"cd {remote} && sbatch submit.sbatch")
+
+    def test_stage_destination_failures_stop_and_identify_remote_directory(self):
+        _, cli = self._stage_destination_fixture()
+        for outcome in (OSError("no reply"), 1, 255, False, None, b"0"):
+            response = outcome if isinstance(outcome, OSError) else mock.Mock(returncode=outcome)
+            with self.subTest(response=outcome), mock.patch("subprocess.run", side_effect=[response]) as child:
+                code, report = cli("--execute")
+                self.assertEqual(code, 255 if outcome == 255 else 1)
+                child.assert_called_once()
+                execution = report["execution"]
+                self.assertFalse(execution["ok"])
+                self.assertIn("/remote/runs/demo", execution["recovery"])
+                self.assertIn("inspect", execution["recovery"].lower())
+
+    def test_stage_destination_collision_after_lost_reply_preserves_remote_run(self):
+        _, first = self._stage_destination_fixture()
+        _, peer = self._stage_destination_fixture()
+        reserved = set()
+
+        def remote(argv, **kwargs):
+            self.assertEqual(argv[0], "ssh", "neither client may transfer")
+            parent, create = argv[-1].split(" && ")
+            self.assertEqual(parent, "mkdir -p /remote/runs")
+            self.assertEqual(create, "mkdir /remote/runs/demo")
+            if create in reserved:
+                return mock.Mock(returncode=1)
+            reserved.add(create)
+            raise OSError("reply lost")
+
+        with mock.patch("subprocess.run", side_effect=remote) as child:
+            for cli in (first, peer):
+                self.assertEqual(cli("--execute")[0], 1)
+            self.assertEqual(child.call_count, 2)
+            self.assertEqual(len(reserved), 1)
+
+    def test_stage_destination_requires_absolute_nonoverlapping_targets(self):
+        run, cli = self._stage_destination_fixture()
+        manifest = load_yaml(run / "run-manifest.yaml")
+        hpc = manifest["hpc"]
+        for field in ("remote_run_root", "remote_artifacts_root", "remote_workspace_root"):
+            for path in ("/", "relative", "/one/../two", "/bad//root", "/path with spaces"):
+                with self.subTest(field=field, value=path), mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as child:
+                    write_run_manifest(run, manifest | {"hpc": hpc | {field: path}})
+                    if path == "relative" or " " in path:
+                        self.assertEqual(cli()[0], 0)
+                    code, report = cli("--execute")
+                    self.assertNotEqual(code, 0)
+                    child.assert_not_called()
+                    self.assertIn("absolute POSIX", str(report))
+        write_run_manifest(run, manifest | {"hpc": hpc | {"remote_workspace_root": "/remote/runs/demo/child"}})
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as child:
+            self.assertNotEqual(cli("--execute")[0], 0)
+            child.assert_not_called()
+
+        for kind in ("file", "directory"):
+            for dest in ("runs", "/remote/runs/demo", "runs/demo/submit.sbatch", "other/../runs", "", "/"):
+                entry = {"source": "source", "kind": kind, "label": "shared", "destination": dest}
+                provision = {"remote_workspace_root": "/remote", "scopes": [{"name": "shared", "entries": [entry]}]}
+                write_run_manifest(run, manifest | {"provision": provision})
+                with self.subTest(kind=kind, dest=dest), mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as child:
+                    self.assertNotEqual(cli("--execute")[0], 0)
+                    child.assert_not_called()
+            entry["destination"] = "runs/demo-other"
+            write_run_manifest(run, manifest | {"provision": provision})
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as child:
+                self.assertEqual(cli("--execute")[0], 0)
+                self.assertEqual(child.call_count, 3)
+
     def test_stage_default_plans_without_remote_calls_and_execute_runs_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir) / "workspace"
@@ -621,18 +754,18 @@ class HpcCliTests(unittest.TestCase):
                     "execution": {
                         "mode": "slurm",
                         "command": [],
-                        "work_dir": "remote/run/work",
-                        "output_dir": "remote/run/outputs",
-                        "log_dir": "remote/run/logs",
+                        "work_dir": "/remote/run/work",
+                        "output_dir": "/remote/run/outputs",
+                        "log_dir": "/remote/run/logs",
                     },
                     "slurm": {
                         "script_path": "artifacts/runs/unit-stage/submit.sbatch",
                         "jobspec": {
-                            "log_out": "remote/run/logs/slurm.out",
-                            "log_err": "remote/run/logs/slurm.err",
+                            "log_out": "/remote/run/logs/slurm.out",
+                            "log_err": "/remote/run/logs/slurm.err",
                         },
                     },
-                    "hpc": {"ssh_host": "example-hpc", "remote_run_root": "remote/run", "remote_workspace_root": "remote/workspace"},
+                    "hpc": {"ssh_host": "example-hpc", "remote_run_root": "/remote/run", "remote_workspace_root": "/remote/workspace"},
                     "provision": {
                         "scopes": [
                             {
@@ -681,11 +814,11 @@ class HpcCliTests(unittest.TestCase):
         self.assertEqual(run_mock.call_count, 3)
         prepare_command = run_mock.call_args_list[0].args[0]
         self.assertEqual(prepare_command[:2], ["ssh", "example-hpc"])
-        self.assertIn("remote/run", prepare_command[-1])
-        self.assertIn("remote/run/logs", prepare_command[-1])
-        self.assertIn("remote/run/work", prepare_command[-1])
-        self.assertIn("remote/run/outputs", prepare_command[-1])
-        self.assertIn("remote/workspace/packages/research-core", prepare_command[-1])
+        self.assertEqual(
+            prepare_command[-1],
+            "mkdir -p /remote && mkdir /remote/run && mkdir -p /remote/workspace "
+            "/remote/run/logs /remote/run/work /remote/run/outputs /remote/workspace/packages/research-core",
+        )
 
     def test_submit_default_only_renders_plan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

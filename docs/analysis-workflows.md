@@ -135,7 +135,11 @@ Review the input table, generated scripts and transfer and submission
 commands. Repeat the same request with the same run ID and add
 `--execute`. Repeat any explicit `--profile`, `--role` and `--config` options.
 Configure [absolute remote paths](how-to/hpc-setup.md) before planning.
-Remote staging and submission have yet to be validated on a live cluster.
+A preview leaves the remote path unreserved. Staging must create a fresh
+remote run directory before transferring files. If that directory already
+exists or the connection fails, inspect remote files and scheduler jobs
+before choosing another ID. Remote staging and submission have yet to
+be validated on a live cluster.
 
 The CLI checks the local input table against its reviewed SHA-256 digest
 and checks for file changes through staging. The staged analysis command

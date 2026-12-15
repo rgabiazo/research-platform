@@ -20,6 +20,7 @@ from .remote import (
     execute_pull_plan,
     execute_stage_plan,
     execute_submit_plan,
+    validate_stage_destinations,
 )
 from .ssh import build_ssh_command, render_ssh_shell, run_ssh_connectivity_check
 from .ssh_profiles import (
@@ -154,6 +155,8 @@ def _handle_run_manifest_command(args: argparse.Namespace) -> dict[str, Any]:
 
     try:
         if args.command == "stage":
+            if args.execute:
+                validate_stage_destinations(manifest)
             report = build_stage_plan(
                 workspace_root=workspace_root,
                 run_root=run_root,

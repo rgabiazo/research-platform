@@ -6,10 +6,10 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import stat
 
-from research_platform.hpc.remote import render_stage_commands
+from research_platform.hpc.remote import render_stage_commands, validate_stage_destinations
 
 from .config import dump_yaml
 from .run_lifecycle import RunLifecycleError
@@ -95,17 +95,10 @@ def check_submission(manifest: dict, status: dict, *, execute: bool) -> None:
             raise RunLifecycleError.for_reuse(
                 run_id, "the plan lacks reviewed commands or an SSH target. Check local and remote state before replanning",
             )
-        for field in ("remote_workspace_root", "remote_run_root", "remote_artifacts_root"):
-            if field == "remote_artifacts_root" and not hpc.get(field):
-                continue
-            path = PurePosixPath(hpc[field])
-            if (
-                path.anchor != "/" or len(path.parts) < 2 or ".." in path.parts or str(path) != hpc[field]
-                or any(not char.isalnum() and char not in "/._-+@" for char in hpc[field])
-            ):
-                raise RunLifecycleError.for_reuse(
-                    run_id, f"configure an absolute POSIX {field} using letters, digits and /._-+@ before planning",
-                )
+        try:
+            validate_stage_destinations(manifest, require_workspace=True)
+        except ValueError as exc:
+            raise RunLifecycleError.for_reuse(run_id, str(exc)) from exc
 
 
 def _check_directory(directory: Path, *, files: set[str], directories: set[str]) -> None:

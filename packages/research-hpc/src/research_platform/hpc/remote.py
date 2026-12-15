@@ -36,6 +36,60 @@ def resolve_remote_run_root(*, run_id: str, remote_workspace_root: str | None, r
     return ""
 
 
+def _stage_roots(manifest: dict) -> dict:
+    hpc = manifest.get("hpc", {})
+    fields = ("remote_run_root", "remote_workspace_root", "remote_artifacts_root")
+    roots = {field: hpc[field] for field in fields if field in hpc}
+    provision = manifest.get("provision", {})
+    if "remote_workspace_root" in provision:
+        roots["provision_workspace_root"] = provision["remote_workspace_root"]
+    roots["runtime_directories"] = _runtime_remote_directories(manifest)
+    return roots
+
+
+def _absolute_destination(value: object, field: str) -> PurePosixPath:
+    raw = value if isinstance(value, str) else ""
+    path = PurePosixPath(raw)
+    if (
+        path.anchor != "/" or len(path.parts) < 2 or ".." in path.parts or str(path) != raw
+        or any(not char.isalnum() and char not in "/._-+@" for char in raw)
+    ):
+        raise ValueError(
+            f"Invalid {field} {value!r}. Configure an absolute POSIX {field} below / using letters, digits and /._-+@."
+        )
+    return path
+
+
+def _check_destinations(roots: dict, entries: list[dict]) -> None:
+    run = _absolute_destination(roots.get("remote_run_root"), "remote_run_root")
+    for field in ("remote_workspace_root", "provision_workspace_root", "remote_artifacts_root"):
+        if field in roots and roots[field] != "":
+            shared = _absolute_destination(roots[field], field)
+            if shared.is_relative_to(run):
+                raise ValueError(f"{field} {shared} overlaps remote run {run}. Choose separate roots and replan.")
+    for field, value in roots["runtime_directories"].items():
+        directory = _absolute_destination(value, field)
+        if not directory.is_relative_to(run):
+            raise ValueError(f"Set {field} to use the remote run directory {run} or one of its subdirectories.")
+    workspace = roots.get("provision_workspace_root") or roots.get("remote_workspace_root", "")
+    for entry in entries:
+        destination = entry.get("destination")
+        if not isinstance(destination, str) or not destination.strip() or destination == ".":
+            raise ValueError("A shared transfer needs a nonempty remote destination. Check the provision plan.")
+        effective = _resolve_remote_destination_path(remote_workspace_root=workspace, destination=destination)
+        target = _absolute_destination(effective, "transfer destination")
+        if target.is_relative_to(run) or run.is_relative_to(target):
+            raise ValueError(f"Shared transfer {target} overlaps remote run {run}. Choose separate roots and replan.")
+
+
+def validate_stage_destinations(manifest: dict, *, require_workspace: bool = False) -> None:
+    roots = _stage_roots(manifest)
+    if require_workspace and not roots.get("remote_workspace_root"):
+        raise ValueError("Configure an absolute POSIX remote_workspace_root before planning.")
+    entries = [entry for scope in manifest.get("provision", {}).get("scopes", []) for entry in scope.get("entries", [])]
+    _check_destinations(roots, entries)
+
+
 def render_stage_commands(
     *,
     workspace_root: str | Path,
@@ -61,15 +115,12 @@ def render_stage_commands(
         workspace_root=workspace_root_path,
     )
     remote_run_root = _require_remote_run_root(manifest)
-    prepare_commands: list[list[str]] = []
     push_commands: list[dict[str, Any]] = []
-    prepare_directories = _required_remote_directories(
-        manifest=manifest,
-        remote_workspace_root=remote_workspace_root,
-        remote_run_root=remote_run_root,
+    roots = _stage_roots(manifest)
+    prepare = _prepare_run_command(
+        manifest=manifest, remote_workspace_root=remote_workspace_root, remote_run_root=remote_run_root,
+        runtime_directories=roots["runtime_directories"],
     )
-    if prepare_directories:
-        prepare_commands.append(_build_remote_command(connection, "mkdir -p " + " ".join(shlex.quote(path) for path in prepare_directories)))
     policies = []
     run_command = _build_push_command(
         connection=connection, source=stage_dir, destination=remote_run_root, exclude_file=exclude_file,
@@ -112,7 +163,8 @@ def render_stage_commands(
     submit_command = _build_remote_command(connection, f"cd {shlex.quote(remote_run_root)} && sbatch submit.sbatch")
     return {
         "connection": _render_connection_report(connection),
-        "prepare_commands": prepare_commands,
+        "remote_roots": roots,
+        "prepare_commands": [_build_remote_command(connection, prepare)],
         **({"exclude_policies": policies} if policies else {}),
         "push_command": push_commands[0]["command"] if push_commands else [],
         "push_commands": push_commands,
@@ -260,22 +312,49 @@ def transfer_succeeded(stage: dict, result: Any) -> bool:
     return all(_stage_step_succeeded(record) and record.get("command") == argv for record, argv in zip(actual, expected))
 
 
+def stage_recovery(plan: dict) -> str:
+    root = plan.get("remote_roots", {}).get("remote_run_root", "the remote run directory")
+    return (
+        f"Inspect {root}, local status and scheduler jobs. A remote directory may already exist even if SSH lost its reply. "
+        "Do not remove, reuse or retry it. Reconcile the run before choosing a fresh ID."
+    )
+
+
 def execute_stage_plan(plan: dict[str, Any]) -> dict[str, Any]:
     executed = []
+
+    def failure(message: str, code: int = 1) -> dict:
+        return {"ok": False, "returncode": code, "error": message, "recovery": stage_recovery(plan), "commands": executed}
+
     steps = [{"command": argv} for argv in plan.get("prepare_commands", [])]
-    for entry in [*steps, *plan.get("push_commands", [])]:
-        if entry.get("scope") and entry["scope"] != "run":
-            try:
+    pushes = plan.get("push_commands", [])
+    try:
+        if "remote_roots" in plan:
+            roots = plan["remote_roots"]
+            if "runtime_directories" not in roots:
+                return failure("The stage plan lacks reviewed runtime directories. Replan with a fresh ID.")
+            _check_destinations(roots, pushes[1:])
+            if (
+                len(steps) != 1 or not pushes or pushes[0].get("scope") != "run"
+                or pushes[0].get("destination") != roots["remote_run_root"]
+            ):
+                return failure("Incomplete remote run preparation. Replan with a fresh ID.")
+        elif pushes and pushes[0].get("scope") == "run":
+            return failure("The stage plan predates exclusive run directories. Replan with a fresh ID.")
+        for entry in [*steps, *pushes]:
+            if entry.get("scope") and entry["scope"] != "run":
                 for policy in plan.get("exclude_policies", []):
                     path = Path(policy["path"])
                     if _policy_digest(path) != policy["sha256"]:
-                        raise ValueError(f"Transfer exclusion file changed: {path}")
-            except (OSError, ValueError) as exc:
-                return {"ok": False, "returncode": 1, "error": str(exc), "commands": executed}
-        result = _run_command(entry.get("command", []), scope=entry.get("scope"), label=entry.get("label"))
-        executed.append(result)
-        if not _stage_step_succeeded(result):
-            return {"ok": False, "returncode": stage_failure_code(result), "commands": executed}
+                        return failure(f"Transfer exclusion file changed: {path}")
+            result = _run_command(entry.get("command", []), scope=entry.get("scope"), label=entry.get("label"))
+            if isinstance(result, dict) and type(result.get("returncode")) is not int:
+                result = result | {"returncode": None}
+            executed.append(result)
+            if not _stage_step_succeeded(result):
+                return failure("Remote preparation or transfer failed.", stage_failure_code(result))
+    except (OSError, ValueError) as exc:
+        return failure(str(exc))
     return {"ok": True, "returncode": 0, "commands": executed}
 
 
@@ -876,18 +955,17 @@ def _parse_remote_path_status_output(stdout: str) -> list[dict[str, Any]]:
     return rows
 
 
-def _required_remote_directories(
+def _prepare_run_command(
     *,
     manifest: dict[str, Any],
     remote_workspace_root: str,
     remote_run_root: str,
-) -> list[str]:
+    runtime_directories: dict[str, str],
+) -> str:
     required: list[str] = []
     if remote_workspace_root:
         required.append(str(PurePosixPath(remote_workspace_root)))
-    if remote_run_root:
-        required.append(str(PurePosixPath(remote_run_root)))
-    required.extend(_runtime_remote_directories(manifest))
+    required.extend(path for path in runtime_directories.values() if path != ".")
     for scope in manifest.get("provision", {}).get("scopes", []):
         for entry in scope.get("entries", []):
             destination_path = _resolve_remote_destination_path(
@@ -898,33 +976,43 @@ def _required_remote_directories(
                 continue
             destination = PurePosixPath(destination_path)
             required.append(str(destination if entry.get("kind", "directory") == "directory" else destination.parent))
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for path in required:
-        normalized = str(PurePosixPath(path))
-        if normalized in seen:
-            continue
-        seen.add(normalized)
-        deduped.append(normalized)
-    return deduped
+    # A plain mkdir claims the final name. Losing contenders must stop before any transfer.
+    run = PurePosixPath(remote_run_root)
+    command = f"mkdir -p {shlex.quote(str(run.parent))} && mkdir {shlex.quote(remote_run_root)}"
+    remaining = dict.fromkeys(path for path in required if PurePosixPath(path) != run)
+    if remaining:
+        command += " && mkdir -p " + shlex.join(remaining)
+    return command
 
 
-def _runtime_remote_directories(manifest: dict[str, Any]) -> list[str]:
-    required: list[str] = []
+def _runtime_remote_directories(manifest: dict) -> dict[str, str]:
+    """Preserve path spelling for authorization, including the parents of SLURM log files."""
     execution = manifest.get("execution", {})
-    for key in ("log_dir", "work_dir", "output_dir"):
-        value = str(execution.get(key, "")).strip()
-        if value:
-            required.append(str(PurePosixPath(value)))
-    jobspec = manifest.get("slurm", {}).get("jobspec", {})
-    for key in ("log_out", "log_err"):
-        value = str(jobspec.get(key, "")).strip()
-        if not value:
-            continue
-        parent = PurePosixPath(value).parent
-        if str(parent) != ".":
-            required.append(str(parent))
-    return required
+    slurm = manifest.get("slurm", {})
+    if not isinstance(execution, dict) or not isinstance(slurm, dict) or not isinstance(slurm.get("jobspec", {}), dict):
+        raise ValueError("Expected mappings for execution, slurm and slurm.jobspec.")
+    directories = {}
+    for section, values, keys in (
+        ("execution", execution, ("log_dir", "work_dir", "output_dir")),
+        ("slurm.jobspec", slurm.get("jobspec", {}), ("log_out", "log_err")),
+    ):
+        for key in keys:
+            if key not in values:
+                continue
+            field = f"{section}.{key}"
+            value = values[key]
+            if (
+                not isinstance(value, str) or not value or value != value.strip()
+                or not value.isprintable() or value.startswith("-")
+            ):
+                raise ValueError(f"Set {field} to a nonempty path inside the remote run directory.")
+            if section == "slurm.jobspec":
+                parent, separator, filename = value.rpartition("/")
+                if filename in {"", ".", ".."}:
+                    raise ValueError(f"Set {field} to a log file inside the remote run directory.")
+                value = parent or ("/" if separator else ".")
+            directories[field] = value
+    return directories
 
 
 def _resolve_remote_destination_path(*, remote_workspace_root: str, destination: str) -> str:
