@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import copy
 import json
+import os
 import sys
 import tempfile
 import types
@@ -53,6 +55,354 @@ def fake_find_loso_fsl_tool(tool: str, **_: object) -> str | None:
     if tool in {"fslmerge", "flameo"}:
         return f"/mock/fsl/bin/{tool}"
     return None
+
+
+class LosoMembershipTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.context = _context(self.root)
+        self.document = _loso_document(two_rois=True)
+        self.fields = self.document["roi_set"]
+        _write_fixed_effects_tree(self.root, subjects=("001", "002", "003"))
+        self.inputs = discover_subject_fixed_effects_inputs(self.document, context=self.context)
+        for row, value in zip(self.inputs, ("3", "13", "23"), strict=True):
+            row.cope_path.write_text(value)
+
+    def jobs(self):
+        return plan_loso_group_map_jobs(self.document, context=self.context)
+
+    def invalid(self, document=None):
+        for operation in (discover_subject_fixed_effects_inputs, plan_loso_group_map_jobs):
+            with self.subTest(operation=operation.__name__), self.assertRaises(ValueError):
+                operation(document or self.document, context=self.context)
+
+    def test_either_order_excludes_heldout_and_preserves_declared_training_order(self):
+        for reverse in (False, True):
+            self.fields["subject_ids"] = ["003", "002", "001"] if reverse else ["001", "002", "003"]
+            self.fields["subjects"] = [f"sub-{item}" for item in self.fields["subject_ids"]]
+            self.fields["heldout_subject"] = "001"
+            job, = self.jobs()
+            observed = {row.subject_id: row.cope_path.read_text() for row in job.training_inputs}
+            self.assertEqual(observed, {"002": "13", "003": "23"})
+            self.assertEqual(list(observed), ["003", "002"] if reverse else ["002", "003"])
+            for target in ("common", "roi"):
+                doc = copy.deepcopy(self.document)
+                config = doc["roi_set"]
+                where = [config] if target == "common" else config["rois"]
+                for row in where:
+                    row.setdefault("fixed_effects_inputs", {})["cope_dir"] = str(
+                        self.inputs[0].cope_dir.relative_to(self.root / "derivatives")
+                    )
+                with self.subTest(target=target, reverse=reverse):
+                    self.invalid(doc)
+
+    def test_invalid_membership_and_ambiguous_entities(self):
+        for update in (
+            {"subjects": ["001", "002", "sub-002", "003"], "min_group_n": 3},
+            {"subjects": []}, {"subjects": ["001", "002", "003", ""]}, {"subjects": ["sub-sub-001"]},
+            {"subjects": ["001", "002", None]}, {"subjects": {"001": ["002"]}},
+            {"subject_ids": ["002", "003"]}, {"loso": {"subjects": ["001"]}},
+            {"held_out_subjects": []}, {"held_out_subjects": ["001", "sub-001"]},
+            {"heldout_subject": "002"}, {"loso": {"held_out_subjects": ["002"]}},
+            {"session": ["01", "ses-01"]}, {"session_id": "02"}, {"task_id": "other"},
+            {"task": ["memory", "memory"]}, {"model": ["ModelA", "ModelA"]},
+            {"contrasts": [{"id": "CondA", "cope_number": 1}, {"id": "CondA", "cope_number": 2}]},
+            {"contrasts": [{"id": "CondA", "name": "other", "cope_number": 1}]},
+            {"contrasts": [{"id": "CondA", "cope_number": 1, "cope": 2}]},
+            {"cope_number": 2}, {"contrast_id": "other"},
+            {"loso": {"cope_number": 2}}, {"loso": {"contrast": "other"}}, {"loso": ["001"]},
+        ):
+            doc = copy.deepcopy(self.document)
+            doc["roi_set"].update(update)
+            with self.subTest(update=update):
+                self.invalid(doc)
+
+    def test_exact_minimum_and_external_targets(self):
+        self.fields["held_out_subjects"] = ["009"]
+        self.fields["min_group_n"] = "3"
+        self.fields["group_mask"] = {
+            "strategy": "fixed_effects_mask_intersection", "root_ref": "artifacts_root",
+            "path": "generated/{heldout_subject_dir}/mask.nii.gz",
+        }
+        job, = self.jobs()
+        self.assertEqual(len(job.training_inputs), 3)
+        self.assertIn("external target", " ".join(job.warnings))
+        self.assertEqual(job.generated_group_mask.excluded_subjects, ())
+        self.fields["missing_inputs"] = "error"
+        with self.assertRaisesRegex(ValueError, "external target"):
+            self.jobs()
+
+    def test_minimum_is_not_truncated(self):
+        for value in (2.99, float("inf"), True, 2.0, " 2", "2.0", 0):
+            self.fields["min_group_n"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "min_group_n"):
+                self.jobs()
+
+    def test_aliases_rejected_even_for_incomplete_members(self):
+        heldout, second, third = self.inputs
+        self.fields["min_group_n"] = 1
+        third.mask_path.unlink()
+        for path in (second.cope_path, third.varcope_path, second.mask_path):
+            data = path.read_bytes()
+            for link in (path.symlink_to, path.hardlink_to):
+                path.unlink()
+                link(heldout.cope_path)
+                with self.subTest(path=path, link=link):
+                    self.invalid()
+            path.unlink()
+            path.write_bytes(data)
+        second.mask_path.unlink()
+        second.mask_path.hardlink_to(heldout.mask_path)
+        job, = self.jobs()
+        self.assertEqual([row.subject_id for row in job.training_inputs], ["002"])
+        self.assertIn("sub-003 missing mask", " ".join(job.warnings))
+
+    def test_empty_directory_and_paired_files_are_not_absent(self):
+        for path in (self.inputs[0].cope_path, self.inputs[1].mask_path, self.inputs[2].varcope_path):
+            data = path.read_bytes()
+            path.write_bytes(b"")
+            self.invalid()
+            path.unlink()
+            path.mkdir()
+            self.invalid()
+            path.rmdir()
+            path.write_bytes(data)
+        self.fields["fixed_effects_inputs"]["mask_image"] = "mask.hdr"
+        self.invalid()
+
+    def test_group_mask_cannot_alias_an_estimate(self):
+        mask, = discover_loso_group_mask_inputs(self.document, context=self.context)
+        mask.mask_path.unlink()
+        mask.mask_path.hardlink_to(self.inputs[0].cope_path)
+        for generated in (False, True):
+            if generated:
+                self.fields["group_mask"]["strategy"] = "fixed_effects_mask_intersection"
+            for operation in (discover_loso_group_mask_inputs, discover_subject_fixed_effects_inputs, plan_loso_group_map_jobs):
+                with self.subTest(operation=operation.__name__, generated=generated), self.assertRaisesRegex(
+                    ValueError, "reuses"
+                ):
+                    operation(self.document, context=self.context)
+
+    def test_standalone_discovery_and_sessionless_string_labels(self):
+        static_only = copy.deepcopy(self.document)
+        del static_only["roi_set"]["fixed_effects_inputs"]
+        mask, = discover_loso_group_mask_inputs(static_only, context=self.context)
+        self.assertTrue(mask.complete)
+        del self.fields["group_mask"], self.fields["session"]
+        self.fields["subjects"] = ["participant-a", "participant-b"]
+        inputs = discover_subject_fixed_effects_inputs(self.document, context=self.context)
+        self.assertEqual([item.subject_id for item in inputs], self.fields["subjects"])
+        self.assertTrue(all(item.session_id is None for item in inputs))
+
+    def test_real_absence_and_missing_policy_aliases(self):
+        self.inputs[0].mask_path.unlink()
+        job, = self.jobs()
+        self.assertEqual(len(job.training_inputs), 2)
+        self.assertIn("sub-001 missing mask", " ".join(job.warnings))
+        self.fields["loso"] = {"missing_inputs": "error"}
+        with self.assertRaisesRegex(ValueError, "sub-001 missing mask"):
+            self.jobs()
+
+    def test_provenance_cannot_change_the_fold_or_the_minimum(self):
+        self.fields["provenance"] = {"held_out_subjects": ["002"], "min_group_n": 1}
+        job, = self.jobs()
+        self.assertEqual(job.heldout_subject, "001")
+        self.assertEqual([item.subject_id for item in job.training_inputs], ["002", "003"])
+        self.inputs[2].mask_path.unlink()
+        with self.assertRaisesRegex(ValueError, "min_group_n"):
+            self.jobs()
+
+    def test_repeated_settings_must_agree_in_type(self):
+        for number in (True, 1.0):
+            self.fields["loso"] = {"contrasts": [dict(self.fields["contrasts"][0], cope_number=number)]}
+            with self.subTest(number=number):
+                self.invalid()
+
+    def test_discovery_accepts_explicit_entities_and_per_roi_contrasts(self):
+        del self.fields["contrasts"]
+        for roi in self.fields["rois"]:
+            roi["cope_number"] = 1
+        job, = self.jobs()
+        for standalone in (False, True):
+            if standalone:
+                del self.fields["task"], self.fields["model"]
+            options = dict(context=self.context, task_id="memory", model="ModelA")
+            with self.subTest(standalone=standalone):
+                self.assertEqual(discover_subject_fixed_effects_inputs(self.document, **options), self.inputs)
+                mask, = discover_loso_group_mask_inputs(self.document, **options)
+                self.assertEqual(mask.mask_path, job.group_mask_path)
+
+    def _add_contrast(self):
+        self.fields["contrasts"].append({"id": "CondB", "cope_number": 1})
+        self.fields["rois"][1]["contrast"] = "CondB"
+        directories = {}
+        for item in self.inputs:
+            directory = item.cope_dir.with_name(item.cope_dir.name.replace("CondA", "CondB"))
+            directory.mkdir()
+            directories[item.subject_id] = directory
+            for source in (item.cope_path, item.varcope_path, item.mask_path):
+                (directory / source.name).hardlink_to(source)
+        return directories
+
+    def test_shared_inputs_across_fits_must_preserve_role_and_participant(self):
+        directories = self._add_contrast()
+        self.assertEqual(len(self.jobs()), 2)
+        heldout = directories["001"]
+        for path in (heldout / "cope1.nii.gz", heldout / "mask.nii.gz"):
+            path.unlink()
+            path.write_text("other fit")
+        cope = directories["003"] / "cope1.nii.gz"
+        for source in (self.inputs[0].cope_path, self.inputs[0].mask_path):
+            cope.unlink()
+            cope.hardlink_to(source)
+            with self.subTest(source=source):
+                self.invalid()
+
+    def test_plan_rejects_output_collisions(self):
+        job, = self.jobs()
+        job.zstat_path.parent.mkdir(parents=True)
+        job.zstat_path.hardlink_to(self.inputs[0].cope_path)
+        with self.assertRaisesRegex(ValueError, "zstat"):
+            self.jobs()
+        job.zstat_path.unlink()
+        self._add_contrast()
+        self.fields["contrasts"][1]["desc"] = "CondA"
+        with self.assertRaisesRegex(ValueError, "duplicate destinations"):
+            self.jobs()
+
+    def test_input_path_aliases_cannot_silently_redirect_a_fit(self):
+        for override in (
+            {"cope_path": "other.nii.gz"}, {"mask_path": "other.nii.gz"},
+            {"varcope_pattern": "other.nii.gz"}, {"cope_dir_pattern": "other"},
+            {"layout": "fsl_gfeat_nested", "source_layout": "other"},
+            {"path_root": "other"},
+        ):
+            doc = copy.deepcopy(self.document)
+            doc["roi_set"]["fixed_effects_inputs"].update(override)
+            with self.subTest(override=override):
+                self.invalid(doc)
+        self.fields["group_mask"]["path"] = "other.nii.gz"
+        self.invalid()
+        self.fields["group_mask"]["strategy"] = "fixed_effects_mask_intersection"
+        self.invalid()
+
+    def test_supplied_nested_image_paths_override_defaults(self):
+        config = self.fields["fixed_effects_inputs"]
+        root = self.root / "derivatives"
+        directory = str(self.inputs[0].cope_dir.relative_to(root)).replace("sub-001", "{subject_dir}")
+        config.update(
+            layout="fsl_gfeat_nested", source_layout="fsl_gfeat_nested",
+            cope_path=directory + "/cope1.nii.gz", varcope_path=directory + "/varcope1.nii.gz",
+            mask_path=directory + "/mask.nii.gz",
+        )
+        self.assertEqual(self.jobs()[0].training_inputs, self.inputs[1:])
+        for key in ("cope_image", "varcope_image", "mask_image"):
+            del config[key]
+        job, = self.jobs()
+        self.assertEqual(job.training_inputs, self.inputs[1:])
+
+    def test_literal_filenames_still_bind_the_declared_index(self):
+        self.fields["fixed_effects_inputs"].update(cope_image="cope1.nii.gz", varcope_image="varcope1.nii.gz")
+        job, = self.jobs()
+        self.fields["contrasts"][0]["cope_number"] = 2
+        changed, = self.jobs()
+        self.assertNotEqual(changed.cache_key, job.cache_key)
+
+    def test_regular_and_nested_indices_remain_distinct(self):
+        self.fields["contrasts"][0]["cope_number"] = 3
+        config = self.fields["fixed_effects_inputs"]
+        config["cope_image"] = "cope{cope_number}.nii"
+        for item in self.inputs:
+            item.cope_path.rename(item.cope_dir / "cope3.nii")
+            item.varcope_path.rename(item.cope_dir / "varcope3.nii.gz")
+        direct, = self.jobs()
+        self.assertEqual(direct.training_inputs[0].cope_path.name, "cope3.nii")
+        _write_nested_gfeat_tree(self.root, subjects=("001", "002", "003"), model="ModelA", cope_numbers=("3",))
+        self.fields.update(direction="AP", fixed_effects_inputs={
+            "layout": "fsl_gfeat_nested", "root_ref": "derivative_root",
+        })
+        nested, = self.jobs()
+        self.assertTrue(nested.training_inputs[0].cope_path.as_posix().endswith("cope3.feat/stats/cope1.nii.gz"))
+
+    def test_a_second_roi_must_agree_on_the_shared_fit(self):
+        for update in (
+            {"fixed_effects_inputs": {"cope_image": "cope2.nii.gz"}}, {"min_group_n": 1},
+            {"subject_fixed_effects": {"cope_image": "cope2.nii.gz"}},
+            {"group_mask_path": "other.nii.gz"},
+            {"group_mask": {"pattern": "other.nii.gz"}}, {"backend_config": {"runmode": "different"}},
+            {"subjects": ["001", "002"]}, {"held_out_subjects": ["002"]},
+            {"contrasts": [{"id": "CondA", "cope_number": 2}]},
+            {"loso": {"group_mask_path": "other.nii.gz"}},
+            {"loso": {"contrasts": [{"id": "CondA", "cope_number": 2}]}},
+        ):
+            doc = copy.deepcopy(self.document)
+            doc["roi_set"]["rois"][1].update(update)
+            with self.subTest(update=update):
+                self.invalid(doc)
+        self.fields["rois"][1].update(z_threshold=2.2, sphere_radius_mm=3, seed_coordinate=[1, 2, 3])
+        self.assertEqual(len(self.jobs()), 1)
+
+    def test_secondary_settings_cannot_hide_a_conflicting_shared_fit(self):
+        self.fields.update(cache={"reuse": True}, backend_config={"environment": {"TEST": "A"}})
+        other = {"environment": {"TEST": "B"}}
+        for override in (
+            {"reuse_loso_group_maps": False}, {"loso": {"cache": {"reuse": False}}},
+            {"fsl_flame1": other}, {"loso": {"backend_config": other}},
+        ):
+            doc = copy.deepcopy(self.document)
+            doc["roi_set"]["rois"][1].update(override)
+            with self.subTest(override=override):
+                self.invalid(doc)
+
+    def test_individual_and_equal_aliases_preserve_settings_over_runtime_fallback(self):
+        backend = {"environment": {"TEST": "A"}}
+        self.fields["runtime"] = {"existing_output": "fail"}
+        self.assertEqual(self.jobs()[0].backend_config, self.fields["runtime"])
+        for settings in (
+            {"reuse_loso_group_maps": False, "fsl_flame1": backend},
+            {"loso": {"cache": {"reuse": False}, "backend_config": backend}},
+        ):
+            doc = copy.deepcopy(self.document)
+            fields = doc["roi_set"]
+            fields.update(settings)
+            for repeat in (False, True):
+                if repeat:
+                    fields.update(cache={"reuse": "false"}, backend_config=backend)
+                with self.subTest(settings=settings, repeat=repeat):
+                    job, = plan_loso_group_map_jobs(doc, context=self.context)
+                    self.assertFalse(job.cache_reuse)
+                    self.assertEqual(job.backend_config, backend)
+
+    def test_intersection_policy_must_agree_within_each_roi_only(self):
+        first, second = self.fields["rois"]
+        first["mask_intersection_policy"] = "none"
+        second["mask_intersection_policy"] = "intersection"
+        second["loso"] = {"mask_intersection_policy": "intersection"}
+        plan = plan_roi_build(self.document, context=self.context)
+        self.assertEqual([a.metadata["mask_intersection_policy"] for a in plan.actions], ["none", "intersection"])
+        second["loso"]["mask_intersection_policy"] = "none"
+        self.invalid()
+        with self.assertRaisesRegex(ValueError, "mask_intersection_policy"):
+            plan_roi_build(self.document, context=self.context)
+
+    def test_revision_only_invalidates_folds_using_that_estimate(self):
+        subjects = tuple(f"{i:03d}" for i in range(1, 10))
+        _write_fixed_effects_tree(self.root, subjects=subjects)
+        self.fields.update(subjects=subjects, held_out_subjects=subjects)
+        path = self.inputs[0].cope_path
+        info = path.stat()
+        from research_platform.neuro import roi_loso
+
+        with mock.patch.object(roi_loso, "_path_fingerprint", wraps=roi_loso._path_fingerprint) as reads:
+            jobs = self.jobs()
+            before = {job.heldout_subject: job.cache_key for job in jobs}
+        path.write_bytes(b"x" * info.st_size)
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        after = {job.heldout_subject: job.cache_key for job in self.jobs()}
+        self.assertEqual({s for s in before if before[s] == after[s]}, {"001"})
+        paths = [call.args[0] for call in reads.call_args_list]
+        self.assertEqual(len(paths), len(set(paths)))
+        self.assertEqual(len(set(paths) - {job.zstat_path for job in jobs}), 3 * len(subjects) + 1)
 
 
 class RoiLosoPhase4Tests(unittest.TestCase):
@@ -199,6 +549,8 @@ class RoiLosoPhase4Tests(unittest.TestCase):
             _write_fixed_effects_tree(root, subjects=("001", "002", "003"))
 
             report = preflight_roi_build(document, context=context)
+            with self.assertRaisesRegex(ValueError, "duplicate destinations"):
+                plan_loso_group_map_jobs(document, context=context)
 
         self.assertFalse(report.ready_for_execution)
         self.assertTrue(any("duplicate destinations" in message for message in report.errors))

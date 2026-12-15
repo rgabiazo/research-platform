@@ -250,6 +250,11 @@ Featquery, FSL/ANTs transforms, publication helpers, and real FEAT/BOLD inputs.
 They remain experimental or external-runtime despite unit tests around
 synthetic or mocked boundaries.
 
+The [LOSO example](../../docs/roi-workflows.md#example-loso-modela-style-roi-set)
+shows how to check fold membership, complete inputs and cache reuse.
+Its cleanup policy removes the runtime cache after successful publication.
+Distinct participant IDs and files alone cannot establish independence.
+
 No percent-signal-change or PSC workflow is claimed as runnable in this alpha.
 The existence of Featquery planning/parsing code and a
 `percent_signal_change` metric does not promote PSC extraction to supported

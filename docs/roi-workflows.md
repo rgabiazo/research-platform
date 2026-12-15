@@ -605,6 +605,12 @@ remove them manually after verifying the published
 
 ## Example: LOSO ModelA-Style ROI Set
 
+Save this example as
+`project/project-demo/config/analysis/roi_sets/loso_demo.yaml`. In the shell
+where you run `rp`, export `ROI_FEAT_ROOT` with the absolute path to your
+existing fixed-effects directory. Check the subject and group mask paths
+against that directory before planning.
+
 ```yaml
 roi_set:
   name: loso_demo
@@ -613,8 +619,12 @@ roi_set:
   session: ses-01
   task: exampletask
   model: ModelA
-  subjects: [sub-001, sub-002, sub-003]
-  held_out_subjects: [sub-001]
+  subjects:
+    - sub-001
+    - sub-002
+    - sub-003
+  held_out_subjects:
+    - sub-001
   min_group_n: 2
   outputs:
     root_ref: dataset_derivatives_root
@@ -644,7 +654,8 @@ roi_set:
   group_mask:
     path: "${ROI_FEAT_ROOT:-datasets/example/derivatives/fixed-effects}/group/{session_dir}/func/task-{task_id}_model-{model}/cope{cope_number}.gfeat/mask.nii.gz"
   contrasts:
-    - id: CondA
+    -
+      id: CondA
       cope_number: 1
       desc: CondA
   cache:
@@ -652,15 +663,20 @@ roi_set:
   provenance:
     schema_version: "1"
     generated_by:
-      - name: research-platform
+      -
+        name: research-platform
         description: Local LOSO ROI workflow
   rois:
-    - label: SeedA
+    -
+      label: SeedA
       family: loso_group_map
       backend: fsl_flame1
       desc: CondA
       contrast: CondA
-      seed_coordinate: [0, -52, 26]
+      seed_coordinate:
+        - 0
+        - -52
+        - 26
       search_radius_mm: 12
       sphere_radius_mm: 6
       z_threshold: 3.1
@@ -671,9 +687,9 @@ roi_set:
       mask_intersection_policy: intersection
 ```
 
-When a LOSO workflow should create a fresh group mask instead of reading a
-pre-existing static mask, configure the group mask as a generated fixed-effects
-intersection:
+To generate an intersection of training masks, replace the entire
+`group_mask` mapping under `roi_set` with the following block. Indent it
+two spaces under `roi_set` and keep only one `group_mask` key.
 
 ```yaml
 group_mask:
@@ -685,8 +701,11 @@ group_mask:
 
 Doctor and plan commands report these as planned `generated_group_mask` outputs
 and still report missing subject fixed-effects masks as required inputs.
-Execution writes a binary mask and JSON sidecar for each held-out
-subject/contrast.
+A new fit writes a binary mask and JSON sidecar per target and contrast.
+With cache reuse enabled, the managed runtime stages existing results for
+reuse only when the group zstat, generated mask and both JSON sidecars
+are present as regular files without symlinks. The `existing_output`
+policy still applies.
 
 Plan without running FSL or writing masks:
 
@@ -700,11 +719,37 @@ Run locally after reviewing the plan:
 rp analysis roi build loso_demo --project project-demo --execute
 ```
 
-For each held-out subject and contrast, the LOSO build excludes that subject from the
-training COPE/VARCOPE list before running the one-sample FLAME1 group map. This
-keeps the ROI-defining map independent of the held-out subject and avoids the
-circularity that would come from defining a subject's ROI with that subject's
-own effect estimate.
+Here the one-sample FLAME1 group map for `sub-001` uses `sub-002` and
+`sub-003`, in that order. Omit `held_out_subjects` to plan one fold per
+participant. Use unique, case-sensitive string labels. Quote numeric labels
+to keep leading zeros. `001` and `sub-001` identify the same participant.
+Use one declaration per contrast ID and keep group settings consistent
+across ROIs using the same fit. Put these settings under `roi_set`.
+The `provenance` block only records metadata.
+
+Choose either a named `root_ref` or a root path per input. For relative
+strings, `cope_image` starts at `cope_dir` and `cope_path` starts at the
+input root. Absolute strings keep their own location. An image mapping
+with a relative `path` and no additional root starts at the input root.
+Remove conflicting aliases. With `layout: fsl_gfeat_nested`, an explicit
+image path takes precedence over the layout default.
+
+After excluding the target by ID, the planner counts only participants
+with a COPE, VARCOPE and mask toward the positive integer `min_group_n`.
+With `missing_inputs: warn` (default), absent files produce warnings, even
+for the held-out participant. An outside target produces an external-target
+warning and excludes nobody. Set `missing_inputs: error` to reject either
+case. Planning stops if too few complete training participants remain.
+This example uses mask intersection, so execution still needs the held-out
+participant’s mask. A plan for an external target cannot supply that mask.
+
+For each session, task, model and contrast, use distinct, nonempty
+single-file NIfTI estimates per participant and role, including for the
+held-out participant. Masks may be shared as masks. The planner checks
+resolved paths and file identities across fits without reading voxels.
+Use a unique generated mask and zstat destination for each job. Check labels,
+registration and statistical independence yourself. Copies and mislabeled
+images can pass these checks.
 
 Peak selection first searches for a local maximum inside the configured sphere
 around `seed_coordinate` using `z_threshold`. If no voxel reaches the threshold
@@ -716,9 +761,15 @@ held-out subject's fixed-effects mask, and any optional coverage masks when
 `mask_intersection_policy: intersection` is used. `min_voxels_warn` records a
 QC warning; `min_voxels_fail` fails the build unless `fail_on_qc: false`.
 
-LOSO group maps are cached per held-out subject, session, task, model, contrast,
-backend/design config, and lightweight input fingerprints. Multiple ROI labels
-that use the same held-out subject and contrast reuse the same group zstat map.
+LOSO group maps are cached per target, session, task, model, contrast, COPE index,
+ordered training participants, backend, design and input file metadata.
+Multiple ROI labels using the same fit reuse the same group zstat map.
+Keep trusted local files stable through planning and execution. The cache
+uses paths, device and inode, size, modification time and change time.
+These are lightweight revision checks. They do not verify file contents.
+Older cache entries without this information will miss.
+The example removes the runtime cache after successful publication.
+
 The local FLAME1 runner accepts FSL's direct `flame1/zstat1.nii.gz` output and
 also tolerates an existing wrapper-style `flame1/stats/zstat1.nii.gz`. ROI
 sidecars record cached group maps with root/env references such as
@@ -851,8 +902,10 @@ freedom, t or z statistics, population inference and equivalence to a
 complete FEAT analysis are outside this contract.
 
 Execution checks all selected jobs before launching the first command.
-Use single-file NIfTI images (`.nii` or `.nii.gz`) for all masks and
-estimates, including link targets inside the source root. Paired
+The planner looks up `stats/cope<N>.nii.gz` and `stats/varcope<N>.nii.gz`
+without an uncompressed fallback. A custom mask may use `.nii` or `.nii.gz`.
+Both a link and its resolved target must name single-file NIfTI images
+inside the source root with matching compression. Paired
 `.hdr` and `.img` files are unsupported. Supply real scalar 3D images
 with matching shape, affine and spatial units. Every run mask must be
 binary and cover exactly the same nonempty

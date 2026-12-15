@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import product
 from pathlib import Path
 from string import Formatter
 from typing import Any
 import hashlib
 import json
+import stat
 
 from research_platform.neuro._roi_path_safety import configured_path_is_unsafe
 from research_platform.neuro.roi import (
@@ -25,6 +27,8 @@ from research_platform.utils.text import optional_text as _optional_text
 FIXED_EFFECTS_LAYOUT_FSL_GFEAT_NESTED = "fsl_gfeat_nested"
 GROUP_MASK_STRATEGY_FIXED_EFFECTS_INTERSECTION = "fixed_effects_mask_intersection"
 _FIXED_EFFECTS_INPUT_LAYOUTS = frozenset({FIXED_EFFECTS_LAYOUT_FSL_GFEAT_NESTED})
+_TASK_KEYS = ("task", "task_id", "tasks", "task_ids")
+_MODEL_KEYS = ("model", "model_id", "models", "model_ids")
 _GENERATED_GROUP_MASK_STRATEGY_ALIASES = {
     GROUP_MASK_STRATEGY_FIXED_EFFECTS_INTERSECTION: GROUP_MASK_STRATEGY_FIXED_EFFECTS_INTERSECTION,
     "generated_intersection": GROUP_MASK_STRATEGY_FIXED_EFFECTS_INTERSECTION,
@@ -41,6 +45,11 @@ _FSL_GFEAT_NESTED_GFEAT_DIR = (
     "{subject_dir}/{session_dir}/"
     "{subject_dir}_{session_dir}_task-{task_id}_dir-{direction}_desc-{model}.gfeat"
 )
+_FSL_GFEAT_NESTED_IMAGES = {
+    "cope_image": "stats/cope1.nii.gz",
+    "varcope_image": "stats/varcope1.nii.gz",
+    "mask_image": "mask.nii.gz",
+}
 
 
 @dataclass(frozen=True)
@@ -255,35 +264,11 @@ def discover_subject_fixed_effects_inputs(
     """Discover configured subject fixed-effects inputs for one LOSO entity group."""
 
     roi_set = load_loso_roi_set_config(document, validate_personal_paths=validate_personal_paths)
-    common = _roi_set_common_fields(roi_set)
-    subjects = _subjects(common)
-    sessions = _entity_values(session_id or common.get("session_id") or common.get("session"), label="session")
-    tasks = _entity_values(task_id or common.get("task_id") or common.get("task"), label="task")
-    models = _entity_values(model or common.get("model"), label="model")
-    contrasts = _contrast_specs(common)
-    selected = _optional_text(contrast_id)
-    if selected is not None:
-        contrasts = tuple(contrast for contrast in contrasts if contrast.contrast_id == selected)
-        if not contrasts:
-            raise ValueError(f"Unknown LOSO contrast_id {selected!r}.")
-
-    inputs: list[FixedEffectsInput] = []
-    for session in sessions:
-        for task in tasks:
-            for model_name in models:
-                for contrast in contrasts:
-                    inputs.extend(
-                        _discover_fixed_effects_inputs_for_group(
-                            common,
-                            context=context,
-                            subjects=subjects,
-                            session_id=session,
-                            task_id=task,
-                            model=model_name,
-                            contrast=contrast,
-                        )
-                    )
-    return tuple(inputs)
+    return tuple(
+        item
+        for group in _discovery_groups(roi_set, context, session_id, task_id, model, contrast_id)
+        for item in group.inputs
+    )
 
 
 def discover_loso_group_mask_inputs(
@@ -299,87 +284,26 @@ def discover_loso_group_mask_inputs(
     """Resolve configured LOSO group masks without planning or running FLAME1."""
 
     roi_set = load_loso_roi_set_config(document, validate_personal_paths=validate_personal_paths)
-    common = _roi_set_common_fields(roi_set)
-    subjects = _subjects(common)
-    heldouts = _heldout_subjects(common, default_subjects=subjects)
-    sessions = _entity_values(session_id or common.get("session_id") or common.get("session"), label="session")
-    tasks = _entity_values(task_id or common.get("task_id") or common.get("task"), label="task")
-    models = _entity_values(model or common.get("model"), label="model")
-    contrasts = _contrast_specs(common)
-    selected = _optional_text(contrast_id)
-    if selected is not None:
-        contrasts = tuple(contrast for contrast in contrasts if contrast.contrast_id == selected)
-        if not contrasts:
-            raise ValueError(f"Unknown LOSO contrast_id {selected!r}.")
-
-    masks: list[LosoGroupMaskInput] = []
-    for session in sessions:
-        for task in tasks:
-            for model_name in models:
-                for contrast in contrasts:
-                    if _uses_generated_group_mask(common):
-                        all_inputs = _discover_fixed_effects_inputs_for_group(
-                            common,
-                            context=context,
-                            subjects=subjects,
-                            session_id=session,
-                            task_id=task,
-                            model=model_name,
-                            contrast=contrast,
-                        )
-                        for heldout in heldouts:
-                            training_inputs = tuple(
-                                item for item in all_inputs if item.subject_id != heldout and item.complete
-                            )
-                            generated = _plan_generated_group_mask(
-                                common,
-                                context=context,
-                                session_id=session,
-                                task_id=task,
-                                model=model_name,
-                                contrast=contrast,
-                                heldout_subject=heldout,
-                                training_inputs=training_inputs,
-                            )
-                            masks.append(
-                                LosoGroupMaskInput(
-                                    session_id=session,
-                                    task_id=task,
-                                    model=model_name,
-                                    contrast_id=contrast.contrast_id,
-                                    cope_number=contrast.cope_number,
-                                    mask_path=generated.mask_path,
-                                    missing=(),
-                                    generated=True,
-                                    strategy=generated.strategy,
-                                    scope=generated.scope,
-                                    heldout_subject=heldout,
-                                    included_subjects=generated.included_subjects,
-                                    excluded_subjects=generated.excluded_subjects,
-                                    source_mask_paths=generated.source_mask_paths,
-                                    sidecar_path=generated.sidecar_path,
-                                )
-                            )
-                    else:
-                        mask_path = _resolve_static_group_mask_path(
-                            common,
-                            context=context,
-                            session_id=session,
-                            task_id=task,
-                            model=model_name,
-                            contrast=contrast,
-                        )
-                        masks.append(
-                            LosoGroupMaskInput(
-                                session_id=session,
-                                task_id=task,
-                                model=model_name,
-                                contrast_id=contrast.contrast_id,
-                                cope_number=contrast.cope_number,
-                                mask_path=mask_path,
-                                missing=() if mask_path.exists() else ("group_mask",),
-                            )
-                        )
+    masks = []
+    for group in _discovery_groups(roi_set, context, session_id, task_id, model, contrast_id, masks_only=True):
+        identifiers = dict(
+            session_id=group.session, task_id=group.task, model=group.model,
+            contrast_id=group.contrast.contrast_id, cope_number=group.contrast.cope_number,
+        )
+        if not _uses_generated_group_mask(group.fields):
+            path = group.static_mask(context)
+            masks.append(LosoGroupMaskInput(
+                **identifiers, mask_path=path, missing=() if group.files.fingerprints[path]["exists"] else ("group_mask",),
+            ))
+            continue
+        for heldout in group.selection.heldouts:
+            generated = group.generated_mask(context, heldout, group.training(heldout))
+            masks.append(LosoGroupMaskInput(
+                **identifiers, mask_path=generated.mask_path, missing=(), generated=True,
+                strategy=generated.strategy, scope=generated.scope, heldout_subject=heldout,
+                included_subjects=generated.included_subjects, excluded_subjects=generated.excluded_subjects,
+                source_mask_paths=generated.source_mask_paths, sidecar_path=generated.sidecar_path,
+            ))
     return tuple(masks)
 
 
@@ -388,17 +312,10 @@ def expected_loso_group_map_build_action_count(document: Mapping[str, Any]) -> i
 
     roi_set = load_loso_roi_set_config(document)
     common = _roi_set_common_fields(roi_set)
-    subjects = _subjects(common)
-    heldouts = _heldout_subjects(common, default_subjects=subjects)
-    sessions = _entity_values(common.get("session_id") or common.get("session"), label="session")
-    tasks = _entity_values(common.get("task_id") or common.get("task"), label="task")
-    models = _entity_values(common.get("model"), label="model")
-    count = 0
-    for roi in tuple(roi for roi in roi_set.rois if roi.family == "loso_group_map"):
-        fields = _merge_fields(common, roi.fields)
-        _contrast_for_roi(fields, _contrast_specs(fields))
-        count += len(heldouts) * len(sessions) * len(tasks) * len(models)
-    return count
+    selection = _selection(common)
+    rois = tuple(roi for roi in roi_set.rois if roi.family == "loso_group_map")
+    _group_specs(common, rois, selection)
+    return len(rois) * len(selection.heldouts) * len(selection.sessions) * len(selection.tasks) * len(selection.models)
 
 
 def plan_loso_group_map_jobs(document: Mapping[str, Any], *, context: Any) -> tuple[LosoGroupMapJob, ...]:
@@ -603,12 +520,21 @@ def build_loso_group_map_cache_key(
 ) -> str:
     """Build a deterministic lightweight cache key for one LOSO group map."""
 
+    return _group_cache_key(
+        [_path_fingerprint(path) for path in input_paths], contrast_id, heldout_subject, design_config, backend_config,
+    )
+
+
+def _group_cache_key(
+    fingerprints: Sequence[Mapping[str, Any]], contrast_id: str, heldout_subject: str,
+    design_config: Mapping[str, Any] | None, backend_config: Mapping[str, Any] | None,
+) -> str:
     payload = {
         "backend_config": dict(backend_config or {}),
         "contrast_id": str(contrast_id),
         "design_config": dict(design_config or {}),
         "heldout_subject": _strip_entity_prefix(str(heldout_subject), "sub"),
-        "inputs": [_path_fingerprint(path) for path in input_paths],
+        "inputs": fingerprints,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -666,6 +592,143 @@ def materialize_generated_group_mask(
     return mask_path
 
 
+@dataclass
+class _Files:
+    """Physical image assignments across all fits in one discovery or plan."""
+
+    fingerprints: dict[Path, dict[str, Any]] = field(default_factory=dict)
+    owners: dict[Any, tuple[str, str, Path]] = field(default_factory=dict)
+
+    def inspect(self, path: Path, role: str, owner: str) -> bool:
+        if path not in self.fingerprints:
+            self.fingerprints[path] = _path_fingerprint(path, image=True)
+        item = self.fingerprints[path]
+        key = (item["dev"], item["ino"]) if item["exists"] else item["path"]
+        previous = self.owners.get(key)
+        if previous is None:
+            self.owners[key] = (role, owner, path)
+        elif role in ("generated mask", "zstat") and previous[0] in ("generated mask", "zstat"):
+            raise ValueError(f"LOSO duplicate destinations for {previous[1]} {previous[0]} and {owner} {role}: {path}.")
+        elif role != previous[0] or (role != "mask" and owner != previous[1]):
+            raise ValueError(
+                f"LOSO {owner} {role} {path} reuses {previous[1]} {previous[0]} {previous[2]}. "
+                "Use distinct estimates for every subject and role, including held-out subjects."
+            )
+        return item["exists"]
+
+
+@dataclass
+class _Group:
+    """One effective fit, shared across its held-out targets."""
+
+    fields: Mapping[str, Any]
+    selection: _Selection
+    session: str | None
+    task: str
+    model: str
+    contrast: LosoContrastSpec
+    files: _Files
+    inputs: tuple[FixedEffectsInput, ...] = ()
+    input_root: Path | None = None
+    mask_path: Path | None = None
+
+    def training(self, heldout: str) -> tuple[FixedEffectsInput, ...]:
+        return tuple(item for item in self.inputs if item.subject_id != heldout and item.complete)
+
+    def static_mask(self, context: Any) -> Path:
+        if self.mask_path is not None:
+            return self.mask_path
+        path = _resolve_static_group_mask_path(
+            self.fields, context=context, session_id=self.session, task_id=self.task,
+            model=self.model, contrast=self.contrast,
+        )
+        self.files.inspect(path, "mask", "group")
+        self.mask_path = path
+        return path
+
+    def generated_mask(
+        self, context: Any, heldout: str, training: Sequence[FixedEffectsInput],
+    ) -> GeneratedGroupMaskPlan:
+        generated = _plan_generated_group_mask(
+            self.fields, context=context, session_id=self.session, task_id=self.task, model=self.model,
+            contrast=self.contrast, heldout_subject=heldout, training_inputs=training,
+            heldout_in_cohort=heldout in self.selection.subjects,
+        )
+        self.files.inspect(generated.mask_path, "generated mask", f"sub-{heldout} {self.contrast.contrast_id}")
+        return generated
+
+
+def _group_specs(
+    common: Mapping[str, Any], rois: Sequence[RoiDefinition], selection: _Selection,
+) -> dict[str, tuple[LosoContrastSpec, Mapping[str, Any]]]:
+    specs = {}
+    fits = {}
+    for roi in rois:
+        if roi.family != "loso_group_map":
+            continue
+        fields = _merge_fields(common, roi.fields)
+        if _selection(fields) != selection:
+            raise ValueError(f"LOSO ROI {roi.label} changes the shared participant or entity selection.")
+        _mask_intersection_policy(fields)  # Per-ROI choice, independent of the shared fit.
+        contrast = _contrast_for_roi(fields, _contrast_specs(fields))
+        name = contrast.contrast_id
+        if _declarations(roi.fields, "contrasts") and _declarations(common, "contrasts"):
+            if contrast.to_dict() not in [item.to_dict() for item in _contrast_specs(common)]:
+                raise ValueError(f"LOSO ROI {roi.label} conflicts with the declared contrast {name}.")
+        # Only settings affecting the shared group map belong here. Seeds, thresholds
+        # and other per-ROI mask settings legitimately differ.
+        fit = (
+            contrast.to_dict(), _fixed_effects_input_config(fields, required=False),
+            _group_mask_config(fields, required=False)[0], _backend_config(fields),
+            _cache_reuse(fields), _missing_policy(fields),
+            _minimum(fields) if _declarations(fields, "min_group_n") else None,
+            tuple((fields.get(key), contrast.fields.get(key)) for key in
+                  ("space", "direction", "dir", "resolution", "res", "datatype")),
+        )
+        if not _same_settings(fits.setdefault(name, fit), fit):
+            raise ValueError(f"Conflicting LOSO group settings for {name} at ROI {roi.label}. Use one group fit.")
+        specs.setdefault(name, (contrast, fields))
+    return specs
+
+
+def _discovery_groups(
+    roi_set: RoiSet, context: Any, session_id: str | None, task_id: str | None,
+    model: str | None, contrast_id: str | None, *, masks_only: bool = False,
+) -> Iterable[_Group]:
+    common = _roi_set_common_fields(roi_set)
+    for keys, value in ((_TASK_KEYS, task_id), (_MODEL_KEYS, model)):
+        if value is not None and not _declarations(common, *keys):
+            common[keys[0]] = value
+    selection = _selection(common)
+    specs = _group_specs(common, roi_set.rois, selection)
+    sessions = selection.sessions if session_id is None else _labels(session_id, "session", "ses-")
+    tasks = selection.tasks if task_id is None else _labels(task_id, "task")
+    models = selection.models if model is None else _labels(model, "model")
+    if _declarations(common, "contrasts"):
+        contrasts = _contrast_specs(common)
+    else:
+        contrasts = tuple(contrast for contrast, _ in specs.values())
+    if contrast_id is not None:
+        selected = _label(contrast_id, "contrast_id")
+        contrasts = tuple(c for c in contrasts if c.contrast_id == selected)
+        if not contrasts:
+            raise ValueError(f"Unknown LOSO contrast_id {selected!r}.")
+    files = _Files()
+    for session, task, model_name, item in product(sessions, tasks, models, contrasts):
+        contrast, fields = specs.get(item.contrast_id, (item, common))
+        group = _Group(fields, selection, session, task, model_name, contrast, files)
+        spec, _ = _group_mask_config(fields, required=False)
+        generated = spec is not None and _generated_group_mask_strategy(spec) is not None
+        if not masks_only or generated or _fixed_effects_input_config(fields, required=False):
+            _discover_fixed_effects_inputs_for_group(group, context=context)
+        if not masks_only and generated:
+            for heldout in selection.heldouts:
+                group.generated_mask(context, heldout, group.training(heldout))
+        elif spec is not None and not generated:
+            group.static_mask(context)
+        yield group
+
+
 def _plan_unique_group_jobs(
     roi_set: RoiSet,
     rois: Sequence[RoiDefinition],
@@ -673,72 +736,46 @@ def _plan_unique_group_jobs(
     context: Any,
 ) -> dict[tuple[str, str | None, str, str, str], LosoGroupMapJob]:
     common = _roi_set_common_fields(roi_set)
-    subjects = _subjects(common)
-    heldouts = _heldout_subjects(common, default_subjects=subjects)
-    sessions = _entity_values(common.get("session_id") or common.get("session"), label="session")
-    tasks = _entity_values(common.get("task_id") or common.get("task"), label="task")
-    models = _entity_values(common.get("model"), label="model")
+    selection = _selection(common)
     output_root = _resolve_base_output_root(common, context=context)
     group_output_root = output_root / "loso_groupmaps" / roi_set.name
-    jobs: dict[tuple[str, str | None, str, str, str], LosoGroupMapJob] = {}
-
-    for roi in rois:
-        fields = _merge_fields(common, roi.fields)
-        contrast = _contrast_for_roi(fields, _contrast_specs(fields))
-        for heldout in heldouts:
-            for session in sessions:
-                for task in tasks:
-                    for model in models:
-                        key = (heldout, session, task, model, contrast.contrast_id)
-                        if key in jobs:
-                            continue
-                        jobs[key] = _plan_group_job(
-                            roi_set,
-                            fields,
-                            context=context,
-                            subjects=subjects,
-                            heldout_subject=heldout,
-                            session_id=session,
-                            task_id=task,
-                            model=model,
-                            contrast=contrast,
-                            group_output_root=group_output_root,
-                            output_root=output_root,
-                        )
+    jobs = {}
+    files = _Files()
+    for contrast, fields in _group_specs(common, rois, selection).values():
+        groups = {}
+        for heldout, session, task, model in product(
+            selection.heldouts, selection.sessions, selection.tasks, selection.models,
+        ):
+            key = (session, task, model)
+            if key not in groups:
+                group = _Group(fields, selection, session, task, model, contrast, files)
+                _discover_fixed_effects_inputs_for_group(group, context=context)
+                groups[key] = group
+            jobs[(heldout, session, task, model, contrast.contrast_id)] = _plan_group_job(
+                roi_set, groups[key], context=context, heldout_subject=heldout,
+                group_output_root=group_output_root, output_root=output_root,
+            )
     return jobs
 
 
 def _plan_group_job(
     roi_set: RoiSet,
-    fields: Mapping[str, Any],
+    group: _Group,
     *,
     context: Any,
-    subjects: Sequence[str],
     heldout_subject: str,
-    session_id: str | None,
-    task_id: str,
-    model: str,
-    contrast: LosoContrastSpec,
     group_output_root: Path,
     output_root: Path,
 ) -> LosoGroupMapJob:
-    all_inputs = _discover_fixed_effects_inputs_for_group(
-        fields,
-        context=context,
-        subjects=subjects,
-        session_id=session_id,
-        task_id=task_id,
-        model=model,
-        contrast=contrast,
-    )
-    input_config = _normalized_fixed_effects_input_config(_fixed_effects_input_config(fields))
-    input_root = _input_root(input_config, context=context)
+    fields = group.fields
+    session_id, task_id, model, contrast = group.session, group.task, group.model, group.contrast
+    all_inputs = group.inputs
     heldout_input = next((item for item in all_inputs if item.subject_id == heldout_subject), None)
-    training_inputs = tuple(item for item in all_inputs if item.subject_id != heldout_subject and item.complete)
-    min_group_n = _positive_int(fields.get("min_group_n") or _loso_block(fields).get("min_group_n"), label="min_group_n")
+    training_inputs = group.training(heldout_subject)
+    min_group_n = _minimum(fields)
     warnings = _missing_input_messages(all_inputs)
     if heldout_input is None:
-        warnings.append(f"held-out subject sub-{heldout_subject} was not present in configured subjects")
+        warnings.append(f"held-out subject sub-{heldout_subject} was not present in configured subjects (external target)")
     elif "mask" in heldout_input.missing:
         warnings.append(f"held-out subject sub-{heldout_subject} is missing fixed-effects mask: {heldout_input.mask_path}")
     if len(training_inputs) < min_group_n:
@@ -750,28 +787,12 @@ def _plan_group_job(
 
     generated_group_mask: GeneratedGroupMaskPlan | None = None
     if _uses_generated_group_mask(fields):
-        generated_group_mask = _plan_generated_group_mask(
-            fields,
-            context=context,
-            session_id=session_id,
-            task_id=task_id,
-            model=model,
-            contrast=contrast,
-            heldout_subject=heldout_subject,
-            training_inputs=training_inputs,
-        )
+        generated_group_mask = group.generated_mask(context, heldout_subject, training_inputs)
         group_mask_path = generated_group_mask.mask_path
     else:
-        group_mask_path = _resolve_static_group_mask_path(
-            fields,
-            context=context,
-            session_id=session_id,
-            task_id=task_id,
-            model=model,
-            contrast=contrast,
-        )
-    if generated_group_mask is None and not group_mask_path.exists():
-        warnings.append(f"group mask is missing: {group_mask_path}")
+        group_mask_path = group.static_mask(context)
+        if not group.files.fingerprints[group_mask_path]["exists"]:
+            warnings.append(f"group mask is missing: {group_mask_path}")
     if _missing_policy(fields) == "error" and warnings:
         raise ValueError("LOSO input discovery failed: " + "; ".join(warnings))
 
@@ -779,6 +800,8 @@ def _plan_group_job(
     design_config = {
         "kind": "one_sample_group_mean",
         "n_subjects": len(training_inputs),
+        "training_subjects": [item.subject_id for item in training_inputs],
+        "cope_number": contrast.cope_number,
         "session_id": session_id,
         "task_id": task_id,
         "model": model,
@@ -793,12 +816,9 @@ def _plan_group_job(
         input_paths.extend([item.cope_path, item.varcope_path, item.mask_path])
     if heldout_input is not None:
         input_paths.append(heldout_input.mask_path)
-    cache_key = build_loso_group_map_cache_key(
-        input_paths=input_paths,
-        contrast_id=contrast.contrast_id,
-        heldout_subject=heldout_subject,
-        design_config=design_config,
-        backend_config=backend_config,
+    cache_key = _group_cache_key(
+        [group.files.fingerprints[path] for path in input_paths],
+        contrast.contrast_id, heldout_subject, design_config, backend_config,
     )
     zstat_path = _build_loso_group_map_path(
         group_output_root,
@@ -810,6 +830,7 @@ def _plan_group_job(
         method_desc=_bids_label(f"{model}{contrast.desc}"),
         heldout_subject=heldout_subject,
     )
+    group.files.inspect(zstat_path, "zstat", f"sub-{heldout_subject} {contrast.contrast_id}")
     return LosoGroupMapJob(
         roi_set_name=roi_set.name,
         heldout_subject=heldout_subject,
@@ -824,7 +845,7 @@ def _plan_group_job(
         sidecar_path=_nii_sidecar_path(zstat_path),
         work_dir=output_root / ".cache" / "loso_groupmaps" / roi_set.name / cache_key[:16],
         output_root=output_root,
-        input_root=input_root,
+        input_root=group.input_root,
         cache_key=cache_key,
         cache_reuse=_cache_reuse(fields),
         generated_group_mask=generated_group_mask,
@@ -835,19 +856,15 @@ def _plan_group_job(
 
 
 def _discover_fixed_effects_inputs_for_group(
-    fields: Mapping[str, Any],
-    *,
-    context: Any,
-    subjects: Sequence[str],
-    session_id: str | None,
-    task_id: str,
-    model: str,
-    contrast: LosoContrastSpec,
-) -> tuple[FixedEffectsInput, ...]:
+    group: _Group, *, context: Any,
+) -> None:
+    fields = group.fields
+    session_id, task_id, model, contrast = group.session, group.task, group.model, group.contrast
     input_config = _normalized_fixed_effects_input_config(_fixed_effects_input_config(fields))
     root = _input_root(input_config, context=context)
+    group.input_root = root
     inputs: list[FixedEffectsInput] = []
-    for subject in subjects:
+    for subject in group.selection.subjects:
         values = _entities(
             subject_id=subject,
             session_id=session_id,
@@ -866,7 +883,7 @@ def _discover_fixed_effects_inputs_for_group(
                 "model": model,
             }
         )
-        cope_dir = _resolve_input_path(root, _required_input_value(input_config, "cope_dir", "cope_dir_pattern"), values, label="cope_dir")
+        cope_dir = _resolve_input_path(root, input_config["cope_dir"], values, label="cope_dir")
         cope_path = _resolve_relative_or_spec(
             input_config,
             root=root,
@@ -898,7 +915,7 @@ def _discover_fixed_effects_inputs_for_group(
                 ("varcope", varcope_path),
                 ("mask", mask_path),
             )
-            if not path.exists()
+            if not group.files.inspect(path, name, f"sub-{subject}")
         )
         inputs.append(
             FixedEffectsInput(
@@ -915,7 +932,7 @@ def _discover_fixed_effects_inputs_for_group(
                 missing=missing,
             )
         )
-    return tuple(inputs)
+    group.inputs = tuple(inputs)
 
 
 def _roi_loso_parameters(fields: Mapping[str, Any]) -> dict[str, Any]:
@@ -1079,7 +1096,6 @@ def _roi_set_common_fields(roi_set: RoiSet) -> dict[str, Any]:
         "roi_set": roi_set.name,
         "desc": roi_set.desc,
         "backend": roi_set.backend,
-        **dict(roi_set.provenance if isinstance(roi_set.provenance, Mapping) else {}),
     }
 
 
@@ -1094,137 +1110,203 @@ def _merge_fields(common: Mapping[str, Any], fields: Mapping[str, Any]) -> dict[
 
 
 def _loso_block(fields: Mapping[str, Any]) -> Mapping[str, Any]:
-    block = fields.get("loso")
-    return block if isinstance(block, Mapping) else {}
+    block = fields.get("loso", {})
+    if not isinstance(block, Mapping):
+        raise ValueError("LOSO settings under loso must form a mapping.")
+    return block
 
 
-def _subjects(fields: Mapping[str, Any]) -> tuple[str, ...]:
-    candidates = (
-        fields.get("subjects"),
-        fields.get("subject_ids"),
-        _loso_block(fields).get("subjects"),
-        _loso_block(fields).get("subject_ids"),
+def _declarations(fields: Mapping[str, Any], *keys: str) -> list[Any]:
+    return [row[key] for row in (fields, _loso_block(fields)) for key in keys if key in row]
+
+
+def _same_settings(left: Any, right: Any) -> bool:
+    """Keep booleans, indices and decimal values distinct even in repeated mappings."""
+    if left is right:
+        return True
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, Mapping):
+        return left.keys() == right.keys() and all(_same_settings(value, right[key]) for key, value in left.items())
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(_same_settings(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _agree(label: str, values: Iterable[Any], default: Any = None) -> Any:
+    declared = list(values)
+    if not declared:
+        return default
+    first = declared[0]
+    if any(not _same_settings(first, value) for value in declared[1:]):
+        raise ValueError(f"Conflicting LOSO {label} declarations. Supply one unambiguous selection.")
+    return first
+
+
+def _label(value: Any, key: str) -> str:
+    if (not isinstance(value, str) or not value or value in (".", "..")
+            or not value.isprintable() or any(c.isspace() or c in "/\\{}," for c in value)):
+        raise ValueError(f"LOSO {key} requires a nonempty literal string label.")
+    return value
+
+
+def _labels(value: Any, key: str, prefix: str = "") -> tuple[str, ...]:
+    items = [value] if isinstance(value, str) else value
+    if not isinstance(items, (tuple, list)) or not items:
+        raise ValueError(f"Supply one or more LOSO {key} labels.")
+    result = []
+    seen = set()
+    for item in items:
+        text = _label(item, key)
+        if prefix:
+            text = _label(text.removeprefix(prefix), key)
+            if text.startswith(prefix):
+                raise ValueError(f"Repeated {prefix} prefix on LOSO {key} label {item!r}.")
+        if text in seen:
+            raise ValueError(f"Duplicate LOSO {key} label {item!r} after normalization.")
+        seen.add(text)
+        result.append(text)
+    return tuple(result)
+
+
+@dataclass(frozen=True)
+class _Selection:
+    subjects: tuple[str, ...]
+    heldouts: tuple[str, ...]
+    sessions: tuple[str | None, ...]
+    tasks: tuple[str, ...]
+    models: tuple[str, ...]
+
+
+def _selection(fields: Mapping[str, Any]) -> _Selection:
+    def collect(*keys: str, prefix: str = "", default: Any = None) -> tuple:
+        values = (_labels(value, keys[0], prefix) for value in _declarations(fields, *keys))
+        selected = _agree(keys[0], values, default)
+        if selected is None:
+            raise ValueError(f"LOSO ROI config must define {keys[0]}.")
+        return selected
+
+    subjects = collect("subjects", "subject_ids", prefix="sub-")
+    return _Selection(
+        subjects,
+        collect("heldout_subjects", "held_out_subjects", "heldout_subject", "held_out_subject",
+                prefix="sub-", default=subjects),
+        collect("session", "session_id", "sessions", "session_ids", prefix="ses-", default=(None,)),
+        collect(*_TASK_KEYS),
+        collect(*_MODEL_KEYS),
     )
-    for candidate in candidates:
-        values = _optional_string_list(candidate)
-        if values:
-            return tuple(_strip_entity_prefix(value, "sub") for value in values)
-    raise ValueError("LOSO ROI config must define subjects or subject_ids.")
 
 
-def _heldout_subjects(fields: Mapping[str, Any], *, default_subjects: Sequence[str]) -> tuple[str, ...]:
-    candidates = (
-        fields.get("heldout_subjects"),
-        fields.get("held_out_subjects"),
-        fields.get("heldout_subject"),
-        fields.get("held_out_subject"),
-        _loso_block(fields).get("heldout_subjects"),
-        _loso_block(fields).get("held_out_subjects"),
-    )
-    for candidate in candidates:
-        values = _optional_string_list(candidate)
-        if values:
-            return tuple(_strip_entity_prefix(value, "sub") for value in values)
-    return tuple(default_subjects)
+def _contrast_label(row: Mapping[str, Any], *, definition: bool = False) -> str | None:
+    keys = ("contrast_id", "contrast", "source_contrast")
+    if definition:
+        keys += ("id", "name")
+    return _agree("contrast ID", (_label(v, "contrast ID") for v in _declarations(row, *keys)))
 
 
-def _entity_values(value: Any, *, label: str) -> tuple[str | None, ...]:
-    values = _optional_string_list(value)
-    if not values:
-        if label == "session":
-            return (None,)
-        raise ValueError(f"LOSO ROI config must define {label}.")
-    if label == "session":
-        return tuple(_strip_entity_prefix(item, "ses") for item in values)
-    return tuple(values)
+def _cope_number(row: Mapping[str, Any]) -> str | None:
+    values = []
+    for value in _declarations(row, "cope_number", "cope", "cope_id"):
+        if type(value) not in (str, int) or not str(value).isascii() or not str(value).isdecimal() or int(value) < 1:
+            raise ValueError("LOSO cope_number requires a positive COPE index.")
+        values.append(str(value))
+    return _agree("cope_number", values)
 
 
 def _contrast_specs(fields: Mapping[str, Any]) -> tuple[LosoContrastSpec, ...]:
-    raw = fields.get("contrasts") or _loso_block(fields).get("contrasts")
+    raw = _agree("contrasts", _declarations(fields, "contrasts"))
+    selected = _contrast_label(fields)
+    index = _cope_number(fields)
     if raw is None:
-        contrast_id = _optional_text(fields.get("contrast_id") or fields.get("contrast") or fields.get("source_contrast"))
-        cope_number = _optional_text(fields.get("cope_number") or fields.get("cope"))
-        if contrast_id and cope_number:
-            return (LosoContrastSpec(contrast_id=contrast_id, cope_number=cope_number, desc=_bids_label(contrast_id), fields={}),)
+        if selected and index:
+            return (LosoContrastSpec(selected, index, _bids_label(selected), {}),)
         raise ValueError("LOSO ROI config must define contrasts or contrast_id plus cope_number.")
     if not isinstance(raw, list) or not raw:
         raise ValueError("LOSO contrasts must contain a non-empty list.")
-    contrasts: list[LosoContrastSpec] = []
-    for index, item in enumerate(raw):
+    contrasts = {}
+    for position, item in enumerate(raw):
         if not isinstance(item, Mapping):
-            raise ValueError(f"LOSO contrasts[{index}] must contain a mapping.")
-        contrast_id = _optional_text(item.get("id") or item.get("name") or item.get("contrast_id") or item.get("contrast"))
-        cope_number = _optional_text(item.get("cope_number") or item.get("cope") or item.get("cope_id"))
-        if contrast_id is None or cope_number is None:
-            raise ValueError(f"LOSO contrasts[{index}] must define id and cope_number.")
-        desc = _optional_text(item.get("desc") or item.get("method_desc")) or _bids_label(contrast_id)
-        contrasts.append(LosoContrastSpec(contrast_id=contrast_id, cope_number=cope_number, desc=_bids_label(desc), fields=dict(item)))
-    return tuple(contrasts)
+            raise ValueError(f"LOSO contrasts[{position}] must contain a mapping.")
+        name = _contrast_label(item, definition=True)
+        number = _cope_number(item)
+        if name is None or number is None:
+            raise ValueError(f"LOSO contrasts[{position}] must define id and cope_number.")
+        if name in contrasts:
+            raise ValueError(f"Duplicate LOSO contrast ID {name!r}. Supply one COPE index per contrast.")
+        desc = _optional_text(item.get("desc") or item.get("method_desc")) or name
+        contrasts[name] = LosoContrastSpec(name, number, _bids_label(desc), dict(item))
+    if selected is not None and selected not in contrasts:
+        raise ValueError(f"LOSO ROI references unknown contrast_id {selected!r}.")
+    if index is not None:
+        match = contrasts.get(selected) if selected else next(iter(contrasts.values())) if len(contrasts) == 1 else None
+        if match is None or match.cope_number != index:
+            raise ValueError("LOSO cope_number must match the declared contrast ID and index.")
+    return tuple(contrasts.values())
 
 
 def _contrast_for_roi(fields: Mapping[str, Any], contrasts: Sequence[LosoContrastSpec]) -> LosoContrastSpec:
-    selected = _optional_text(fields.get("contrast_id") or fields.get("contrast") or fields.get("source_contrast"))
+    selected = _contrast_label(fields)
     if selected is None:
         if len(contrasts) == 1:
             return contrasts[0]
         raise ValueError("LOSO ROI must define contrast_id when multiple contrasts are configured.")
-    for contrast in contrasts:
-        if contrast.contrast_id == selected:
-            return contrast
-    raise ValueError(f"LOSO ROI references unknown contrast_id {selected!r}.")
+    return next(item for item in contrasts if item.contrast_id == selected)
 
 
 def _method_desc(roi: RoiDefinition, contrast: LosoContrastSpec) -> str:
     return _bids_label(_optional_text(roi.desc) or contrast.desc)
 
 
-def _fixed_effects_input_config(fields: Mapping[str, Any]) -> Mapping[str, Any]:
-    for source in (
-        fields.get("fixed_effects_inputs"),
-        fields.get("subject_fixed_effects"),
-        fields.get("subject_level_fixed_effects"),
-        _loso_block(fields).get("fixed_effects_inputs"),
-        _loso_block(fields).get("subject_fixed_effects"),
-    ):
-        if isinstance(source, Mapping):
-            return source
+def _fixed_effects_input_config(
+    fields: Mapping[str, Any], *, required: bool = True,
+) -> Mapping[str, Any] | None:
+    keys = ("fixed_effects_inputs", "subject_fixed_effects", "subject_level_fixed_effects")
+    sources = _declarations(fields, *keys)
     inputs = fields.get("inputs")
     if isinstance(inputs, Mapping):
-        for key in ("fixed_effects", "subject_fixed_effects", "subject_level_fixed_effects"):
-            if isinstance(inputs.get(key), Mapping):
-                return inputs[key]
-    raise ValueError("LOSO ROI config must define subject fixed-effects input discovery settings.")
+        sources.extend(inputs[k] for k in ("fixed_effects", *keys[1:]) if k in inputs)
+    if not sources and not required:
+        return None
+    config = _agree("fixed_effects_inputs", sources)
+    if not isinstance(config, Mapping):
+        raise ValueError("LOSO ROI config must define subject fixed-effects input discovery settings.")
+    return config
+
+
+def _option(fields: Mapping[str, Any], *keys: str) -> Any:
+    return _agree(keys[0], (fields[key] for key in keys if fields.get(key) is not None))
 
 
 def _normalized_fixed_effects_input_config(input_config: Mapping[str, Any]) -> Mapping[str, Any]:
-    layout = _optional_text(input_config.get("layout") or input_config.get("source_layout"))
-    if layout is None:
-        return input_config
-    if layout not in _FIXED_EFFECTS_INPUT_LAYOUTS:
+    layout = _optional_text(_option(input_config, "layout", "source_layout"))
+    if layout is not None and layout not in _FIXED_EFFECTS_INPUT_LAYOUTS:
         known = ", ".join(sorted(_FIXED_EFFECTS_INPUT_LAYOUTS))
         raise ValueError(f"Unsupported LOSO fixed-effects input layout {layout!r}. Known layouts: {known}.")
+    cope_dir = _option(input_config, "cope_dir", "cope_dir_pattern")
     if layout == FIXED_EFFECTS_LAYOUT_FSL_GFEAT_NESTED:
-        normalized = dict(input_config)
-        if _optional_text(normalized.get("cope_dir") or normalized.get("cope_dir_pattern")) is None:
-            gfeat_dir = _optional_text(
-                normalized.get("gfeat_dir")
-                or normalized.get("gfeat_dir_template")
-                or normalized.get("group_feat_dir")
-                or normalized.get("group_feat_dir_template")
-            )
-            normalized["cope_dir"] = f"{gfeat_dir or _FSL_GFEAT_NESTED_GFEAT_DIR}/cope{{cope_number}}.feat"
-        normalized.setdefault("cope_image", "stats/cope1.nii.gz")
-        normalized.setdefault("varcope_image", "stats/varcope1.nii.gz")
-        normalized.setdefault("mask_image", "mask.nii.gz")
-        return normalized
-    return input_config
+        gfeat_dir = _option(input_config, "gfeat_dir", "gfeat_dir_template", "group_feat_dir", "group_feat_dir_template")
+        if gfeat_dir is not None or cope_dir is None:
+            nested = f"{gfeat_dir or _FSL_GFEAT_NESTED_GFEAT_DIR}/cope{{cope_number}}.feat"
+            if cope_dir is not None and cope_dir != nested:
+                raise ValueError("Conflicting LOSO cope_dir and gfeat_dir. Supply one directory template.")
+            cope_dir = nested
+    if cope_dir is None:
+        raise ValueError("LOSO fixed-effects input config must define cope_dir or cope_dir_pattern.")
+    return {**input_config, "layout": layout, "cope_dir": cope_dir}
+
+
+def _root_options(spec: Mapping[str, Any]) -> tuple[str | None, Any]:
+    ref = _optional_text(_option(spec, "root_ref", "output_root_ref"))
+    root = _option(spec, "root", "output_root", "path_root")
+    if ref is not None and root is not None:
+        raise ValueError("Conflicting LOSO roots. Keep only root_ref or a single root path.")
+    return ref, root
 
 
 def _input_root(input_config: Mapping[str, Any], *, context: Any) -> Path:
-    root_ref = _optional_text(input_config.get("root_ref"))
+    root_ref, root = _root_options(input_config)
     if root_ref is not None:
         return Path(context.resolve_root_ref(root_ref))
-    root = input_config.get("root") or input_config.get("path_root")
     if root is not None:
         return _resolve_path(root, context=context, values={}, label="fixed_effects.root")
     return context.project_root
@@ -1245,6 +1327,7 @@ def _plan_generated_group_mask(
     contrast: LosoContrastSpec,
     heldout_subject: str,
     training_inputs: Sequence[FixedEffectsInput],
+    heldout_in_cohort: bool,
 ) -> GeneratedGroupMaskPlan:
     spec, label = _group_mask_config(fields)
     strategy = _generated_group_mask_strategy(spec)
@@ -1260,8 +1343,7 @@ def _plan_generated_group_mask(
         contrast=contrast,
         heldout_subject=heldout,
     )
-    path_spec = _generated_group_mask_path_spec(spec)
-    mask_path = _resolve_path(path_spec, context=context, values=values, label=label)
+    mask_path = _resolve_path(spec, context=context, values=values, label=label)
     included = tuple(item.subject_id for item in training_inputs)
     return GeneratedGroupMaskPlan(
         strategy=strategy,
@@ -1270,7 +1352,7 @@ def _plan_generated_group_mask(
         sidecar_path=_nii_sidecar_path(mask_path),
         source_mask_paths=tuple(item.mask_path for item in training_inputs),
         included_subjects=included,
-        excluded_subjects=(heldout,),
+        excluded_subjects=(heldout,) if heldout_in_cohort else (),
         heldout_subject=heldout,
         contrast_id=contrast.contrast_id,
         cope_number=contrast.cope_number,
@@ -1300,14 +1382,12 @@ def _resolve_static_group_mask_path(
     return _resolve_path(spec, context=context, values=values, label=label)
 
 
-def _group_mask_config(fields: Mapping[str, Any]) -> tuple[Any, str]:
-    for key in ("group_mask", "group_mask_path", "mask"):
-        if fields.get(key) is not None:
-            return fields[key], key
-    loso_group_mask = _loso_block(fields).get("group_mask")
-    if loso_group_mask is not None:
-        return loso_group_mask, "loso.group_mask"
-    raise ValueError("LOSO ROI config must define a group_mask or group_mask_path.")
+def _group_mask_config(fields: Mapping[str, Any], *, required: bool = True) -> tuple[Any, str]:
+    values = _declarations(fields, "group_mask", "group_mask_path", "mask")
+    spec = _agree("group_mask", values)
+    if spec is None and required:
+        raise ValueError("LOSO ROI config must define a group_mask or group_mask_path.")
+    return spec, "group_mask"
 
 
 def _group_mask_template_values(
@@ -1372,22 +1452,6 @@ def _generated_group_mask_scope(spec: Any) -> str:
         known = ", ".join(sorted(_GENERATED_GROUP_MASK_SCOPES))
         raise ValueError(f"Unsupported generated LOSO group mask scope {scope!r}. Known scopes: {known}.")
     return scope
-
-
-def _generated_group_mask_path_spec(spec: Any) -> Any:
-    if not isinstance(spec, Mapping):
-        return spec
-    normalized = dict(spec)
-    if normalized.get("path") is None and normalized.get("pattern") is None:
-        for key in ("output_template", "template", "subpath"):
-            if normalized.get(key) is not None:
-                normalized["path"] = normalized[key]
-                break
-    if normalized.get("root_ref") is None and normalized.get("output_root_ref") is not None:
-        normalized["root_ref"] = normalized["output_root_ref"]
-    if normalized.get("root") is None and normalized.get("output_root") is not None:
-        normalized["root"] = normalized["output_root"]
-    return normalized
 
 
 def _coverage_mask_paths(fields: Mapping[str, Any], *, context: Any) -> dict[str, Path]:
@@ -1508,19 +1572,22 @@ def _resolve_relative_or_spec(
     keys: Sequence[str],
     label: str,
 ) -> Path:
+    paths = []
     for key in keys:
         if input_config.get(key) is None:
             continue
         raw = input_config[key]
         if isinstance(raw, Mapping):
-            return _resolve_path(raw, context=_PathContext(root), values=values, label=key)
+            paths.append(_resolve_path(raw, context=_PathContext(root), values=values, label=key))
+            continue
         rendered = _render_template(str(raw), values, label=key)
         path = Path(rendered).expanduser()
-        if path.is_absolute():
-            return path.resolve()
-        if key.endswith("pattern") or key.endswith("_path"):
-            return (root / path).resolve()
-        return (base / path).resolve()
+        directory = root if key.endswith(("pattern", "_path")) else base
+        paths.append((directory / path).resolve())
+    if paths:
+        return _agree(label, paths)
+    if input_config["layout"] == FIXED_EFFECTS_LAYOUT_FSL_GFEAT_NESTED:
+        return (base / _FSL_GFEAT_NESTED_IMAGES[label]).resolve()
     raise ValueError(f"LOSO fixed-effects input config must define {label}.")
 
 
@@ -1537,18 +1604,12 @@ def _resolve_path(spec: Any, *, context: Any, values: Mapping[str, Any], label: 
         return path.resolve() if path.is_absolute() else (context.project_root / path).resolve()
     if not isinstance(spec, Mapping):
         raise ValueError(f"{label} must be a path string or mapping.")
-    root_ref = _optional_text(spec.get("root_ref") or spec.get("output_root_ref"))
+    root_ref, root_value = _root_options(spec)
     if root_ref is not None:
         base = context.resolve_root_ref(root_ref)
     else:
-        root_value = spec.get("root") or spec.get("output_root") or spec.get("path_root")
         base = _resolve_path_root(root_value, context=context, values=values, label=f"{label}.root") if root_value is not None else context.project_root
-    raw = spec.get("pattern") if spec.get("pattern") is not None else spec.get("path")
-    if raw is None:
-        for key in ("output_template", "template", "subpath"):
-            if spec.get(key) is not None:
-                raw = spec[key]
-                break
+    raw = _option(spec, "pattern", "path", "output_template", "template", "subpath")
     if raw is None:
         return Path(base)
     rendered = _render_template(str(raw), values, label=label)
@@ -1572,13 +1633,6 @@ class _PathContext:
 
     def resolve_root_ref(self, name: str) -> Path:
         raise ValueError(f"Nested input path specs cannot use root_ref {name!r}.")
-
-
-def _required_input_value(input_config: Mapping[str, Any], *keys: str) -> Any:
-    for key in keys:
-        if input_config.get(key) is not None:
-            return input_config[key]
-    raise ValueError(f"LOSO fixed-effects input config must define one of: {', '.join(keys)}.")
 
 
 def _required_value(fields: Mapping[str, Any], *keys: str) -> Any:
@@ -1634,47 +1688,56 @@ def _missing_input_messages(inputs: Sequence[FixedEffectsInput]) -> list[str]:
 
 
 def _missing_policy(fields: Mapping[str, Any]) -> str:
-    policy = _optional_text(fields.get("missing_inputs") or fields.get("missing_input_policy") or _loso_block(fields).get("missing_input_policy"))
-    if policy is None:
-        return "warn"
-    if policy not in {"warn", "error"}:
+    policies = _declarations(fields, "missing_inputs", "missing_input_policy")
+    policy = _agree("missing_inputs", policies, "warn")
+    if policy not in ("warn", "error"):
         raise ValueError("missing_input_policy must be warn or error.")
     return policy
 
 
 def _mask_intersection_policy(fields: Mapping[str, Any]) -> str:
-    policy = _optional_text(fields.get("mask_intersection_policy") or _loso_block(fields).get("mask_intersection_policy")) or "intersection"
+    values = (_optional_text(value) for value in _declarations(fields, "mask_intersection_policy"))
+    policy = _agree("mask_intersection_policy", filter(None, values), "intersection")
     if policy not in {"none", "intersection"}:
         raise ValueError("LOSO mask execution supports mask_intersection_policy none or intersection.")
     return policy
 
 
 def _cache_reuse(fields: Mapping[str, Any]) -> bool:
-    cache = fields.get("cache") or _loso_block(fields).get("cache")
-    if isinstance(cache, Mapping):
-        return _bool_value(cache.get("reuse"), default=True)
-    if fields.get("reuse_loso_group_maps") is not None:
-        return _bool_value(fields.get("reuse_loso_group_maps"), default=True)
-    return True
+    values = [cache.get("reuse") for cache in _declarations(fields, "cache") if isinstance(cache, Mapping)]
+    values.append(fields.get("reuse_loso_group_maps"))
+    flags = (_bool_value(value, default=True) for value in values if value is not None)
+    return _agree("cache.reuse", flags, True)
 
 
 def _backend_config(fields: Mapping[str, Any]) -> dict[str, Any]:
-    config = fields.get("backend_config") or fields.get("fsl_flame1") or _loso_block(fields).get("backend_config")
-    if isinstance(config, Mapping):
-        return dict(config)
+    settings = _declarations(fields, "backend_config")
+    settings.append(fields.get("fsl_flame1"))
+    configs = [dict(value) for value in settings if isinstance(value, Mapping) and value]
+    if configs:
+        return _agree("backend_config", configs)
     runtime = fields.get("runtime")
     if isinstance(runtime, Mapping):
         return dict(runtime)
     return {}
 
 
-def _path_fingerprint(path: str | Path) -> dict[str, Any]:
+def _path_fingerprint(path: str | Path, *, image: bool = False) -> dict[str, Any]:
     resolved = Path(path).resolve()
-    payload: dict[str, Any] = {"path": str(resolved), "exists": resolved.exists()}
-    if resolved.exists():
-        stat = resolved.stat()
-        payload.update({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
-    return payload
+    if image and not resolved.name.endswith((".nii", ".nii.gz")):
+        raise ValueError(f"Use a single-file .nii or .nii.gz LOSO image: {path}.")
+    try:
+        info = resolved.stat()
+    except FileNotFoundError:
+        return {"path": str(resolved), "exists": False}
+    except OSError as exc:
+        raise ValueError(f"Cannot inspect LOSO input {path}: {exc}") from exc
+    if image and (not stat.S_ISREG(info.st_mode) or info.st_size == 0):
+        raise ValueError(f"Expected a regular, nonempty LOSO image: {path}.")
+    return {
+        "path": str(resolved), "exists": True, "dev": info.st_dev, "ino": info.st_ino,
+        "size": info.st_size, "mtime_ns": info.st_mtime_ns, "ctime_ns": info.st_ctime_ns,
+    }
 
 
 def _render_template(template: str, values: Mapping[str, Any], *, label: str) -> str:
@@ -1683,16 +1746,6 @@ def _render_template(template: str, values: Mapping[str, Any], *, label: str) ->
     if missing:
         raise ValueError(f"{label} references missing template field(s): {', '.join(missing)}.")
     return template.format(**values)
-
-
-def _optional_string_list(value: Any) -> tuple[str, ...]:
-    if value is None:
-        return ()
-    if isinstance(value, str):
-        return (value.strip(),) if value.strip() else ()
-    if isinstance(value, Iterable):
-        return tuple(str(item).strip() for item in value if str(item).strip())
-    return ()
 
 
 def _strip_entity_prefix(value: str | None, prefix: str) -> str:
@@ -1737,15 +1790,17 @@ def _optional_int(value: Any) -> int | None:
     return int(value)
 
 
-def _positive_int(value: Any, *, label: str) -> int:
-    if value is None:
-        raise ValueError(f"LOSO ROI config must define {label}.")
-    if isinstance(value, bool):
-        raise ValueError(f"{label} must be an integer.")
-    number = int(value)
-    if number <= 0:
-        raise ValueError(f"{label} must be greater than zero.")
-    return number
+def _minimum(fields: Mapping[str, Any]) -> int:
+    numbers = []
+    for value in _declarations(fields, "min_group_n"):
+        if isinstance(value, str) and value.isascii() and value.isdecimal() and not value.startswith("0"):
+            value = int(value)
+        if type(value) is not int or value <= 0:
+            raise ValueError("LOSO min_group_n must be a positive integer.")
+        numbers.append(value)
+    if not numbers:
+        raise ValueError("LOSO ROI config must define min_group_n.")
+    return _agree("min_group_n", numbers)
 
 
 def _bool_value(value: Any, *, default: bool) -> bool:
