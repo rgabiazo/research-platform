@@ -5,9 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-import csv
 import json
-import math
 import os
 import re
 import stat
@@ -23,6 +21,7 @@ from research_platform.analysis.mvpa.manual_crossnobis import (
     compute_manual_diagonal_crossnobis_v1,
 )
 from research_platform.neuro.fsl.feat.models import count_feat_events
+from research_platform.neuro.fsl.feat.settings import finite_decimal
 from research_platform.neuro.fsl.feat_design import (
     _SAFE_CONDITION_ID,
     _alias_names,
@@ -31,6 +30,8 @@ from research_platform.neuro.fsl.feat_design import (
 )
 from research_platform.neuro.nifti import _read_image_values
 from research_platform.neuro.roi_masks import validate_binary_mask
+
+from ._manual_reference import compare_reference
 
 _ESTIMATE_FILE = re.compile(r"(?:pe[0-9]+|sigmasquareds)\.nii(?:\.gz)?", re.IGNORECASE)
 
@@ -57,7 +58,7 @@ def compute_manual_crossnobis_smoke(
     reference_subject_column: str = "subject_id",
     reference_roi_column: str = "roi_label",
     reference_phase_column: str = "phase",
-    tolerance: float = 1e-8,
+    tolerance: float | str = 1e-8,
     output_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Compute one subject/ROI/condition-pair read-only smoke estimate."""
@@ -69,7 +70,8 @@ def compute_manual_crossnobis_smoke(
             raise ValueError(f"Supply a nonempty {name} without surrounding whitespace.")
     if not subject.removeprefix("sub-").strip():
         raise ValueError("Supply a subject ID after sub-.")
-    if type(tolerance) not in (int, float) or not 0 <= tolerance < math.inf:
+    tolerance = finite_decimal("reference tolerance", tolerance)
+    if tolerance < 0:
         raise ValueError("Tolerance must be finite and nonnegative.")
     if type(min_events) is not int or min_events < 0:
         raise ValueError("min_events must be a nonnegative integer.")
@@ -104,6 +106,16 @@ def compute_manual_crossnobis_smoke(
             inputs.append(_path(reference_tsv))
         output_path = _check_output(_path(output_path), inputs, runs)
 
+    def finish(payload: dict[str, Any]) -> dict[str, Any]:
+        if reference_tsv is not None:
+            payload["reference_comparison"] = compare_reference(
+                _path(reference_tsv), payload, subject_column=reference_subject_column,
+                roi_column=reference_roi_column, phase_column=reference_phase_column,
+                value_column=reference_column, tolerance=tolerance,
+            )
+        _write_optional_output(payload, output_path)
+        return payload
+
     seen = {}
     for run, folder in runs.items():
         if folder.exists():
@@ -118,14 +130,18 @@ def compute_manual_crossnobis_smoke(
             "status": "empty_roi_mask",
             "subject": subject,
             "phase": phase,
+            "condition_a": condition_a,
+            "condition_b": condition_b,
+            "min_events": min_events,
+            "min_valid_voxels": max(2, min_valid_voxels),
             "roi_label": roi_label or mask_path.stem,
             "crossnobis": None,
+            "n_valid_runs": None,
             "n_voxels_raw": 0,
             "n_voxels_used": 0,
             "errors": [f"ROI mask has zero nonzero voxels: {mask_path}"],
         }
-        _write_optional_output(payload, output_path)
-        return payload
+        return finish(payload)
 
     event_counts: dict[str, dict[str, int | None]] = {}
     pe_mapping_summary: list[dict[str, Any]] = []
@@ -222,21 +238,7 @@ def compute_manual_crossnobis_smoke(
         "warnings": list(result.warnings),
         "errors": list(result.errors),
     }
-    if reference_tsv is not None:
-        payload["reference_comparison"] = _reference_comparison(
-            reference_tsv,
-            computed=result.crossnobis,
-            subject=subject,
-            roi_label=str(payload["roi_label"]),
-            phase=phase,
-            reference_column=reference_column,
-            reference_subject_column=reference_subject_column,
-            reference_roi_column=reference_roi_column,
-            reference_phase_column=reference_phase_column,
-            tolerance=tolerance,
-        )
-    _write_optional_output(payload, output_path)
-    return payload
+    return finish(payload)
 
 
 def _condition_mapping(
@@ -385,83 +387,6 @@ def _register_input(
     seen[key] = f"{role} at {path}"
 
 
-def _reference_comparison(
-    path: str | Path,
-    *,
-    computed: float | None,
-    subject: str,
-    roi_label: str,
-    phase: str | None,
-    reference_column: str,
-    reference_subject_column: str,
-    reference_roi_column: str,
-    reference_phase_column: str,
-    tolerance: float,
-) -> dict[str, Any]:
-    row = _matching_reference_row(
-        path,
-        subject=subject,
-        roi_label=roi_label,
-        phase=phase,
-        subject_column=reference_subject_column,
-        roi_column=reference_roi_column,
-        phase_column=reference_phase_column,
-    )
-    if row is None:
-        return {
-            "status": "reference_row_not_found",
-            "computed_crossnobis": computed,
-            "reference_crossnobis": None,
-            "absolute_difference": None,
-            "tolerance": tolerance,
-            "passed": False,
-        }
-    reference_value = _reference_value(row, reference_column)
-    difference = None if computed is None or reference_value is None else abs(computed - reference_value)
-    return {
-        "status": "ok" if difference is not None and difference <= tolerance else "failed",
-        "computed_crossnobis": computed,
-        "reference_crossnobis": reference_value,
-        "absolute_difference": difference,
-        "tolerance": tolerance,
-        "passed": difference is not None and difference <= tolerance,
-    }
-
-
-def _matching_reference_row(
-    path: str | Path,
-    *,
-    subject: str,
-    roi_label: str,
-    phase: str | None,
-    subject_column: str,
-    roi_column: str,
-    phase_column: str,
-) -> dict[str, str] | None:
-    with Path(path).open("r", encoding="utf-8", newline="") as handle:
-        rows = list(csv.DictReader(handle, delimiter="\t"))
-    for row in rows:
-        if subject_column in row and row[subject_column] not in {subject, subject.removeprefix("sub-")}:
-            continue
-        if roi_column in row and row[roi_column] != roi_label:
-            continue
-        if phase is not None and phase_column in row and row[phase_column] != phase:
-            continue
-        return row
-    return rows[0] if rows else None
-
-
-def _reference_value(row: Mapping[str, str], reference_column: str) -> float | None:
-    raw = row.get(reference_column)
-    if raw is None and reference_column == "crossnobis":
-        raw = row.get("distance")
-    try:
-        value = float(raw) if raw is not None else math.nan
-    except ValueError:
-        return None
-    return value if math.isfinite(value) else None
-
-
 def _require_fresh_output(target: Path) -> None:
     if target.exists() or target.is_symlink() or ".." in target.parts or target.resolve() != target:
         raise ValueError(f"Choose a new output file with no symlink or '..' components: {target}")
@@ -502,7 +427,7 @@ def _write_optional_output(payload: Mapping[str, Any], output_path: Path | None)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     # Publish a complete file without replacing a target created during computation.
     with tempfile.NamedTemporaryFile(dir=output_path.parent, mode="w", encoding="utf-8") as stream:
-        json.dump(payload, stream, indent=2, sort_keys=True)
+        json.dump(payload, stream, indent=2, sort_keys=True, allow_nan=False)
         stream.write("\n")
         stream.flush()
         os.link(stream.name, output_path)

@@ -65,7 +65,7 @@ def test_manual_crossnobis_smoke_cli_is_read_only_by_default(tmp_path: Path) -> 
     assert after == before
 
 
-def test_manual_crossnobis_smoke_cli_reference_comparison_reports_pass_and_fail(tmp_path: Path) -> None:
+def test_manual_crossnobis_smoke_cli_reference_comparison_reports_pass_and_fail(tmp_path: Path, capsys) -> None:
     mask_path = _write_image(tmp_path / "roi.nii.gz", np.ones((2, 1, 1), dtype=np.uint8))
     run1 = _write_feat_run(tmp_path / "run1.feat", pair_values=[1.0, -1.0], item_values=[0.0, 0.0])
     run2 = _write_feat_run(tmp_path / "run2.feat", pair_values=[1.0, -1.0], item_values=[0.0, 0.0])
@@ -95,6 +95,7 @@ def test_manual_crossnobis_smoke_cli_reference_comparison_reports_pass_and_fail(
         *event_args,
     ]
     pass_code, pass_payload = _run_smoke([*base_args, "--reference-tsv", pass_ref.as_posix()])
+    assert not capsys.readouterr().err
     fail_code, fail_payload = _run_smoke([*base_args, "--reference-tsv", fail_ref.as_posix()])
 
     assert pass_code == 0
@@ -103,8 +104,47 @@ def test_manual_crossnobis_smoke_cli_reference_comparison_reports_pass_and_fail(
     assert pass_payload["reference_comparison"]["absolute_difference"] == pytest.approx(0.0)
     assert pass_payload["reference_comparison"]["passed"] is True
     assert fail_code == 0
+    assert fail_payload["status"] == "ok"
+    assert fail_payload["reference_comparison"]["status"] == "failed"
     assert fail_payload["reference_comparison"]["reference_crossnobis"] == pytest.approx(2.0)
     assert fail_payload["reference_comparison"]["passed"] is False
+    assert "warning:" in capsys.readouterr().err
+
+    custom = tmp_path / "reference data.tsv"
+    custom.write_text("distance\tarea\tvisit\tperson\tcrossnobis\n1\tSeedA\tencoding\t001\t2\n")
+    out = tmp_path / "comparison.json"
+    code, report = _run_smoke([
+        *base_args, "--reference-tsv", str(custom), "--reference-column", "distance",
+        "--reference-roi-column", "area", "--reference-phase-column", "visit",
+        "--reference-subject-column", "person", "--tolerance", "5e-324", "--output", str(out),
+    ])
+    assert code == 0 and report["reference_comparison"]["passed"]
+    assert report["reference_comparison"]["tolerance"] > 0
+    assert json.loads(out.read_text())["reference_comparison"]["reference_column"] == "distance"
+
+
+def test_reference_flags_and_invalid_numbers_do_not_save_json(tmp_path, capsys):
+    mask = _write_image(tmp_path / "roi.nii.gz", np.ones((2, 1, 1), dtype=np.uint8))
+    args = ["analysis", "mvpa", "smoke-manual-crossnobis", "--subject", "sub-001", "--roi-label", "seed",
+            "--roi-mask", str(mask), "--condition-a", "pair_enc_hit", "--condition-b", "item_enc_hit",
+            *_write_event_args(tmp_path, runs=("01", "02"))]
+    for run in ("01", "02"):
+        feat = _write_feat_run(tmp_path / run, pair_values=[1, -1], item_values=[0, 0])
+        args.extend(["--feat-run", f"{run}={feat}"])
+    reference = tmp_path / "target.tsv"
+    reference.write_text("subject_id\troi_label\tcrossnobis\n001\tseed\t1\n")
+    for option in ("--reference-column", "--reference-phase-column", "--tolerance"):
+        assert main([*args, option, "0"]) == 1
+        assert "--reference-tsv" in capsys.readouterr().err
+    out = tmp_path / "result.json"
+    for value in ("-1", "inf", "nan", "1e-700", "1e700"):
+        assert main([*args, "--reference-tsv", str(reference), "--tolerance", value, "--output", str(out)]) == 1
+        assert "tolerance" in capsys.readouterr().err.lower()
+        assert not out.exists()
+    reference.write_text("subject_id\troi_label\tcrossnobis\n1\tseed\t1\n")
+    assert main([*args, "--reference-tsv", str(reference), "--output", str(out)]) == 1
+    assert "reference" in capsys.readouterr().err.lower()
+    assert not out.exists()
 
 
 def test_standalone_smoke_handles_relative_feat_paths_and_invalid_inputs(tmp_path, monkeypatch, capsys):

@@ -330,6 +330,75 @@ linked estimates in excluded runs.
 Use a local filesystem supporting hard links and keep paths stable during
 the check.
 
+#### Comparing with a reference
+
+To check a result against an independent calculation, add
+`--roi-label seed --reference-tsv reference.tsv` to the smoke command.
+Use a dedicated UTF-8 tab-separated table with unique column names and
+the same number of fields in every row. This example compares one ROI.
+
+```tsv
+subject_id	roi_label	crossnobis
+001	seed	-0.125
+```
+
+The default required headers are `subject_id`, `roi_label` and
+`crossnobis`. For phased data add `phase` and pass `--phase`, even for
+one row. Exactly one row must match. The subject's `sub-` prefix is
+optional on either side. Keep leading zeros. ROI and phase labels match
+exactly. For unphased data omit the phase column or leave the matching
+phase field empty.
+
+Select custom keys with `--reference-subject-column`,
+`--reference-roi-column` and `--reference-phase-column`. A custom phase
+header is required even for unphased data. The selected columns must be
+distinct and present. Subject aliases (`subject_id`, `subject`,
+`participant_id`), ROI aliases (`roi_label`, `roi_id`, `roi`) and phase
+aliases (`phase`, `phase_id`) must agree on every row. Aliases never
+replace selected headers. Only the selected value is compared. For older
+tables that relied on a fallback to `distance`, use
+`--reference-column distance`. Column options and `--tolerance` require
+`--reference-tsv`.
+
+If present, the matching row's `condition_a` and `condition_b` or
+`condition_id_a` and `condition_id_b` must form complete pairs in the
+requested order. The check expects `metric=crossnobis`,
+`normalization_method=diagonal`, `status=ok` and
+`engine_name` or `estimator` equal to `manual_diagonal_crossnobis_v1`
+when declared. Reported `min_events`, effective `min_valid_voxels`,
+`n_voxels_raw` (also `original_feature_count`), `n_valid_runs` (also
+`cv_unit_count`) and
+`n_voxels_used` (also `feature_count` or `retained_feature_count`)
+must agree. Omit optional declarations or supply exact values on the
+matching row. Blanks fail. Write counts as decimal integers without
+signs or leading zeros.
+
+For a wider export, first check the contrast, estimator, preprocessing,
+runs and voxel identities yourself. Matching counts alone cannot establish
+the same runs or voxels. Prepare a separate flat TSV with the selected
+columns and any supported declarations above. Additional `crossnobis`,
+`distance`, `comment` and `notes` columns are allowed. Leave out other
+columns such as `context`, run lists, observation counts and dropped
+feature summaries. These cannot be used as custom keys or values.
+
+Use finite decimal values and a nonnegative absolute `--tolerance`
+(default `1e-8`). Nonzero values that round to zero are rejected.
+The comparison uses the exact difference between the
+parsed binary64 numbers and includes the tolerance boundary. The displayed
+`absolute_difference` is rounded. For example, comparing
+`-2.6666666666666665` with `1e-30` fails at tolerance
+`2.6666666666666665`, even though the displayed difference rounds to
+that value. Comparing with zero at the same tolerance passes. A difference
+that overflows binary64 is an error.
+
+**Check `reference_comparison.passed`.** A completed calculation exits
+zero with top-level `status: ok` even when the numbers disagree. In that
+case stderr warns, comparison status is `failed` and `passed` is false.
+An unavailable estimate gives `not_computed` and `passed: false`. With
+an empty mask, thresholds remain known but the run count is unassessed.
+Missing, ambiguous or invalid references cause a nonzero exit without
+saving a result.
+
 ## Image grid and centering checks
 
 Within each unit, the ROI mask and any usable noise image must match the

@@ -831,15 +831,22 @@ def _build_parser() -> argparse.ArgumentParser:
         "--event-pattern", action=_RunSelector,
         help="Fallback path relative to each FEAT directory, e.g. events/{condition}.txt, or absolute.",
     )
-    analysis_mvpa_smoke.add_argument("--min-events", type=int, action=_RunSelector)
-    analysis_mvpa_smoke.add_argument("--min-valid-voxels", type=int, action=_RunSelector)
+    analysis_mvpa_smoke.add_argument(
+        "--min-events", type=int, action=_RunSelector, help="Known timing rows per condition per run (default 1).",
+    )
+    analysis_mvpa_smoke.add_argument(
+        "--min-valid-voxels", type=int, action=_RunSelector, help="Minimum retained voxels (at least 2 for centering).",
+    )
     analysis_mvpa_smoke.add_argument("--excluded-run", action="append")
-    analysis_mvpa_smoke.add_argument("--reference-tsv", action=_RunSelector)
-    analysis_mvpa_smoke.add_argument("--reference-column", action=_RunSelector)
-    analysis_mvpa_smoke.add_argument("--reference-subject-column", action=_RunSelector)
-    analysis_mvpa_smoke.add_argument("--reference-roi-column", action=_RunSelector)
-    analysis_mvpa_smoke.add_argument("--reference-phase-column", action=_RunSelector)
-    analysis_mvpa_smoke.add_argument("--tolerance", type=float, action=_RunSelector)
+    analysis_mvpa_smoke.add_argument(
+        "--reference-tsv", action=_RunSelector,
+        help="Compare one row per subject, ROI and phase. Numeric disagreement exits 0. Check reference_comparison.passed.",
+    )
+    analysis_mvpa_smoke.add_argument("--reference-column", action=_RunSelector, help="Value column (default crossnobis).")
+    analysis_mvpa_smoke.add_argument("--reference-subject-column", action=_RunSelector, help="Subject key (default subject_id).")
+    analysis_mvpa_smoke.add_argument("--reference-roi-column", action=_RunSelector, help="ROI key (default roi_label).")
+    analysis_mvpa_smoke.add_argument("--reference-phase-column", action=_RunSelector, help="Phase key (default phase).")
+    analysis_mvpa_smoke.add_argument("--tolerance", action=_RunSelector, help="Inclusive absolute tolerance (default 1e-8).")
     analysis_mvpa_smoke.add_argument("--output", action=_RunSelector, help="Optional new JSON file. Never overwrites.")
     analysis_mvpa_smoke.set_defaults(handler=_handle_analysis_mvpa_smoke_manual_crossnobis)
 
@@ -3117,6 +3124,14 @@ def _handle_analysis_mvpa_smoke_manual_crossnobis(args: argparse.Namespace) -> i
     try:
         from research_platform.neuro.mvpa.manual_smoke import compute_manual_crossnobis_smoke
 
+        reference_options = {
+            key: getattr(args, key)
+            for key in ("tolerance", "reference_column", "reference_subject_column",
+                        "reference_roi_column", "reference_phase_column")
+            if getattr(args, key) is not None
+        }
+        if reference_options and args.reference_tsv is None:
+            raise ValueError("Supply --reference-tsv when selecting reference columns or --tolerance.")
         payload = compute_manual_crossnobis_smoke(
             subject=args.subject,
             roi_mask_path=args.roi_mask,
@@ -3133,17 +3148,16 @@ def _handle_analysis_mvpa_smoke_manual_crossnobis(args: argparse.Namespace) -> i
             excluded_runs=tuple(args.excluded_run or ()),
             reference_tsv=args.reference_tsv,
             output_path=args.output,
-            **{
-                key: getattr(args, key)
-                for key in ("min_events", "min_valid_voxels", "tolerance", "reference_column",
-                            "reference_subject_column", "reference_roi_column", "reference_phase_column")
-                if getattr(args, key) is not None
-            },
+            **reference_options,
+            **{key: getattr(args, key) for key in ("min_events", "min_valid_voxels") if getattr(args, key) is not None},
         )
+        rendered = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    print(json.dumps(payload, indent=2, sort_keys=True))
+    if payload.get("reference_comparison", {}).get("status") == "failed":
+        print("warning: reference comparison failed. The difference exceeds the absolute tolerance.", file=sys.stderr)
+    print(rendered)
     return 0 if payload.get("status") == "ok" else 1
 
 
