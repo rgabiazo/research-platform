@@ -39,6 +39,43 @@ explicitly authorized operations.
 
 ## Staging a remote run
 
+Use `rp hpc stage` for project plans created with `rp run slurm`. Plans
+prepared by `rp run submit` stay on that route. `research-hpc stage`
+accepts a standalone run with these files in one real directory named for
+its run ID.
+
+- `run-manifest.yaml` declares `run_id`, `execution.mode: slurm`,
+  `execution.command` as a list, `slurm.script_path` pointing to this
+  run's `submit.sbatch`, and `hpc.remote_run_root` plus an SSH host or
+  profile. Use workspace-relative or absolute paths to declare run inputs.
+- `status.yaml` names the same `run_id` in `planned` state without a job.
+- Include `submit.sbatch` and only the run files declared by command
+  arguments, including nested files. Keep all these paths free of links.
+
+```bash
+research-hpc stage --workspace-root "$WORKSPACE" --run-root "$RUN_ROOT"
+research-hpc submit --run-root "$RUN_ROOT"
+```
+
+These commands preview the operations. Add `--execute` separately to
+authorize each step. A matching stage preview prepares
+the local file list under `hpc/` and marks the run `stage-prepared`.
+An alternate profile preview is read-only. Stage execution requires the
+original files, connection, commands and applicable exclusions. The run
+transfer explicitly lists each payload file without applying global
+exclusions. Only a successful transfer of every planned step creates
+`hpc/transfer.json` and marks the run `staged`.
+
+Before submitting, confirm the job has not already been submitted.
+`research-hpc submit --execute` requires both `staged` status and the exact
+transfer receipt for the same run. It checks the local plan, run-local
+files and scripts, and the generated command. It does not reread the
+original table or an unfiltered batch TSV outside the run directory.
+Either separate staging route can supply the receipt. Older status-only
+runs require a fresh plan after reconciliation. These checks assume
+trusted local files and cooperative writers. They cannot authenticate
+forged records or guarantee atomic changes across machines.
+
 A stage preview creates no remote directories. For execution, use
 canonical absolute POSIX paths below `/` for the remote run and any
 configured workspace and artifacts roots. Use letters, digits and
@@ -56,12 +93,23 @@ directories. Transfers start only after this command succeeds. A
 separate `research-hpc submit` after successful staging uses the
 existing directory. Confirm the staged run and scheduler state first.
 
-Staging checks the reported command arguments and exit code after each
-local SSH or rsync process. A missing or mismatched command stops further
-transfers. These checks cannot verify the remote files or the machine
-behind an SSH alias.
+Declare each shared transfer with `kind: file` or `kind: directory`.
+Planning can render commands before the source exists. Before SSH and
+again before each shared push, staging checks that the resolved source
+still names a regular file or directory of the declared kind. Each push
+also checks its reviewed exclusions. Single-file pushes disable recursion,
+links, devices and special files. Replan older runs with a fresh ID if
+their shared file commands lack these options.
 
-If preparation or a transfer fails, preserve local and remote evidence.
+Staging does not inventory every file in a shared directory. It checks
+the reported arguments and exit code after each local SSH or rsync
+process. A missing or mismatched command stops further transfers.
+These checks cannot verify remote files or the machine behind an SSH alias.
+
+If staging is interrupted, `staging` status or a sibling `.<run-id>.claim`
+directory may remain. Check for an active writer. Preserve the claim,
+status, stage plan and `hpc/transfer.json` if present. The receipt alone
+cannot authorize submission.
 Inspect the destination and scheduler records even after a lost reply.
 Never adopt, delete or retry a failed directory in place. Regenerate
 older stage plans with a fresh run ID after reconciling prior work.

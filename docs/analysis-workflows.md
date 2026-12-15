@@ -355,10 +355,13 @@ regenerate the pair with new IDs. With only the remote paths configured,
 you can plan both runs offline. Configure an SSH host or profile and replan
 both runs with new IDs before staging.
 
-Plan evaluation before any `rp hpc stage` call for the training run.
-Even a staging preview creates an `hpc/` directory that prevents reuse
-of that training plan. `rp run submit` does not support tabular training
-or model evaluation.
+Plan evaluation before staging training. A preview for the reviewed target
+creates an `hpc/` directory that prevents reuse of the training plan.
+Follow [separate staging and submission](how-to/hpc-setup.md#separate-staging-and-submission)
+for training. Confirm training completed successfully and check the remote
+files before using the same steps for the evaluation ID. Submission alone
+does not establish that training finished. `rp run submit` does not support
+tabular training or model evaluation.
 
 When planning SLURM training, Core creates the split from the local source
 snapshot and fits standardization on the training rows. Only evaluation
@@ -1210,7 +1213,9 @@ For filtered SLURM runs, `batch.local_path` identifies the workstation copy.
 absolute remote roots for execution.
 
 To inspect local staging separately, create a `run slurm` plan with an
-inspection-only ID. The example below makes no remote call. It writes
+inspection-only ID and the same SSH profile and role as the example below.
+A preview with a different profile only prints commands. With the planned
+profile the example makes no remote call. It writes
 the local stage plan and changes the status to `stage-prepared`, which
 makes that ID ineligible for `run submit`. Look for the filtered file
 under `hpc/stage/inputs/`.

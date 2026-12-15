@@ -4,15 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
-import json
 import os
 from pathlib import Path
 import stat
 
+from research_platform.hpc import staging
 from research_platform.hpc.remote import render_stage_commands, validate_stage_destinations
 
 from .config import dump_yaml
-from .run_lifecycle import RunLifecycleError
+from .run_lifecycle import RunLifecycleError, validate_run_id, verify_plan_identity
 
 
 def _revision(info: os.stat_result) -> tuple[int, ...]:
@@ -56,15 +56,11 @@ def stage_options(workspace: Path, root: Path, manifest: dict) -> dict:
     }
 
 
-def _command_digest(commands: dict) -> str:
-    return hashlib.sha256(json.dumps(commands, sort_keys=True).encode()).hexdigest()
-
-
 def planned_command_digest(workspace: Path, root: Path, manifest: dict) -> str | None:
     hpc = manifest["hpc"]
     if not (hpc.get("connection") or hpc.get("ssh_host")):
         return None
-    return _command_digest(render_stage_commands(manifest=manifest, **stage_options(workspace, root, manifest)))
+    return staging.command_digest(render_stage_commands(manifest=manifest, **stage_options(workspace, root, manifest)))
 
 
 def bind_commands(workspace: Path, root: Path, manifest: dict) -> None:
@@ -76,7 +72,7 @@ def bind_commands(workspace: Path, root: Path, manifest: dict) -> None:
 def verify_commands(workspace: Path, root: Path, manifest: dict, stage: dict, submit: dict) -> None:
     commands = render_stage_commands(manifest=manifest, **stage_options(workspace, root, manifest))
     if (
-        manifest["hpc"].get("commands_sha256") != _command_digest(commands)
+        manifest["hpc"].get("commands_sha256") != staging.command_digest(commands)
         or any(stage.get(key) != value for key, value in commands.items())
         or submit != {"run_id": root.name, "submit_command": commands["submit_command"]}
     ):
@@ -167,3 +163,48 @@ def verify_payload(manifest: dict, script: bytes, execute: bytes | None, files: 
             raise RunLifecycleError.for_reuse(manifest["run_id"], "the staged batch changed")
     if any(files.get(key) != value for key, value in expected.items()):
         raise RunLifecycleError.for_reuse(manifest["run_id"], "the staged manifest or script changed")
+
+
+def stage_managed(context: dict, run_id: str, *, options: dict, execute: bool, transfer) -> dict:
+    """Review project material before handing a separate transfer to HPC."""
+    from . import bids_run
+
+    workspace = context["workspace_root"]
+    root = context["paths"]["artifacts_root"] / "runs" / validate_run_id(run_id)
+    reviewed_batch = None
+    tables = {}
+
+    def check_table(path: Path, expected: str) -> None:
+        if path not in tables:
+            if path.resolve() != path:
+                raise RunLifecycleError(f"Use a canonical unlinked tabular input path at {path}.")
+            tables[path] = ReviewedTable.read(path)
+        table = tables[path]
+        table.verify(path)
+        if table.digest != expected:
+            raise RunLifecycleError(f"Tabular input changed at {path}. Review the table and batch before replanning.")
+
+    def review(manifest: dict, prepared: bool) -> set[str]:
+        nonlocal reviewed_batch
+        kind = manifest.get("slice")
+        if kind not in {"bids", "tabular"} or "plan_identity" not in manifest:
+            raise RunLifecycleError("Expected a reviewed project SLURM plan. Use rp run slurm with a fresh ID.")
+        check_inventory(root, manifest, staged=prepared)
+        verify_plan_identity(
+            manifest, execute_script=(root / "execute.sh").read_bytes() if kind == "tabular" else None,
+            slurm_script=(root / "submit.sbatch").read_bytes(),
+        )
+        if kind == "bids":
+            reviewed_batch = bids_run.check_inputs(context, root, manifest, reviewed_batch=reviewed_batch)
+        else:
+            digests = manifest["source_digests"]
+            if manifest["workflow"]["action"] == "analysis":
+                command, = manifest["plan"]["commands"]
+                source = command[command.index("--table") + 1]
+            else:
+                source = manifest["dataset"]["feature_table"]
+                check_table(workspace / manifest["batch"]["path"], digests["batch_sha256"])
+            check_table(workspace / source, digests["input_table_sha256"])
+        return set(stage_options(workspace, root, manifest)["run_files"])
+
+    return staging.stage(root, workspace, options=options, execute=execute, transfer=transfer, review=review)

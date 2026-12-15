@@ -15,6 +15,7 @@ import subprocess
 from typing import Any, Callable
 
 from ._yaml import write_yaml
+from .manifest import verify_stage_files
 from .connection import ResolvedHpcConnection, build_manifest_hpc_connection_hint, resolve_hpc_connection
 from .ssh import build_ssh_command
 from .submission import checked_submission, render_submit_command
@@ -26,6 +27,8 @@ from .transfers import build_rsync_pull_command as build_profile_rsync_pull_comm
 
 _INVALID_VERIFICATION = "Invalid remote path verification reply. Check SSH output and retry verification."
 Runner = Callable[..., subprocess.CompletedProcess[str]]
+_FILE_ONLY = ("--no-recursive", "--no-links", "--no-devices", "--no-specials", "--")
+_SOURCE_TYPES = {"file": stat.S_ISREG, "directory": stat.S_ISDIR}
 
 
 def resolve_remote_run_root(*, run_id: str, remote_workspace_root: str | None, remote_artifacts_root: str | None) -> str:
@@ -135,7 +138,7 @@ def render_stage_commands(
         policies = _review_exclusions(workspace_root_path, provision)
         # Keep the destination and SSH options. /./ marks where rsync starts preserving subdirectories.
         run_command[-2:-1] = [
-            "--relative", "--no-recursive", "--no-links", "--no-devices", "--no-specials", "--",
+            "--relative", *_FILE_ONLY,
             *(f"{stage_dir}/./{name}" for name in run_files),
         ]
     push_commands.append(
@@ -309,7 +312,10 @@ def _stage_steps(plan: dict) -> list[dict]:
             or any(entry.get(key) is not None and not isinstance(entry[key], str) for key in ("scope", "label"))
         ):
             raise ValueError("Invalid stage command. Replan with a fresh ID.")
-        steps.append({"command": argv.copy(), "scope": entry.get("scope") or "", "label": entry.get("label") or ""})
+        steps.append({
+            "command": argv.copy(), "scope": entry.get("scope") or "",
+            "label": entry.get("label") or "", "kind": entry.get("kind"),
+        })
     return steps
 
 
@@ -352,6 +358,34 @@ def stage_recovery(plan: dict) -> str:
     )
 
 
+def _shared_source(path: Path, *, strict: bool) -> Path:
+    try:
+        return path.resolve(strict=strict)
+    except RuntimeError as exc:
+        raise ValueError("Cannot resolve shared transfer source. Check for link loops.") from exc
+
+
+def _shared_kind(entry: dict) -> str:
+    kind = entry.get("kind")
+    if not isinstance(kind, str) or kind not in _SOURCE_TYPES:
+        raise ValueError("Declare each shared transfer kind as file or directory.")
+    return kind
+
+
+def _check_shared_push(entry: dict) -> None:
+    kind = _shared_kind(entry)
+    argv = entry["command"]
+    if len(argv) < 3 or not Path(argv[-2]).is_absolute():
+        raise ValueError("Missing canonical source for a shared transfer.")
+    if kind == "file" and tuple(argv[-(len(_FILE_ONLY) + 2) : -2]) != _FILE_ONLY:
+        raise ValueError("Shared file transfer lacks nonrecursive options. Replan with a fresh ID.")
+    source = Path(argv[-2])
+    if _shared_source(source, strict=True) != source:
+        raise ValueError(f"Shared transfer source redirected: {source}")
+    if not _SOURCE_TYPES[kind](source.lstat().st_mode):
+        raise ValueError(f"Expected a shared {kind} at {source}. Review the source and replan.")
+
+
 def execute_stage_plan(plan: dict[str, Any]) -> dict[str, Any]:
     executed = []
 
@@ -361,6 +395,8 @@ def execute_stage_plan(plan: dict[str, Any]) -> dict[str, Any]:
     try:
         steps = _stage_steps(plan)
         pushes = plan.get("push_commands", [])
+        policies = [(Path(item["path"]), item["sha256"]) for item in plan.get("exclude_policies", [])]
+        run_step = None
         if "remote_roots" in plan:
             roots = plan["remote_roots"]
             if "runtime_directories" not in roots:
@@ -371,14 +407,20 @@ def execute_stage_plan(plan: dict[str, Any]) -> dict[str, Any]:
                 or pushes[0].get("destination") != roots["remote_run_root"]
             ):
                 return failure("Incomplete remote run preparation. Replan with a fresh ID.")
+            run_step = len(plan["prepare_commands"])
+            for entry in steps[run_step + 1:]:
+                _check_shared_push(entry)
         elif pushes and pushes[0].get("scope") == "run":
             return failure("The stage plan predates exclusive run directories. Replan with a fresh ID.")
-        for entry in steps:
-            if entry.get("scope") and entry["scope"] != "run":
-                for policy in plan.get("exclude_policies", []):
-                    path = Path(policy["path"])
-                    if _policy_digest(path) != policy["sha256"]:
+        # Only the first push after preparation is the run. Shared scopes have user-defined names.
+        for index, entry in enumerate(steps):
+            if index == run_step and "files_sha256" in plan:
+                verify_stage_files(plan)
+            if run_step is not None and index > run_step:
+                for path, digest in policies:
+                    if _policy_digest(path) != digest:
                         return failure(f"Transfer exclusion file changed: {path}")
+                _check_shared_push(entry)
             result = _run_command(entry["command"].copy(), scope=entry["scope"], label=entry["label"], stage=True)
             if isinstance(result, dict) and type(result.get("returncode")) is not int:
                 result = result | {"returncode": None}
@@ -788,7 +830,8 @@ def _build_scope_push_command(
     entry: dict[str, Any],
     review_exclusions: bool,
 ) -> dict[str, Any]:
-    source_path = (workspace_root / entry["source"]).resolve()
+    kind = _shared_kind(entry)
+    source_path = _shared_source(workspace_root / entry["source"], strict=False)
     destination_path = _resolve_remote_destination_path(
         remote_workspace_root=remote_workspace_root,
         destination=entry["destination"],
@@ -799,8 +842,10 @@ def _build_scope_push_command(
         source=source_path,
         destination=destination_path,
         exclude_files=filters,
-        source_is_directory=entry.get("kind", "directory") == "directory",
+        source_is_directory=kind == "directory",
     )
+    if kind == "file":
+        command[-2:-2] = _FILE_ONLY
     if review_exclusions:
         applied = [value for flag, value in zip(command, command[1:]) if flag == "--exclude-from"]
         if applied != [str(path) for path in filters]:
@@ -808,7 +853,7 @@ def _build_scope_push_command(
     return {
         "scope": scope_name,
         "label": entry["label"],
-        "kind": entry["kind"],
+        "kind": kind,
         "source": entry["source"],
         "destination": entry["destination"],
         "exclude_files": list(entry.get("exclude_files", [])),
@@ -1000,7 +1045,7 @@ def _prepare_run_command(
             if not destination_path:
                 continue
             destination = PurePosixPath(destination_path)
-            required.append(str(destination if entry.get("kind", "directory") == "directory" else destination.parent))
+            required.append(str(destination if _shared_kind(entry) == "directory" else destination.parent))
     # A plain mkdir claims the final name. Losing contenders must stop before any transfer.
     run = PurePosixPath(remote_run_root)
     command = f"mkdir -p {shlex.quote(str(run.parent))} && mkdir {shlex.quote(remote_run_root)}"

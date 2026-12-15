@@ -614,11 +614,13 @@ class HpcCliTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
         self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
         workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        run = workspace / "local"
+        run = workspace / "demo"
         run.mkdir()
+        (run / "submit.sbatch").write_text("#!/bin/sh\n")
         write_status(run, {"run_id": "demo", "state": "planned"})
         write_run_manifest(run, {
             "run_id": "demo", "execution": {"mode": "slurm", "command": []},
+            "slurm": {"script_path": "demo/submit.sbatch"},
             "hpc": {"ssh_host": "example-hpc", "remote_run_root": "/remote/runs/demo"},
         })
 
@@ -641,7 +643,10 @@ class HpcCliTests(unittest.TestCase):
                 remote + "//logs", remote + "/./logs", " " + remote, [remote], True, "", None,
             ):
                 path = value + "/slurm-%j.out" if log_file and isinstance(value, str) and value else value
-                changed = {"slurm": {"jobspec": {field: path}}} if log_file else {"execution": {field: path}}
+                changed = (
+                    {"slurm": manifest["slurm"] | {"jobspec": {field: path}}} if log_file
+                    else {"execution": manifest["execution"] | {field: path}}
+                )
                 write_run_manifest(run, manifest | changed)
                 with self.subTest(field=field, value=value), mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as child:
                     code, report = cli("--execute")
@@ -650,8 +655,8 @@ class HpcCliTests(unittest.TestCase):
                     child.assert_not_called()
 
         write_run_manifest(run, manifest | {
-            "execution": {"log_dir": remote, "output_dir": remote + "/outputs", "work_dir": remote + "/work"},
-            "slurm": {"jobspec": {"log_out": remote + "/logs/slurm-%j.out", "log_err": remote + "/slurm-%j.err"}},
+            "execution": manifest["execution"] | {"log_dir": remote, "output_dir": remote + "/outputs", "work_dir": remote + "/work"},
+            "slurm": manifest["slurm"] | {"jobspec": {"log_out": remote + "/logs/slurm-%j.out", "log_err": remote + "/slurm-%j.err"}},
         })
         with mock.patch("subprocess.run", side_effect=_completed_stage):
             code, report = cli("--execute")
@@ -678,8 +683,8 @@ class HpcCliTests(unittest.TestCase):
             self.assertEqual(child.call_args.args[0][-1], f"cd {remote} && sbatch --parsable submit.sbatch")
 
     def test_stage_destination_failures_stop_and_identify_remote_directory(self):
-        _, cli = self._stage_destination_fixture()
         for outcome in (OSError("no reply"), 1, 255, False, None, b"0"):
+            _, cli = self._stage_destination_fixture()
             response = outcome if isinstance(outcome, OSError) else mock.Mock(returncode=outcome)
             with self.subTest(response=outcome), mock.patch("subprocess.run", side_effect=[response]) as child:
                 code, report = cli("--execute")
@@ -720,7 +725,9 @@ class HpcCliTests(unittest.TestCase):
                 with self.subTest(field=field, value=path), mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as child:
                     write_run_manifest(run, manifest | {"hpc": hpc | {field: path}})
                     if path == "relative" or " " in path:
-                        self.assertEqual(cli()[0], 0)
+                        preview_root, preview = self._stage_destination_fixture()
+                        write_run_manifest(preview_root, manifest | {"hpc": hpc | {field: path}})
+                        self.assertEqual(preview()[0], 0)
                     code, report = cli("--execute")
                     self.assertNotEqual(code, 0)
                     child.assert_not_called()
@@ -731,6 +738,12 @@ class HpcCliTests(unittest.TestCase):
             child.assert_not_called()
 
         for kind in ("file", "directory"):
+            run, cli = self._stage_destination_fixture()
+            source = run.parent / "source"
+            if kind == "file":
+                source.touch()
+            else:
+                source.mkdir()
             for dest in ("runs", "/remote/runs/demo", "runs/demo/submit.sbatch", "other/../runs", "", "/"):
                 entry = {"source": "source", "kind": kind, "label": "shared", "destination": dest}
                 provision = {"remote_workspace_root": "/remote", "scopes": [{"name": "shared", "entries": [entry]}]}
@@ -741,12 +754,13 @@ class HpcCliTests(unittest.TestCase):
             entry["destination"] = "runs/demo-other"
             write_run_manifest(run, manifest | {"provision": provision})
             with mock.patch("subprocess.run", side_effect=_completed_stage) as child:
-                self.assertEqual(cli("--execute")[0], 0)
+                code, report = cli("--execute")
+                self.assertEqual(code, 0, report)
                 self.assertEqual(child.call_count, 3)
 
     def test_stage_default_plans_without_remote_calls_and_execute_runs_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            workspace_root = Path(tmp_dir) / "workspace"
+            workspace_root = Path(tmp_dir).resolve() / "workspace"
             run_root = workspace_root / "artifacts" / "runs" / "unit-stage"
             stage_source = workspace_root / "artifacts" / "runs" / "unit-stage" / "submit.sbatch"
             scope_source = workspace_root / "packages" / "research-core"
@@ -807,11 +821,11 @@ class HpcCliTests(unittest.TestCase):
 
         plan_report = json.loads(plan_stdout.getvalue())
         report = json.loads(stdout.getvalue())
-        self.assertEqual(plan_exit_code, 0)
+        self.assertEqual(plan_exit_code, 0, plan_report)
         self.assertNotIn("execution", plan_report)
         self.assertEqual(
             plan_report["local_files_written"],
-            [*plan_report["staged_files"], str(run_root.resolve() / "hpc" / "stage-plan.yaml")],
+            [*plan_report["staged_files"], str(run_root.resolve() / "hpc/stage-plan.yaml"), str(run_root.resolve() / "status.yaml")],
         )
         plan_run_mock.assert_not_called()
         self.assertEqual(exit_code, 0)
@@ -827,7 +841,7 @@ class HpcCliTests(unittest.TestCase):
 
     def test_submit_default_only_renders_plan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            run_root = Path(tmp_dir) / "run"
+            run_root = Path(tmp_dir).resolve() / "unit-submit"
             write_run_manifest(
                 run_root,
                 {
@@ -843,7 +857,7 @@ class HpcCliTests(unittest.TestCase):
                     exit_code = main(["submit", "--run-root", str(run_root)])
 
             report = json.loads(stdout.getvalue())
-            self.assertEqual(exit_code, 0)
+            self.assertEqual(exit_code, 0, report)
             self.assertFalse(report["executed"])
             self.assertNotIn("execution", report)
             run_mock.assert_not_called()
@@ -852,10 +866,11 @@ class HpcCliTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
         self.enterContext(mock.patch("subprocess.run", side_effect=AssertionError))
         self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        command = ["ssh", "example", "cd /run && sbatch --parsable submit.sbatch"]
-        write_run_manifest(root, {"run_id": "run", "hpc": {"submit_command": command}})
-        write_status(root, {"run_id": "run", "state": "staged"})
+        root, cli = self._stage_destination_fixture()
+        with mock.patch("subprocess.run", side_effect=_completed_stage):
+            code, report = cli("--execute")
+        self.assertEqual(code, 0)
+        command = report["submit_command"]
         valid = {"command": command, "job_id": "517", "cluster": "site", "ok": True,
                  "stdout": "517;site", "stderr": "", "returncode": 0}
         for reply in (valid, None, [], OSError("lost reply"), valid | {"stdout": b"517;site"},
@@ -881,23 +896,18 @@ class HpcCliTests(unittest.TestCase):
                     self.assertIn("scheduler", execution["error"])
 
     def test_submit_execute_runs_manifest_command_once_and_extracts_job_id(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            run_root = Path(tmp_dir) / "run"
-            command = ["ssh", "example-hpc", "cd remote/run && sbatch submit.sbatch"]
-            write_run_manifest(
-                run_root,
-                {
-                    "run_id": "unit-submit",
-                    "execution": {"mode": "slurm"},
-                    "hpc": {"submit_command": command},
-                },
-            )
-            write_status(run_root, {"run_id": "unit-submit", "state": "staged"})
-            stdout = io.StringIO()
-            completed = mock.Mock(args=command, returncode=0, stdout="Submitted batch job 12345\n", stderr="")
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed) as run_mock:
-                with contextlib.redirect_stdout(stdout):
-                    exit_code = main(["submit", "--run-root", str(run_root), "--execute"])
+        run_root, cli = self._stage_destination_fixture()
+        command = ["ssh", "example-hpc", "cd /remote/runs/demo && sbatch --parsable submit.sbatch"]
+        manifest = load_yaml(run_root / "run-manifest.yaml")
+        manifest["hpc"]["submit_command"] = command
+        write_run_manifest(run_root, manifest)
+        with mock.patch("subprocess.run", side_effect=_completed_stage):
+            self.assertEqual(cli("--execute")[0], 0)
+        stdout = io.StringIO()
+        completed = mock.Mock(args=command, returncode=0, stdout="12345\n", stderr="")
+        with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed) as run_mock:
+            with contextlib.redirect_stdout(stdout):
+                exit_code = main(["submit", "--run-root", str(run_root), "--execute"])
 
         report = json.loads(stdout.getvalue())
         self.assertEqual(exit_code, 0)
@@ -989,7 +999,7 @@ class HpcCliTests(unittest.TestCase):
 
     def test_stage_reports_clean_error_when_connection_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            workspace_root = Path(tmp_dir) / "workspace"
+            workspace_root = Path(tmp_dir).resolve() / "workspace"
             run_root = workspace_root / "artifacts" / "runs" / "unit-stage-missing"
             stage_source = run_root / "submit.sbatch"
             stage_source.parent.mkdir(parents=True, exist_ok=True)

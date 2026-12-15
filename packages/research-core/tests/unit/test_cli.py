@@ -3332,14 +3332,147 @@ class CoreCliTests(unittest.TestCase):
             cli("old", "--execute")
 
         cli("inspected")
-        code, _ = self._run_cli_for_workspace(
-            ["hpc", "stage", "--run-id", "inspected"],
-            workspace_root=runs.parents[1], artifact_root=runs.parent, extra_env=SLURM_ROOTS,
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(load_yaml(runs / "inspected/status.yaml")["state"], "stage-prepared")
-        with self.assertRaises(SystemExit):
-            cli("inspected", "--execute")
+        before = _filesystem_snapshot(runs)
+        with self.assertRaisesRegex(SystemExit, "rp run submit"):
+            self._run_cli_for_workspace(
+                ["hpc", "stage", "--run-id", "inspected"],
+                workspace_root=runs.parents[1], artifact_root=runs.parent, extra_env=SLURM_ROOTS,
+            )
+        self.assertEqual(_filesystem_snapshot(runs), before)
+        with (
+            mock.patch.object(core_cli, "execute_stage_plan", side_effect=_successful_stage),
+            mock.patch.object(core_cli, "execute_submit_plan", side_effect=_successful_submit),
+        ):
+            self.assertEqual(cli("inspected", "--execute")[0], 0)
+
+    def test_separate_stage_checks_managed_plans_before_writing(self):
+        runs, table, _, _ = self._tabular_submit_fixture()
+        root = runs.parents[1]
+        options = dict(workspace_root=root, artifact_root=runs.parent, extra_env=SLURM_ROOTS)
+        config = self._write_ssh_profile_config(root)
+        profile = ["--profile", "interactive-login", "--config", str(config)]
+        for case in ("table", "batch", "script", "identity", "profile", "claim", "extra", "duplicate", "alias"):
+            with self.subTest(case=case):
+                run = runs / case
+                args = ["--run-id", case]
+                self._run_cli_for_workspace(["run", "slurm", "train", "model", *args, *profile], **options)
+                manifest = load_yaml(run / "run-manifest.yaml")
+                if case in ("table", "batch", "script"):
+                    path = {"table": table, "batch": root / manifest["batch"]["path"], "script": run / "execute.sh"}[case]
+                    path.write_bytes(path.read_bytes() + b"\n")
+                elif case == "identity":
+                    del manifest["plan_identity"]
+                    write_yaml(run / "run-manifest.yaml", manifest)
+                elif case == "profile":
+                    config.write_text(config.read_text().replace("cluster.example", "other.example"))
+                elif case == "claim":
+                    run.with_name(f".{case}.claim").mkdir()
+                elif case == "extra":
+                    (run / "extra").touch()
+                elif case == "duplicate":
+                    args.extend(["--run-id", case])
+                elif case == "alias":
+                    args = ["--run-i", case]
+                before = _filesystem_snapshot(run)
+                with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                    self._run_cli_for_workspace(["hpc", "stage", *args, "--execute"], **options)
+                self.assertEqual(before, _filesystem_snapshot(run))
+                if case in ("table", "batch"):
+                    path.write_bytes(path.read_bytes()[:-1])
+
+    def test_separate_stage_handoff_for_training_evaluation_and_analysis(self):
+        from research_platform.hpc.cli import main as hpc_cli
+
+        runs, _, _, _ = self._tabular_submit_fixture()
+        workspace = runs.parents[1]
+        options = dict(workspace_root=workspace, artifact_root=runs.parent, extra_env=SLURM_ROOTS)
+        profile = ["--profile", "interactive-login", "--config", str(self._write_ssh_profile_config(workspace))]
+        for name, route in (
+            ("fit", ["train", "model"]), ("score", ["evaluate", "model", "--input-run", "fit"]),
+            ("stats", ["analysis", "tabular", "--analysis", "summary"]), ("prep", ["preprocess", "tabular"]),
+        ):
+            self._run_cli_for_workspace(["run", "slurm", *route, "--run-id", name, *profile], **options)
+
+        for name in ("fit", "score", "stats", "prep"):
+            run = runs / name
+            stage = ["hpc", "stage", "--run-id", name]
+            standalone = ["--run-root", str(run), "--execute"]
+            with self.subTest(name=name), redirect_stdout(io.StringIO()):
+                self.assertNotEqual(hpc_cli(["stage", "--workspace-root", str(workspace), *standalone]), 0)
+                self.assertFalse((run / "hpc").exists())
+                self.assertEqual(self._run_cli_for_workspace(stage, **options)[0], 0)
+                with mock.patch.object(core_cli, "execute_stage_plan", side_effect=_successful_stage) as transfer:
+                    self.assertEqual(self._run_cli_for_workspace([*stage, *profile, "--execute"], **options)[0], 0)
+                    transfer.assert_called_once()
+                with mock.patch("research_platform.hpc.cli.execute_submit_plan", side_effect=_successful_submit) as dispatch:
+                    self.assertEqual(hpc_cli(["submit", *standalone]), 0)
+                    dispatch.assert_called_once()
+                    self.assertEqual(dispatch.call_args.args[0]["submit_command"], transfer.call_args.args[0]["submit_command"])
+
+    def test_separate_stage_preprocessing_preserves_the_reviewed_batch(self):
+        from research_platform.hpc.cli import main as hpc_cli
+
+        runs, source, cli = self._bids_submission_fixture()
+        options = dict(workspace_root=runs.parents[1], artifact_root=runs.parent, extra_env=SLURM_ROOTS)
+        for name, filters in (("all", []), ("selected", ["--subject-id", "001"])):
+            run = runs / name
+            cli("slurm", name, *filters)
+            stage = ["hpc", "stage", "--run-id", name]
+            local = run / "inputs/discovered_batch-filtered.tsv" if filters else source
+            original = local.read_bytes()
+            self.assertEqual(self._run_cli_for_workspace(stage, **options)[0], 0)
+            local.write_bytes(original.replace(b"001", b"005"))
+            with self.assertRaises(SystemExit):
+                self._run_cli_for_workspace([*stage, "--execute"], **options)
+            local.write_bytes(original)
+            with mock.patch.object(core_cli, "execute_stage_plan", side_effect=_successful_stage) as transfer:
+                self.assertEqual(self._run_cli_for_workspace([*stage, "--execute"], **options)[0], 0)
+                push = transfer.call_args.args[0]["push_command"]
+                self.assertEqual(any("/./inputs/" in item for item in push), bool(filters))
+            with mock.patch("research_platform.hpc.cli.execute_submit_plan", side_effect=_successful_submit), redirect_stdout(io.StringIO()):
+                self.assertEqual(hpc_cli(["submit", "--run-root", str(run), "--execute"]), 0)
+
+    def test_separate_stage_never_recurses_into_a_replaced_feature_table(self):
+        from research_platform.hpc.remote import execute_stage_plan
+
+        runs, table, _, _ = self._tabular_submit_fixture()
+        options = dict(workspace_root=runs.parents[1], artifact_root=runs.parent, extra_env=SLURM_ROOTS)
+        self._run_cli_for_workspace(["run", "slurm", "train", "model", "--run-id", "fit"], **options)
+
+        def switch_table(argv, **kwargs):
+            if argv[0] == "ssh":
+                table.unlink()
+                table.mkdir()
+                (table / "unreviewed").touch()
+            return subprocess.CompletedProcess(argv, 0)
+
+        with (
+            mock.patch.object(core_cli, "execute_stage_plan", side_effect=execute_stage_plan),
+            mock.patch("subprocess.run", side_effect=switch_table) as child,
+        ):
+            code, output = self._run_cli_for_workspace(["hpc", "stage", "--run-id", "fit", "--execute"], **options)
+        self.assertFalse(any(str(table) in call.args[0] for call in child.call_args_list))
+        self.assertNotEqual(code, 0)
+        self.assertIn(str(table), json.loads(output)["execution"]["error"])
+        self.assertEqual(load_yaml(runs / "fit/status.yaml")["state"], "stage-failed")
+
+    def test_separate_stage_keeps_alternate_profile_inspection_read_only(self):
+        runs, _, cli = self._bids_submission_fixture()
+        workspace = runs.parents[1]
+        config = self._write_ssh_profile_config(workspace)
+        for target in ("example-hpc", ""):
+            name = target or "offline"
+            cli("slurm", name, "--subject-id", "001", roots=SLURM_ROOTS | {"RP_HPC_HOST": target})
+            args = ["hpc", "stage", "--run-id", name, "--profile", "robot-login", "--config", str(config)]
+            options = dict(workspace_root=workspace, artifact_root=runs.parent, extra_env=SLURM_ROOTS)
+            before = _filesystem_snapshot(runs)
+            code, output = self._run_cli_for_workspace(args, **options)
+            self.assertEqual(code, 0)
+            self.assertIn("robot@cluster.example", output)
+            self.assertIn("replan", output.lower())
+            with self.assertRaises(SystemExit):
+                self._run_cli_for_workspace([*args, "--execute"], **options)
+            self.assertEqual(before, _filesystem_snapshot(runs))
 
     def test_managed_run_transfer_lists_only_reviewed_files_and_preserves_scope_filters(self):
         for bids in (False, True):

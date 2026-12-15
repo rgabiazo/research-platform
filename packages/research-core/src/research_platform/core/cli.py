@@ -47,7 +47,6 @@ from research_platform.hpc.remote import (
     stage_failure_code,
     stage_recovery,
     transfer_succeeded,
-    validate_stage_destinations,
     verification_paths,
     verified_path_status,
     verify_remote_paths,
@@ -1010,7 +1009,11 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     ):
         command = hpc_subparsers.add_parser(name, help=help_text, description=description)
-        command.add_argument("--run-id", required=True, help="Run id created by rp run ...")
+        if name == "stage":
+            command.allow_abbrev = False
+        command.add_argument(
+            "--run-id", required=True, action=_RunSelector if name == "stage" else "store", help="Run id created by rp run ...",
+        )
         if name == "status":
             command.add_argument(
                 "--live",
@@ -1030,11 +1033,11 @@ def _build_parser() -> argparse.ArgumentParser:
                 if name == "pull"
                 else "Explicitly execute the rendered sync command(s)."
             )
-            command.add_argument("--execute", action="store_true", help=execute_help)
+            command.add_argument("--execute", action="count" if name == "stage" else "store_true", help=execute_help)
             if name == "pull":
                 command.add_argument("--subpath", default=None, help="Optional relative directory under the remote run root.")
                 command.add_argument("--destination", default=None, help="Optional local destination directory.")
-            _add_hpc_profile_args(command)
+            _add_hpc_profile_args(command, action=_RunSelector if name == "stage" else "store")
         command.set_defaults(handler=handler)
 
     doctor = hpc_subparsers.add_parser(
@@ -4375,39 +4378,17 @@ def _handle_run_submit(args: argparse.Namespace) -> int:
 
 
 def _handle_hpc_stage(args: argparse.Namespace) -> int:
-    context = _workspace_context()
-    manifest, status, run_root_path = _load_run(context, args.run_id)
+    if (args.execute or 0) > 1:
+        raise SystemExit("Supply --execute only once.")
     try:
-        if args.execute:
-            validate_stage_destinations(manifest)
-        plan = build_stage_plan(
-            workspace_root=context["workspace_root"],
-            run_root=run_root_path,
-            manifest=manifest,
-            status=status,
-            exclude_file=context["workspace_root"] / "ops" / "sync" / "rsync" / "exclude.txt",
-            profile_name=getattr(args, "profile", None),
-            role=getattr(args, "role", None),
-            config_path=getattr(args, "config", None),
+        report = remote_run.stage_managed(
+            _workspace_context(), args.run_id, options=dict(profile_name=args.profile, role=args.role, config_path=args.config),
+            execute=bool(args.execute), transfer=execute_stage_plan,
         )
-    except ValueError as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
         raise SystemExit(str(exc)) from exc
-    next_status = dict(plan["status"])
-    report = dict(plan["report"])
-    if getattr(args, "execute", False):
-        execution = execute_stage_plan(report)
-        report["execution"] = execution
-        next_status["last_updated"] = _timestamp()
-        next_status["state"] = "staged" if execution.get("ok") else "stage-failed"
-    write_status(run_root_path, next_status)
-    _record_local_files_written(
-        report,
-        run_root_path / "hpc" / "stage-plan.yaml",
-        *(Path(path) for path in report.get("staged_files", [])),
-        run_root_path / "status.yaml",
-    )
     print(json.dumps(report, indent=2))
-    return int(report.get("execution", {}).get("returncode", 0))
+    return int(report.get("returncode", 0))
 
 
 def _handle_hpc_status(args: argparse.Namespace) -> int:

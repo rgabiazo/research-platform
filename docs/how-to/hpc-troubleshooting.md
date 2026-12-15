@@ -147,7 +147,11 @@ remote cancellation.
 ## Remote run directory or transfer failure
 
 If staging fails, preserve the local plan, status and reported remote
-path. Compare the run ID, SSH target, remote manifest if present and
+path. Interrupted separate staging can leave `staging` status or a
+`.<run-id>.claim` directory beside the run. Check for an active writer
+and keep the claim and `hpc/transfer.json` if present. Standalone
+submission requires both `staged` status and the matching receipt.
+Compare the run ID, SSH target, remote manifest if present and
 scheduler history. Ask the site operator to confirm ownership if needed.
 An existing directory may belong to another client. A lost SSH reply
 can leave a directory behind even if no files were transferred.
@@ -192,8 +196,9 @@ First create a matching local `rp run slurm` plan under a separate
 original manifest's effective `batch.filters`, including project and stage
 defaults. For session selection, use the original configuration. Run
 commands have no `--session-id` flag. Use `--row-run-id` for the acquisition
-and `--run-id` for the separate inspection ID. The command below writes a
-local stage plan and changes its status to `stage-prepared`.
+and `--run-id` for the separate inspection ID. Plan with the same profile
+and role as the command below so it writes a local stage plan and changes
+the status to `stage-prepared`. A different profile only displays commands.
 
 ```bash
 rp hpc stage \

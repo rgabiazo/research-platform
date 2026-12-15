@@ -43,8 +43,7 @@ The workspace CLI stays orchestration-only:
 - `rp hpc sync project --project <project> [--profile <profile>] [--role <role>] [--config <path>]`
 - `rp hpc sync data --project <project> [--selected-only --batch <batch> [--workflow <workflow>]] [--profile <profile>] [--role <role>] [--config <path>]`
 - `rp hpc verify data --project <project> [--batch <batch>] [--workflow <workflow>] [--subject-id <subject>] [--session-id <session>] [--task-id <task>] [--run-id <row-run-id>] [--profile <profile>] [--role <role>] [--config <path>]` (checks remote paths over SSH after local resolution)
-- `rp hpc stage --run-id <run_id> [--profile <profile>] [--role <role>] [--config <path>]`
-- `rp hpc stage --run-id <run_id> --execute [--profile <profile>] [--role <role>] [--config <path>]`
+- `rp hpc stage --run-id <run_id> [--execute] [--profile <profile>] [--role <role>] [--config <path>]`
 - `rp hpc status --run-id <run_id>`
 - `rp hpc status --run-id <run_id> --live` (immediately uses SSH for one `squeue` query)
 - `rp hpc pull --run-id <run_id> [--profile <profile>] [--role <role>] [--config <path>]`
@@ -125,7 +124,7 @@ Operational notes:
 - Layer A still runs when unrelated project validation issues are present.
 - A missing or empty default batch can trigger adapter discovery when you omit `--batch`. Explicit batches must exist and contain rows.
 - With no explicit workflow or batch, verification can report only root checks when adapter inputs are unavailable. Review the number of rows checked.
-- `rp hpc stage/pull/cancel` operate on a planned run and write local plan/status files under `artifacts/runs/<run_id>/hpc/`. Stage and pull require `--execute` for remote operations. Cancel has no `--execute` option: it records local `cancel-requested` state and may render a proposed `scancel` command, but it never runs `scancel` or confirms cancellation.
+- `rp hpc stage` prepares a separate local transfer for a reviewed `rp run slurm` plan. A preview for a different SSH profile is read-only. Stage plans live under `hpc/` and `status.yaml` lives at the run root. Stage and pull require `--execute` for remote operations. Cancel has no `--execute` option: it records local `cancel-requested` state and may render a proposed `scancel` command, but it never runs `scancel` or confirms cancellation.
 - `rp hpc status --run-id <run_id>` reports only the local status recorded for that run and invokes no subprocess. It does not prove scheduler state.
 - `rp hpc status --run-id <run_id> --live` immediately loads the SSH profile, contacts the host, and runs one `squeue` query. It does not run `sacct`, reconcile terminal accounting, or prove output completeness. Empty `squeue` is reported as the deliberately ambiguous `not-found-or-completed`; inspect the scheduler payload's `checked` and `ok` values rather than treating a successful CLI invocation as job success.
 - Check the final exit status of each runtime command. [fMRIPost-AROMA 0.0.12](https://github.com/nipreps/fmripost-aroma/blob/0.0.12/src/fmripost_aroma/cli/run.py#L155-L209) can log “finished successfully” before report generation fails. The unit runner waits for each command to exit and stops on the first failure. Even after a zero exit, verify the expected derivatives and reports for each selected run.
@@ -382,12 +381,45 @@ review it first, omit `--execute` and authorize the saved ID later.
 - For tabular analysis, start with `run submit` and repeat the same
   project, analysis and connection options when adding `--execute`.
 
-Only a planned, jobless SLURM run is eligible. Keep a separate ID for
-`rp hpc stage` inspections. Even without `--execute`, staging changes the
-status to `stage-prepared`. If the plan lacks reviewed commands or an SSH
-target, uses relative remote paths or came from `--dry-run`, check local
-status, scheduler jobs and remote files before replanning with a fresh
-ID. Do the same if a claim remains or a transfer fails.
+Only a planned, jobless SLURM run is eligible. Keep plans created by
+`rp run submit` on that route. If a plan lacks reviewed commands, uses
+relative remote paths or came from `--dry-run`, check local status,
+scheduler jobs and remote files before replanning with a fresh ID. Do the
+same if a claim remains or a transfer fails.
+
+### Separate staging and submission
+
+For a project plan created by `rp run slurm`, use `rp hpc stage`. The
+standalone `research-hpc stage` command accepts only
+[plain standalone runs](../../packages/research-hpc/README.md#staging-a-remote-run).
+Use the original SSH host or profile. A preview for another profile or
+a profile supplied to a plan without a target prints commands only.
+Create a fresh SLURM plan with the intended connection before transferring.
+
+A preview for the reviewed target prepares `hpc/stage/` and
+`hpc/stage-plan.yaml` and changes the status to `stage-prepared`.
+Use a separate run ID for inspections if you intend to use `rp run submit`.
+Keep the run directory, scripts, inputs and transfer settings unchanged.
+`--execute` authorizes the transfer, including local preparation if needed.
+The following example assumes a matching planned run and the default
+artifacts root. Run each line separately and inspect its result.
+
+```bash
+rp hpc stage --run-id "$RUN_ID" --execute
+research-hpc submit --run-root "artifacts/runs/$RUN_ID" --execute
+```
+
+Only proceed to the second command after successful transfer and after
+checking that the job has not already been submitted. It rechecks the
+local stage and `hpc/transfer.json`, then sends the reviewed submission
+command without repeating transfers. It requires both `staged` status
+and the matching receipt. It checks the run-local payload without
+rereading a table or unfiltered batch TSV outside the run directory.
+Record the printed job ID and cluster yourself. Standalone submission
+does not record scheduler acceptance locally or prevent a later duplicate.
+Never repeat it after a lost reply without checking the scheduler first.
+
+### Remote directories and transfer checks
 
 Planning reserves no remote space. Only with `--execute` does `rp run submit`
 or `rp hpc stage` reserve the remote run directory. The SSH command uses
@@ -404,16 +436,22 @@ records](hpc-troubleshooting.md#remote-run-directory-or-transfer-failure)
 before attempting another run. Regenerate older plans that used
 `mkdir -p` for the final directory with a fresh ID.
 
-For `run submit`, the run transfer lists the reviewed manifest and SLURM
-script, plus `execute.sh` for tabular analysis or the filtered TSV for a
+The run transfer lists the reviewed manifest and SLURM script, plus
+`execute.sh` for tabular workflows or the filtered TSV for a
 filtered BIDS run. Shared exclusion rules do not apply to this file list.
-The staged manifest omits the local `submission_identity` that covers the
+For `rp run submit`, the staged manifest omits the local `submission_identity` that covers the
 staged files. Keep these files and run controls free of links.
+
+Before SSH and each shared push, staging checks that the resolved source
+matches the planned file or directory type. Shared file pushes disable
+recursion and copying links, devices and special files. If an older plan
+lacks these safeguards, reconcile prior activity and replan with a fresh ID.
 
 Shared transfers still use their own `--exclude-from` files under
 `ops/sync/rsync/`. Review the rules for any required code or data they
-might omit. Keep these files unchanged and free of links. The CLI checks
-the reviewed rules before shared transfers and rechecks the local batch
+might omit. Keep these files unchanged and free of links. Separate staging
+checks project inputs and local controls before and after transfer.
+`rp run submit` checks the reviewed rules before shared transfers and rechecks the local batch
 or table, scripts, manifest, staging files, commands and rules before
 submission. Each planned transfer step must report success in order.
 Checks cover local files at those points. They do not evaluate filter
@@ -421,7 +459,7 @@ patterns, verify remote contents or identify the host behind an SSH alias.
 
 `rp run submit` and generated `research-hpc submit` plans use
 `sbatch --parsable`. Notebook jobs follow a separate submission path.
-The `submitted` run status records the acknowledged job ID and, when
+For `rp run submit`, the `submitted` status records the acknowledged job ID and, when
 supplied, the cluster. It confirms scheduler acceptance only. Check
 execution and completion separately.
 If the CLI reports `submit-uncertain` or loses the reply, [check the
