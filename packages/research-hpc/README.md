@@ -72,7 +72,9 @@ transfer receipt for the same run. It checks the local plan, run-local
 files and scripts, and the generated command. It does not reread the
 original table or an unfiltered batch TSV outside the run directory.
 Either separate staging route can supply the receipt. Older status-only
-runs require a fresh plan after reconciliation. These checks assume
+runs and plans without `submission_record` in `hpc/stage-plan.yaml` require
+reconciliation and a fresh run ID. This applies to local previews and
+transferred runs with a destination and receipt. These checks assume
 trusted local files and cooperative writers. They cannot authenticate
 forged records or guarantee atomic changes across machines.
 
@@ -133,7 +135,14 @@ Ordinary warnings are allowed. Explicit older
 `Submitted batch job` message.
 
 Review the returned command, job ID and cluster before checking job status.
-The standalone command reports the result without updating Core's run status.
+During execution, `research-hpc submit` and `rp run submit` reserve
+`.<run-id>.job` beside the run before dispatch. The directory can remain
+even if the command never reaches SLURM. Both commands sync `intent.json`,
+save a verified allocation in `acknowledgement.json` and update the local
+status. Preserve this directory even if it is empty or status writing
+failed. A partial record blocks another attempt. All clients must use
+the same persistent run storage with exclusive directory creation,
+hard links and file and directory synchronization.
 If the reply is missing or ambiguous, preserve the output and check the
 scheduler and remote directory before any further submission. The job may
 already exist. Acceptance alone does not establish execution or completion.

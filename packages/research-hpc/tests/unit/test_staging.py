@@ -12,6 +12,7 @@ import tempfile
 
 from research_platform.hpc.cli import main
 from research_platform.hpc._yaml import load_yaml, write_yaml
+from research_platform.hpc.manifest import read_status, write_status
 
 
 class StagingTests(unittest.TestCase):
@@ -20,6 +21,44 @@ class StagingTests(unittest.TestCase):
         self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
         self.process = self.enterContext(mock.patch("subprocess.run", side_effect=self.success))
         self.workspace = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="stage test "))).resolve()
+
+    def test_write_status_creates_and_updates_each_state_atomically(self):
+        for state in ("planned", "submitted", "submit-uncertain"):
+            with self.subTest(state=state):
+                run = self.workspace / state
+                status = {"run_id": state, "state": state}
+                self.assertEqual(write_status(run, status), run / "status.yaml")
+                self.assertEqual(read_status(run), status)
+                with mock.patch("os.replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+                    write_status(run, status | {"last_updated": "changed"})
+                self.assertEqual(read_status(run), status)
+                write_status(run, status | {"last_updated": "saved"})
+                self.assertEqual(read_status(run)["last_updated"], "saved")
+
+    def test_write_status_rejects_linked_and_nonregular_entries(self):
+        for case in ("symlink", "broken", "hardlink", "directory"):
+            with self.subTest(case=case):
+                run = self.workspace / case
+                run.mkdir()
+                path = run / "status.yaml"
+                other = run / "other"
+                if case != "broken":
+                    other.write_text("preserved")
+                if case == "directory":
+                    path.mkdir()
+                elif case == "hardlink":
+                    path.hardlink_to(other)
+                else:
+                    path.symlink_to(other)
+                original = path.lstat()
+                for state in ("planned", "submitted", "submit-uncertain"):
+                    with self.assertRaises(ValueError):
+                        write_status(run, {"state": state})
+                self.assertTrue(os.path.samestat(original, path.lstat()))
+                if case == "broken":
+                    self.assertFalse(other.exists())
+                else:
+                    self.assertEqual(other.read_text(), "preserved")
 
     def make_run(self, name="demo"):
         run = self.workspace / name
@@ -69,6 +108,111 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(code, 0, report)
         self.process.assert_called_once()
         self.assertEqual(self.process.call_args.args[0], report["submit_command"])
+
+    def test_submission_evidence_blocks_retry_even_after_status_reset(self):
+        for name, output, code in (("accepted", "517;site\n", 0), ("uncertain", "ambiguous", 0),
+                                   ("failed", "", 23), ("lost", None, 0)):
+            with self.subTest(name=name):
+                run = self.make_run(name)
+                self.process.side_effect = self.success
+                self.assertEqual(self.cli(run, "stage", "--execute")[0], 0)
+                staged = (run / "status.yaml").read_bytes()
+                self.process.reset_mock()
+
+                def dispatch(argv, **kwargs):
+                    if output is None:
+                        raise KeyboardInterrupt
+                    return SimpleNamespace(args=argv, returncode=code, stdout=output, stderr="")
+
+                self.process.side_effect = dispatch
+                try:
+                    status, _ = self.cli(run, "submit", "--execute")
+                except KeyboardInterrupt:
+                    self.fail("Interrupted dispatch did not return reconciliation guidance")
+                self.assertEqual(status == 0, name == "accepted")
+                (run / "status.yaml").write_bytes(staged)
+                self.process.side_effect = self.success
+                self.assertNotEqual(self.cli(run, "submit", "--execute")[0], 0)
+                self.assertNotEqual(self.cli(run, "stage", "--execute")[0], 0)
+                self.process.assert_called_once()
+                evidence = self.workspace / f".{name}.job"
+                intent = json.loads((evidence / "intent.json").read_bytes())
+                self.assertEqual(intent["command"], self.process.call_args.args[0])
+                self.assertEqual((evidence / "acknowledgement.json").exists(), name == "accepted")
+
+    def test_submit_checks_proof_after_dispatch_and_reports_known_allocation(self):
+        for fault in ("script", "status", "claim", "receipt", "root"):
+            with self.subTest(fault=fault):
+                run = self.make_run(fault)
+                self.process.side_effect = self.success
+                self.assertEqual(self.cli(run, "stage", "--execute")[0], 0)
+
+                def submit(argv, **kwargs):
+                    if fault == "claim":
+                        (self.workspace / f".{fault}.claim").rename(self.workspace / "moved")
+                    elif fault == "root":
+                        run.rename(self.workspace / "renamed")
+                        run.mkdir()
+                    elif fault == "receipt":
+                        (run / "hpc/transfer.json").unlink()
+                    elif fault == "script":
+                        (run / "submit.sbatch").write_text("altered")
+                    else:
+                        (run / "status.yaml").write_text("job_id: 72\n")
+                    return SimpleNamespace(args=argv, returncode=0, stdout="517;site\n", stderr="")
+
+                self.process.side_effect = submit
+                code, report = self.cli(run, "submit", "--execute")
+                self.assertNotEqual(code, 0)
+                self.assertEqual(report["execution"]["job_id"], "517")
+                self.assertEqual(report["execution"]["cluster"], "site")
+                self.assertIn("scheduler", report["execution"]["error"])
+                if fault == "status":
+                    self.assertEqual((run / "status.yaml").read_text(), "job_id: 72\n")
+
+    def test_submission_requires_its_own_synced_intent(self):
+        sync = os.fsync
+        for fault in ("parent", "file", "directory", "replacement"):
+            with self.subTest(fault=fault):
+                run = self.make_run(fault)
+                self.assertEqual(self.cli(run, "stage", "--execute")[0], 0)
+                evidence = self.workspace / f".{fault}.job"
+                self.process.reset_mock()
+
+                def persist(fd):
+                    if fault == "replacement" and calls.call_count == 1:
+                        evidence.rename(self.workspace / "old-evidence")
+                        evidence.mkdir()
+                    if (fault, calls.call_count) in {("parent", 1), ("file", 2), ("directory", 3)}:
+                        raise OSError("sync failed")
+                    sync(fd)
+
+                with mock.patch("os.fsync", side_effect=persist) as calls:
+                    self.assertNotEqual(self.cli(run, "submit", "--execute")[0], 0)
+                self.process.assert_not_called()
+                self.assertTrue(evidence.is_dir())
+                if fault == "replacement":
+                    self.assertEqual(list(evidence.iterdir()), [])
+                self.assertNotEqual(self.cli(run, "submit", "--execute")[0], 0)
+                self.process.assert_not_called()
+
+    def test_submission_does_not_replace_a_foreign_acknowledgement(self):
+        run = self.make_run()
+        self.assertEqual(self.cli(run, "stage", "--execute")[0], 0)
+        foreign = self.workspace / "original"
+        foreign.write_text("untouched")
+        evidence = self.workspace / ".demo.job"
+
+        def dispatch(argv, **kwargs):
+            (evidence / "acknowledgement.json").symlink_to(foreign)
+            return self.success(argv)
+
+        self.process.side_effect = dispatch
+        code, report = self.cli(run, "submit", "--execute")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(report["execution"]["job_id"], "517")
+        self.assertTrue((evidence / "acknowledgement.json").is_symlink())
+        self.assertEqual(foreign.read_text(), "untouched")
 
     def test_prepared_stage_rejects_changed_files_controls_and_claims(self):
         for case in ("script", "input", "extra", "staged", "plan", "claim", "job", "copy", "host"):

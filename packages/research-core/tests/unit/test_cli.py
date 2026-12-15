@@ -3243,6 +3243,54 @@ class CoreCliTests(unittest.TestCase):
                     self.assertIn("SSH profile config was not found", error)
                 self.assertFalse((runs / change).exists())
 
+    def test_submit_requires_run_id_for_execution(self):
+        parser = core_cli._build_parser()
+        for route in (("preprocess", "bids"), ("analysis", "bids"), ("analysis", "tabular", "--analysis", "summary")):
+            args = ["run", "submit", *route]
+            for extra, message in (([], "--run-id"), (["--run-id", "run", "--execute"], "only once")):
+                with (
+                    self.subTest(route=route, extra=extra),
+                    mock.patch.object(core_cli, "_workspace_context", side_effect=AssertionError),
+                    self.assertRaisesRegex(SystemExit, message),
+                ):
+                    request = parser.parse_args([*args, "--execute", *extra])
+                    request.handler(request)
+            output = io.StringIO()
+            with redirect_stderr(output), self.assertRaises(SystemExit):
+                parser.parse_args([*args, "--profile", ""])
+            self.assertIn("--profile", output.getvalue())
+            self.assertNotIn("BIDS label", output.getvalue())
+
+    def test_bids_submission_survives_status_failure_and_blocks_restored_plan(self):
+        runs, _, cli = self._bids_submission_fixture()
+        name = "known"
+        cli("submit", name)
+        status = runs / name / "status.yaml"
+        planned = status.read_bytes()
+        writer = core_cli.write_status
+
+        def write(root, state):
+            if state["state"] == "submitted":
+                raise OSError("write failed")
+            return writer(root, state)
+
+        with (
+            mock.patch.object(core_cli, "write_status", side_effect=write),
+            mock.patch.object(core_cli, "execute_stage_plan", side_effect=_successful_stage) as stage,
+            mock.patch.object(core_cli, "execute_submit_plan", side_effect=lambda p: _successful_submit(p, "517")) as dispatch,
+        ):
+            code, output = cli("submit", name, "--execute")
+            self.assertNotEqual(code, 0)
+            self.assertIn("517", output)
+            self.assertIn("scheduler", output)
+            ack = json.loads((runs / ".known.job/acknowledgement.json").read_bytes())
+            self.assertEqual(ack["job_id"], "517")
+            status.write_bytes(planned)
+            with self.assertRaises(SystemExit):
+                cli("submit", name, "--execute")
+            stage.assert_called_once()
+            dispatch.assert_called_once()
+
     def test_submit_acknowledgement_must_match_raw_command_and_job(self):
         for workflow in ("preprocess", "tabular"):
             if workflow == "preprocess":

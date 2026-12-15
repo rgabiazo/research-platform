@@ -14,10 +14,9 @@ import shutil
 
 from research_platform.utils.fileio import write_text_atomic
 
-from . import remote
+from . import attempts, remote
 from ._yaml import dump_yaml, parse_yaml
 from .manifest import _check_tree, _directory, _read, _regular, payload_digest, verify_stage_files
-from .submission import checked_submission
 
 
 def command_digest(commands: dict) -> str:
@@ -73,6 +72,7 @@ class _Run:
         for directory in reversed(root.parents):
             _directory(directory)
         identity = _directory(root)
+        attempts.require_unused(root)
         if os.path.lexists(root.with_name(f".{root.name}.claim")):
             raise ValueError("This run already has an execution claim. Inspect it before continuing.")
         original, current = _read(root / "run-manifest.yaml"), _read(root / "status.yaml")
@@ -169,6 +169,7 @@ def _report(run: _Run, workspace: Path, files: set[str], options: dict, *, manag
     staged_files = [str(stage / name) for name in sorted(files)]
     return {
         "run_id": root.name, "workspace_root": str(workspace), "run_identity": list(run.identity),
+        "submission_record": str(attempts.evidence_path(root)),
         "stage_dir": str(stage), "staged_files": staged_files, "managed": managed,
         "files_sha256": {name: payload_digest(root / name, run.revisions) for name in sorted(files)},
         "commands_sha256": command_digest(commands), **commands,
@@ -256,6 +257,7 @@ def stage(
         return report | {"inspection": message, "local_files_written": [], "staged_files": []}
 
     with run.claim() as check_claim:
+        attempts.require_unused(run.root)
         fresh = run.status["state"] == "planned"
         if fresh:
             _prepare(run, report)
@@ -268,6 +270,7 @@ def stage(
         try:
             _check_stage(run, inspect())
             check_claim()
+            attempts.require_unused(run.root)
             result = transfer(deepcopy(report))
             if not remote.transfer_succeeded(report, result):
                 error = result.get("error") if isinstance(result, dict) else None
@@ -296,6 +299,23 @@ def stage(
         return report | {"local_files_written": written, "execution": result, "returncode": result["returncode"]}
 
 
+def _verified_transfer(run: _Run, plan: bytes, options: dict) -> dict:
+    saved = parse_yaml(plan.decode())
+    workspace = Path(saved["workspace_root"])
+    files = set(saved["files_sha256"])
+    _inventory(run, files, prepared=True)
+    remote.validate_stage_destinations(run.manifest, require_workspace=saved["managed"])
+    report = _report(run, workspace, files, options, managed=saved["managed"])
+    _check_stage(run, report, transferred=True)
+    data = _read(run.root / "hpc/transfer.json")
+    if run.status.get("transfer_sha256") != hashlib.sha256(data).hexdigest():
+        raise ValueError("Missing or altered transfer receipt. Reconcile the run before submission.")
+    receipt = json.loads(data)
+    if receipt.get("plan_sha256") != hashlib.sha256(plan).hexdigest() or not remote.transfer_succeeded(report, receipt):
+        raise ValueError("No successful transfer for these commands.")
+    return report
+
+
 def submit(root: Path, *, options: dict, execute: bool, dispatch) -> dict:
     """Require a matching separate transfer before standalone scheduler handoff."""
     run = _Run.open(root, states={"staged"} if execute else {"planned", "stage-prepared", "staged"}, execute=execute)
@@ -306,23 +326,30 @@ def submit(root: Path, *, options: dict, execute: bool, dispatch) -> dict:
         return remote.build_submit_plan(
             manifest=run.manifest, status=run.status, workspace_root=workspace, **options,
         ) | {"executed": False}
-    with run.claim() as check_claim:
-        plan = _saved_plan(run)
-        saved = parse_yaml(plan.decode())
-        workspace = Path(saved["workspace_root"])
-        files = set(saved["files_sha256"])
-        _inventory(run, files, prepared=True)
-        remote.validate_stage_destinations(run.manifest, require_workspace=saved["managed"])
-        report = _report(run, workspace, files, options, managed=saved["managed"])
-        _check_stage(run, report, transferred=True)
-        data = _read(run.root / "hpc/transfer.json")
-        if run.status.get("transfer_sha256") != hashlib.sha256(data).hexdigest():
-            raise ValueError("Missing or altered transfer receipt. Reconcile the run before submission.")
-        receipt = json.loads(data)
-        if receipt.get("plan_sha256") != hashlib.sha256(plan).hexdigest() or not remote.transfer_succeeded(report, receipt):
-            raise ValueError("No successful transfer for these commands.")
-        request = {"run_id": run.root.name, "submit_command": report["submit_command"]}
-        run.check()
-        check_claim()
-        result = checked_submission(request, dispatch)
-        return request | {"execution": result, "executed": result.get("executed", True), "returncode": result["returncode"]}
+    result = None
+    try:
+        with run.claim() as check_claim:
+            plan = _saved_plan(run)
+            report = _verified_transfer(run, plan, options)
+            run.check()
+            check_claim()
+            request = {"run_id": run.root.name, "submit_command": report["submit_command"]}
+
+            def verify():
+                run.check()
+                if _verified_transfer(run, plan, options) != report:
+                    raise ValueError("The reviewed transfer changed.")
+                run.check()
+                check_claim()
+
+            def save_status(state, job, cluster):
+                run.transition(state, plan, transfer_sha256=run.status["transfer_sha256"], job_id=job, cluster=cluster)
+
+            result = attempts.submit_once(
+                run.root, request, stage=report, verify=verify, dispatch=dispatch, save_status=save_status,
+            )
+    except (OSError, ValueError, KeyboardInterrupt):
+        if result is None:
+            raise
+        result = attempts.incomplete(run.root, result)
+    return request | {"execution": result, "executed": result.get("executed", True), "returncode": result["returncode"]}

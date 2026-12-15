@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterator
 from urllib.parse import urlsplit
 
+from research_platform.hpc import attempts
 from research_platform.hpc.bootstrap import build_bootstrap_execution_plan, execute_bootstrap_plan
 from research_platform.hpc.connection import build_manifest_hpc_connection_hint, resolve_hpc_connection
 from research_platform.hpc.manifest import read_status, read_run_manifest, write_run_manifest, write_status
@@ -60,7 +61,6 @@ from research_platform.hpc.ssh_profiles import (
     resolve_ssh_profile_config_path,
     upsert_ssh_profile_document,
 )
-from research_platform.hpc.submission import checked_submission
 from research_platform.hpc.sync import build_rsync_push_command as build_basic_rsync_push_command
 from research_platform.hpc.slurm import (
     build_slurm_command_script,
@@ -1255,13 +1255,15 @@ def _add_run_common_args(
 ) -> None:
     parser.allow_abbrev = False
     action = _BidsSelector if bids else _RunSelector
-    parser.add_argument("--project", action=action, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
+    parser.add_argument("--project", action=_RunSelector, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
     if batch:
         parser.add_argument("--batch", action=action, help="Batch name without .tsv.")
     run_help = "Workflow run ID (default: timestamp)."
+    if mode == "submit":
+        run_help = "Workflow run ID. Required with --execute. Previews default to a timestamp."
     if bids:
         run_help += " For a BIDS run label use --row-run-id."
-    parser.add_argument("--run-id", action=action, help=run_help)
+    parser.add_argument("--run-id", action=_RunSelector, help=run_help)
     if bids:
         parser.add_argument("--task-id", action=action, help="Optional BIDS task label for preprocessing or analysis.")
         parser.add_argument("--row-run-id", action=action, help="BIDS run label to select, e.g. 02 or run-02. Preserve zero padding.")
@@ -1270,9 +1272,9 @@ def _add_run_common_args(
     if mode == "local":
         authorization.add_argument("--execute", action="store_true", help="Execute the generated local workflow command.")
     elif mode == "submit":
-        authorization.add_argument("--execute", action="store_true", help="Stage the planned run remotely and submit it to SLURM.")
+        authorization.add_argument("--execute", action="count", default=0, help="Stage the named run remotely and submit it once to SLURM.")
     if mode in {"slurm", "submit"}:
-        _add_hpc_profile_args(parser, action=action)
+        _add_hpc_profile_args(parser, action=_RunSelector)
     if bids and mode == "submit":
         parser.add_argument(
             "--discover",
@@ -4372,6 +4374,10 @@ def _handle_run_slurm(args: argparse.Namespace) -> int:
 
 
 def _handle_run_submit(args: argparse.Namespace) -> int:
+    if args.execute and args.run_id is None:
+        raise SystemExit("Supply an explicit --run-id with --execute. Use the ID from your preview or a fresh ID.")
+    if args.execute > 1:
+        raise SystemExit("Supply --execute only once.")
     if (args.run_action, args.run_target) in {("preprocess", "bids"), ("analysis", "bids"), ("analysis", "tabular")}:
         return _submit_remote_run(args)
     raise SystemExit(json.dumps({"error": "run submit currently supports preprocess bids, analysis bids, and analysis tabular."}, indent=2))
@@ -11923,6 +11929,7 @@ def _submit_remote_run(args: argparse.Namespace) -> int:
     claim = None
     table = None
     try:
+        attempts.require_unused(root)
         if not existing:
             if bids:
                 project = _resolve_project_name(args.project)
@@ -12039,6 +12046,7 @@ def _submit_remote_run(args: argparse.Namespace) -> int:
             )
             return 0
 
+        attempts.require_unused(root)
         try:
             transfer = execute_stage_plan(deepcopy(stage_report))
         except OSError as exc:
@@ -12061,15 +12069,14 @@ def _submit_remote_run(args: argparse.Namespace) -> int:
         status = status | {"state": "staged", "last_updated": _timestamp()}
         write_status(root, status)
         verify_handoff()
-        submitted = checked_submission(submit_plan, execute_submit_plan)
-        final_status = status | {
-            "last_updated": _timestamp(),
-            "state": "submitted" if submitted["ok"] else "submit-uncertain",
-            "job_id": submitted["job_id"],
-            "cluster": submitted["cluster"],
-        }
-        verify_controls()
-        write_status(root, final_status)
+
+        def save_status(state, job, cluster):
+            status.update(state=state, job_id=job, cluster=cluster, last_updated=_timestamp())
+            write_status(root, status)
+
+        submitted = attempts.submit_once(
+            root, submit_plan, stage=stage_report, verify=verify_handoff, dispatch=execute_submit_plan, save_status=save_status,
+        )
         if bids:
             _print_bids_submit_summary(manifest, submitted, discovery)
         else:
@@ -12081,14 +12088,12 @@ def _submit_remote_run(args: argparse.Namespace) -> int:
                 f"Stage return code: {transfer.get('returncode')}",
                 f"Submit return code: {submitted.get('returncode')}",
             ]))
-        if submitted["ok"]:
+        if submitted["job_id"]:
             print(f"Submit job id: {submitted['job_id']}")
             if submitted["cluster"]:
                 print(f"Submit cluster: {submitted['cluster']}")
-        else:
+        if not submitted["ok"]:
             print(submitted["error"])
-            if submitted["stderr"]:
-                print(submitted["stderr"])
         return submitted["returncode"]
     except RunLifecycleError:
         raise

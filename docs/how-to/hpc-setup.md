@@ -34,7 +34,7 @@ The workspace CLI stays orchestration-only:
 - `rp run plan preprocess bids`
 - `rp run local preprocess bids`
 - `rp run slurm preprocess bids`
-- `rp run submit preprocess bids [--execute] [--profile <profile>] [--role <role>] [--config <path>]`
+- `rp run submit preprocess bids --run-id <run_id> [--execute] [--profile <profile>] [--role <role>] [--config <path>]`
 - `rp hpc setup` (canonical local starter)
 - `rp hpc validate` (subprocess-free, write-free offline configuration validation)
 - `rp hpc init` (legacy Alliance-oriented local-default helper)
@@ -371,6 +371,8 @@ and `/._-+@` only. Avoid `..` components, repeated separators and trailing
 slashes. With a fresh ID, `run submit` creates a local plan. Adding
 `--execute` on that first call also stages and submits immediately. To
 review it first, omit `--execute` and authorize the saved ID later.
+`rp run submit --execute` requires an explicit `--run-id`. A preview
+without an ID generates one from the time. Use the ID it prints.
 
 - For BIDS, use `--discover` only on the first call. Omit it when
   authorizing a saved ID. Omitted options keep the reviewed settings,
@@ -415,9 +417,11 @@ local stage and `hpc/transfer.json`, then sends the reviewed submission
 command without repeating transfers. It requires both `staged` status
 and the matching receipt. It checks the run-local payload without
 rereading a table or unfiltered batch TSV outside the run directory.
-Record the printed job ID and cluster yourself. Standalone submission
-does not record scheduler acceptance locally or prevent a later duplicate.
-Never repeat it after a lost reply without checking the scheduler first.
+
+If an older `hpc/stage-plan.yaml` lacks `submission_record`, check scheduler
+records and the remote directory, then replan with a fresh ID. This
+applies even if the plan lists the destination and has a transfer receipt,
+or if you only prepared a local preview.
 
 ### Remote directories and transfer checks
 
@@ -459,9 +463,17 @@ patterns, verify remote contents or identify the host behind an SSH alias.
 
 `rp run submit` and generated `research-hpc submit` plans use
 `sbatch --parsable`. Notebook jobs follow a separate submission path.
-For `rp run submit`, the `submitted` status records the acknowledged job ID and, when
-supplied, the cluster. It confirms scheduler acceptance only. Check
-execution and completion separately.
+During execution, both commands reserve a hidden `.<run-id>.job` directory
+beside the local run. They save `intent.json` there before sending the
+submission command and `acknowledgement.json` after a confirmed reply.
+Keep the directory even if execution stops before dispatch. Its presence
+blocks another stage or submission under that ID, even after a status
+reset. This protection assumes all clients use the same persistent local
+run storage and preserve its records.
+
+The `submitted` status records the acknowledged job ID and, when supplied,
+the cluster. It confirms scheduler acceptance only. Check execution and
+completion separately.
 If the CLI reports `submit-uncertain` or loses the reply, [check the
 scheduler and remote run](hpc-troubleshooting.md#uncertain-slurm-submission)
 before considering another submission.

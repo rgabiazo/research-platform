@@ -866,11 +866,7 @@ class HpcCliTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
         self.enterContext(mock.patch("subprocess.run", side_effect=AssertionError))
         self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
-        root, cli = self._stage_destination_fixture()
-        with mock.patch("subprocess.run", side_effect=_completed_stage):
-            code, report = cli("--execute")
-        self.assertEqual(code, 0)
-        command = report["submit_command"]
+        command = ["ssh", "example-hpc", "cd /remote/runs/demo && sbatch --parsable submit.sbatch"]
         valid = {"command": command, "job_id": "517", "cluster": "site", "ok": True,
                  "stdout": "517;site", "stderr": "", "returncode": 0}
         for reply in (valid, None, [], OSError("lost reply"), valid | {"stdout": b"517;site"},
@@ -879,6 +875,9 @@ class HpcCliTests(unittest.TestCase):
                       valid | {"job_id": 517}, valid | {"error": "the command failed"},
                       valid | {"cluster": "other"}, valid | {"ok": 1}, valid | {"returncode": 256},
                       valid | {"returncode": False}, valid | {"command": command[:-1]}):
+            root, cli = self._stage_destination_fixture()
+            with mock.patch("subprocess.run", side_effect=_completed_stage):
+                self.assertEqual(cli("--execute")[0], 0)
             output = io.StringIO()
             with (
                 self.subTest(reply=reply),

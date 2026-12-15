@@ -164,12 +164,21 @@ review a new plan before execution.
 
 ## Uncertain SLURM submission
 
-Stop if submission exits without an unambiguous job ID. A lost SSH reply,
-a login banner mixed with the job ID or conflicting output can leave
+Stop and reconcile the run if submission exits nonzero, even if it prints
+a valid job ID. Do the same if the job ID is missing or ambiguous.
+A lost SSH reply, a login banner mixed with the job ID or conflicting output can leave
 `submit-uncertain` even when SLURM accepted the job. An interruption after
 submission can leave local status at `staged`. In either case, keep the
 plan, status, terminal output and remote directory. Do not repeat the
-submission.
+submission or reset the status.
+
+Preserve the hidden `.<run-id>.job` directory beside the local run.
+`intent.json` identifies the intended command and target. It cannot
+establish whether the scheduler received the command. If present,
+`acknowledgement.json` gives the job ID and any returned cluster. A
+nonzero exit can follow a valid acknowledgement if local checks or
+status writing failed. Save any job details printed in that case.
+An incomplete or missing record does not rule out a job.
 
 Compare the run ID, job name, owner, cluster, working directory and
 submission time with the site's queue and accounting records. Use site

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Set
+from contextlib import suppress
 from pathlib import Path
 import stat
 from typing import Any
 
+from research_platform.utils.fileio import write_text_atomic
 from research_platform.utils.hashing import file_sha256
 
-from ._yaml import load_yaml, write_yaml
+from ._yaml import dump_yaml, load_yaml, write_yaml
 
 
 def write_run_manifest(run_root: str | Path, manifest: dict[str, Any]) -> Path:
@@ -21,7 +23,11 @@ def read_run_manifest(run_root: str | Path) -> dict[str, Any]:
 
 
 def write_status(run_root: str | Path, status: dict[str, Any]) -> Path:
-    return write_yaml(Path(run_root) / "status.yaml", status)
+    path = Path(run_root) / "status.yaml"
+    with suppress(FileNotFoundError):
+        _regular(path)
+    write_text_atomic(path, dump_yaml(status))
+    return path
 
 
 def read_status(run_root: str | Path) -> dict[str, Any]:
