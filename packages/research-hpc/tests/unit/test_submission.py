@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from research_platform.hpc.remote import build_submit_plan, execute_submit_plan
 from research_platform.hpc.ssh import build_ssh_command
 from research_platform.hpc.ssh_profiles import SshProfile
+from research_platform.hpc.submission import checked_submission, render_stream_command
 
 
 class SubmissionTests(unittest.TestCase):
@@ -33,6 +34,17 @@ class SubmissionTests(unittest.TestCase):
         self.assertEqual(result["job_id"], "")
         self.assertEqual(result["cluster"], "")
         self.assertIn("scheduler", result["error"])
+
+    def test_streamed_script_must_match_the_reviewed_byte_length(self):
+        script = "echo café\n".encode()
+        command = ["ssh", "host", render_stream_command("/run", len(script))]
+        for value in (None, b"", script[:-1], script + b"\n"):
+            with self.subTest(value=value):
+                result = checked_submission(
+                    {"submit_command": command, "stdin": value}, self.child, stream_root="/run", raw=True,
+                )
+                self.assertFalse(result["executed"])
+        self.child.assert_not_called()
 
     def test_accepts_exact_reply_for_the_issued_format(self):
         plan = build_submit_plan(manifest={"run_id": "run", "hpc": {"ssh_host": "host", "remote_run_root": "/run"}}, status={})

@@ -109,6 +109,19 @@ class StagingTests(unittest.TestCase):
         self.process.assert_called_once()
         self.assertEqual(self.process.call_args.args[0], report["submit_command"])
 
+    def test_submit_rechecks_an_older_transfer_against_the_declared_command(self):
+        run = self.make_run()
+        manifest = load_yaml(run / "run-manifest.yaml")
+        manifest["slurm"]["jobspec"] = {"command": "echo workflow"}
+        write_yaml(run / "run-manifest.yaml", manifest)
+        with mock.patch("research_platform.hpc.staging.verify_slurm_command"):
+            self.assertEqual(self.cli(run, "stage", "--execute")[0], 0)
+        self.process.reset_mock()
+        code, report = self.cli(run, "submit", "--execute")
+        self.assertNotEqual(code, 0)
+        self.assertIn("template", report["error"])
+        self.process.assert_not_called()
+
     def test_submission_evidence_blocks_retry_even_after_status_reset(self):
         for name, output, code in (("accepted", "517;site\n", 0), ("uncertain", "ambiguous", 0),
                                    ("failed", "", 23), ("lost", None, 0)):

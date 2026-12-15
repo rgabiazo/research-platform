@@ -71,7 +71,7 @@ from research_platform.hpc.slurm import (
     normalize_prepare_directories as normalize_slurm_prepare_directories,
     normalize_shell_commands as normalize_slurm_shell_commands,
     render_slurm_script,
-    write_slurm_script,
+    verify_slurm_command,
 )
 
 from .bootstrap import build_bootstrap_manifest
@@ -125,7 +125,7 @@ from .hpc_projects import (
     selected_source_identity,
     selected_sync_entries,
 )
-from . import bids_batches, bids_run, manifests, remote_run
+from . import bids_batches, bids_run, manifests, notebook_submit, remote_run
 from .manifests import filter_manifest_rows, normalize_filter_values
 from .paths import dataset_path, ensure_dir, pipeline_path, project_path, run_path, to_workspace_relative, workspace_paths
 from .publish_back import build_publish_back_plan, build_publish_back_scaffold
@@ -207,7 +207,6 @@ class _WorkspaceGitSafetyExcludes:
 
 
 _SALLOC_GRANTED_JOB_ALLOCATION_PATTERN = re.compile(r"Granted job allocation (\d+)")
-_SBATCH_SUBMITTED_JOB_PATTERN = re.compile(r"Submitted batch job (\d+)")
 _HPC_TUNNEL_MODES = ("direct", "login-forward")
 _SSH_MUX_SESSION_REFUSED_PATTERNS = (
     "mux_client_request_session: session request failed: Session open refused by peer",
@@ -1245,7 +1244,7 @@ class _RunSelector(argparse.Action):
         if getattr(namespace, self.dest, None) is not None:
             raise argparse.ArgumentError(self, "supply this option only once")
         # Run IDs have a stricter path validator and a dedicated diagnostic.
-        if self.dest != "run_id" and (not values or values != values.strip()):
+        if self.dest != "run_id" and isinstance(values, str) and (not values or values != values.strip()):
             raise argparse.ArgumentError(self, "supply a nonempty value without outer whitespace")
         setattr(namespace, self.dest, values)
 
@@ -5610,57 +5609,36 @@ def _handle_hpc_notebook_plan(args: argparse.Namespace) -> int:
 
 
 def _handle_hpc_notebook_submit(args: argparse.Namespace) -> int:
-    project_name = _resolve_project_name(args.project)
-    project_context = build_project_hpc_context(project_name)
-    remote_workspace_root = project_context.get("remote_workspace_root")
-    if remote_workspace_root:
-        project_context = dict(project_context)
-        project_context["remote_workspace_root"] = _validate_remote_workspace_root(str(remote_workspace_root))
-    profile, _, role = _load_hpc_profile(args)
-    plan = _plan_hpc_notebook_submit(
-        args=args,
-        project_name=project_name,
-        project_context=project_context,
-        profile=profile,
-        role=role,
-    )
-    if not getattr(args, "execute", False):
-        print(f"Local run directory: {plan['local_run_dir']}")
-        print(f"Local script path: {plan['local_script_path']}")
-        print(f"Remote run directory: {plan['remote_run_dir']}")
-        print(f"Output notebook path: {plan['remote_output_notebook_path']}")
-        print(f"SSH submit command: {plan['submit_command_text']}")
+    if args.execute and args.run_id is None:
+        raise SystemExit("Supply --run-id with --execute. Use the ID from your preview or a fresh ID.")
+    if args.execute > 1 or args.dry_run > 1:
+        raise SystemExit("Specify the notebook submission mode only once.")
+    validate_run_id(args.project)
+    args.run_id = validate_run_id(args.run_id if args.run_id is not None else _notebook_submit_timestamp())
+    try:
+        review, result = notebook_submit.submit(lambda: _plan_hpc_notebook_submit(args), execute=bool(args.execute))
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise SystemExit(f"Cannot submit notebook run {args.run_id!r}. {exc}") from exc
+
+    script = Path(review["root"]) / "submit.sbatch"
+    print(f"Run id: {args.run_id}")
+    print(f"Local run directory: {review['root']}")
+    print(f"Local script path: {script}")
+    print(f"Remote run directory: {review['remote_run_root']}")
+    if result is None:
+        print(f"Output notebook path: {review['output']}")
+        print(f"SSH submit command: {shlex.join(review['submit_command'])} < {shlex.quote(str(script))}")
+        if not review["executable"] or review["dry_run"]:
+            print("Inspection only. Replan with absolute remote roots, a fresh ID and no --dry-run before executing.")
         return 0
-
-    result = subprocess.run(
-        plan["submit_command"],
-        input=plan["script_content"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    stdout = result.stdout or ""
-    stderr = result.stderr or ""
-    if result.returncode != 0:
-        if stdout.strip():
-            print(stdout.strip())
-        if stderr.strip():
-            print(stderr.strip(), file=sys.stderr)
-        return result.returncode
-
-    job_id = _parse_sbatch_submission_job_id(stdout)
-    if job_id is None:
-        if stdout.strip():
-            print(stdout.strip())
-        if stderr.strip():
-            print(stderr.strip(), file=sys.stderr)
-        return 1
-
-    print(f"Job id: {job_id}")
-    print(f"Local run directory: {plan['local_run_dir']}")
-    print(f"Remote run directory: {plan['remote_run_dir']}")
-    print(f"Expected executed notebook path: {plan['remote_output_notebook_path']}")
-    return 0
+    if result["job_id"]:
+        print(f"Job id: {result['job_id']}")
+        if result["cluster"]:
+            print(f"Cluster: {result['cluster']}")
+        print(f"Expected executed notebook path: {review['output']}")
+    if not result["ok"]:
+        print(result["error"])
+    return result["returncode"]
 
 
 def _handle_hpc_notebook_start(args: argparse.Namespace) -> int:
@@ -8950,16 +8928,19 @@ def _add_hpc_notebook_start_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_hpc_notebook_submit_args(parser: argparse.ArgumentParser) -> None:
-    _add_project_hpc_args(parser)
-    parser.add_argument("--notebook", default=None, help="Notebook path override, resolved relative to the workspace or project root.")
-    parser.add_argument("--job-name", default=None, help="SLURM job name override.")
-    parser.add_argument("--cpus", type=int, default=None, help="Notebook execution CPU count override.")
-    parser.add_argument("--mem", default=None, help="Notebook execution memory override, for example 8G.")
-    parser.add_argument("--time", default=None, help="Notebook execution time override, for example 02:00:00.")
-    parser.add_argument("--output-notebook", default=None, help="Output notebook file name written inside the run directory.")
+    parser.allow_abbrev = False
+    parser.add_argument("--project", required=True, action=_RunSelector, help="Project overlay name.")
+    _add_hpc_profile_args(parser, action=_RunSelector)
+    parser.add_argument("--run-id", action=_RunSelector, help="Required with --execute. Previews default to a timestamp.")
+    parser.add_argument("--notebook", action=_RunSelector, help="Notebook inside the workspace or project.")
+    parser.add_argument("--job-name", action=_RunSelector, help="SLURM job name override.")
+    parser.add_argument("--cpus", type=int, action=_RunSelector, help="Positive notebook execution CPU count.")
+    parser.add_argument("--mem", action=_RunSelector, help="Notebook execution memory override, for example 8G.")
+    parser.add_argument("--time", action=_RunSelector, help="Notebook execution time override, for example 02:00:00.")
+    parser.add_argument("--output-notebook", action=_RunSelector, help="One .ipynb filename inside the run directory.")
     authorization = parser.add_mutually_exclusive_group()
-    authorization.add_argument("--dry-run", action="store_true", help="Write the local submit script and print the planned remote submission command.")
-    authorization.add_argument("--execute", action="store_true", help="Stream the local script to the remote host and submit it to SLURM.")
+    authorization.add_argument("--dry-run", action="count", default=0, help="Write an inspection-only local plan.")
+    authorization.add_argument("--execute", action="count", default=0, help="Stream the named run's script and submit it once.")
 
 
 def _add_hpc_init_args(parser: argparse.ArgumentParser) -> None:
@@ -10116,82 +10097,19 @@ def _resolve_notebook_start_settings(
     return notebook_settings
 
 
-def _plan_hpc_notebook_submit(
-    *,
-    args: argparse.Namespace,
-    project_name: str,
-    project_context: dict[str, Any],
-    profile: Any,
-    role: str,
-) -> dict[str, Any]:
-    notebook_settings = _resolve_notebook_plan_settings(args=args, project_context=project_context)
-    local_notebook_path = _resolve_notebook_submit_local_path(args=args, project_context=project_context)
-    remote_notebook_path = _resolve_notebook_submit_remote_path(
-        args=args,
-        project_context=project_context,
-        local_notebook_path=local_notebook_path,
+def _plan_hpc_notebook_submit(args: argparse.Namespace) -> tuple[Path, dict, bytes]:
+    context = build_project_hpc_context(args.project)
+    profile, config, role = _load_hpc_profile(args)
+    settings = _resolve_notebook_plan_settings(args=args, project_context=context)
+    setup = _build_repo_slurm_setup_commands(
+        remote_workspace_root=_require_remote_workspace_root(context),
+        workspace_root=Path(context["workspace_root"]), modules=settings["modules"],
+        environment=_resolve_project_slurm_environment(context),
+        pre_activate_commands=settings["pre_activate_commands"], prepare_directories=settings["prepare_directories"],
     )
-    output_notebook_name = _resolve_output_notebook_name(
-        cli_value=getattr(args, "output_notebook", None),
-        source_notebook_path=local_notebook_path,
+    return notebook_submit.plan(
+        args, context, profile=profile, config=config, role=role, settings=settings, setup=setup,
     )
-    timestamp = _notebook_submit_timestamp()
-    local_run_dir = ensure_dir(Path(project_context["paths"]["artifacts_root"]) / "notebook-runs" / project_name / timestamp)
-    remote_artifacts_root = _resolve_notebook_remote_artifacts_root(project_context)
-    remote_run_dir = str(PurePosixPath(remote_artifacts_root) / "notebook-runs" / project_name / timestamp)
-    local_script_path = local_run_dir / "submit.sbatch"
-    remote_script_path = str(PurePosixPath(remote_run_dir) / "submit.sbatch")
-    remote_output_notebook_path = str(PurePosixPath(remote_run_dir) / output_notebook_name)
-    job_name = _normalize_optional_cli_value(getattr(args, "job_name", None)) or f"rp-notebook-{project_name}"
-    setup_commands = _build_repo_slurm_setup_commands(
-        remote_workspace_root=_require_remote_workspace_root(project_context),
-        workspace_root=Path(project_context["workspace_root"]),
-        modules=notebook_settings["modules"],
-        environment=_resolve_project_slurm_environment(project_context),
-        pre_activate_commands=notebook_settings["pre_activate_commands"],
-        prepare_directories=notebook_settings["prepare_directories"],
-    )
-    script_content = normalize_slurm_batch_script(
-        render_slurm_script(
-            template_path=project_context["paths"]["ops_root"] / "slurm" / "job_templates" / "sbatch.job.sh",
-            jobspec={
-                "job_name": job_name,
-                "cpus": int(notebook_settings["cpus"]),
-                "mem": str(notebook_settings["mem"]),
-                "time": str(notebook_settings["time"]),
-                "log_out": str(PurePosixPath(remote_run_dir) / "slurm-%j.out"),
-                "log_err": str(PurePosixPath(remote_run_dir) / "slurm-%j.err"),
-                "command": build_slurm_command_script(
-                    setup_commands=setup_commands
-                    + [
-                        f"mkdir -p {shlex.quote(remote_run_dir)}",
-                    ],
-                    workflow_command=(
-                        "jupyter nbconvert --to notebook --execute "
-                        f"{shlex.quote(remote_notebook_path)} --output {shlex.quote(output_notebook_name)} "
-                        f"--output-dir {shlex.quote(remote_run_dir)} --ExecutePreprocessor.timeout=-1"
-                    ),
-                ),
-            },
-        )
-    )
-    write_slurm_script(local_script_path, script_content)
-    submit_command = _build_notebook_submit_command(
-        profile=profile,
-        role=role,
-        remote_run_dir=remote_run_dir,
-        remote_script_path=remote_script_path,
-    )
-    return {
-        "local_run_dir": local_run_dir,
-        "remote_run_dir": remote_run_dir,
-        "local_script_path": local_script_path,
-        "local_output_notebook_path": local_run_dir / output_notebook_name,
-        "remote_output_notebook_path": remote_output_notebook_path,
-        "submit_command": submit_command,
-        "submit_command_text": _render_stdin_submit_command(submit_command, local_script_path),
-        "script_content": script_content,
-    }
 
 
 def _resolve_notebook_plan_settings(*, args: argparse.Namespace, project_context: dict[str, Any]) -> dict[str, Any]:
@@ -10350,93 +10268,6 @@ def _normalize_notebook_shell_commands(value: Any) -> list[str]:
 
 def _normalize_notebook_prepare_directories(value: Any) -> list[str]:
     return normalize_slurm_prepare_directories(value)
-
-
-def _resolve_notebook_submit_local_path(*, args: argparse.Namespace, project_context: dict[str, Any]) -> Path:
-    notebook_value = _normalize_optional_cli_value(getattr(args, "notebook", None))
-    if notebook_value is None:
-        resolved = default_notebook_launch_path(project_context)
-    else:
-        resolved = _resolve_project_relative_path(
-            notebook_value,
-            workspace_root=Path(project_context["workspace_root"]),
-            project_root=Path(project_context["project_root"]),
-        )
-    if resolved.suffix != ".ipynb":
-        raise SystemExit("Notebook submit requires a .ipynb notebook path. Provide --notebook or declare a project notebook.")
-    return resolved
-
-
-def _resolve_notebook_submit_remote_path(
-    *,
-    args: argparse.Namespace,
-    project_context: dict[str, Any],
-    local_notebook_path: Path,
-) -> str:
-    if _normalize_optional_cli_value(getattr(args, "notebook", None)) is None:
-        return notebook_launch_target(project_context)
-    return _resolve_remote_workspace_path(
-        local_notebook_path,
-        workspace_root=Path(project_context["workspace_root"]),
-        remote_workspace_root=_require_remote_workspace_root(project_context),
-    )
-
-
-def _resolve_output_notebook_name(*, cli_value: str | None, source_notebook_path: Path) -> str:
-    output_name = _normalize_optional_cli_value(cli_value) or f"{source_notebook_path.stem}.executed.ipynb"
-    if Path(output_name).name != output_name:
-        raise SystemExit("--output-notebook must be a file name, not a path.")
-    return output_name
-
-
-def _resolve_notebook_remote_artifacts_root(project_context: dict[str, Any]) -> str:
-    remote_artifacts_root = _normalize_optional_cli_value(str(project_context.get("remote_artifacts_root") or ""))
-    if remote_artifacts_root:
-        return remote_artifacts_root
-    return str(PurePosixPath(_require_remote_workspace_root(project_context)) / "artifacts")
-
-
-def _build_notebook_submit_command(*, profile: Any, role: str, remote_run_dir: str, remote_script_path: str) -> list[str]:
-    remote_command = "bash -lc " + shlex.quote(
-        "; ".join(
-            [
-                "set -euo pipefail",
-                f"mkdir -p {shlex.quote(remote_run_dir)}",
-                f"cat > {shlex.quote(remote_script_path)}",
-                f"sbatch {shlex.quote(remote_script_path)}",
-            ]
-        )
-    )
-    return build_ssh_command(profile, mode=_hpc_profile_mode(role), remote_command=remote_command, allocate_tty=False)
-
-
-def _render_stdin_submit_command(command: list[str], local_script_path: Path) -> str:
-    return f"{_render_command(command)} < {shlex.quote(str(local_script_path))}"
-
-
-def _resolve_project_relative_path(value: str, *, workspace_root: Path, project_root: Path) -> Path:
-    candidate = Path(value).expanduser()
-    if candidate.is_absolute():
-        return candidate.resolve()
-    workspace_candidate = (workspace_root / candidate).resolve()
-    if workspace_candidate.exists():
-        return workspace_candidate
-    return (project_root / candidate).resolve()
-
-
-def _resolve_remote_workspace_path(path: Path, *, workspace_root: Path, remote_workspace_root: str) -> str:
-    try:
-        relative = path.resolve().relative_to(workspace_root)
-    except ValueError as exc:
-        raise SystemExit("Notebook submit requires a notebook path inside the workspace so it can be resolved remotely.") from exc
-    return str(PurePosixPath(remote_workspace_root) / relative.as_posix())
-
-
-def _parse_sbatch_submission_job_id(output: str) -> str | None:
-    match = _SBATCH_SUBMITTED_JOB_PATTERN.search(output.strip())
-    if match is None:
-        return None
-    return match.group(1)
 
 
 def _render_command(command: list[str]) -> str:
@@ -11989,7 +11820,8 @@ def _submit_remote_run(args: argparse.Namespace) -> int:
             script = _require_real_file(root / "submit.sbatch", run_id=run_id, label="SLURM script")
             try:
                 verify_plan_identity(manifest, execute_script=execute_script, slurm_script=script)
-            except RunLifecycleError as exc:
+                verify_slurm_command(script.decode(), manifest["slurm"]["jobspec"]["command"])
+            except (RunLifecycleError, ValueError) as exc:
                 raise RunLifecycleError.for_reuse(run_id, str(exc)) from exc
             if preparing:
                 remote_run.check_stage(root, manifest, persisted=False)
@@ -13480,7 +13312,11 @@ def _complete_run_manifest(
             slurm_site=resolve_hpc_slurm_site_settings(slurm_config),
         )
         script_path = run_root_path / "submit.sbatch"
-        render = render_slurm_script(template_path=context["paths"]["ops_root"] / "slurm" / "job_templates" / "sbatch.job.sh", jobspec=jobspec)
+        template = context["paths"]["ops_root"] / "slurm" / "job_templates" / "sbatch.job.sh"
+        try:
+            render = render_slurm_script(template_path=template, jobspec=jobspec)
+        except (OSError, ValueError) as exc:
+            raise RunLifecycleError(f"Cannot render SLURM template {template}. {exc}") from exc
         slurm_script_bytes = normalize_slurm_batch_script(render).encode("utf-8")
         completed_manifest["slurm"] = {"script_path": to_workspace_relative(script_path, context["workspace_root"]), "jobspec": jobspec, "job_id": ""}
         completed_manifest["hpc"] = {

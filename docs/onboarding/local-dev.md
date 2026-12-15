@@ -104,9 +104,10 @@ commands from outside the checkout.
 - Organize generated outputs under `artifacts/`, for example
   `artifacts/figures/<project-name>/` and `artifacts/tables/<project-name>/`.
 
-For a notebook-first overlay, local work can use its notebook directly. Remote
-notebook start and submit commands only render plans by default. Review every
-reported local write and remote command, then repeat the selected command with
-`--execute` to authorize remote action. The `hpc` bootstrap profile provides
-the staged workspace packages and scheduler runtime, but not Jupyter; remote
-notebook launch also requires Jupyter in the site-managed environment.
+For a notebook-first overlay, local work can use its notebook directly.
+Remote notebook start and submit commands default to planning. For
+[unattended submission](../how-to/hpc-setup.md#submit-a-notebook-to-slurm),
+review the saved script and repeat the request with the same `--run-id`
+and `--execute`. The site environment needs Jupyter and nbconvert in
+addition to the workspace packages and scheduler runtime supplied by
+the `hpc` bootstrap profile.

@@ -108,7 +108,7 @@ def _reserve(root: Path, identity: tuple[int, int]):
             yield _Evidence(root, identity, fd, owned)
 
 
-def submit_once(root: Path, request: dict, *, stage: dict, verify, dispatch, save_status) -> dict:
+def submit_once(root: Path, request: dict, *, stage: dict, verify, dispatch, save_status, stream: bytes | None = None) -> dict:
     """Dispatch a just-verified, claimed run once and retain its allocation."""
     command = request["submit_command"].copy()
     result = {"command": command, "job_id": "", "cluster": "", "executed": False}
@@ -116,21 +116,35 @@ def submit_once(root: Path, request: dict, *, stage: dict, verify, dispatch, sav
         for path in reversed(root.parents):
             _directory(path)
         identity = _directory(root)
-        _directory(root / "hpc")
+        remote_root = stage["remote_roots"]["remote_run_root"]
+        script_digest = payload_digest(root / "submit.sbatch")
+        if stream is None:
+            _directory(root / "hpc")
+            review = {"stage_plan_sha256": payload_digest(root / "hpc/stage-plan.yaml")}
+        else:
+            if script_digest != hashlib.sha256(stream).hexdigest():
+                raise ValueError("The script differs from the reviewed input.")
+            review = {"notebook_plan_sha256": payload_digest(root / "notebook-plan.json")}
         intent = _encode({
             "run_id": root.name, "root": str(root), "run_identity": identity,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "command": command, "target": stage["connection"]["target"],
-            "remote_run_root": stage["remote_roots"]["remote_run_root"],
-            "script_sha256": payload_digest(root / "submit.sbatch"),
-            "stage_plan_sha256": payload_digest(root / "hpc/stage-plan.yaml"),
+            "remote_run_root": remote_root,
+            "script_sha256": script_digest,
+            **review,
         })
         with _reserve(root, identity) as evidence:
             evidence.publish("intent.json", intent)
             verify()
             evidence.check()
             result["executed"] = True
-            result = checked_submission(request | {"submit_command": command.copy()}, dispatch)
+            issued = request | {"submit_command": command.copy()}
+            if stream is not None:
+                issued["stdin"] = stream
+            result = checked_submission(
+                issued, dispatch,
+                raw=stream is not None, stream_root=remote_root if stream is not None else None,
+            )
             if result["ok"]:
                 evidence.publish("acknowledgement.json", _encode({
                     "intent_sha256": hashlib.sha256(intent).hexdigest(), "command": command,

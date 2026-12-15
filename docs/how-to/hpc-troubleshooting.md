@@ -167,12 +167,17 @@ review a new plan before execution.
 Stop and reconcile the run if submission exits nonzero, even if it prints
 a valid job ID. Do the same if the job ID is missing or ambiguous.
 A lost SSH reply, a login banner mixed with the job ID or conflicting output can leave
-`submit-uncertain` even when SLURM accepted the job. An interruption after
-submission can leave local status at `staged`. In either case, keep the
+`submit-uncertain` even when SLURM accepted the job. After an interruption,
+a submitted notebook can still show `planned` locally and a project run
+can still show `staged`. Keep the
 plan, status, terminal output and remote directory. Do not repeat the
 submission or reset the status.
 
 Preserve the hidden `.<run-id>.job` directory beside the local run.
+For a notebook, look under `notebook-runs/<project>/` in the local
+artifacts root and keep the script, status and `notebook-plan.json`.
+If the script, local notebook, profile or settings changed, check the
+existing run and choose a fresh ID for a new plan.
 `intent.json` identifies the intended command and target. It cannot
 establish whether the scheduler received the command. If present,
 `acknowledgement.json` gives the job ID and any returned cluster. A

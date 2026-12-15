@@ -340,6 +340,10 @@ Use `rp run submit --help` for the available workflows. Submission supports
 to plan tabular preprocessing, training and evaluation. Spell out `rp run`
 options in full, including `--execute`.
 
+If you customize `ops/slurm/job_templates/sbatch.job.sh`, keep exactly
+one `{{ command }}` on a line of its own. Put any setup on separate lines.
+Review the resulting script, including the effect of your shell settings.
+
 When planning a BIDS or tabular run with a plain SSH host, omit `--role`
 and `--config`. These options require an SSH profile selected with
 `--profile` or through configured defaults. Use unquoted keys in SSH profile
@@ -388,6 +392,46 @@ Only a planned, jobless SLURM run is eligible. Keep plans created by
 relative remote paths or came from `--dry-run`, check local status,
 scheduler jobs and remote files before replanning with a fresh ID. Do the
 same if a claim remains or a transfer fails.
+
+### Submit a notebook to SLURM
+
+Use `rp hpc notebook submit` for unattended execution. Configure an absolute
+remote workspace path. Remote artifacts default to `artifacts/` under that
+workspace. Use an absolute path for a separate remote artifacts root.
+Make the notebook, its inputs, Jupyter and nbconvert available on the
+cluster first. The command streams only the job script. It cannot verify
+the remote notebook, data or tools.
+Set `PROJECT` and `PROFILE` to your overlay and SSH profile names.
+
+```bash
+rp hpc notebook submit --project "$PROJECT" --profile "$PROFILE" --run-id notebook-01
+```
+
+Review `submit.sbatch` and `notebook-plan.json` in the printed local
+directory. Repeat the command with `--execute` using the same site,
+profile and effective settings. You can also include `--execute` on the
+first call with a fresh explicit ID. A preview
+without an ID prints a generated one. Supply that ID when authorizing the
+plan. A `--dry-run` or a preview with relative remote roots is for inspection only.
+Use a fresh ID with absolute roots to make an executable plan.
+
+The project supplies the default notebook, which may exist only remotely.
+To override it, select one `.ipynb` file with `--notebook`. If a relative
+path matches different files under the workspace and the project, supply
+an absolute path inside the workspace.
+Quote names with spaces and avoid glob patterns. Use `--output-notebook`
+for a single `.ipynb` filename without directories or format braces.
+
+Local and remote runs use `notebook-runs/<project>/<run-id>` under their
+respective artifacts roots. With `--execute`, the SSH command reserves
+a new remote run directory, writes the script and checks its byte count
+with `wc -c` before calling `sbatch`. Check scheduler records and remote
+outputs to confirm completion.
+
+Preserve older notebook runs that contain only a script. For those runs
+and for any interrupted or failed submission,
+[check scheduler records and remote files](hpc-troubleshooting.md#uncertain-slurm-submission)
+before choosing a fresh ID.
 
 ### Separate staging and submission
 
@@ -461,10 +505,10 @@ submission. Each planned transfer step must report success in order.
 Checks cover local files at those points. They do not evaluate filter
 patterns, verify remote contents or identify the host behind an SSH alias.
 
-`rp run submit` and generated `research-hpc submit` plans use
-`sbatch --parsable`. Notebook jobs follow a separate submission path.
-During execution, both commands reserve a hidden `.<run-id>.job` directory
-beside the local run. They save `intent.json` there before sending the
+`rp run submit`, `rp hpc notebook submit` and generated `research-hpc submit`
+plans use `sbatch --parsable`. During execution, these commands reserve
+a hidden `.<run-id>.job` directory beside the local run.
+They save `intent.json` there before sending the
 submission command and `acknowledgement.json` after a confirmed reply.
 Keep the directory even if execution stops before dispatch. Its presence
 blocks another stage or submission under that ID, even after a status

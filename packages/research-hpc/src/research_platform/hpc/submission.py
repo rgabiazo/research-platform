@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import shlex
 import subprocess
+from pathlib import PurePosixPath
 from typing import Callable
 
 
@@ -38,11 +39,20 @@ def render_submit_command(remote_root: str) -> str:
     return f"cd {shlex.quote(remote_root)} && {_PARSABLE}"
 
 
-def _invocation(command: tuple[str, ...]) -> str | None:
+def render_stream_command(remote_root: str, size: int) -> str:
+    root = shlex.quote(remote_root)
+    parent = shlex.quote(str(PurePosixPath(remote_root).parent))
+    return (
+        f"mkdir -p {parent} && mkdir {root} && cd {root} && set -C && cat > submit.sbatch "
+        f'&& test "$(wc -c < submit.sbatch)" -eq {size} && {_PARSABLE}'
+    )
+
+
+def _invocation(command: tuple[str, ...], stream_root: str | None, stdin: bytes | None) -> str | None:
     """Recognize only the submitted script, directly or in the rendered SSH command."""
     if not command or not all(isinstance(arg, str) and arg and "\0" not in arg for arg in command):
         return None
-    if command[0] == "sbatch":
+    if command[0] == "sbatch" and stream_root is None:
         return shlex.join(command)
     if (
         len(command) < 3 or command[0] != "ssh" or command[-2].startswith("-")
@@ -53,6 +63,10 @@ def _invocation(command: tuple[str, ...]) -> str | None:
     if len(options) % 2 or any(option not in {"-p", "-i", "-o"} for option in options[::2]):
         return None
     remote = command[-1]
+    if stream_root is not None:
+        if not isinstance(stdin, bytes) or not stdin:
+            return None
+        return _PARSABLE if remote == render_stream_command(stream_root, len(stdin)) else None
     if remote in _REPLIES:
         return remote
     try:
@@ -81,11 +95,11 @@ def _allocation(invocation: str, stdout: str, stderr: str) -> tuple[str, str] | 
     return job, cluster
 
 
-def checked_submission(plan: dict, execute: Callable, *, raw: bool = False) -> dict:
+def checked_submission(plan: dict, execute: Callable, *, raw: bool = False, stream_root: str | None = None) -> dict:
     """Keep the issued argv independent of the executor and recheck any reported allocation."""
     argv = plan.get("submit_command")
     command = tuple(argv) if isinstance(argv, list) else ()
-    invocation = _invocation(command)
+    invocation = _invocation(command, stream_root, plan.get("stdin"))
     result = {
         "command": list(command), "ok": False, "returncode": 1,
         "job_id": "", "cluster": "", "stdout": "", "stderr": "",

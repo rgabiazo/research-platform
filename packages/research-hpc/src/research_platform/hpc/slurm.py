@@ -119,11 +119,30 @@ def build_slurm_command_script(
     return "; ".join(commands)
 
 
+def verify_slurm_command(script: str, command: str | None) -> None:
+    """Require the workflow block once, with only indentation or trailing spaces."""
+    text = script.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    if isinstance(command, str) and command.strip():
+        block = command.replace("\r\n", "\n").replace("\r", "\n")
+        before, found, after = text.partition(block)
+        if (
+            found and block not in after
+            and not before.rpartition("\n")[2].strip(" \t")
+            and not after.partition("\n")[0].strip(" \t")
+        ):
+            return
+    raise ValueError(
+        "Expected the SLURM workflow command exactly once. Put {{ command }} on its own line "
+        "in the job template and review a fresh plan."
+    )
+
+
 def render_slurm_script(*, template_path: str | Path, jobspec: dict[str, Any]) -> str:
     text = Path(template_path).read_text(encoding="utf-8")
-    rendered = text
-    for key, value in normalize_jobspec(jobspec).items():
-        rendered = rendered.replace(f"{{{{ {key} }}}}", str(value))
+    verify_slurm_command(text, "{{ command }}")
+    values = normalize_jobspec(jobspec)
+    rendered = re.sub(r"\{\{ ([a-z_]+) \}\}", lambda m: str(values.get(m[1], m[0])), text)
+    verify_slurm_command(rendered, jobspec.get("command"))
     return rendered
 
 

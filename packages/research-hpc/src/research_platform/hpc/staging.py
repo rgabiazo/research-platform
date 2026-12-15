@@ -17,6 +17,7 @@ from research_platform.utils.fileio import write_text_atomic
 from . import attempts, remote
 from ._yaml import dump_yaml, parse_yaml
 from .manifest import _check_tree, _directory, _read, _regular, payload_digest, verify_stage_files
+from .slurm import verify_slurm_command
 
 
 def command_digest(commands: dict) -> str:
@@ -152,6 +153,9 @@ def _report(run: _Run, workspace: Path, files: set[str], options: dict, *, manag
     manifest = run.manifest if managed else _standalone(run.manifest)
     if workspace / manifest["slurm"]["script_path"] != root / "submit.sbatch":
         raise ValueError("The SLURM job script must be submit.sbatch in this run.")
+    jobspec = manifest["slurm"].get("jobspec", {})
+    if managed or "command" in jobspec:
+        verify_slurm_command(_read(root / "submit.sbatch").decode(), jobspec.get("command"))
     provision = manifest.get("provision", {})
     remote._validate_workspace_package_transfers(
         workspace_root=workspace, provision=provision,

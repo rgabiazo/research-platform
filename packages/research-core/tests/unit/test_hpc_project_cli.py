@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -4758,69 +4758,231 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         self.assertEqual(args.output_notebook, "custom.executed.ipynb")
         self.assertTrue(args.dry_run)
 
-    def test_hpc_notebook_submit_streams_script_over_ssh_and_reports_job_id(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            workspace_root = Path(tmp_dir)
-            artifact_root = workspace_root / "artifacts"
-            self._write_overlay_workspace(workspace_root)
-            ssh_config = self._write_ssh_config(workspace_root)
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
-                stdout="Submitted batch job 424242\n",
-                stderr="",
-            )
-            with mock.patch("research_platform.core.cli._notebook_submit_timestamp", return_value="20260322T120000Z"):
-                with mock.patch("research_platform.core.cli.subprocess.run", return_value=completed) as run_mock:
-                    exit_code, output = self._run_cli(
-                        [
-                            "hpc",
-                            "notebook",
-                            "submit",
-                            "--project",
-                            "project-demo-notebook",
-                            "--profile",
-                            "interactive-login",
-                            "--config",
-                            str(ssh_config),
-                            "--execute",
-                        ],
-                        workspace_root=workspace_root,
-                        artifact_root=artifact_root,
-                    )
+    def _notebook_submission(self):
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
+        self.enterContext(mock.patch("research_platform.core.cli._notebook_submit_timestamp", return_value="preview"))
+        self._write_overlay_workspace(workspace, create_notebook=False)
+        profile = self._write_ssh_config(workspace)
+        project = "project-demo-notebook"
+        scope = workspace / "artifacts/notebook-runs" / project
+        child = self.enterContext(mock.patch("subprocess.run", side_effect=AssertionError))
 
-        self.assertEqual(exit_code, 0)
-        run_mock.assert_called_once()
-        submit_command = run_mock.call_args.args[0]
-        self.assertEqual(submit_command[0], "ssh")
-        self.assertIn("alice@cluster.example", submit_command)
-        self.assertEqual(
-            submit_command[-1],
-            "bash -lc 'set -euo pipefail; mkdir -p "
-            "remote/workspace/artifacts/notebook-runs/project-demo-notebook/20260322T120000Z; "
-            "cat > remote/workspace/artifacts/notebook-runs/project-demo-notebook/20260322T120000Z/submit.sbatch; "
-            "sbatch "
-            "remote/workspace/artifacts/notebook-runs/project-demo-notebook/20260322T120000Z/submit.sbatch'",
-        )
-        self.assertEqual(run_mock.call_args.kwargs["text"], True)
-        self.assertEqual(run_mock.call_args.kwargs["capture_output"], True)
-        self.assertIn("sbatch remote/workspace/artifacts/notebook-runs/project-demo-notebook/20260322T120000Z/submit.sbatch", submit_command[-1])
-        self.assertTrue(run_mock.call_args.kwargs["input"].startswith("#!"))
-        self.assertIn("#SBATCH --job-name=rp-notebook-project-demo-notebook", run_mock.call_args.kwargs["input"])
-        self.assertIn("source .venv/bin/activate", run_mock.call_args.kwargs["input"])
+        def cli(*options, absolute=True):
+            with redirect_stderr(io.StringIO()):
+                return self._run_cli(
+                    ["hpc", "notebook", "submit", "--project", project, "--profile", "interactive-login",
+                     "--config", str(profile), *options], workspace_root=workspace, artifact_root=workspace / "artifacts",
+                    extra_env={"RP_REMOTE_WORKSPACE_ROOT": "/work", "RP_REMOTE_ARTIFACTS_ROOT": "/results"} if absolute else {},
+                )
+
+        return workspace, scope, cli, child
+
+    def test_hpc_notebook_submit_rejects_ambiguous_options_and_unbound_execution(self):
+        _, scope, cli, child = self._notebook_submission()
+        for args in (("--execute",), ("--ex",), ("--cpus", "0"), ("--job-name", "bad name"),
+                     ("--time", "2 --other"), ("--notebook", "*.ipynb"), ("--output-notebook", "result{a}.ipynb"),
+                     ("--output-notebook", ".."), ("--output-notebook", "submit.sbatch"), ("--output-notebook", "x.IPYNB"),
+                     ("--mem", ""), ("--project", "other"), ("--cpus", "1", "--cpus", "2"),
+                     ("--run-id", "one", "--run-id", "two"), ("--profile", "other")):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                cli(*args)
+        self.assertFalse(scope.exists())
+        child.assert_not_called()
+
+    def test_hpc_notebook_submit_protects_local_run_and_source(self):
+        workspace, scope, cli, child = self._notebook_submission()
+        overlay = workspace / "project" / scope.name
+        source = workspace / "analysis.ipynb"
+        (overlay / source.name).write_text("{}")
+        for case in ("ambiguous", "directory", "dangling"):
+            if case == "ambiguous":
+                source.write_text("{}")
+            elif case == "directory":
+                source.mkdir()
+            else:
+                source.symlink_to(workspace / "missing")
+            with self.subTest(case=case), self.assertRaises(SystemExit):
+                cli("--notebook", source.name)
+            source.rmdir() if case == "directory" else source.unlink()
+        foreign = workspace / "other"
+        foreign.mkdir()
+        scope.parent.mkdir(parents=True, exist_ok=True)
+        scope.symlink_to(foreign)
+        with self.assertRaises(SystemExit):
+            cli()
+        self.assertEqual(list(foreign.iterdir()), [])
+        child.assert_not_called()
+
+    def test_hpc_notebook_submit_refuses_redirected_artifacts(self):
+        workspace, scope, cli, child = self._notebook_submission()
+        other = workspace / "elsewhere"
+        other.mkdir()
+        (workspace / "artifacts").symlink_to(other)
+        with self.assertRaises(SystemExit):
+            cli("--run-id", "redirect")
+        self.assertFalse(scope.exists())
+        child.assert_not_called()
+
+    def test_hpc_notebook_submit_refuses_target_drift_after_intent(self):
+        workspace, scope, cli, child = self._notebook_submission()
+        sync = os.fsync
+
+        def change(fd):
+            if (scope / ".test.job/intent.json").exists():
+                write_yaml(workspace / "ssh-profiles.yaml", {"profiles": {"interactive-login": {"host": "another"}}})
+            sync(fd)
+
+        with mock.patch("os.fsync", side_effect=change):
+            code, output = cli("--run-id", "test", "--execute")
+        self.assertNotEqual(code, 0)
+        self.assertIn("scheduler", output)
+        child.assert_not_called()
+
+    def test_hpc_notebook_submit_disambiguates_a_workspace_source_with_spaces(self):
+        workspace, scope, cli, child = self._notebook_submission()
+        name = "my study.ipynb"
+        (workspace / name).write_text("{}")
+        (workspace / "project" / scope.name / name).write_text("other")
+        code, _ = cli("--notebook", str(workspace / name), "--output-notebook", "my result.ipynb")
+        self.assertEqual(code, 0)
+        script = (scope / "preview/submit.sbatch").read_text()
+        self.assertIn("'/work/my study.ipynb' --output 'my result.ipynb'", script)
+        child.assert_not_called()
+
+    def test_hpc_notebook_submit_refuses_existing_file_or_link_even_for_preview(self):
+        workspace, scope, cli, child = self._notebook_submission()
+        root = scope / "preview"
+        root.mkdir(parents=True)
+        script = root / "submit.sbatch"
+        foreign = workspace / "other"
+        for case in ("linked", "hardlinked", "regular"):
+            foreign.write_text("original")
+            if case == "linked":
+                script.symlink_to(foreign)
+            elif case == "hardlinked":
+                script.hardlink_to(foreign)
+            else:
+                script.write_text("original")
+            with self.subTest(case=case):
+                with self.assertRaises(SystemExit):
+                    cli()
+                self.assertEqual(script.read_text(), "original")
+                self.assertEqual(foreign.read_text(), "original")
+            script.unlink()
+        child.assert_not_called()
+
+    def test_hpc_notebook_submit_review_and_single_attempt(self):
+        workspace, scope, cli, child = self._notebook_submission()
+        for name, stdout, code in (("ok", "517;site\n", 0), ("lost", "not a job", 0), ("failed", "517", 7)):
+            args = ("--run-id", name, "--notebook", "notebooks/my study.ipynb")
+            self.assertEqual(cli(*args)[0], 0)
+            root = scope / name
+            script = (root / "submit.sbatch").read_bytes()
+            planned = (root / "status.yaml").read_bytes()
+            with self.assertRaises(SystemExit):
+                cli(*args, "--cpus", "8", "--execute")
+            child.assert_not_called()
+            def dispatch(argv, **kwargs):
+                self.assertEqual(kwargs["input"], script)
+                self.assertTrue((scope / f".{name}.job/intent.json").is_file())
+                with self.assertRaises(SystemExit):
+                    cli(*args, "--execute")
+                return subprocess.CompletedProcess(argv, code, stdout.encode(), b"")
+            child.side_effect = dispatch
+            exit_code, output = cli(*args, "--execute")
+            self.assertEqual(exit_code, 0 if name == "ok" else code or 1)
+            self.assertIn("site" if name == "ok" else "scheduler", output)
+            (root / "status.yaml").write_bytes(planned)
+            with self.assertRaises(SystemExit):
+                cli(*args, "--execute")
+            child.assert_called_once()
+            child.reset_mock()
+
+    def test_hpc_notebook_submit_preserves_literal_source_and_rejects_bad_template(self):
+        workspace, scope, cli, child = self._notebook_submission()
+        name = "foo{{ optional_directives }}/analysis.ipynb"
+        cli("--run-id", "literal", "--notebook", name)
+        self.assertIn(name, (scope / "literal/submit.sbatch").read_text())
+        (workspace / "ops/slurm/job_templates/sbatch.job.sh").write_text("# {{ command }}")
+        with self.assertRaisesRegex(SystemExit, "template"):
+            cli("--run-id", "comment", "--execute")
+        child.assert_not_called()
+
+    def test_hpc_notebook_submit_streams_script_over_ssh_and_reports_job_id(self):
+        _, scope, cli, child = self._notebook_submission()
+        child.side_effect = lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, b"424242;site\n", b"")
+        code, output = cli("--run-id", "direct", "--execute", "--output-notebook", "résultat.ipynb")
+        self.assertEqual(code, 0)
+        child.assert_called_once()
+        argv = child.call_args.args[0]
+        self.assertEqual(argv[0], "ssh")
+        self.assertIn("alice@cluster.example", argv)
+        remote = "/results/notebook-runs/project-demo-notebook/direct"
+        script = child.call_args.kwargs["input"]
+        self.assertEqual(argv[-1], (
+            f"mkdir -p /results/notebook-runs/project-demo-notebook && mkdir {remote} && cd {remote} "
+            f'&& set -C && cat > submit.sbatch && test "$(wc -c < submit.sbatch)" -eq {len(script)} '
+            "&& sbatch --parsable submit.sbatch"
+        ))
+        self.assertTrue(child.call_args.kwargs["capture_output"])
+        self.assertTrue(script.startswith(b"#!"))
+        self.assertIn(b"#SBATCH --job-name=rp-notebook-project-demo-notebook", script)
+        self.assertIn(b"source .venv/bin/activate", script)
+        self.assertEqual(script, (scope / "direct/submit.sbatch").read_bytes())
         self.assertIn("Job id: 424242", output)
-        self.assertIn(
-            f"Local run directory: {(artifact_root / 'notebook-runs' / 'project-demo-notebook' / '20260322T120000Z').resolve()}",
-            output,
-        )
-        self.assertIn(
-            "Remote run directory: remote/workspace/artifacts/notebook-runs/project-demo-notebook/20260322T120000Z",
-            output,
-        )
-        self.assertIn(
-            "Expected executed notebook path: remote/workspace/artifacts/notebook-runs/project-demo-notebook/20260322T120000Z/notebook_analysis.executed.ipynb",
-            output,
-        )
+        self.assertIn("Cluster: site", output)
+        self.assertIn(f"Local run directory: {scope / 'direct'}", output)
+        self.assertIn(f"Remote run directory: {remote}", output)
+        self.assertIn(f"Expected executed notebook path: {remote}/résultat.ipynb", output)
+
+    def test_hpc_notebook_submit_rechecks_review_and_controls(self):
+        for case in ("relative", "inspection", "role", "host", "claim", "status", "script", "link", "source"):
+            with self.subTest(case=case):
+                workspace, scope, cli, child = self._notebook_submission()
+                root = scope / "preview"
+                source = workspace / "project" / scope.name / "notebooks/notebook_analysis.ipynb"
+                source.write_text("{}")
+                extra = ["--dry-run"] if case == "inspection" else []
+                code, output = cli(*extra, absolute=case != "relative")
+                self.assertEqual(code, 0)
+                self.assertIn("Run id: preview", output)
+                if case in ("relative", "inspection"):
+                    self.assertIn("Inspection only", output)
+                if case == "claim":
+                    (scope / ".preview.claim").mkdir()
+                if case == "host":
+                    write_yaml(workspace / "ssh-profiles.yaml", {"profiles": {"interactive-login": {"host": "other"}}})
+                if case == "status":
+                    write_yaml(root / "status.yaml", {"state": "submitted", "job_id": "8"})
+                if case == "script":
+                    (root / "submit.sbatch").write_text("different")
+                if case == "link":
+                    (workspace / "other").hardlink_to(root / "submit.sbatch")
+                if case == "source":
+                    source.write_text("changed")
+                extra = ["--role", "robot"] if case == "role" else []
+                with self.assertRaises(SystemExit):
+                    cli("--run-id", "preview", "--execute", *extra, absolute=case != "relative")
+                child.assert_not_called()
+
+    def test_hpc_notebook_submit_retains_attempt_after_bad_receipts_or_interrupts(self):
+        _, scope, cli, child = self._notebook_submission()
+        for name, result in (("lost", OSError("lost")), ("interrupt", KeyboardInterrupt()),
+                             ("mismatch", subprocess.CompletedProcess(["wrong"], 0, b"517", b""))):
+            with self.subTest(name=name):
+                child.reset_mock()
+                child.side_effect = [result]
+                args = ("--run-id", name, "--execute")
+                code, output = cli(*args)
+                self.assertNotEqual(code, 0)
+                self.assertIn("scheduler", output)
+                self.assertTrue((scope / f".{name}.job/intent.json").is_file())
+                with self.assertRaises(SystemExit):
+                    cli(*args)
+                child.assert_called_once()
+
 
     def _path_probe_fixture(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

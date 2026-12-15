@@ -201,6 +201,19 @@ class HpcHelperTests(unittest.TestCase):
         self.assertEqual(jobspec["mem"], "12G")
         self.assertEqual(jobspec["time"], "00:45:00")
 
+    def test_render_slurm_script_inserts_the_literal_command_once(self):
+        template = Path(self.enterContext(tempfile.TemporaryDirectory())) / "sbatch.job.sh"
+        command = "cd /work\necho 'foo{{ optional_directives }}/analysis.ipynb'"
+        template.write_bytes("\ufeff#!/bin/sh\r\nmodule load python\r\n \t{{ command }} \r\n".encode())
+        rendered = render_slurm_script(template_path=template, jobspec={"command": command})
+        self.assertIn(f"module load python\n \t{command} \n", rendered)
+        command = "echo run"
+        for value in ("", "true", "{{ commands }}", "# {{ command }}", "{{ command }}\n{{ command }}",
+                      "{{ command }} && true", "{{ command }}\n" + command):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "template"):
+                template.write_text(value)
+                render_slurm_script(template_path=template, jobspec={"command": command})
+
     def test_render_slurm_script_can_omit_memory_directive_for_site_policy(self) -> None:
         jobspec = build_slurm_jobspec(
             resources={"cpus": 4, "ram_gb": 32},

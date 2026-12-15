@@ -3457,6 +3457,30 @@ class CoreCliTests(unittest.TestCase):
                     dispatch.assert_called_once()
                     self.assertEqual(dispatch.call_args.args[0]["submit_command"], transfer.call_args.args[0]["submit_command"])
 
+    def test_bids_submission_checks_the_template_and_legacy_script_before_handoff(self):
+        runs, _, cli = self._bids_submission_fixture()
+        workspace = runs.parents[1]
+        template = workspace / "ops/slurm/job_templates/sbatch.job.sh"
+        original = template.read_bytes()
+        template.write_text("{{ command }}\n{{ command }}\n")
+        with self.assertRaisesRegex(SystemExit, "template"):
+            cli("slurm", "duplicate")
+        template.write_bytes(original)
+        for mode in ("stage", "submit"):
+            with self.subTest(mode=mode):
+                # A previous renderer could review a template with no active workflow.
+                with mock.patch.object(core_cli, "render_slurm_script", return_value="#!/bin/sh\ntrue\n"):
+                    cli("slurm", mode)
+                with self.assertRaisesRegex(SystemExit, "template"):
+                    if mode == "stage":
+                        self._run_cli_for_workspace(
+                            ["hpc", "stage", "--run-id", mode, "--execute"],
+                            workspace_root=workspace, artifact_root=runs.parent, extra_env=SLURM_ROOTS,
+                        )
+                    else:
+                        cli("submit", mode, "--execute")
+                self.assertFalse((runs / mode / "hpc").exists())
+
     def test_separate_stage_preprocessing_preserves_the_reviewed_batch(self):
         from research_platform.hpc.cli import main as hpc_cli
 

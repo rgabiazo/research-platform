@@ -135,9 +135,10 @@ Ordinary warnings are allowed. Explicit older
 `Submitted batch job` message.
 
 Review the returned command, job ID and cluster before checking job status.
-During execution, `research-hpc submit` and `rp run submit` reserve
+During execution, `research-hpc submit`, `rp run submit` and
+[`rp hpc notebook submit`](../../docs/how-to/hpc-setup.md#submit-a-notebook-to-slurm) reserve
 `.<run-id>.job` beside the run before dispatch. The directory can remain
-even if the command never reaches SLURM. Both commands sync `intent.json`,
+even if the command never reaches SLURM. The commands sync `intent.json`,
 save a verified allocation in `acknowledgement.json` and update the local
 status. Preserve this directory even if it is empty or status writing
 failed. A partial record blocks another attempt. All clients must use
