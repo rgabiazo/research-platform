@@ -52,6 +52,20 @@ single stable high-level Python SDK.
 this package. It does not make an experimental adapter supported merely by
 exposing a command or configuration schema.
 
+## Reading FEAT design metadata
+
+Use `parse_fsl_design_ev_titles` and `map_conditions_to_pe_numbers` from
+`research_platform.neuro.fsl.feat_design`. Check the complete parse
+result for errors and duplicate names before filtering. A parsed EV row
+retains its main PE number when filtered or reordered. A manually
+constructed title row without column metadata assumes one column per
+index. Check mapping errors before using image names. The helpers check
+internal consistency. Callers must verify that supplied rows and files
+belong to the intended design and run, and separately check contrast
+direction and estimability. See
+[FEAT estimate numbers](../../docs/mvpa-crossnobis.md#feat-estimate-numbers)
+for supported layouts and contrast selection.
+
 ## Experimental FEAT timing
 
 `research_platform.neuro.fsl.infer_nvols_and_tr` returns a volume count

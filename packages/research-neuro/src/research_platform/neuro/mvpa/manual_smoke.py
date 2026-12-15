@@ -17,6 +17,7 @@ from research_platform.analysis.mvpa.manual_crossnobis import (
     compute_manual_diagonal_crossnobis_v1,
 )
 from research_platform.neuro.fsl.feat_design import (
+    _alias_names,
     map_conditions_to_pe_numbers,
     parse_fsl_design_file,
 )
@@ -50,6 +51,8 @@ def compute_manual_crossnobis_smoke(
 ) -> dict[str, Any]:
     """Compute one subject/ROI/condition-pair read-only smoke estimate."""
 
+    condition_a_aliases = _alias_names(condition_a_aliases)
+    condition_b_aliases = _alias_names(condition_b_aliases)
     mask_path = Path(roi_mask_path)
     mask_image = load_nifti_image(mask_path)
     mask = np.asarray(mask_image.get_fdata()) != 0
@@ -207,8 +210,8 @@ def _condition_mapping(
     design = parse_fsl_design_file(design_path)
     mapping = map_conditions_to_pe_numbers(
         [
-            {"id": condition_a, "aliases": _aliases(condition_a, condition_a_aliases)},
-            {"id": condition_b, "aliases": _aliases(condition_b, condition_b_aliases)},
+            {"id": condition_a, "aliases": (condition_a, *condition_a_aliases)},
+            {"id": condition_b, "aliases": (condition_b, *condition_b_aliases)},
         ],
         design,
         case_sensitive=False,
@@ -356,10 +359,6 @@ def _reference_value(row: Mapping[str, str], reference_column: str) -> float | N
     except ValueError:
         return None
     return value if math.isfinite(value) else None
-
-
-def _aliases(condition_id: str, configured_aliases: Sequence[str]) -> tuple[str, ...]:
-    return tuple(dict.fromkeys((condition_id, *configured_aliases)))
 
 
 def _normalize_run_id(value: str) -> str:

@@ -367,7 +367,7 @@ def _template_settings(source: PatternSourceConfig) -> _TemplateSettings:
         design_file=_optional_text(fields.get("design_file")) or "design.fsf",
         pe_image_template=_optional_text(fields.get("pe_image_template")) or "stats/pe{pe_number}.nii.gz",
         noise_image_template=_optional_text(fields.get("noise_image_template")) or "stats/sigmasquareds.nii.gz",
-        case_sensitive=bool(fields.get("case_sensitive", True)),
+        case_sensitive=fields.get("case_sensitive", True),
         event_files=_event_file_settings(source),
     )
 
@@ -581,6 +581,7 @@ def _plan_unit(
             input_kind="design_parse",
             path=design_fsf,
             policy_key="design_parse",
+            fatal=not design_result.layout_valid,
             message=f"FEAT design.fsf could not be parsed cleanly: {'; '.join(design_result.errors)}",
             policy_resolver=policy_resolver,
             input_checks=input_checks,
@@ -655,7 +656,7 @@ def _plan_unit(
         config.conditions,
         design_result,
         case_sensitive=settings.case_sensitive,
-        missing_policy="error",
+        missing_policy="warn",  # Keep genuine misses distinct from invalid or ambiguous selections.
     )
     for mapping_row in mapping.mappings:
         condition = _condition_by_id(config.conditions).get(mapping_row.condition_id)
@@ -833,8 +834,9 @@ def _record_policy_problem(
     session_id: str,
     run_id: str,
     condition_id: str | None = None,
+    fatal: bool = False,
 ) -> str:
-    policy = policy_resolver.for_kind(policy_key)
+    policy = MISSING_INPUT_POLICY_FAIL if fatal else policy_resolver.for_kind(policy_key)
     status = _status_for_policy(policy)
     input_checks.append(
         FslFeatInputCheckRow(
@@ -924,10 +926,12 @@ def _condition_mapping_row(
     condition_errors = list(mapping_row.errors)
     status = mapping_row.status
 
-    if mapping_row.errors:
+    if mapping_row.errors or mapping_row.pe_number is None:
         policy_key = _condition_error_policy_key(mapping_row.errors)
-        message = "; ".join(mapping_row.errors)
-        policy = policy_resolver.for_kind(policy_key)
+        message = "; ".join(mapping_row.errors or mapping_row.warnings)
+        policy = MISSING_INPUT_POLICY_FAIL if mapping_row.errors else policy_resolver.for_kind(policy_key)
+        condition_warnings = []
+        condition_errors = [message]
         input_checks.append(
             FslFeatInputCheckRow(
                 input_kind=policy_key,
@@ -974,7 +978,7 @@ def _condition_mapping_row(
             matched_ev_title=mapping_row.matched_ev_title,
             matched_alias=mapping_row.matched_ev_title if mapping_row.matched_by == "alias" else None,
             ev_index=mapping_row.ev_index,
-            pe_number=mapping_row.pe_number,
+            pe_number=None,
             pe_image=None,
             noise_image=noise_image,
             event_file=None,

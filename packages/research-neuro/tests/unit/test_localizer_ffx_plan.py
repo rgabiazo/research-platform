@@ -129,6 +129,40 @@ def _snapshot(root: Path) -> tuple[tuple[str, str, int | None], ...]:
 
 
 class LocalizerFfxPlanTests(unittest.TestCase):
+    def test_localizer_contrast_aliases_take_priority_over_legacy_pe_fallback(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _write_feat(root, "run-a")
+        doc = _generic_workflow_document()
+        mvpa = doc["analysis_workflow"]["extensions"]["mvpa"]
+        mvpa["pe_mapping_aliases"] = {"mvpa-light": "contrast-beta"}
+        ffx = mvpa["localizer_fixed_effects"]
+        ffx["contrast_aliases"] = {"localizer-alpha": ["contrast-alpha"]}
+        roots = {"feat-root": root, "output-root": root / "out"}
+        plan = plan_localizer_fixed_effects(doc, roots=roots)
+        self.assertEqual(plan.status, "ok", plan.errors)
+        self.assertEqual(plan.inventory_rows[0].contrast_id, "localizer-alpha")
+        ffx["contrasts"] = {"other": "contrast-beta"}
+        self.assertEqual(plan_localizer_fixed_effects(doc, roots=roots).status, "error")
+
+    def test_invalid_contrast_selectors_cannot_be_simplified_to_one_valid_selector(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for run in ("run-a", "run-b"):
+            _write_feat(root, run, design="set fmri(conname_real.1) X\nset fmri(conname_real.2) Y")
+        for row in (
+            {"name": "other"}, {"contrast_name": "X", "fsl_contrast_name": "Y"},
+            {"aliases": ["X", "Y"]}, {"aliases": [False, "X"]}, {"cope_number": 1},
+            {"selector": {"contrast_index": 1}}, {"names": "Y"}, {"con_name": "Y"},
+        ):
+            doc = _document()
+            doc["localizer_fixed_effects"]["contrast_aliases"] = [{"id": "a", "aliases": "X", **row}]
+            with self.subTest(row=row):
+                plan = plan_localizer_fixed_effects(doc, roots={"feat-root": root, "output-root": root / "out"})
+                self.assertEqual(plan.status, "error")
+        doc["localizer_fixed_effects"]["contrast_aliases"] = {"a": "X"}
+        doc["localizer_fixed_effects"]["case_sensitive"] = "false"
+        plan = plan_localizer_fixed_effects(doc, roots={"feat-root": root, "output-root": root / "out"})
+        self.assertEqual(plan.status, "error")
+
     def test_complete_run_inventory_plans_subject_level_ffx_job(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)

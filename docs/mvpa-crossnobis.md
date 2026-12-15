@@ -232,6 +232,34 @@ These source schemas can be structurally valid but remain deferred:
 There is no SPM adapter, and this release neither implements nor claims SPM
 support.
 
+### FEAT estimate numbers
+
+Use the run's `design.fsf` to map names to files. The main PE for an EV
+is its first model column. For example, an EV with a temporal derivative
+followed by a three-column basis places the third EV at `stats/pe6.nii.gz`.
+Title-only fragments assume one column per EV unless a derivative is
+declared. Missing title indexes in such fragments produce a warning.
+An empty EV still has a column. Its position does not establish estimability.
+
+Convolution modes 0–3 ignore inactive `basisfnum` settings. Modes 4–6
+require a positive basis count. Custom bases, active harmonics, an active
+basis plus a derivative, and contradictory layout declarations are
+unsupported. When both counts are declared, `evs_real` must equal
+`evs_orig` plus all extra columns from derivatives and active bases,
+before extra nuisance regressors. This applies even if some titles are
+missing. With title gaps and only `evs_real` declared, all columns must
+be explained by the represented EV indexes and settings. For example,
+titles 1 and 3 with four real columns need evidence for the extra column.
+With `deriv_yn2` set to 1 and no other expansion, EV 3 maps to PE 4.
+
+Localizer fixed-effects planning uses the number in `conname_real.N`
+for both `copeN` and `varcopeN`. A declared `ncon_real` bounds that
+number. Set `contrast_name` or `fsl_contrast_name` for an exact selection,
+or use aliases with the same unique-match rule. Explicit localizer
+contrast declarations take precedence over the legacy `pe_mapping_aliases`
+fallback. Keep numeric PE, COPE and VARCOPE selectors out of condition
+and contrast declarations.
+
 ## Image grid and centering checks
 
 Within each unit, the ROI mask and any usable noise image must match the
@@ -329,9 +357,23 @@ generated IDs such as `a__b` and `threshold-1`. Choose either explicit
 pairs or `mode: all_pairs`. In that mode, `conditions` selects an ordered
 subset and `id_template` names the generated pairs.
 
-For FEAT, an explicit `ev_title` or `fsl_ev_title` takes precedence over
-aliases. Without a title, FEAT tries the ordered `aliases` list
-(also spelled `condition_aliases`), followed by any single `alias`.
+For FEAT, use a condition ID starting with an ASCII letter or digit and
+containing only ASCII letters, digits, underscores, periods or hyphens.
+The ID names the result. Use `ev_title` or `fsl_ev_title` to request an EV
+by name. An explicit title must identify one row on its own. A missing
+or ambiguous title never falls back to aliases.
+
+Without a title, all `aliases` (also spelled `condition_aliases`) and any
+single `alias` are alternatives for the same EV. Their order does not
+select a winner. For example, `id: rain` can use `alias: "Pluie légère"`.
+With `case_sensitive: false`, several spellings matching a single row
+are fine. A genuinely missing match stays unmapped and follows the
+configured fail, warn or skip policy. Ambiguous matches and invalid
+column layouts always fail. Compare the title or aliases with the original
+`design.fsf` and correct the mismatched declarations.
+In `smoke-manual-crossnobis`, each condition ID also
+participates in the case-insensitive alias search.
+
 Use `selector` or `pattern_selector` for a condition's selector mapping.
 The event-file identifier (`event_id`, `event_name` or `ev_name`) must
 agree across the condition and its selector. It can differ from the EV title.

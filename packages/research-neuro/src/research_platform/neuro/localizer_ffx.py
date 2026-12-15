@@ -16,6 +16,7 @@ from typing import Any
 
 from research_platform.neuro.fsl.feat_design import (
     ContrastAliasCopeMapping,
+    _estimate_selector,
     parse_fsl_design_contrast_names,
     resolve_contrast_aliases_to_cope_numbers,
 )
@@ -516,12 +517,12 @@ def _parse_plan_config(
         errors.append("min_complete_runs must be greater than or equal to 1.")
         configured_min = 1
 
-    configured_case_sensitive = _optional_bool(
-        ffx_payload.get("case_sensitive") if isinstance(ffx_payload, Mapping) else None
-    )
+    configured_case_sensitive = ffx_payload.get("case_sensitive", True)
     if case_sensitive_override is not None:
         configured_case_sensitive = case_sensitive_override
-    if configured_case_sensitive is None:
+    if not isinstance(configured_case_sensitive, bool):
+        errors.append("localizer_fixed_effects.case_sensitive must be a boolean.")
+        contrast_aliases = ()
         configured_case_sensitive = True
 
     return _PlanConfig(
@@ -622,45 +623,26 @@ def _parse_feat_sources(payload: Mapping[str, Any], errors: list[str]) -> list[L
 
 
 def _parse_contrast_aliases(payload: Mapping[str, Any], errors: list[str]) -> list[LocalizerContrastAliasSpec]:
-    raw = _first_present(
-        payload,
-        "contrast_aliases",
-        "contrasts",
-        "localizer_contrasts",
-        "pe_mapping_aliases",
-    )
-    rows = _alias_rows(raw, "localizer_fixed_effects.contrast_aliases", errors)
-    aliases: list[LocalizerContrastAliasSpec] = []
-    ids: list[str] = []
+    keys = ("contrast_aliases", "contrasts", "localizer_contrasts")
+    label = "localizer_fixed_effects.contrast_aliases"
+    supplied = [payload[key] for key in keys if payload.get(key) is not None]
+    if any(value != supplied[0] for value in supplied[1:]):
+        errors.append(f"{label} has conflicting declarations.")
+        return []
+    before = len(errors)
+    rows = _alias_rows(supplied[0] if supplied else payload.get("pe_mapping_aliases"), label, errors)
+    aliases = []
     for index, row in enumerate(rows):
-        label = f"localizer_fixed_effects.contrast_aliases[{index}]"
-        contrast_id = _optional_text(
-            row.get("id")
-            or row.get("name")
-            or row.get("condition")
-            or row.get("contrast_id")
-            or row.get("source_contrast")
-        )
-        if contrast_id is None:
-            errors.append(f"{label}.id must be defined.")
-            contrast_id = f"contrast-{index}"
-        ids.append(contrast_id)
-        alias_values = _string_sequence(
-            row.get("aliases")
-            or row.get("contrast_aliases")
-            or row.get("names")
-        )
-        aliases.append(
-            LocalizerContrastAliasSpec(
-                contrast_id=contrast_id,
-                aliases=tuple(alias_values),
-                contrast_name=_optional_text(row.get("contrast_name") or row.get("fsl_contrast_name")),
-                fields=dict(row),
-            )
-        )
-    for duplicate in _duplicates(ids):
-        errors.append(f"localizer_fixed_effects.contrast_aliases contains duplicate id: {duplicate}.")
-    return aliases
+        selector = _estimate_selector(row, contrast=True)
+        if selector.errors or selector.identifier is None:
+            errors.extend(f"{label}[{index}]: {message}" for message in selector.errors)
+            continue
+        aliases.append(LocalizerContrastAliasSpec(
+            contrast_id=selector.identifier, aliases=selector.aliases, contrast_name=selector.title, fields=dict(row),
+        ))
+    for duplicate in _duplicates([alias.contrast_id for alias in aliases]):
+        errors.append(f"{label} contains duplicate id: {duplicate}.")
+    return aliases if len(errors) == before else []
 
 
 def _parse_run_exclusions(payload: Mapping[str, Any], errors: list[str]) -> list[RunExclusionSpec]:
@@ -907,7 +889,7 @@ def _inventory_run(
             base_warnings.extend(design_result.warnings)
             base_errors.extend(design_result.errors)
             resolver = resolve_contrast_aliases_to_cope_numbers(
-                [_alias_to_resolver_payload(alias) for alias in aliases],
+                aliases,
                 design_result,
                 case_sensitive=case_sensitive,
             )
@@ -1108,16 +1090,6 @@ def _missing_for_run(
     )
 
 
-def _alias_to_resolver_payload(alias: LocalizerContrastAliasSpec) -> dict[str, Any]:
-    payload = {
-        "id": alias.contrast_id,
-        "aliases": list(alias.aliases),
-    }
-    if alias.contrast_name is not None:
-        payload["contrast_name"] = alias.contrast_name
-    return payload
-
-
 def _expected_group_keys(
     runs: Sequence[LocalizerRunSpec],
     aliases: Sequence[LocalizerContrastAliasSpec],
@@ -1237,7 +1209,9 @@ def _alias_rows(raw: Any, label: str, errors: list[str]) -> list[Mapping[str, An
         for key, value in raw.items():
             if isinstance(value, Mapping):
                 row = dict(value)
-                row.setdefault("id", key)
+                if row.get("id") is not None and row["id"] != key:
+                    errors.append(f"{label}.{key} conflicts with its id.")
+                row["id"] = key
                 rows.append(row)
             elif isinstance(value, str):
                 rows.append({"id": key, "aliases": [value]})
@@ -1288,19 +1262,6 @@ def _optional_int(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
-
-
-def _optional_bool(value: Any) -> bool | None:
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        return value
-    text = str(value).strip().casefold()
-    if text in {"1", "true", "yes", "on"}:
-        return True
-    if text in {"0", "false", "no", "off"}:
-        return False
-    return None
 
 
 def _duplicates(values: Sequence[str]) -> tuple[str, ...]:

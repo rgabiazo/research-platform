@@ -753,7 +753,7 @@ def _resolve_conditions(mvpa_set: Mapping[str, Any], errors: list[str]) -> tuple
         keys = ("id", "condition_id") if "id" in condition or "condition_id" in condition else ("name",)
         condition_id = _text_alias(condition, keys, label, errors, identifier=True)
         condition_aliases = _condition_aliases(condition, label, errors)
-        aliases.extend(condition_aliases)
+        aliases.extend(dict.fromkeys(condition_aliases))
         _text_alias(condition, ("ev_title", "fsl_ev_title"), label, errors)
         selector = _condition_selector(condition, label, errors)
         if condition_id is None:
