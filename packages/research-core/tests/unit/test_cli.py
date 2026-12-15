@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import csv
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
@@ -1078,6 +1078,19 @@ class CoreCliTests(unittest.TestCase):
             )
 
         return workspace / "artifacts/runs", batch, cli
+
+    def test_bids_requires_a_profile_before_planning_or_discovery(self):
+        runs, batch, cli = self._bids_submission_fixture()
+        for mode, extra in (
+            ("slurm", ()), ("submit", ()), ("submit", ("--execute",)),
+            ("submit", ("--discover", "--batch", "new")),
+        ):
+            for options in (("--role=robot",), ("--config", "unused.yaml"), ("--config=unused.yaml", "--role=login")):
+                with self.subTest(mode=mode, extra=extra, options=options):
+                    with self.assertRaisesRegex(SystemExit, "--profile"):
+                        cli(mode, "fresh", *options, *extra)
+                    self.assertFalse(runs.exists())
+                    self.assertFalse(batch.with_name("new.tsv").exists())
 
     def test_bids_submission_preprocessing_rejects_unreviewed_inputs(self):
         runs, batch, cli = self._bids_submission_fixture()
@@ -2904,6 +2917,136 @@ class CoreCliTests(unittest.TestCase):
                 self.assertTrue(any(path.endswith("run-manifest.yaml") for path in payload["local_files"]))
                 self.assertTrue(any(path.endswith("submit.sbatch") for path in payload["local_files"]))
                 self.assertEqual(manifest["execution"]["dry_run"], expected_dry_run)
+
+    def test_tabular_run_selectors_are_unambiguous_and_workflow_specific(self):
+        parser = core_cli._build_parser()
+        for mode in ("plan", "local", "slurm"):
+            for route, selectors in (
+                ("train model", ["--batch", "default"]),
+                ("preprocess tabular", ["--batch=default"]),
+                ("evaluate model", ["--batch", "default", "--input-run=training"]),
+                ("analysis tabular", ["--analysis", "summary"]),
+            ):
+                command = ["run", mode, *route.split(), "--project=test-tabular", "--run-id", "one", *selectors]
+                cases = [
+                    ["--project", "other"], ["--run-id=one"], ["--task-id", "rest"], ["--row-run-id=02"],
+                    ["--batch", "other"],
+                ]
+                if route == "evaluate model":
+                    cases.append(["--input-run", "another"])
+                if route == "analysis tabular":
+                    cases.append(["--analysis=other"])
+                if mode == "slurm":
+                    cases.extend([
+                        ["--profile=one", "--profile", "other"], ["--config=a", "--config=b"],
+                        ["--role", "login", "--role=robot"],
+                    ])
+                for extra in cases:
+                    with self.subTest(command=command, extra=extra), redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit):
+                            parser.parse_args([*command, *extra])
+        args = parser.parse_args(["run", "plan", "analysis", "tabular", "--analysis=-score"])
+        self.assertEqual(args.analysis, "-score")
+        args = parser.parse_args([
+            "run", "plan", "analysis", "bids", "--task-id", "rest", "--task-id=task-rest",
+            "--subject-id", "001", "--subject-id", "002",
+        ])
+        self.assertEqual(args.subject_id, ["001", "002"])
+
+    def test_run_abbreviations_cannot_authorize_execution(self):
+        for mode, route, option in (
+            ("submit", ["analysis", "tabular", "--analysis=summary"], "--ex"),
+            ("local", ["train", "model"], "--exec"),
+            ("submit", ["preprocess", "bids"], "--exec"),
+        ):
+            with (
+                self.subTest(mode=mode, route=route), redirect_stderr(io.StringIO()),
+                mock.patch.object(core_cli, "load_local_hpc_env_defaults"),
+                mock.patch.object(core_cli, "apply_hpc_target_defaults"),
+                mock.patch.object(core_cli, f"_handle_run_{mode}") as dispatch,
+            ):
+                with self.assertRaises(SystemExit) as error:
+                    main(["run", mode, *route, option])
+                self.assertEqual(error.exception.code, 2)
+                dispatch.assert_not_called()
+
+    def test_submit_help_lists_only_supported_routes(self):
+        parser = core_cli._build_parser()
+        for route in ([], ["analysis", "tabular"], ["preprocess"]):
+            output = io.StringIO()
+            with redirect_stdout(output), self.assertRaises(SystemExit) as help_exit:
+                parser.parse_args(["run", "submit", *route, "--help"])
+            self.assertEqual(help_exit.exception.code, 0)
+            text = output.getvalue()
+            if not route:
+                self.assertIn("rp run slurm", text)
+                self.assertNotIn(",train", text)
+                self.assertNotIn(",evaluate", text)
+            elif route[0] == "analysis":
+                self.assertIn("--analysis", text)
+                for option in ("--batch", "--task-id", "--row-run-id", "--discover"):
+                    self.assertNotIn(option, text)
+            else:
+                self.assertIn("bids", text)
+                self.assertNotIn("tabular", text)
+        for route in ("preprocess tabular", "train model", "evaluate model"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                parser.parse_args(["run", "submit", *route.split(), "--help"])
+            self.assertEqual(error.exception.code, 2)
+
+    def test_tabular_ignored_or_ambiguous_options_cannot_authorize_submission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = self._write_tabular_slurm_workspace(root)
+            (project / "config/analysis").mkdir()
+            write_yaml(project / "config/analysis/summary.yaml", {
+                "analysis": {"kind": "summary_table", "columns": ["feature_a"],
+                             "input_table": "datasets/ds-tabular/derivatives/features/test-tabular/toy_features.tsv"},
+            })
+            options = dict(
+                workspace_root=root, artifact_root=root / "artifacts",
+                extra_env={"RESEARCH_HPC_PROFILE": "", "RP_HPC_PROFILE": ""},
+            )
+            base = ["run", "submit", "analysis", "tabular", "--analysis=summary", "--run-id", "review"]
+            self.assertEqual(self._run_cli_for_workspace(base, **options)[0], 0)
+            before = _filesystem_snapshot(root / "artifacts")
+            for extra in (
+                ["--run-id=other"], ["--analysis", "summary"], ["--batch", "other"], ["--task-id=rest"],
+                ["--discover"], ["--project", ""], ["--profile="], ["--config", " "],
+                ["--config", "unused.yaml"], ["--role=robot"],
+            ):
+                with (
+                    self.subTest(extra=extra), redirect_stderr(io.StringIO()),
+                    mock.patch.object(core_cli, "execute_stage_plan", return_value={"ok": True}) as stage,
+                    mock.patch.object(core_cli, "execute_submit_plan", return_value={"ok": True}) as submit,
+                    mock.patch.object(core_cli.subprocess, "run", side_effect=AssertionError("unexpected process")),
+                ):
+                    for run_id in ("review", "fresh"):
+                        with self.assertRaises(SystemExit):
+                            self._run_cli_for_workspace([*base[:-1], run_id, "--execute", *extra], **options)
+                    stage.assert_not_called()
+                    submit.assert_not_called()
+                    self.assertEqual(_filesystem_snapshot(root / "artifacts"), before)
+
+    def test_tabular_profile_options_require_a_resolved_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_tabular_slurm_workspace(root)
+            options = dict(workspace_root=root, artifact_root=root / "artifacts")
+            base = ["run", "slurm", "train", "model", "--run-id", "training"]
+            env = {"RP_HPC_PROFILE": "", "RESEARCH_HPC_PROFILE": ""}
+            for extra in (["--role=login"], ["--config=custom.yaml"]):
+                with self.subTest(extra=extra):
+                    error = self._run_cli_system_exit_for_workspace([*base, *extra], extra_env=env, **options)
+                    self.assertIn("--profile", error)
+                    self.assertFalse((root / "artifacts/runs/training").exists())
+            env["RP_HPC_PROFILE"] = "synthetic"
+            code, _ = self._run_cli_for_workspace([*base, "--role=robot", "--config=custom.yaml"], extra_env=env, **options)
+            self.assertEqual(code, 0)
+            plan = load_yaml(root / "artifacts/runs/training/run-manifest.yaml")
+            self.assertEqual(plan["hpc"]["connection"], {
+                "kind": "ssh-profile", "profile": "synthetic", "role": "robot", "config": "custom.yaml",
+            })
 
     def test_run_submit_tabular_analysis_defaults_to_plan_without_remote_execution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

@@ -896,7 +896,7 @@ def _build_parser() -> argparse.ArgumentParser:
     analysis_mvpa_publish.add_argument("--project", default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
     analysis_mvpa_publish.set_defaults(handler=_handle_analysis_mvpa_publish)
 
-    run_parser = subparsers.add_parser("run", help="Plan or execute the supported BIDS/tabular slices.")
+    run_parser = subparsers.add_parser("run", help="Plan or run BIDS and tabular workflows.")
     run_subparsers = run_parser.add_subparsers(dest="run_command", required=True)
     for mode, handler, help_text in (
         ("plan", _handle_run_plan, "Write a run manifest without execution."),
@@ -905,27 +905,30 @@ def _build_parser() -> argparse.ArgumentParser:
         ("submit", _handle_run_submit, "Plan a SLURM run and, with --execute, stage and submit it."),
     ):
         command = run_subparsers.add_parser(mode, help=help_text)
+        if mode == "submit":
+            command.epilog = "Use rp run slurm for tabular preprocessing, model training and evaluation plans."
         action_subparsers = command.add_subparsers(dest="run_action", required=True)
 
         preprocess_parser = action_subparsers.add_parser("preprocess", help="Preprocess workflows.")
         preprocess_targets = preprocess_parser.add_subparsers(dest="run_target", required=True)
-        bids_parser = preprocess_targets.add_parser("bids", help="Minimal BIDS preprocessing slice.")
+        bids_parser = preprocess_targets.add_parser("bids", help="Preprocess a BIDS batch.")
         _add_run_common_args(bids_parser, mode=mode, bids=True)
         _add_bids_run_filter_args(bids_parser)
         bids_parser.set_defaults(handler=handler)
-        tabular_parser = preprocess_targets.add_parser("tabular", help="Minimal tabular preprocessing slice.")
-        _add_run_common_args(tabular_parser, mode=mode)
-        tabular_parser.set_defaults(handler=handler)
+        if mode != "submit":
+            tabular_parser = preprocess_targets.add_parser("tabular", help="Split a feature table and standardize predictors using training rows.")
+            _add_run_common_args(tabular_parser, mode=mode)
+            tabular_parser.set_defaults(handler=handler)
 
-        train_parser = action_subparsers.add_parser("train", help="Train workflows.")
-        train_targets = train_parser.add_subparsers(dest="run_target", required=True)
-        train_model = train_targets.add_parser("model", help="Minimal logistic-regression model slice.")
-        _add_run_common_args(train_model, mode=mode)
-        train_model.set_defaults(handler=handler)
+            train_parser = action_subparsers.add_parser("train", help="Train workflows.")
+            train_targets = train_parser.add_subparsers(dest="run_target", required=True)
+            train_model = train_targets.add_parser("model", help="Train a logistic regression model.")
+            _add_run_common_args(train_model, mode=mode)
+            train_model.set_defaults(handler=handler)
 
         analysis_parser = action_subparsers.add_parser("analysis", help="Analysis workflows.")
         analysis_targets = analysis_parser.add_subparsers(dest="run_target", required=True)
-        analysis_bids = analysis_targets.add_parser("bids", help="Minimal BIDS analysis slice.")
+        analysis_bids = analysis_targets.add_parser("bids", help="Run first-level FEAT analysis on a BIDS batch.")
         _add_run_common_args(analysis_bids, mode=mode, bids=True)
         _add_bids_run_filter_args(analysis_bids)
         analysis_bids.add_argument("--stage", action=_BidsSelector, default=None, help="Analysis stage. Defaults to analysis.defaults.stage.")
@@ -943,17 +946,20 @@ def _build_parser() -> argparse.ArgumentParser:
             help="Override first-level FEAT empty EV handling for this run.",
         )
         analysis_bids.set_defaults(handler=handler)
-        analysis_tabular = analysis_targets.add_parser("tabular", help="Generic tabular statistical analysis slice.")
-        _add_run_common_args(analysis_tabular, mode=mode)
-        analysis_tabular.add_argument("--analysis", required=True, help="Analysis spec name under config/analysis.")
+        analysis_tabular = analysis_targets.add_parser("tabular", help="Analyze the table selected by an analysis specification.")
+        _add_run_common_args(analysis_tabular, mode=mode, batch=False)
+        analysis_tabular.add_argument(
+            "--analysis", action=_RunSelector, required=True, help="Spec under config/analysis that selects the input table.",
+        )
         analysis_tabular.set_defaults(handler=handler)
 
-        evaluate_parser = action_subparsers.add_parser("evaluate", help="Evaluation workflows.")
-        evaluate_targets = evaluate_parser.add_subparsers(dest="run_target", required=True)
-        evaluate_model = evaluate_targets.add_parser("model", help="Minimal logistic-regression evaluation slice.")
-        _add_run_common_args(evaluate_model, mode=mode)
-        evaluate_model.add_argument("--input-run", required=True, help="Existing train run id to evaluate.")
-        evaluate_model.set_defaults(handler=handler)
+        if mode != "submit":
+            evaluate_parser = action_subparsers.add_parser("evaluate", help="Evaluation workflows.")
+            evaluate_targets = evaluate_parser.add_subparsers(dest="run_target", required=True)
+            evaluate_model = evaluate_targets.add_parser("model", help="Evaluate a trained logistic regression model on held-out rows.")
+            _add_run_common_args(evaluate_model, mode=mode)
+            evaluate_model.add_argument("--input-run", action=_RunSelector, required=True, help="Existing train run id to evaluate.")
+            evaluate_model.set_defaults(handler=handler)
 
     hpc_parser = subparsers.add_parser(
         "hpc",
@@ -1224,13 +1230,33 @@ class _BidsSelector(argparse.Action):
             setattr(namespace, self.dest, values)
 
 
-def _add_run_common_args(parser: argparse.ArgumentParser, *, mode: str, bids: bool = False) -> None:
-    action = _BidsSelector if bids else "store"
-    parser.add_argument("--project", action=action, default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
-    parser.add_argument("--batch", action=action, default=None, help="Batch name without .tsv.")
-    parser.add_argument("--run-id", action=action, default=None, help="Workflow run ID (default: timestamp). For a BIDS run label use --row-run-id.")
-    parser.add_argument("--task-id", action=action, default=None, help="Optional BIDS task label for preprocessing or analysis.")
-    parser.add_argument("--row-run-id", dest="row_run_id", action=action, default=None, help="BIDS run label to select, e.g. 02 or run-02. Preserve zero padding.")
+class _RunSelector(argparse.Action):
+    """Require a single explicit selection without silently falling back to a default."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            raise argparse.ArgumentError(self, "supply this option only once")
+        # Run IDs have a stricter path validator and a dedicated diagnostic.
+        if self.dest != "run_id" and (not values or values != values.strip()):
+            raise argparse.ArgumentError(self, "supply a nonempty value without outer whitespace")
+        setattr(namespace, self.dest, values)
+
+
+def _add_run_common_args(
+    parser: argparse.ArgumentParser, *, mode: str, bids: bool = False, batch: bool = True,
+) -> None:
+    parser.allow_abbrev = False
+    action = _BidsSelector if bids else _RunSelector
+    parser.add_argument("--project", action=action, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
+    if batch:
+        parser.add_argument("--batch", action=action, help="Batch name without .tsv.")
+    run_help = "Workflow run ID (default: timestamp)."
+    if bids:
+        run_help += " For a BIDS run label use --row-run-id."
+    parser.add_argument("--run-id", action=action, help=run_help)
+    if bids:
+        parser.add_argument("--task-id", action=action, help="Optional BIDS task label for preprocessing or analysis.")
+        parser.add_argument("--row-run-id", action=action, help="BIDS run label to select, e.g. 02 or run-02. Preserve zero padding.")
     authorization = parser.add_mutually_exclusive_group()
     authorization.add_argument("--dry-run", action="store_true", help="Mark the run manifest as dry-run and keep the command plan-only.")
     if mode == "local":
@@ -1238,8 +1264,8 @@ def _add_run_common_args(parser: argparse.ArgumentParser, *, mode: str, bids: bo
     elif mode == "submit":
         authorization.add_argument("--execute", action="store_true", help="Stage the planned run remotely and submit it to SLURM.")
     if mode in {"slurm", "submit"}:
-        _add_hpc_profile_args(parser, bids=bids)
-    if mode == "submit":
+        _add_hpc_profile_args(parser, action=action)
+    if bids and mode == "submit":
         parser.add_argument(
             "--discover",
             action="store_true",
@@ -9092,8 +9118,7 @@ def _add_hpc_tunnel_mode_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_hpc_profile_args(parser: argparse.ArgumentParser, *, bids: bool = False) -> None:
-    action = _BidsSelector if bids else "store"
+def _add_hpc_profile_args(parser: argparse.ArgumentParser, *, action: str | type[argparse.Action] = "store") -> None:
     parser.add_argument("--profile", action=action, default=None, help="Named SSH profile.")
     parser.add_argument("--role", choices=("login", "robot"), action=action, default=None, help="Named role within a profile family.")
     parser.add_argument("--config", action=action, default=None, help="SSH profile config path.")
@@ -11845,8 +11870,9 @@ def _print_remote_submission_plan(
     )
 
 
-def _plan_new_bids_submission(args: argparse.Namespace, manifest: dict, claim: ExecutionClaim) -> dict | None:
-    project = _resolve_project_name(args.project)
+def _plan_new_bids_submission(
+    args: argparse.Namespace, project: str, manifest: dict, claim: ExecutionClaim,
+) -> dict | None:
     discovery = expected = selectors = None
     if args.run_action == "analysis":
         options = {"batch_name": args.batch, "stage_name": args.stage, "model_ref": args.model}
@@ -11891,10 +11917,14 @@ def _submit_bids_run(args: argparse.Namespace) -> int:
     claim = None
     try:
         if not existing:
+            project = _resolve_project_name(args.project)
+            if not args.profile and (args.role or args.config):
+                apply_hpc_target_defaults(project_name=project, root=workspace)
+                _manifest_hpc_connection_hint(args)
             claim = acquire_execution_claim(artifacts, run_id)
             if path_entry_exists(root):
                 raise RunLifecycleError.for_reuse(run_id, "the run root already exists")
-            discovery = _plan_new_bids_submission(args, manifest, claim)
+            discovery = _plan_new_bids_submission(args, project, manifest, claim)
         identity = _real_directory_identity(root, label="Run root")
         if existing:
             manifest = parse_yaml(_require_real_file(
@@ -12183,6 +12213,7 @@ def _plan_bids_run(
     quiet: bool = False, selectors: dict[str, object] | None = None,
     claim: ExecutionClaim | None = None, review_result: dict | None = None,
 ) -> int:
+    connection = _manifest_hpc_connection_hint(args)
     if selectors is None:
         selectors = _resolve_bids_selection(_bids_run_batch_filters(args), context)
     rows = _select_preprocessing_rows(context, context["batch"]["rows"], selectors)
@@ -12304,7 +12335,7 @@ def _plan_bids_run(
         log_dir=log_dir,
         manifest_path=manifest_path,
         job_name=f"{context['preprocessing']['tool']}-{run_id}",
-        hpc_connection=_manifest_hpc_connection_hint(args),
+        hpc_connection=connection,
         quiet=quiet,
         review_result=review_result,
     )
@@ -12319,6 +12350,7 @@ def _plan_bids_analysis_run(
     quiet: bool = False,
     claim: ExecutionClaim | None = None, review_result: dict | None = None,
 ) -> int:
+    connection = _manifest_hpc_connection_hint(args)
     context = _analysis_context_with_run_overrides(
         context=context,
         empty_ev_policy=getattr(args, "empty_ev_policy", None),
@@ -12453,7 +12485,7 @@ def _plan_bids_analysis_run(
         log_dir=log_dir,
         manifest_path=manifest_path,
         job_name=f"{context['analysis_tool_name']}-{run_id}",
-        hpc_connection=_manifest_hpc_connection_hint(args),
+        hpc_connection=connection,
         quiet=quiet,
         review_result=review_result,
     )
@@ -13159,7 +13191,7 @@ def _plan_tabular_analysis_run(
             "path": to_workspace_relative(analysis_spec["path"], context["workspace_root"]),
             "kind": analysis_spec["analysis"]["kind"],
         },
-        "batch": {"name": args.batch or "", "path": "", "row_count": 0, "selected_row": {}},
+        "batch": {"name": "", "path": "", "row_count": 0, "selected_row": {}},
         "resources": _resolve_run_resources(context=context, workload=_run_resource_workload_key("analysis", "tabular"), mode=mode),
         "tool": {"analysis": analysis_spec["analysis"]["kind"]},
         "source_digests": {"input_table_sha256": source_table_sha256},
@@ -15412,11 +15444,14 @@ def _discover_analysis_bids_batch_for_submit(
 
 
 def _manifest_hpc_connection_hint(args: argparse.Namespace) -> dict[str, str] | None:
-    return build_manifest_hpc_connection_hint(
-        profile_name=getattr(args, "profile", None),
-        role=getattr(args, "role", None),
-        config_path=getattr(args, "config", None),
+    role = getattr(args, "role", None)
+    config = getattr(args, "config", None)
+    connection = build_manifest_hpc_connection_hint(
+        profile_name=getattr(args, "profile", None), role=role, config_path=config,
     )
+    if connection is None and (role is not None or config is not None):
+        raise RunLifecycleError("--role and --config require --profile or a configured SSH profile.")
+    return connection
 
 
 def _validate_project_init_name(value: str) -> str:

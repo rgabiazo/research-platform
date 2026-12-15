@@ -1131,6 +1131,34 @@ class AnalysisCliTests(unittest.TestCase):
             self.assertEqual(sentinel.read_text(), "preserve")
             self.assertFalse((root / "artifacts/runs" / run_id / "run-manifest.yaml").exists())
 
+    def test_bids_requires_a_profile_before_planning_or_discovery(self):
+        root, cli, _, batch, _ = self._scope_fixture()
+        runs = root / "artifacts/runs"
+        for mode, extra in (
+            ("slurm", ()), ("submit", ()), ("submit", ("--execute",)),
+            ("submit", ("--discover", "--batch", "new")),
+        ):
+            for options in (("--role=robot",), ("--config", "unused.yaml"), ("--config=unused.yaml", "--role=login")):
+                with self.subTest(mode=mode, extra=extra, options=options):
+                    with self.assertRaisesRegex(SystemExit, "--profile"):
+                        cli("run", mode, "analysis", "bids", "--run-id", "fresh", *options, *extra)
+                    self.assertFalse(runs.exists())
+                    self.assertFalse(batch.with_name("new.tsv").exists())
+
+    def test_bids_submission_keeps_the_reviewed_profile_when_omitted(self):
+        root, cli, _, _, _ = self._scope_fixture()
+        config = root / "synthetic.yaml"
+        write_yaml(config, {"profiles": {"site": {"host": "cluster.example", "user": "researcher"}}})
+        base = ("run", "submit", "analysis", "bids", "--run-id", "review")
+        with mock.patch.dict(os.environ, {"RP_HPC_PROFILE": "site"}):
+            cli(*base, "--config", str(config), "--role", "login")
+        with (
+            mock.patch("research_platform.core.cli.execute_stage_plan", side_effect=_successful_stage) as stage,
+            mock.patch("research_platform.core.cli.execute_submit_plan", return_value={"ok": True, "job_id": "123"}),
+        ):
+            self.assertEqual(cli(*base, "--execute")[0], 0)
+        stage.assert_called_once()
+
     def test_bids_submission_reuses_reviewed_selection_without_current_defaults(self):
         root, cli, _, batch, config = self._scope_fixture()
         base = ("analysis", "bids", "--run-id", "review")

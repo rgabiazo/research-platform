@@ -336,6 +336,15 @@ For a first run on a fresh remote, the beginner-facing sequence is:
 7. Inspect recorded local state with `rp hpc status`; use the SSH-active `--live` query only when you intend to contact the cluster.
 8. Establish terminal state separately, then retrieve into a reviewed private destination with `rp hpc pull --execute` and inspect the returned files.
 
+Use `rp run submit --help` for the available workflows. Submission supports
+`preprocess bids`, `analysis bids` and `analysis tabular`. Use `rp run slurm`
+to plan tabular preprocessing, training and evaluation. Spell out `rp run`
+options in full, including `--execute`.
+
+When planning a BIDS or tabular run with a plain SSH host, omit `--role`
+and `--config`. These options require an SSH profile selected with
+`--profile` or through configured defaults.
+
 For BIDS preprocessing and analysis, configure absolute POSIX remote
 workspace and run paths and an SSH connection before planning. Use letters,
 digits and `/._-+@` in these remote paths. With a fresh ID, `run submit`

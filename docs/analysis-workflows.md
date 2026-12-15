@@ -23,6 +23,14 @@ intended one with `--batch`. The referenced feature table may contain many data
 records. This admission rule does not apply to BIDS batches, analysis-unit
 bundles or cohorts, or configuration-owned `analysis tabular` runs.
 
+Supply each tabular selector once with a nonblank value, including
+`--input-run` for evaluation. For `analysis tabular`, remove `--batch` and
+BIDS filters from older commands. The specification selected by `--analysis`
+sets the input table. See `rp run submit analysis tabular --help` for the
+supported options. A saved tabular analysis plan with a nonempty `--batch`
+cannot be reused. Keep the plan, check whether it was already submitted and
+use a fresh run ID if you still need to submit.
+
 The analysis package also provides a minimal continuous-target regression path:
 
 - split strategies: `random`, `stratified_binary`, `stratified_binned`
@@ -105,7 +113,9 @@ configuration, resource, input, output-contract, or script drift requires a new
 run ID. `rp run slurm ...` remains plan-only and always requires a fresh run ID;
 it is not an execution transition from an earlier local plan.
 
-Remote tabular analysis uses its own exact plan-to-authorized-submit pair:
+To review a remote tabular analysis before submission, use a fresh run ID
+and omit `--execute` on the first call. Using `--execute` with a fresh ID can
+plan, stage and submit immediately.
 
 ```bash
 rp run submit analysis tabular \
@@ -120,10 +130,10 @@ rp run submit analysis tabular \
   --execute
 ```
 
-The first command plans without SSH, transfer, or scheduler execution. The
-second is accepted only for that exact reviewed submission plan. Remote staging
-and submission remain external-runtime functionality and have not been validated
-on a live cluster for this alpha.
+The first command plans without SSH, transfer or scheduler execution.
+Review the plan, then repeat the same request with the same run ID and add
+`--execute`. Remote staging and submission have yet to be validated on a
+live cluster for this alpha.
 
 If an older SLURM plan lacks the `packages/research-utils` transfer, regenerate
 it from a complete checkout with a fresh run ID. Review the new stage plan
