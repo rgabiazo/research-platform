@@ -56,6 +56,11 @@ directories. Transfers start only after this command succeeds. A
 separate `research-hpc submit` after successful staging uses the
 existing directory. Confirm the staged run and scheduler state first.
 
+Staging checks the reported command arguments and exit code after each
+local SSH or rsync process. A missing or mismatched command stops further
+transfers. These checks cannot verify the remote files or the machine
+behind an SSH alias.
+
 If preparation or a transfer fails, preserve local and remote evidence.
 Inspect the destination and scheduler records even after a lost reply.
 Never adopt, delete or retry a failed directory in place. Regenerate

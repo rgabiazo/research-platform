@@ -361,6 +361,22 @@ def validate_ssh_host_or_alias(value: object, *, label: str = "SSH host or alias
     return _validate_ssh_endpoint_syntax(normalized, label=label)
 
 
+def validate_stage_target(value: object) -> None:
+    """Check the shared SSH and rsync destination before rendering either command."""
+    try:
+        if not isinstance(value, str) or any(c.isspace() or c in ":[]" for c in value):
+            raise ValueError
+        user, separator, host = value.rpartition("@")
+        if separator:
+            _validate_ssh_user_syntax(user)
+        _validate_ssh_endpoint_syntax(host, label="SSH host")
+    except ValueError as exc:
+        raise ValueError(
+            "Use a hostname, SSH alias or user@host for staging. "
+            "For IPv6 use an SSH alias. Set the port separately in the profile."
+        ) from exc
+
+
 def validate_ssh_user(value: object) -> str:
     """Validate one explicit SSH user identifier."""
 
@@ -577,6 +593,10 @@ def _resolve_profile_payload(
 
 
 def _parse_profile(name: str, payload: dict[str, Any], *, role: str) -> SshProfile:
+    for field_name in ("host", "ssh_config_host", "user"):
+        value = payload.get(field_name)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"SSH profile {name!r} requires text for {field_name}. Quote the value in YAML.")
     host = _optional_string(payload.get("host"))
     ssh_config_host = _optional_string(payload.get("ssh_config_host"))
     if host is None and ssh_config_host is None:
@@ -584,10 +604,8 @@ def _parse_profile(name: str, payload: dict[str, Any], *, role: str) -> SshProfi
 
     port = payload.get("port")
     if port is not None:
-        try:
+        if isinstance(port, str) and re.fullmatch(r"[0-9]+", port.strip()):
             port = int(port)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"SSH profile {name!r} has invalid port: {port!r}") from exc
         port = validate_ssh_port(port)
 
     options_raw = validate_ssh_options(payload.get("options") or {})

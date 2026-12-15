@@ -1097,6 +1097,25 @@ class CoreCliTests(unittest.TestCase):
                     self.assertFalse(runs.exists())
                     self.assertFalse(batch.with_name("new.tsv").exists())
 
+    def test_bids_submission_checks_transfer_target_before_discovery(self):
+        runs, batch, cli = self._bids_submission_fixture()
+        config = runs.parents[1] / "site.yaml"
+        write_yaml(config, {"profiles": {"site": {"host": "site:node", "user": "analyst"}}})
+        for name, env in (("plain", {"RP_HPC_HOST": "site.example:22"}),
+                          ("profile", {"RP_HPC_PROFILE": "site", "RP_SSH_CONFIG": "site.yaml"})):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(SystemExit, "SSH alias"):
+                    cli("submit", name, "--discover", "--batch", name, roots=SLURM_ROOTS | env)
+                self.assertFalse(batch.with_name(f"{name}.tsv").exists())
+                self.assertFalse((runs / name).exists())
+        for field, value in (("host", True), ("port", 22.9)):
+            write_yaml(config, {"profiles": {"site": {"host": "site", field: value}}})
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(SystemExit, field):
+                    cli("submit", field, "--discover", "--batch", field, "--profile", "site", "--config", str(config))
+                self.assertFalse(batch.with_name(f"{field}.tsv").exists())
+                self.assertFalse((runs / field).exists())
+
     def test_bids_submission_rejects_invalid_profiles_before_any_run_or_discovery_writes(self):
         runs, batch, cli = self._bids_submission_fixture()
         config = runs.parents[1] / "site.yaml"
@@ -3473,7 +3492,7 @@ class CoreCliTests(unittest.TestCase):
         def prepare(argv, **kwargs):
             if argv[0] == "ssh":
                 policy.write_text("*.tsv\n")
-            return mock.Mock(returncode=0)
+            return subprocess.CompletedProcess(argv, 0)
 
         with (
             mock.patch.object(core_cli, "execute_stage_plan", wraps=execute_stage_plan),
@@ -3626,7 +3645,9 @@ class CoreCliTests(unittest.TestCase):
 
     def test_tabular_submit_rejects_bad_transfer_and_releases_claim(self):
         runs, _, _, cli = self._tabular_submit_fixture()
-        for index, fault in enumerate(("missing", "reordered", "invalid", "oserror", False, 7, 256, -1)):
+        faults = ("missing", "reordered", "invalid", "oserror", False, 7, 256, -1,
+                  "error", "skipped", "step-error", "step-skipped", "scope", "label")
+        for index, fault in enumerate(faults):
             name = f"failed-{index}"
 
             def transfer(plan):
@@ -3639,6 +3660,14 @@ class CoreCliTests(unittest.TestCase):
                     result["commands"].reverse()
                 elif fault == "invalid":
                     result["commands"][0]["returncode"] = False
+                elif fault in ("scope", "label"):
+                    result["commands"][1][fault] = "unreviewed"
+                elif fault in ("error", "step-error"):
+                    target = result if fault == "error" else result["commands"][0]
+                    target["error"] = "transfer failed"
+                elif fault in ("skipped", "step-skipped"):
+                    target = result if fault == "skipped" else result["commands"][-1]
+                    target["executed"] = False
                 else:
                     result["returncode"] = fault
                 return result
@@ -3657,15 +3686,20 @@ class CoreCliTests(unittest.TestCase):
         from research_platform.hpc.remote import execute_stage_plan
 
         runs, _, _, cli = self._tabular_submit_fixture()
-        replies = (None, object(), mock.Mock(returncode=b"0"), mock.Mock(returncode="0"))
+        replies = (None, object(), mock.Mock(returncode=b"0"), mock.Mock(returncode="0"),
+                   subprocess.CompletedProcess(["other"], 0))
         for step in (0, 1):
             for index, reply in enumerate(replies):
                 name = f"child-{step}-{index}"
-                responses = [mock.Mock(returncode=0)] * step + [reply]
+                def respond(argv, **kwargs):
+                    if child.call_count == step + 1:
+                        return reply
+                    return subprocess.CompletedProcess(argv, 0)
+
                 with (
                     self.subTest(step=step, index=index),
                     mock.patch.object(core_cli, "execute_stage_plan", wraps=execute_stage_plan) as stage,
-                    mock.patch("subprocess.run", side_effect=responses) as child,
+                    mock.patch("subprocess.run", side_effect=respond) as child,
                 ):
                     self.assertEqual(cli(name, "--execute")[0], 1)
                     self.assertEqual(load_yaml(runs / name / "status.yaml")["state"], "stage-failed")

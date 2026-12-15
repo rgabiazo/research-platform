@@ -108,6 +108,7 @@ def render_stage_commands(
     run_root_path = Path(run_root)
     stage_dir = run_root_path / "hpc" / "stage"
     connection = resolve_hpc_connection(
+        for_stage=True,
         manifest=manifest,
         profile_name=profile_name,
         role=role,
@@ -290,10 +291,37 @@ def build_cancel_plan(*, manifest: dict[str, Any], status: dict[str, Any]) -> di
     return {"report": report, "status": next_status}
 
 
-def _stage_step_succeeded(record: Any) -> bool:
+def _stage_steps(plan: dict) -> list[dict]:
+    """Snapshot every command before the first process starts."""
+    if not isinstance(plan, dict):
+        raise ValueError("Invalid stage plan. Replan with a fresh ID.")
+    prepare = plan.get("prepare_commands", [])
+    pushes = plan.get("push_commands", [])
+    if not isinstance(prepare, list) or not isinstance(pushes, list) or not (prepare or pushes):
+        raise ValueError("Missing or invalid stage commands. Replan with a fresh ID.")
+    steps = []
+    for entry in [{"command": argv} for argv in prepare] + pushes:
+        argv = entry.get("command") if isinstance(entry, dict) else None
+        if (
+            not isinstance(argv, list) or not argv
+            or not all(isinstance(arg, str) and "\0" not in arg for arg in argv)
+            or not argv[0].strip()
+            or any(entry.get(key) is not None and not isinstance(entry[key], str) for key in ("scope", "label"))
+        ):
+            raise ValueError("Invalid stage command. Replan with a fresh ID.")
+        steps.append({"command": argv.copy(), "scope": entry.get("scope") or "", "label": entry.get("label") or ""})
+    return steps
+
+
+def _stage_step_succeeded(record: Any, step: dict | None = None) -> bool:
     return (
         isinstance(record, dict) and type(record.get("returncode")) is int
         and record["returncode"] == 0 and record.get("ok", True) is True
+        and record.get("executed", True) is True and record.get("error") in (None, "")
+        and (step is None or (
+            record.get("command") == step["command"]
+            and all(key not in record or record[key] == step[key] for key in ("scope", "label"))
+        ))
     )
 
 
@@ -305,15 +333,19 @@ def stage_failure_code(result: Any) -> int:
 def transfer_succeeded(stage: dict, result: Any) -> bool:
     if not _stage_step_succeeded(result) or result.get("ok") is not True:
         return False
-    expected = [*stage["prepare_commands"], *(entry["command"] for entry in stage["push_commands"])]
-    actual = result.get("commands")
-    if not expected or not isinstance(actual, list) or len(actual) != len(expected):
+    try:
+        expected = _stage_steps(stage)
+    except ValueError:
         return False
-    return all(_stage_step_succeeded(record) and record.get("command") == argv for record, argv in zip(actual, expected))
+    actual = result.get("commands")
+    if not isinstance(actual, list) or len(actual) != len(expected):
+        return False
+    return all(_stage_step_succeeded(record, step) for record, step in zip(actual, expected))
 
 
 def stage_recovery(plan: dict) -> str:
-    root = plan.get("remote_roots", {}).get("remote_run_root", "the remote run directory")
+    roots = plan.get("remote_roots") if isinstance(plan, dict) else None
+    root = (roots.get("remote_run_root") if isinstance(roots, dict) else None) or "the remote run directory"
     return (
         f"Inspect {root}, local status and scheduler jobs. A remote directory may already exist even if SSH lost its reply. "
         "Do not remove, reuse or retry it. Reconcile the run before choosing a fresh ID."
@@ -326,34 +358,34 @@ def execute_stage_plan(plan: dict[str, Any]) -> dict[str, Any]:
     def failure(message: str, code: int = 1) -> dict:
         return {"ok": False, "returncode": code, "error": message, "recovery": stage_recovery(plan), "commands": executed}
 
-    steps = [{"command": argv} for argv in plan.get("prepare_commands", [])]
-    pushes = plan.get("push_commands", [])
     try:
+        steps = _stage_steps(plan)
+        pushes = plan.get("push_commands", [])
         if "remote_roots" in plan:
             roots = plan["remote_roots"]
             if "runtime_directories" not in roots:
                 return failure("The stage plan lacks reviewed runtime directories. Replan with a fresh ID.")
             _check_destinations(roots, pushes[1:])
             if (
-                len(steps) != 1 or not pushes or pushes[0].get("scope") != "run"
+                len(plan.get("prepare_commands", [])) != 1 or not pushes or pushes[0].get("scope") != "run"
                 or pushes[0].get("destination") != roots["remote_run_root"]
             ):
                 return failure("Incomplete remote run preparation. Replan with a fresh ID.")
         elif pushes and pushes[0].get("scope") == "run":
             return failure("The stage plan predates exclusive run directories. Replan with a fresh ID.")
-        for entry in [*steps, *pushes]:
+        for entry in steps:
             if entry.get("scope") and entry["scope"] != "run":
                 for policy in plan.get("exclude_policies", []):
                     path = Path(policy["path"])
                     if _policy_digest(path) != policy["sha256"]:
                         return failure(f"Transfer exclusion file changed: {path}")
-            result = _run_command(entry.get("command", []), scope=entry.get("scope"), label=entry.get("label"))
+            result = _run_command(entry["command"].copy(), scope=entry["scope"], label=entry["label"], stage=True)
             if isinstance(result, dict) and type(result.get("returncode")) is not int:
                 result = result | {"returncode": None}
             executed.append(result)
-            if not _stage_step_succeeded(result):
+            if not _stage_step_succeeded(result, entry):
                 return failure("Remote preparation or transfer failed.", stage_failure_code(result))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         return failure(str(exc))
     return {"ok": True, "returncode": 0, "commands": executed}
 
@@ -384,6 +416,7 @@ def build_submit_plan(
     if not submit_command:
         submit_command = _build_remote_command(
             resolve_hpc_connection(
+                for_stage=True,
                 manifest=manifest,
                 profile_name=profile_name,
                 role=role,
@@ -1026,6 +1059,7 @@ def _run_command(
     scope: str | None = None,
     label: str | None = None,
     capture_output: bool = False,
+    stage: bool = False,
 ) -> dict[str, Any]:
     if not command:
         return {
@@ -1036,11 +1070,17 @@ def _run_command(
             "stdout": "",
             "stderr": "Missing command.",
         }
-    completed = subprocess.run(command, check=False, text=True, capture_output=capture_output)
+    check_args = stage or capture_output
+    issued = command.copy() if check_args else command
+    completed = subprocess.run(issued, check=False, text=True, capture_output=capture_output)
+    if check_args:
+        actual = getattr(completed, "args", None)
+        if issued != command or not isinstance(actual, list) or actual != command:
+            command = []
     return {
         "scope": scope or "",
         "label": label or "",
-        "command": getattr(completed, "args", None) if capture_output else command,
+        "command": command,
         "returncode": getattr(completed, "returncode", None),
         "stdout": getattr(completed, "stdout", None) if capture_output else "",
         "stderr": getattr(completed, "stderr", None) if capture_output else "",

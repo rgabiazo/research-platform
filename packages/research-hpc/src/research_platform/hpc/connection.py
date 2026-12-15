@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from .ssh_profiles import SshProfile, load_ssh_profile, resolve_ssh_profile_config_path
+from .ssh_profiles import SshProfile, load_ssh_profile, resolve_ssh_profile_config_path, validate_stage_target
 
 _PROFILE_ENV_KEYS = ("RESEARCH_HPC_PROFILE", "RP_HPC_PROFILE")
 _ROLE_ENV_KEYS = ("RESEARCH_HPC_ROLE", "RP_HPC_ROLE")
@@ -57,6 +57,7 @@ def resolve_hpc_connection(
     role: str | None = None,
     config_path: str | Path | None = None,
     workspace_root: str | Path | None = None,
+    for_stage: bool = False,
 ) -> ResolvedHpcConnection:
     hpc = manifest.get("hpc", {}) if isinstance(manifest.get("hpc", {}), dict) else {}
     connection = hpc.get("connection", {}) if isinstance(hpc.get("connection", {}), dict) else {}
@@ -74,6 +75,8 @@ def resolve_hpc_connection(
         except ValueError as exc:
             raise ValueError(str(exc)) from exc
         profile = load_ssh_profile(resolved_config_path, resolved_profile, role=resolved_role)
+        if for_stage:
+            validate_stage_target(profile.ssh_config_host or profile.host)
         return ResolvedHpcConnection(
             kind="ssh-profile",
             ssh_target=profile.target(),
@@ -85,6 +88,8 @@ def resolve_hpc_connection(
         )
 
     if ssh_host:
+        if for_stage:
+            validate_stage_target(hpc["ssh_host"])
         return ResolvedHpcConnection(kind="ssh-host", ssh_target=ssh_host, mode=resolved_mode)
     raise ValueError(_MISSING_CONNECTION_ERROR)
 

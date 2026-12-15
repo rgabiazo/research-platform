@@ -11832,11 +11832,17 @@ def _bids_plan_context(args: argparse.Namespace, project: str, *, mode: str) -> 
     else:
         context = _build_context(project, **options)
     connection = _manifest_hpc_connection_hint(args)
-    if submit and not connection and not str(context["compute"]["slurm"].get("ssh_host") or "").strip():
+    if mode not in {"submit", "slurm"}:
+        return context, connection
+    host = context["compute"].get("slurm", {}).get("ssh_host")
+    if submit and not connection and not str(host or "").strip():
         raise RunLifecycleError("Configure an SSH host or profile before using run submit.")
-    if connection and mode in {"submit", "slurm"}:
+    if connection or host:
         try:
-            resolve_hpc_connection(manifest={"hpc": {"connection": connection}}, workspace_root=context["workspace_root"])
+            resolve_hpc_connection(
+                manifest={"hpc": {"connection": connection, "ssh_host": host}},
+                workspace_root=context["workspace_root"], for_stage=True,
+            )
         except (OSError, ValueError) as exc:
             raise RunLifecycleError(f"Cannot review the SLURM connection. {exc}") from exc
     return context, connection

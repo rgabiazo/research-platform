@@ -25,6 +25,23 @@ from research_platform.hpc.ssh_profiles import (
 
 
 class SshProfileTests(unittest.TestCase):
+    def test_load_profile_preserves_endpoint_types_after_role_overrides(self):
+        config = Path(self.enterContext(tempfile.TemporaryDirectory())) / "profiles.yaml"
+        base = "defaults:\n  host: site\n  port: 2222\nprofiles:\n  lab:\n    roles:\n      login:\n"
+        for field, value in (("host", "true"), ("host", "123"), ("user", "false"),
+                             ("ssh_config_host", "true"), ("port", "true"), ("port", "22.9"),
+                             ("port", "'+22'"), ("port", "'2_2'"), ("port", "'٢٢'"),
+                             ("port", "0"), ("port", "'65536'")):
+            config.write_text(base + f"        {field}: {value}\n")
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, field):
+                load_ssh_profile(config, "lab")
+        config.write_text(base + "        user: 'true'\n        host: '123'\n        port: ' 0022 '\n")
+        profile = load_ssh_profile(config, "lab")
+        self.assertEqual((profile.target(), profile.port), ("true@123", 22))
+        config.write_text(base + "        user: null\n        ssh_config_host: null\n")
+        profile = load_ssh_profile(config, "lab")
+        self.assertEqual((profile.target(), profile.port), ("site", 2222))
+
     def test_yaml_rejects_duplicate_keys_only_within_one_mapping(self) -> None:
         for document, line in (
             ("profiles:\nprofiles: {}", 2),

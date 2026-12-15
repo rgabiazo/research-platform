@@ -60,6 +60,24 @@ class ProvisionSyncTests(unittest.TestCase):
         self.assertEqual(submit["submit_command"][-1], "cd '/cluster/root with spaces' && sbatch --parsable submit.sbatch")
         self.assertEqual(reviewed["prepare_commands"][0][-1], "mkdir -p /cluster && mkdir '/cluster/root with spaces'")
 
+    def test_stage_connection_requires_one_ssh_and_rsync_host(self):
+        _, manifest, local, _ = self._filtered_batch()
+        options = dict(workspace_root=local.parents[4], run_root=local.parents[1], manifest=manifest, exclude_file=None)
+        for target in ("site.example:22", "site:node", "2001:db8::2", "[2001:db8::2]",
+                       "bad host", "-lab", "x@@site", "user@-host", "@host"):
+            with self.subTest(target=target):
+                manifest["hpc"]["ssh_host"] = target
+                with self.assertRaises(ValueError):
+                    render_stage_commands(**options)
+                with self.assertRaises(ValueError):
+                    build_submit_plan(manifest=manifest, status={})
+        for target in ("lab_1", "login.cluster.example", "user@site", "192.0.2.10"):
+            with self.subTest(target=target):
+                manifest["hpc"]["ssh_host"] = target
+                plan = render_stage_commands(**options)
+                self.assertEqual(plan["prepare_commands"][0][1], target)
+                self.assertTrue(plan["push_commands"][0]["command"][-1].startswith(target + ":"))
+
     def test_stage_reservation_rejects_legacy_and_incomplete_preparation(self):
         from research_platform.hpc.remote import execute_stage_plan
 

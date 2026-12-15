@@ -20,6 +20,10 @@ from research_platform.hpc._yaml import dump_yaml, load_yaml, write_yaml
 from research_platform.hpc.manifest import write_run_manifest, write_status
 
 
+def _completed_stage(argv, **kwargs):
+    return SimpleNamespace(args=argv, returncode=0)
+
+
 class HpcCliTests(unittest.TestCase):
     def _write_ssh_config(self, root: Path) -> Path:
         config_path = root / "ssh.yaml"
@@ -649,7 +653,7 @@ class HpcCliTests(unittest.TestCase):
             "execution": {"log_dir": remote, "output_dir": remote + "/outputs", "work_dir": remote + "/work"},
             "slurm": {"jobspec": {"log_out": remote + "/logs/slurm-%j.out", "log_err": remote + "/slurm-%j.err"}},
         })
-        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)):
+        with mock.patch("subprocess.run", side_effect=_completed_stage):
             code, report = cli("--execute")
         self.assertEqual(code, 0)
         self.assertIn(f"{remote}/logs", report["prepare_commands"][0][-1])
@@ -657,7 +661,7 @@ class HpcCliTests(unittest.TestCase):
     def test_stage_destination_must_be_reserved_before_any_transfer(self):
         run, cli = self._stage_destination_fixture()
         remote = "/remote/runs/demo"
-        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as child:
+        with mock.patch("subprocess.run", side_effect=_completed_stage) as child:
             code, preview = cli()
             self.assertEqual(code, 0)
             child.assert_not_called()
@@ -666,6 +670,7 @@ class HpcCliTests(unittest.TestCase):
             self.assertEqual(child.call_args_list[0].args[0], preview["prepare_commands"][0])
             self.assertEqual(child.call_args_list[1].args[0][0], "rsync")
             child.reset_mock()
+            child.side_effect = None
             child.return_value = SimpleNamespace(args=preview["submit_command"], returncode=0, stdout="123\n", stderr="")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["submit", "--run-root", str(run), "--execute"]), 0)
@@ -735,7 +740,7 @@ class HpcCliTests(unittest.TestCase):
                     child.assert_not_called()
             entry["destination"] = "runs/demo-other"
             write_run_manifest(run, manifest | {"provision": provision})
-            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as child:
+            with mock.patch("subprocess.run", side_effect=_completed_stage) as child:
                 self.assertEqual(cli("--execute")[0], 0)
                 self.assertEqual(child.call_count, 3)
 
@@ -794,8 +799,7 @@ class HpcCliTests(unittest.TestCase):
                     )
 
             stdout = io.StringIO()
-            completed = mock.Mock(returncode=0, stdout="", stderr="")
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed) as run_mock:
+            with mock.patch("research_platform.hpc.remote.subprocess.run", side_effect=_completed_stage) as run_mock:
                 with contextlib.redirect_stdout(stdout):
                     exit_code = main(
                         ["stage", "--workspace-root", str(workspace_root), "--run-root", str(run_root), "--execute"]

@@ -345,7 +345,14 @@ When planning a BIDS or tabular run with a plain SSH host, omit `--role`
 and `--config`. These options require an SSH profile selected with
 `--profile` or through configured defaults. Use unquoted keys in SSH profile
 YAML and define each key once per mapping. Different profiles can each
-have a `host` key. Values may be quoted.
+have a `host` key. Quote `host`, `ssh_config_host` and `user` values that
+YAML would read as numbers, Booleans or null. Use a port from 1 to 65535,
+written as an integer or quoted decimal digits.
+
+For staging, use a hostname, IPv4 address or SSH alias. A plain
+`ssh_host` can also use `user@host`. Set a custom port in the profile's
+`port` field. Keep colons out of the host because rsync uses a colon
+to separate the host from the remote path. For IPv6, use an SSH alias.
 
 With an SSH host or a resolved profile, `rp run slurm` records
 `hpc.commands_sha256` for the rendered commands, effective SSH connection
