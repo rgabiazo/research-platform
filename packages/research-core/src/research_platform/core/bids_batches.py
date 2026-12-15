@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
+from itertools import combinations
 import os
 from pathlib import Path
 import stat
@@ -13,11 +14,125 @@ from . import manifests
 
 
 COLUMNS = ("subject_id", "session_id", "task_id", "run_id")
+PREFIXES = dict(zip(COLUMNS, ("sub", "ses", "task", "run")))
 _EMPTY_BATCH = ("\t".join(COLUMNS) + "\n").encode()
 
 
 class BatchError(ValueError):
     """A BIDS batch name, file or publication is unsafe."""
+
+
+def selector_label(key: str, value: str) -> str:
+    return value.removeprefix(PREFIXES[key] + "-")
+
+
+def _preprocessing_label(key: str, value: object, *, row: int | None = None) -> str:
+    label = selector_label(key, value) if isinstance(value, str) else ""
+    if key == "run_id":
+        valid = label.isascii() and label.isdecimal()
+    else:
+        valid = label.isalnum() or ("+" in label and all(c == "+" or c.isalnum() for c in label))
+    if not valid:
+        location = f" in batch row {row}" if row is not None else ""
+        expected = "decimal digits" if key == "run_id" else "letters, digits or +"
+        raise BatchError(
+            f"Invalid {key}{location}. Use {expected} with at most one optional {PREFIXES[key]}- prefix."
+        )
+    return label
+
+
+def preprocessing_selection(overrides: Mapping, preprocessing: Mapping, dataset: Mapping) -> dict[str, object]:
+    """Resolve each field independently. Only subjects have multiple alternatives."""
+    selected = {}
+    for key in COLUMNS:
+        names = ("task_id", "task", "task_label") if key == "task_id" else (key,)
+        for source in (overrides, preprocessing, dataset):
+            labels = []
+            for name in names:
+                value = source.get(name)
+                if value is None or (source is overrides and value == ()):
+                    continue
+                values = value if key == "subject_id" and isinstance(value, (tuple, list)) else [value]
+                if not values:
+                    raise BatchError(f"Provide at least one {name} or omit the selector.")
+                labels.extend(_preprocessing_label(key, item) for item in values)
+            if labels:
+                labels = list(dict.fromkeys(labels))
+                if len(labels) > 1 and key != "subject_id":
+                    raise BatchError(f"Conflicting {key} selectors: {labels}. Choose one value.")
+                selected[key] = labels[0] if len(labels) == 1 else labels
+                break
+    return selected
+
+
+def _fill_blank_fields(
+    rows: list[dict[str, str]], selectors: Mapping[str, object], fields: tuple[str, ...]
+) -> list[dict[str, str]]:
+    """Materialize supported singleton defaults only in a wholly blank field."""
+    wanted = {key: set(manifests.normalize_filter_values(values)) for key, values in selectors.items()}
+    replacements = {}
+    for key in fields:
+        if key not in wanted or not any(not row.get(key) for row in rows):
+            continue
+        # An explicit row competes even if this particular label would exclude it.
+        present = {
+            bool(row.get(key)) for row in rows
+            if all(
+                other == key or not row.get(other) or selector_label(other, row[other]) in labels
+                for other, labels in wanted.items()
+            )
+        }
+        if len(present) > 1:
+            raise BatchError(f"Mixed blank and explicit {key} for {selectors}. Rediscover with explicit labels.")
+        if present == {False} and len(wanted[key]) == 1:
+            replacements[key] = PREFIXES[key] + "-" + next(iter(wanted[key]))
+    if not replacements:
+        return rows
+    return [row | {k: v for k, v in replacements.items() if not row.get(k)} for row in rows]
+
+
+def _validate_preprocessing_rows(rows: Sequence[Mapping[str, str]]) -> None:
+    for index, row in enumerate(rows, start=2):
+        for key in COLUMNS:
+            value = row.get(key, "")
+            if value != "" or key == "subject_id":
+                _preprocessing_label(key, value, row=index)
+
+
+def _check_disjoint(rows: list[dict[str, str]]) -> None:
+    # There are only eight possible sets of named fields once subject is required.
+    groups: dict[tuple[int, ...], set[tuple[str, ...]]] = {}
+    for row in rows:
+        labels = tuple(selector_label(key, row.get(key, "")) for key in COLUMNS)
+        fields = tuple(i for i, label in enumerate(labels) if label)
+        seen = groups.setdefault(fields, set())
+        if labels in seen:
+            raise BatchError(f"Duplicate preprocessing batch row {labels}. Remove duplicates.")
+        seen.add(labels)
+    for (left, first), (right, second) in combinations(groups.items(), 2):
+        shared = set(left).intersection(right)
+        keys = {tuple(row[i] for i in shared) for row in first}
+        for row in second:
+            if tuple(row[i] for i in shared) in keys:
+                raise BatchError(f"Overlapping preprocessing batch rows for {row}. Rediscover with explicit labels.")
+
+
+def select_preprocessing_rows(
+    rows: list[dict[str, str]], selectors: Mapping[str, object], *,
+    fill_fields: tuple[str, ...] = (),
+) -> list[dict[str, str]]:
+    _validate_preprocessing_rows(rows)
+    if selectors and fill_fields:
+        rows = _fill_blank_fields(rows, selectors, fill_fields)
+    try:
+        result = manifests.filter_manifest_rows(
+            rows, selectors, require_all_values=True,
+            normalizers={key: (lambda value, key=key: selector_label(key, value)) for key in selectors},
+        )
+    except ValueError as exc:
+        raise BatchError(f"{exc} Effective preprocessing selectors: {selectors}.") from exc
+    _check_disjoint(result)
+    return result
 
 
 def validate_name(name: object) -> str:
@@ -103,6 +218,10 @@ def _validate_table(table: manifests.ManifestTable, compact: Sequence[str] | Non
     if compact is not None and not set(COLUMNS).issubset(table.columns) and set(table.columns) != set(compact):
         alternative = f" or exactly {', '.join(compact)}" if compact else ""
         raise BatchError(f"Use batch columns {', '.join(COLUMNS)}{alternative}. Regenerate the batch if needed.")
+    if compact:
+        # Preprocessing adapters opt into stricter labels along with their compact schema.
+        _validate_preprocessing_rows(table.rows)
+        return
     fields = [field for field in COLUMNS if field in table.columns]
     for index, row in enumerate(table.rows, start=2):
         for field in fields:
@@ -130,7 +249,7 @@ def read_optional_table(
     path: Path, *, expected: manifests.ManifestTable | None = None, compact: Sequence[str] | None = None
 ) -> manifests.ManifestTable | None:
     try:
-        table = read_table(path, strict=expected is not None, compact=compact)
+        table = read_table(path, strict=expected is not None and not compact, compact=compact)
     except FileNotFoundError:
         if expected is not None:
             raise BatchError(f"BIDS batch disappeared while planning. Review {path}.")

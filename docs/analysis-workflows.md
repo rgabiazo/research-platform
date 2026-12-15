@@ -1041,8 +1041,9 @@ the first-level stage setting, which overrides the dataset default. A list
 of subjects matches any listed subject. Each selected row must also match
 the other active fields. Every requested label must occur in the resulting
 rows. Supply multiple subjects together or repeat `--subject-id`. Repeating
-a session, task or BIDS run option requires the exact same value each time.
-Conflicting values stop the command. Omit an unused option instead of
+a session, task or BIDS run option requires the same label each time.
+The optional prefix can vary, but zero padding must match. Conflicting
+values stop the command. Omit an unused option instead of
 supplying an empty value.
 
 Use `--session-id` during discovery or verification. For run commands,

@@ -162,6 +162,12 @@ exactly `subject_id` and `task_id`. A subject-only header requires
 `preprocessing.tool_options.anat_only: true`. Include all four headers
 when adding metadata. Replan after editing the TSV so the saved
 [batch digest](hpc-setup.md#review-a-bids-batch-before-planning) matches.
+Give each requested subject an explicit task when filtering by task.
+Check the [preprocessing selectors](hpc-setup.md#select-preprocessing-rows)
+in the project and dataset before syncing. Session and acquisition run
+filters select batch rows. The external DeepPrep command receives no
+session or run restriction and may process more data for that participant.
+Review the planned command before deciding whether its scope is suitable.
 
 ## Sync and verify
 
@@ -186,9 +192,9 @@ The non-execute forms may write reported local plan, manifest, or status
 files; they do not prove remote reachability or readiness. The `--execute`
 forms cross the external rsync/SSH boundary.
 
-**SSH-active read-only verification:** the next command immediately contacts
-the configured host and inspects remote roots and expected files. It does not
-modify remote data, but it requires credentials and reachable infrastructure:
+**SSH-active read-only verification** checks the local batch and inputs
+first. If those checks pass, it contacts the configured host to inspect
+remote roots and expected files. Have credentials and connectivity ready.
 
 ```bash
 rp hpc verify data \
@@ -248,7 +254,9 @@ rp run submit preprocess bids \
   --execute
 ```
 
-After that unit fans out successfully, omit `--subject-id` to submit all selected rows in the batch.
+After that unit fans out successfully, omit `--subject-id` to use the
+configured subject selection. With no subject default, all subjects
+matching the other filters remain eligible.
 Use the platform status command to monitor the recorded controller and child jobs:
 
 ```bash

@@ -24,6 +24,57 @@ class BidsBatchTests(unittest.TestCase):
         self.path = batches.batch_path(self.root, "group A+1")
         self.path.parent.mkdir(parents=True)
 
+    def test_preprocessing_selector_precedence_and_literal_aliases(self):
+        defaults = {"task_id": "study", "task_label": "task-study", "session_id": "ses-01"}
+        dataset = {"task": "other", "task_label": "different", "run_id": "run-02", "subject_id": "002"}
+        self.assertEqual(
+            batches.preprocessing_selection({"subject_id": ["Α+7", "sub-Α+7", "007"]}, defaults, dataset),
+            {"subject_id": ["Α+7", "007"], "session_id": "01", "task_id": "study", "run_id": "02"},
+        )
+        self.assertEqual(batches.preprocessing_selection({"task_id": "rest"}, {}, dataset)["task_id"], "rest")
+        for invalid in (dataset, {"subject_id": [[]]}, {"subject_id": []}, {"task": ["a", "b"]},
+                        {"session_id": 1}, {"run_id": "run-"}, {"task_label": " "}):
+            with self.subTest(defaults=invalid), self.assertRaises(batches.BatchError):
+                batches.preprocessing_selection({}, {}, invalid)
+
+    def test_preprocessing_prefix_labels_validate_once_without_reinterpreting_ids(self):
+        for key, values in (
+            ("subject_id", ["sub-sub-001", "ses-01", "sub-", "sub- A"]),
+            ("session_id", ["ses-ses-01", "ses-", "01/02"]),
+            ("task_id", ["task-task-rest", "task-", "rest_task"]),
+            ("run_id", ["run-run-01", "run-", "1.0", "²"]),
+        ):
+            for value in values:
+                for name in (key, "task_label") if key == "task_id" else (key,):
+                    with self.subTest(name=name, value=value), self.assertRaisesRegex(batches.BatchError, key):
+                        batches.preprocessing_selection({}, {name: value}, {})
+                with self.subTest(cell=value), self.assertRaisesRegex(batches.BatchError, key):
+                    batches.select_preprocessing_rows([ROWS[0] | {key: value}], {})
+        labels = {"subject_id": "sub-A+B", "session_id": "ses-02", "task_id": "task-rest", "run_id": "run-01"}
+        once = batches.preprocessing_selection(labels, {}, {})
+        self.assertEqual(batches.preprocessing_selection(once, {}, {}), once)
+        self.assertEqual(batches.select_preprocessing_rows([labels], once), [labels])
+
+    def test_preprocessing_narrowing_is_opt_in_and_scoped(self):
+        rows = [ROWS[0], ROWS[1] | {"task_id": "task-study"}]
+        filters = {"task_id": "study", "subject_id": "001"}
+        with self.assertRaisesRegex(batches.BatchError, "Blank"):
+            batches.select_preprocessing_rows(rows, filters)
+        self.assertEqual(
+            batches.select_preprocessing_rows(rows, filters, fill_fields=("task_id",)),
+            [ROWS[0] | {"task_id": "task-study"}],
+        )
+        self.assertNotIn("task_id", rows[0])
+        with self.assertRaisesRegex(batches.BatchError, "Mixed"):
+            batches.select_preprocessing_rows(rows, {"task_id": "other"}, fill_fields=("task_id",))
+
+    def test_preprocessing_disjoint_rows_may_have_different_run_lists(self):
+        rows = [ROWS[0] | {"run_id": "01"}, ROWS[0] | {"run_id": "02"}, ROWS[1] | {"run_id": "01"}]
+        self.assertEqual(batches.select_preprocessing_rows(rows, {"subject_id": ["001", "002"]}), rows)
+        for conflicting in (ROWS[0], {"subject_id": "001", "task_id": "rest"}, rows[1] | {"label": "new"}):
+            with self.subTest(conflict=conflicting), self.assertRaisesRegex(batches.BatchError, "Duplicate|Overlapping"):
+                batches.select_preprocessing_rows([*rows, conflicting], {})
+
     def test_names_are_literal_stems(self):
         self.assertEqual(self.path, self.root / "manifests/batches/group A+1.tsv")
         for name in (None, 1, "", ".", "..", " ", " x", "x ", "/abs", "../x", "a/b", "a\\b", "a\tb", "a\x7fb"):

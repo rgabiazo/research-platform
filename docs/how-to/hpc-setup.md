@@ -103,7 +103,7 @@ Operational notes:
 - For BIDS preprocessing and analysis, use a batch name without the `.tsv` suffix or directory components. Discovery, including `rp run submit ... --discover`, can create a TSV or fill the exact four-column starter header from project initialization. It leaves matching columns and ordered rows untouched. Choose a fresh `--batch` for different rows, a changed header or a malformed file. Keep the batch directory and file free of links.
 - BIDS batches require POSIX directory descriptors. Creating a new TSV also requires hard links within the directory. A temporary `.pending` file coordinates writers using the same batch name. Avoid external edits or directory moves during discovery. These checks cannot lock other editors or guarantee network filesystem behavior.
 - If a batch is busy, wait for the writer to finish. If a `.pending` file remains after an interruption, leave it in place and use a fresh `--batch` for discovery, planning and submission. If someone moved the directory during discovery, check the original directory for a completed TSV before retrying.
-- BIDS plans record adapter-selected row selectors in `selection`. Derivative-backed preprocessors discover derivative rows; raw-BIDS preprocessors discover rows from `participants.tsv` and `sub-*` folders.
+- BIDS preprocessing plans record scalar selectors in `selection` and all active filters, including subject lists, in `batch.filters`. Derivative-backed preprocessors discover derivative rows. Raw-BIDS preprocessors discover rows from `participants.tsv` and `sub-*` folders.
 - `rp run local ...` writes the same contract and can execute only when `--execute` is supplied.
 - `rp run slurm ...` writes the run manifest and renders `submit.sbatch` but does not submit.
 - `rp run submit preprocess bids` reuses the same manifest contract and renders local stage and submission plans without remote calls; `--execute` explicitly stages and submits them.
@@ -191,7 +191,8 @@ These are the only shorter headers accepted for preprocessing.
 
 For older batches, correct any misspellings and add missing columns or
 rediscover with a new batch name. Review the rows before replanning.
-Filtered copies include all four headers, with blanks for omitted fields.
+Filtered copies include all four headers. Review any labels filled in from
+your selectors before submitting.
 
 The run manifest records `batch.row_count` and `batch.source_sha256` for
 the exact TSV at `batch.path`. DeepPrep, fMRIPost-AROMA and FEAT check these
@@ -217,6 +218,40 @@ Older manifests check only the evidence present. A count alone cannot
 detect substitutions or reordering. With neither count nor digest, the
 runtime cannot compare the batch to the original plan. Replan those runs
 to record both. The digest covers the TSV only.
+
+### Select preprocessing rows
+
+Discovery, planning and verification resolve each subject, session, task
+and run label separately. A command-line selector overrides the matching
+`preprocessing` setting, which overrides the `dataset` default. Use
+`subject_id`, `session_id`, `task_id` and `run_id`. At the same level,
+`task` and `task_label` must agree with `task_id` when supplied together.
+Selected-only sync applies configured defaults to the named batch.
+
+For older configurations, omit unused selectors, quote IDs such as
+`"02"` in YAML and reconcile conflicting task aliases. Use a bare label
+or exactly one matching prefix. Change `sub-sub-001` to `sub-001` only
+after confirming the intended participant. Subject, session and task
+labels accept letters, digits and `+`. Acquisition run labels use only
+ASCII digits 0–9. In a TSV leave an optional field empty instead of
+writing a prefix such as `ses-`.
+
+Supply several subjects together or repeat `--subject-id`. Every requested
+subject needs a row after the other filters apply. Repeat a session, task
+or BIDS run flag only with the same label. For example, `run-02` and `02`
+agree, while `2` is different. Discovery and verification use `--session-id`
+and `--run-id`. For run commands, configure the session, use `--row-run-id`
+for the acquisition and reserve `--run-id` for the workflow run.
+These filters select batch rows. DeepPrep does not pass session or
+run restrictions to its external command.
+
+For fMRIPost-AROMA, a session, task or run selector can narrow a field
+that is blank across all rows eligible under the other filters. The
+filtered copy records that label. If blank and explicit labels compete,
+rediscover with explicit labels. Remove duplicate or overlapping rows.
+An unrestricted blank can still cover several acquisitions. Review
+the actual inputs separately because a matching row alone cannot
+establish that the files exist.
 
 ### Beginner onboarding example
 
@@ -436,9 +471,10 @@ rp batch discover bids \
   --task-id exampletask
 ```
 
-The next check is remotely read-only but immediately contacts the configured
-host over SSH. Run it only when credentials, host-key policy, and any required
-interactive authentication or MFA are ready:
+Verification checks the local selection and inputs first. A local error
+can stop it before SSH. Otherwise it contacts the configured host for a
+read-only check. Have credentials, host-key policy and any required MFA
+ready.
 
 ```bash
 rp hpc verify data \

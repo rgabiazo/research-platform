@@ -415,7 +415,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Batch name without .tsv. Defaults to analysis.stages.<stage>.default_batch.",
     )
     batch_discover_analysis_bids.add_argument("--stage", default=None, help="Analysis stage. Defaults to analysis.defaults.stage.")
-    _add_bids_selector_args(batch_discover_analysis_bids, strict=True)
+    _add_bids_selector_args(batch_discover_analysis_bids)
     batch_discover_analysis_bids.set_defaults(handler=_handle_batch_discover_analysis_bids)
 
     analysis_parser = subparsers.add_parser("analysis", help="Manage analysis configuration and lifecycle commands.")
@@ -902,7 +902,7 @@ def _build_parser() -> argparse.ArgumentParser:
         preprocess_parser = action_subparsers.add_parser("preprocess", help="Preprocess workflows.")
         preprocess_targets = preprocess_parser.add_subparsers(dest="run_target", required=True)
         bids_parser = preprocess_targets.add_parser("bids", help="Minimal BIDS preprocessing slice.")
-        _add_run_common_args(bids_parser, mode=mode)
+        _add_run_common_args(bids_parser, mode=mode, bids=True)
         _add_bids_run_filter_args(bids_parser)
         bids_parser.set_defaults(handler=handler)
         tabular_parser = preprocess_targets.add_parser("tabular", help="Minimal tabular preprocessing slice.")
@@ -918,8 +918,8 @@ def _build_parser() -> argparse.ArgumentParser:
         analysis_parser = action_subparsers.add_parser("analysis", help="Analysis workflows.")
         analysis_targets = analysis_parser.add_subparsers(dest="run_target", required=True)
         analysis_bids = analysis_targets.add_parser("bids", help="Minimal BIDS analysis slice.")
-        _add_run_common_args(analysis_bids, mode=mode, analysis_bids=True)
-        _add_bids_run_filter_args(analysis_bids, strict=True)
+        _add_run_common_args(analysis_bids, mode=mode, bids=True)
+        _add_bids_run_filter_args(analysis_bids)
         analysis_bids.add_argument("--stage", default=None, help="Analysis stage. Defaults to analysis.defaults.stage.")
         analysis_bids.add_argument("--model", default=None, help="Analysis model ref override.")
         analysis_bids.add_argument("--input-run", default=None, help="Upstream run id for future higher-level analysis stages.")
@@ -1194,19 +1194,26 @@ def _build_parser() -> argparse.ArgumentParser:
 class _BidsSelector(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         labels = values if isinstance(values, list) else [values]
-        if any(not value.strip() for value in labels):
-            raise argparse.ArgumentError(self, "provide a nonempty BIDS label")
+        key = "run_id" if self.dest in ("selector_run_id", "row_run_id") else self.dest
+
+        def label(value):
+            return bids_batches.selector_label(key, value) if key in bids_batches.COLUMNS else value
+
+        for value in labels:
+            normalized = label(value)
+            if not normalized or normalized != normalized.strip():
+                raise argparse.ArgumentError(self, "provide a nonempty BIDS label without outer whitespace")
         previous = getattr(namespace, self.dest, None)
         if self.dest == "subject_id":
             setattr(namespace, self.dest, [*(previous or []), *labels])
-        elif previous is not None and previous != values:
+        elif previous is not None and label(previous) != label(values):
             raise argparse.ArgumentError(self, "specify a single BIDS label")
         else:
             setattr(namespace, self.dest, values)
 
 
-def _add_run_common_args(parser: argparse.ArgumentParser, *, mode: str, analysis_bids: bool = False) -> None:
-    action = _BidsSelector if analysis_bids else "store"
+def _add_run_common_args(parser: argparse.ArgumentParser, *, mode: str, bids: bool = False) -> None:
+    action = _BidsSelector if bids else "store"
     parser.add_argument("--project", default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
     parser.add_argument("--batch", default=None, help="Batch name without .tsv.")
     parser.add_argument("--run-id", default=None, help="Workflow run ID (default: timestamp). For a BIDS run label use --row-run-id.")
@@ -1228,11 +1235,11 @@ def _add_run_common_args(parser: argparse.ArgumentParser, *, mode: str, analysis
         )
 
 
-def _add_bids_run_filter_args(parser: argparse.ArgumentParser, *, strict: bool = False) -> None:
+def _add_bids_run_filter_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--subject-id",
         nargs="+",
-        action=_BidsSelector if strict else "store",
+        action=_BidsSelector,
         default=None,
         help="Optional BIDS subject selector(s), e.g. sub-001 or 001.",
     )
@@ -1243,12 +1250,11 @@ def _add_analysis_model_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--tool", default=None, help="Analysis tool name. Defaults to analysis.defaults.tool when configured.")
 
 
-def _add_bids_selector_args(parser: argparse.ArgumentParser, *, strict: bool = False) -> None:
-    action = _BidsSelector if strict else "store"
-    _add_bids_run_filter_args(parser, strict=strict)
-    parser.add_argument("--session-id", action=action, default=None, help="Optional session selector.")
-    parser.add_argument("--task-id", action=action, default=None, help="Optional task selector.")
-    parser.add_argument("--run-id", dest="selector_run_id", action=action, default=None, help="BIDS run label, e.g. 02 or run-02.")
+def _add_bids_selector_args(parser: argparse.ArgumentParser) -> None:
+    _add_bids_run_filter_args(parser)
+    parser.add_argument("--session-id", action=_BidsSelector, default=None, help="Optional session selector.")
+    parser.add_argument("--task-id", action=_BidsSelector, default=None, help="Optional task selector.")
+    parser.add_argument("--run-id", dest="selector_run_id", action=_BidsSelector, default=None, help="BIDS run label, e.g. 02 or run-02.")
 
 
 def _handle_setup(args: argparse.Namespace) -> int:
@@ -1598,13 +1604,8 @@ def _handle_batch_discover_bids(args: argparse.Namespace) -> int:
     if context["slice"] != "bids":
         raise SystemExit(json.dumps({"error": f"Project {context['project']['name']} does not use the BIDS slice."}, indent=2))
 
-    adapter = load_bids_tool_adapter(context["preprocessing"])
-    selectors = _bids_selector_values(args)
-    rows = adapter.discover_batch_rows(
-        derivative_root=str(context["input_derivative_root"]),
-        selectors=_single_value_bids_selectors(selectors),
-    )
-    rows = _filter_bids_rows(rows, selectors)
+    selectors = _resolve_bids_selection(_bids_selector_values(args), context)
+    rows = _discover_preprocessing_rows(context, selectors)
     if not rows:
         raise SystemExit(json.dumps({"error": "No matching BIDS rows were discovered."}, indent=2))
 
@@ -9082,7 +9083,7 @@ def _add_hpc_sync_data_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_hpc_verify_data_args(parser: argparse.ArgumentParser) -> None:
     _add_hpc_batch_args(parser)
-    _add_bids_selector_args(parser, strict=True)
+    _add_bids_selector_args(parser)
 
 
 def _add_hpc_container_prepare_args(parser: argparse.ArgumentParser) -> None:
@@ -10527,6 +10528,9 @@ def _build_hpc_data_verification_plan(
     row_source = ""
     resolved_batch_name = _default_context_batch_name(project_context) if batch_name is None else batch_name
     batch_path = None
+    if project_context.get("slice") == "bids" and not project_context.get("analysis"):
+        selectors = _resolve_bids_selection(selectors, project_context)
+        require_rows = require_rows or bool(selectors)
     if resolved_batch_name is not None and project_context.get("slice") == "bids":
         batch_path = bids_batches.batch_path(project_context["project_root"], resolved_batch_name)
 
@@ -10572,8 +10576,9 @@ def _build_hpc_data_verification_plan(
                         "expected_paths": expected_paths,
                     }
                 )
-            if unresolved_rows and project_context.get("analysis"):
-                raise ValueError("Unresolved analysis inputs for " + ", ".join(unresolved_rows))
+            if unresolved_rows and (project_context.get("analysis") or require_rows or batch_name):
+                workflow = "analysis" if project_context.get("analysis") else "preprocessing"
+                raise ValueError(f"Unresolved {workflow} inputs for " + ", ".join(unresolved_rows))
             if unresolved_rows:
                 issues.append(
                     "Skipped Layer B rows because adapter-specific inputs could not be resolved: "
@@ -10647,7 +10652,7 @@ def _resolve_hpc_data_verification_rows(
         if batch_path is not None and batch_path.exists():
             rows = list(_read_analysis_table(batch_path).rows)
             if rows:
-                return _filter_bids_rows(rows, effective, require_all_values=True), "batch manifest", ""
+                return _filter_bids_rows(rows, effective), "batch manifest", ""
         if explicit_batch:
             raise SystemExit(f"Analysis batch is missing or empty: {batch_path}. Discover the requested batch first.")
         return _discover_analysis_rows(project_context, effective), "adapter discovery", ""
@@ -10657,18 +10662,11 @@ def _resolve_hpc_data_verification_rows(
     ) if batch_path is not None else None
     batch_rows = list(table.rows) if table else []
     if batch_rows:
-        selected_rows = _filter_bids_rows(batch_rows, selectors)
-        if selected_rows:
-            return selected_rows, "batch manifest", ""
-        return [], "batch manifest", "no batch rows matched the requested selectors"
+        return _select_preprocessing_rows(project_context, batch_rows, selectors), "batch manifest", ""
 
     if explicit_batch:
         raise SystemExit(f"Preprocessing batch is missing or empty: {batch_path}. Discover the requested batch first.")
-    discovered_rows = project_context["tool_adapter"].discover_batch_rows(
-        derivative_root=str(project_context["input_derivative_root"]),
-        selectors=_single_value_bids_selectors(selectors),
-    )
-    selected_rows = _filter_bids_rows(discovered_rows, selectors)
+    selected_rows = _discover_preprocessing_rows(project_context, selectors)
     if selected_rows:
         return selected_rows, "adapter discovery", ""
     return [], "adapter discovery", "no matching rows were discovered from project config and selectors"
@@ -10683,7 +10681,7 @@ def _single_value_bids_selectors(selectors: dict[str, object]) -> dict[str, str 
 
 
 def _filter_bids_rows(
-    rows: list[dict[str, str]], selectors: dict[str, object], *, require_all_values: bool = False
+    rows: list[dict[str, str]], selectors: dict[str, object]
 ) -> list[dict[str, str]]:
     normalizers = {
         "subject_id": lambda value: _normalize_bids_selector_label(value, prefix="sub") or "",
@@ -10691,17 +10689,10 @@ def _filter_bids_rows(
         "task_id": lambda value: _normalize_bids_selector_label(value, prefix="task") or "",
         "run_id": lambda value: _normalize_bids_selector_label(value, prefix="run") or "",
     }
-    if require_all_values:
-        try:
-            return filter_manifest_rows(rows, selectors, normalizers=normalizers, require_all_values=True)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
-    available_selectors = {
-        key: value
-        for key, value in selectors.items()
-        if any(str(row.get(key, "")).strip() for row in rows)
-    }
-    return filter_manifest_rows(rows, available_selectors, normalizers=normalizers)
+    try:
+        return filter_manifest_rows(rows, selectors, normalizers=normalizers, require_all_values=True)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def _render_bids_row_label(row: dict[str, str]) -> str:
@@ -11956,6 +11947,7 @@ def _submit_bids_run(args: argparse.Namespace) -> int:
     project_name = _resolve_project_name(args.project)
     discovery_report: dict[str, Any] | None = None
     expected_batch = None
+    selectors = None
     if getattr(args, "discover", False):
         discovery_context = _build_context(
             project_name,
@@ -11963,7 +11955,8 @@ def _submit_bids_run(args: argparse.Namespace) -> int:
             allow_missing_batch=True,
             require_default_batch=False,
         )
-        discovery_report, expected_batch = _discover_bids_batch_for_submit(args, context=discovery_context)
+        selectors = _resolve_bids_selection(_bids_run_batch_filters(args), discovery_context)
+        discovery_report, expected_batch = _discover_bids_batch_for_submit(discovery_context, selectors)
     context = _build_context(project_name, batch_name=args.batch, expected_batch=expected_batch)
     run_id = args.run_id if args.run_id is not None else _default_run_id("submit", "preprocess", "bids")
     submit_args = argparse.Namespace(**vars(args))
@@ -11982,7 +11975,7 @@ def _submit_bids_run(args: argparse.Namespace) -> int:
             allow_claim=False,
         )
     else:
-        _plan_bids_run(submit_args, context=context, mode="slurm", execute=False, quiet=True)
+        _plan_bids_run(submit_args, context=context, mode="slurm", execute=False, quiet=True, selectors=selectors)
 
     manifest, status, run_root_path = _load_run(workspace_context, run_id)
     claim = None
@@ -12403,16 +12396,23 @@ def _validate_analysis_run_cli_overrides(args: argparse.Namespace) -> None:
         _validate_bids_label(output_desc, label="--output-desc")
 
 
-def _plan_bids_run(args: argparse.Namespace, *, context: dict[str, Any], mode: str, execute: bool, quiet: bool = False) -> int:
+def _plan_bids_run(
+    args: argparse.Namespace, *, context: dict[str, Any], mode: str, execute: bool,
+    quiet: bool = False, selectors: dict[str, object] | None = None,
+) -> int:
+    if selectors is None:
+        selectors = _resolve_bids_selection(_bids_run_batch_filters(args), context)
+    rows = _select_preprocessing_rows(context, context["batch"]["rows"], selectors)
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "preprocess", "bids")
     run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _prepare_run_dirs(context, run_id)
-    context = _context_with_filtered_bids_batch(context=context, args=args, run_root_path=run_root_path)
+    if selectors:
+        context = _render_filtered_bids_batch(context, run_root_path, rows, selectors)
     profile_name = context["preprocessing"]["local_profile"] if mode in {"plan", "local"} else context["preprocessing"]["slurm_profile"]
     profile_path = context["pipeline_root"] / "profiles" / profile_name
     snakefile_path = context["pipeline_root"] / "workflow" / "Snakefile"
     pipeline_defaults_path = context["pipeline_root"] / "config" / "defaults.yaml"
     runtime_metadata = _resolve_bids_runtime_metadata(context=context, output_dir=output_dir)
-    selection = _resolve_bids_selection(args, context)
+    selection = _single_value_bids_selectors(selectors)
     bids_filter_root = output_dir / "bids-filters"
     execution_paths = _resolve_bids_execution_paths(context=context, mode=mode)
     slurm_run_paths = _resolve_slurm_run_paths(context=context, run_id=run_id) if mode == "slurm" else None
@@ -12543,7 +12543,7 @@ def _plan_bids_analysis_run(
         _ensure_analysis_slurm_external_roots(context)
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "analysis", "bids")
     selection = _resolve_analysis_selection(_bids_run_batch_filters(args), context)
-    selected_rows = _filter_bids_rows(context["batch"]["rows"], selection, require_all_values=True)
+    selected_rows = _filter_bids_rows(context["batch"]["rows"], selection)
     run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _prepare_run_dirs(context, run_id)
     if any(selection.values()):
         context = _render_filtered_bids_batch(context, run_root_path, selected_rows, selection)
@@ -12692,32 +12692,6 @@ def _analysis_context_with_run_overrides(
     return updated_context
 
 
-def _context_with_filtered_bids_batch(
-    *,
-    context: dict[str, Any],
-    args: argparse.Namespace,
-    run_root_path: Path,
-) -> dict[str, Any]:
-    filters = _bids_run_batch_filters(args)
-    if not any(filters.values()):
-        return context
-
-    selected_rows = _filter_bids_rows(context["batch"].get("rows", []), filters)
-    if not selected_rows:
-        raise SystemExit(
-            json.dumps(
-                {
-                    "error": "No batch rows matched the requested selectors.",
-                    "batch": context["batch"]["name"],
-                    "filters": _normalized_bids_filter_manifest(filters),
-                },
-                indent=2,
-            )
-        )
-
-    return _render_filtered_bids_batch(context, run_root_path, selected_rows, filters)
-
-
 def _render_filtered_bids_batch(
     context: dict[str, Any], run_root_path: Path, selected_rows: list[dict[str, str]], filters: dict[str, object]
 ) -> dict[str, Any]:
@@ -12776,18 +12750,12 @@ def _manifest_batch_block(
 
 
 def _normalized_bids_filter_manifest(filters: dict[str, object]) -> dict[str, list[str]]:
-    prefixes = {
-        "subject_id": "sub",
-        "session_id": "ses",
-        "task_id": "task",
-        "run_id": "run",
-    }
     manifest: dict[str, list[str]] = {}
     for key, values in filters.items():
         normalized = normalize_filter_values(values)
         if not normalized:
             continue
-        prefix = prefixes.get(key)
+        prefix = bids_batches.PREFIXES.get(key)
         if prefix is None:
             manifest[key] = list(normalized)
         else:
@@ -15476,31 +15444,30 @@ def _resolve_reference_path(workspace_root: Path, value: str) -> Path:
     return (workspace_root / candidate).resolve()
 
 
-def _resolve_bids_selection(args: argparse.Namespace, context: dict[str, Any]) -> dict[str, str | None]:
-    return {
-        "task_id": _first_nonempty(
-            getattr(args, "task_id", None),
-            context["preprocessing"].get("task_id"),
-            context["preprocessing"].get("task"),
-            context["preprocessing"].get("task_label"),
-            context["dataset"].get("task_id"),
-            context["dataset"].get("task"),
-            context["dataset"].get("task_label"),
-        ),
-        "run_id": _first_nonempty(
-            getattr(args, "row_run_id", None),
-            context["preprocessing"].get("run_id"),
-            context["dataset"].get("run_id"),
-        ),
-        "session_id": _first_nonempty(
-            context["preprocessing"].get("session_id"),
-            context["dataset"].get("session_id"),
-        ),
-        "subject_id": _first_nonempty(
-            context["preprocessing"].get("subject_id"),
-            context["dataset"].get("subject_id"),
-        ),
-    }
+def _resolve_bids_selection(overrides: dict[str, object], context: dict[str, Any]) -> dict[str, object]:
+    return bids_batches.preprocessing_selection(
+        overrides, context.get("preprocessing", {}), context.get("dataset", {})
+    )
+
+
+def _select_preprocessing_rows(
+    context: dict[str, Any], rows: list[dict[str, str]], selectors: dict[str, object]
+) -> list[dict[str, str]]:
+    fields = getattr(context["tool_adapter"], "fill_blank_batch_fields", ())
+    return bids_batches.select_preprocessing_rows(
+        rows, selectors, fill_fields=fields if isinstance(fields, tuple) else (),
+    )
+
+
+def _discover_preprocessing_rows(context: dict[str, Any], selectors: dict[str, object]) -> list[dict[str, str]]:
+    try:
+        rows = context["tool_adapter"].discover_batch_rows(
+            derivative_root=str(context["input_derivative_root"]),
+            selectors=_single_value_bids_selectors(selectors),
+        )
+    except ValueError as exc:
+        raise bids_batches.BatchError(str(exc)) from exc
+    return _select_preprocessing_rows(context, rows, selectors)
 
 
 def _read_analysis_table(
@@ -15550,7 +15517,7 @@ def _discover_analysis_rows(
         raise SystemExit(str(exc)) from exc
     if not rows:
         raise SystemExit(f"No matching derivative-backed rows were discovered for {selectors}. Check the input patterns.")
-    return _filter_bids_rows(rows, selectors, require_all_values=True)
+    return _filter_bids_rows(rows, selectors)
 
 
 def _bids_selector_values(args: argparse.Namespace) -> dict[str, object]:
@@ -15563,13 +15530,9 @@ def _bids_selector_values(args: argparse.Namespace) -> dict[str, object]:
 
 
 def _discover_bids_batch_for_submit(
-    args: argparse.Namespace, *, context: dict[str, Any]
+    context: dict[str, Any], selectors: dict[str, object]
 ) -> tuple[dict[str, Any], manifests.ManifestTable]:
-    rows = context["tool_adapter"].discover_batch_rows(
-        derivative_root=str(context["input_derivative_root"]),
-        selectors=_resolve_bids_selection(args, context),
-    )
-    rows = _filter_bids_rows(rows, _bids_run_batch_filters(args))
+    rows = _discover_preprocessing_rows(context, selectors)
     if not rows:
         raise SystemExit(json.dumps({"error": "No matching BIDS rows were discovered."}, indent=2))
 
@@ -15809,14 +15772,6 @@ def _render_analysis_bids_submit_summary(
         ]
     )
     return lines
-
-
-def _first_nonempty(*values: Any) -> str | None:
-    for value in values:
-        normalized = _normalize_optional_cli_value(value)
-        if normalized is not None:
-            return normalized
-    return None
 
 
 def _read_tsv(path: Path) -> list[dict[str, str]]:

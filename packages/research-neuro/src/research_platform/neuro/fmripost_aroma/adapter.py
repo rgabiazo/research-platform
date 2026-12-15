@@ -36,6 +36,8 @@ _ALLOWED_RUNTIME_GROUPINGS = frozenset({"compatible", "row"})
 
 
 class FmripostAromaAdapter:
+    fill_blank_batch_fields = ("session_id", "task_id", "run_id")
+
     @staticmethod
     def compact_batch_columns(tool_options: dict[str, Any]) -> tuple[str, ...]:
         return ("subject_id", "session_id")

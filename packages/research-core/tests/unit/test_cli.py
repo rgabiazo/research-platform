@@ -1098,6 +1098,223 @@ class CoreCliTests(unittest.TestCase):
                 self.assertFalse((stage / "inputs").exists())
             self.assertEqual(shadow.read_text(), "different rows\n")
 
+    def _preprocessing_selection_fixture(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        project = self._write_bids_discovery_workspace(root)
+        batch = project / "manifests/batches/discovered_batch.tsv"
+        config = project / "config/preprocessing.yaml"
+        dataset = config.with_name("dataset.yaml")
+        document = load_yaml(dataset)
+        document["dataset"]["remote_input_derivative_root"] = "/remote/inputs"
+        write_yaml(dataset, document)
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("shutil.which", return_value=None))
+        for target in ("subprocess.run", "subprocess.Popen", "research_platform.core.cli.execute_stage_plan",
+                       "research_platform.core.cli.execute_submit_plan"):
+            self.enterContext(mock.patch(target, side_effect=AssertionError))
+        verify = self.enterContext(mock.patch.object(core_cli, "verify_remote_paths"))
+        verify.side_effect = lambda **kwargs: {
+            "paths": [{"path": path, "exists": True} for path in kwargs["paths"]], "returncode": 0
+        }
+        self.enterContext(mock.patch.object(core_cli, "_load_hpc_profile", return_value=(mock.Mock(), root, "login")))
+        actions = self.enterContext(mock.patch.object(core_cli, "_build_sync_plan_actions", return_value=[]))
+        derivative = root / "datasets/ds-bids-fixture/derivatives/deepprep-bold"
+        rows = ["subject_id\tsession_id\ttask_id\trun_id\tlabel"]
+        for subject in ("sub-001", "sub-002"):
+            func = derivative / subject / "ses-01/func"
+            func.mkdir(parents=True, exist_ok=True)
+            for task in ("task-rest", "task-other"):
+                for run in ("run-01", "run-02"):
+                    base = f"{subject}_ses-01_{task}_{run}"
+                    (func / f"{base}_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz").touch()
+                    rows.append(f"{subject}\tses-01\t{task}\t{run}\t  keep  ")
+        batch.write_text("\n".join(rows) + "\n")
+
+        def cli(*args):
+            return self._run_cli_for_workspace([*args, "--project", project.name], workspace_root=root, artifact_root=root / "artifacts")
+
+        return root, cli, config, batch, verify, actions
+
+    def test_preprocessing_prefix_never_aliases_another_subject(self):
+        root, cli, _, batch, verify, _ = self._preprocessing_selection_fixture()
+        original = batch.read_text()
+        for i, subjects in enumerate((("001", "sub-sub-001"), ("sub-sub-001",))):
+            if i:
+                batch.write_text(original + "sub-sub-001\tses-01\ttask-rest\trun-01\tother\n")
+            for command in (
+                ("run", "plan", "preprocess", "bids", "--run-id", f"wrong-{i}"),
+                ("hpc", "verify", "data"),
+                ("batch", "discover", "bids", "--batch", f"direct-{i}"),
+                ("run", "submit", "preprocess", "bids", "--discover", "--batch", f"auto-{i}", "--run-id", f"auto-{i}"),
+            ):
+                with self.subTest(subjects=subjects, command=command), self.assertRaisesRegex(SystemExit, "subject_id"):
+                    cli(*command, "--subject-id", *subjects)
+            with self.subTest(subjects=subjects):
+                self.assertFalse((root / f"artifacts/runs/wrong-{i}/run-manifest.yaml").exists())
+                self.assertFalse(batch.with_name(f"direct-{i}.tsv").exists())
+                self.assertFalse(batch.with_name(f"auto-{i}.tsv").exists())
+        verify.assert_not_called()
+
+    def test_preprocessing_prefix_checked_with_empty_compact_schema(self):
+        root, cli, _, batch, _, _ = self._preprocessing_selection_fixture()
+        header = "subject_id\tsession_id\ttask_id\trun_id\n"
+        values = ("sub-001", "ses-01", "task-rest", "run-02")
+        with mock.patch(
+            "research_platform.neuro.fmripost_aroma.adapter.FmripostAromaAdapter.compact_batch_columns",
+            return_value=(),
+        ):
+            for index, key in enumerate(header.strip().split("\t")):
+                row = list(values)
+                row[index] = row[index].partition("-")[0] + "-"
+                batch.write_text(header + "\t".join(row) + "\n")
+                with self.subTest(field=key):
+                    with self.assertRaisesRegex(SystemExit, key):
+                        cli("run", "plan", "preprocess", "bids", "--run-id", key)
+                    self.assertFalse((root / "artifacts/runs" / key / "run-manifest.yaml").exists())
+            batch.write_text(header + "\t".join(values) + "\n")
+            self.assertEqual(cli("run", "plan", "preprocess", "bids", "--run-id", "valid")[0], 0)
+
+    def test_preprocessing_prefix_rejected_on_inactive_fields_and_discovered_rows(self):
+        _, cli, config, batch, verify, _ = self._preprocessing_selection_fixture()
+        original = batch.read_text()
+        batch.write_text(original.replace("ses-01", "ses-"))
+        with self.assertRaisesRegex(SystemExit, "session_id"):
+            cli("run", "plan", "preprocess", "bids", "--run-id", "empty-session")
+        batch.write_text(original)
+        with mock.patch(
+            "research_platform.neuro.fmripost_aroma.adapter.FmripostAromaAdapter.discover_batch_rows",
+            return_value=[{"subject_id": "001", "task_id": "task-task-rest"}],
+        ), self.assertRaisesRegex(SystemExit, "task_id"):
+            cli("batch", "discover", "bids", "--batch", "invalid-prefix")
+        self.assertFalse(batch.with_name("invalid-prefix.tsv").exists())
+        with mock.patch(
+            "research_platform.neuro.fmripost_aroma.adapter.FmripostAromaAdapter.discover_batch_rows",
+            return_value=[{"subject_id": "001"}, {"subject_id": "002", "session_id": "ses-"}],
+        ), self.assertRaisesRegex(SystemExit, "session_id"):
+            cli("batch", "discover", "bids", "--batch", "invalid-other", "--subject-id", "001")
+        settings = load_yaml(config)
+        settings["preprocessing"]["session_id"] = "ses-ses-01"
+        write_yaml(config, settings)
+        with self.assertRaisesRegex(SystemExit, "session_id"):
+            cli("hpc", "verify", "data")
+        verify.assert_not_called()
+
+    def test_preprocessing_selection_defaults_and_overrides_across_routes(self):
+        root, cli, config, batch, verify, actions = self._preprocessing_selection_fixture()
+        original = batch.read_bytes()
+        dataset = config.with_name("dataset.yaml")
+        document = load_yaml(dataset)
+        document["dataset"].update(task_label="other", run_id="02")
+        write_yaml(dataset, document)
+        document = load_yaml(config)
+        document["preprocessing"].update(task="rest", task_label="task-rest", subject_id="001")
+        write_yaml(config, document)
+        subjects = ("--subject-id", "001", "--subject-id", "sub-002", "sub-001")
+        for mode in ("plan", "slurm", "submit"):
+            discovery = ("--discover", "--batch", "auto") if mode == "submit" else ()
+            with self.subTest(mode=mode):
+                cli("run", mode, "preprocess", "bids", "--run-id", mode, *subjects, *discovery)
+                saved = load_yaml(root / "artifacts/runs" / mode / "run-manifest.yaml")
+                rendered = saved["batch"]
+                self.assertEqual(rendered["row_count"], 2)
+                self.assertEqual(rendered["filters"], {
+                    "subject_id": ["sub-001", "sub-002"], "task_id": ["task-rest"], "run_id": ["run-02"]
+                })
+                table = read_manifest_table(root / rendered.get("local_path", rendered["path"]))
+                self.assertEqual(table.source_sha256, rendered["source_sha256"])
+                self.assertEqual([row["subject_id"] for row in table.rows], ["sub-001", "sub-002"])
+                self.assertTrue(all(row["task_id"] == "task-rest" and row["run_id"] == "run-02" for row in table.rows))
+                if mode != "submit":
+                    self.assertTrue(all(row["label"] == "  keep  " for row in table.rows))
+        cli("batch", "discover", "bids", "--batch", "manual", *subjects)
+        self.assertEqual(len(read_manifest_table(batch.with_name("manual.tsv")).rows), 2)
+        self.assertEqual(batch.with_name("manual.tsv").read_bytes(), batch.with_name("auto.tsv").read_bytes())
+        cli("hpc", "verify", "data", *subjects, "--task-id", "other", "--run-id", "01")
+        images = [p for p in verify.call_args.kwargs["paths"] if p.endswith(".nii.gz")]
+        self.assertEqual(len(images), 2)
+        self.assertTrue(all("task-other_run-01" in p for p in images))
+        cli("hpc", "sync", "data", "--selected-only", "--batch", batch.stem)
+        entries = actions.call_args.kwargs["plan"]["entries"]
+        self.assertEqual(len(entries), 1)
+        self.assertIn("sub-001_ses-01_task-rest_run-02", entries[0]["source"])
+        self.assertEqual(batch.read_bytes(), original)
+
+    def test_preprocessing_selection_rejects_partial_subjects_before_discovery_or_planning(self):
+        root, cli, _, batch, verify, _ = self._preprocessing_selection_fixture()
+        image = next((root / "datasets").rglob("sub-002_*_task-rest_run-02_*.nii.gz"))
+        image.unlink()
+        batch.write_text("\n".join(
+            line for line in batch.read_text().splitlines() if "sub-002\tses-01\ttask-rest\trun-02" not in line
+        ) + "\n")
+        for operation, command, run_flag in (
+            ("direct", ("batch", "discover", "bids", "--batch", "direct"), "--run-id"),
+            ("submit", ("run", "submit", "preprocess", "bids", "--discover", "--batch", "submit", "--run-id", "submit"), "--row-run-id"),
+            ("plan", ("run", "plan", "preprocess", "bids", "--run-id", "plan"), "--row-run-id"),
+            ("verify", ("hpc", "verify", "data"), "--run-id"),
+        ):
+            with self.subTest(operation=operation), self.assertRaisesRegex(SystemExit, "002"):
+                cli(*command, "--task-id", "rest", run_flag, "02", "--subject-id", "001", "002")
+        for name in ("direct", "submit"):
+            self.assertFalse(batch.with_name(name + ".tsv").exists())
+        self.assertFalse((root / "artifacts/runs/plan/run-manifest.yaml").exists())
+        verify.assert_not_called()
+
+    def test_preprocessing_selection_compact_narrows_both_plan_and_verify(self):
+        root, cli, _, batch, verify, _ = self._preprocessing_selection_fixture()
+        batch.write_text("subject_id\tsession_id\nsub-001\tses-01\nsub-002\tses-01\n")
+        original = batch.read_bytes()
+        cli("run", "plan", "preprocess", "bids", "--run-id", "compact", "--task-id", "rest", "--row-run-id", "02")
+        saved = load_yaml(root / "artifacts/runs/compact/run-manifest.yaml")
+        rendered = read_manifest_table(root / saved["batch"]["path"])
+        self.assertEqual(len(rendered.rows), 2)
+        self.assertTrue(all(row["task_id"] == "task-rest" and row["run_id"] == "run-02" for row in rendered.rows))
+        self.assertEqual(batch.read_bytes(), original)
+        cli("hpc", "verify", "data", "--task-id", "rest", "--run-id", "02")
+        images = [p for p in verify.call_args.kwargs["paths"] if p.endswith(".nii.gz")]
+        self.assertEqual(len(images), 2)
+        self.assertTrue(all("task-rest_run-02" in p for p in images))
+
+    def test_preprocessing_selection_submit_rejects_conflicts_before_publication(self):
+        root, cli, _, batch, _, _ = self._preprocessing_selection_fixture()
+        for i, args in enumerate((
+            ("--subject-id", "001", "--subject-id", "sub-"), ("--task-id", " "), ("--row-run-id", "run-"),
+            ("--task-id", "rest", "--task-id", "other"), ("--row-run-id", "01", "--row-run-id", "02"),
+        )):
+            name = f"bad-submit-{i}"
+            with self.subTest(args=args):
+                with self.assertRaises(SystemExit):
+                    cli("run", "submit", "preprocess", "bids", "--discover", "--batch", name, "--run-id", name, *args)
+                self.assertFalse(batch.with_name(name + ".tsv").exists())
+                self.assertFalse((root / "artifacts/runs" / name / "run-manifest.yaml").exists())
+        cli("run", "submit", "preprocess", "bids", "--discover", "--batch", "aliases", "--run-id", "ok",
+            "--task-id", "rest", "--task-id", "task-rest", "--row-run-id", "02", "--row-run-id", "run-02")
+        self.assertEqual(len(read_manifest_table(batch.with_name("aliases.tsv")).rows), 2)
+
+    def test_preprocessing_selection_rejects_ambiguous_and_malformed_requests(self):
+        _, cli, config, batch, verify, _ = self._preprocessing_selection_fixture()
+        for i, args in enumerate((
+            ("--subject-id", "001", "099"), ("--subject-id", "001", "sub-"), ("--subject-id", ""),
+            ("--task-id", "rest", "--task-id", "other"), ("--run-id", "01", "--run-id", "02"),
+        )):
+            name = f"bad-{i}"
+            with self.subTest(args=args):
+                with self.assertRaises(SystemExit):
+                    cli("batch", "discover", "bids", "--batch", name, *args)
+                self.assertFalse(batch.with_name(name + ".tsv").exists())
+        original = load_yaml(config)
+        for settings in ({"task": "rest", "task_label": "other"}, {"task_id": {"nested": "study"}}, {"session_id": "02"}):
+            write_yaml(config, {"preprocessing": original["preprocessing"] | settings})
+            with self.subTest(settings=settings), self.assertRaises(SystemExit):
+                cli("hpc", "verify", "data")
+        write_yaml(config, original)
+        header = "subject_id\tsession_id\ttask_id\trun_id\n"
+        first = "sub-001\tses-01\ttask-rest\trun-01\n"
+        for row in (first, "001\t01\trest\t01\n", "sub-001\tses-01\t\trun-01\n", "sub-002\tses-01\t\trun-02\n"):
+            batch.write_text(header + first + row)
+            with self.subTest(row=row), self.assertRaises(SystemExit):
+                cli("hpc", "verify", "data", "--task-id", "rest")
+        verify.assert_not_called()
+
     def test_literal_preprocessing_batch_is_bound_to_the_saved_plan(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         project = self._write_bids_discovery_workspace(root)
