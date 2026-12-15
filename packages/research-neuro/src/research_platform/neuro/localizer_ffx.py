@@ -9,11 +9,14 @@ dependencies.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
+from hashlib import sha256
 from itertools import product
+import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 from string import Formatter
 from typing import Any
@@ -21,6 +24,7 @@ import unicodedata
 
 from research_platform.neuro.fsl.feat_design import (
     ContrastAliasCopeMapping,
+    FslContrastNameParseResult,
     _estimate_selector,
     parse_fsl_design_contrast_names,
     resolve_contrast_aliases_to_cope_numbers,
@@ -232,6 +236,9 @@ class LocalizerFixedEffectsPlan:
     root_ref_rows: tuple[RootRefProvenanceRow, ...] = ()
     min_complete_runs: int = 1
     executed: bool = False
+    request: Mapping[str, Any] = field(default_factory=dict)
+    input_revisions: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    plan_sha256: str | None = None
 
     @property
     def valid(self) -> bool:
@@ -254,8 +261,8 @@ class _PlanConfig:
     runs: tuple[LocalizerRunSpec, ...]
     output_root_ref: str | None
     output_subpath: str | None
-    output_dir_template: str
-    work_dir_template: str
+    output_dir_template: str | None
+    work_dir_template: str | None
     min_complete_runs: int
     case_sensitive: bool
     warnings: tuple[str, ...] = ()
@@ -272,7 +279,7 @@ def plan_localizer_fixed_effects(
     """Inventory run-level localizer FEATs and plan subject-level FFX jobs.
 
     Planning is read-only. The function reads only ``design.fsf`` plus the
-    existence state of ``stats/cope<N>.nii.gz``, ``stats/varcope<N>.nii.gz``,
+    local file metadata for ``stats/cope<N>.nii.gz``, ``stats/varcope<N>.nii.gz``,
     and ``mask.nii.gz``-style files.
     """
 
@@ -284,6 +291,104 @@ def plan_localizer_fixed_effects(
         )
     except ValueError as exc:
         return LocalizerFixedEffectsPlan(status="error", errors=(str(exc),))
+    plan = _build_plan(config, roots, _PlanPaths())
+    return replace(plan, plan_sha256=_plan_checksum(plan.to_dict())) if plan.valid else plan
+
+
+def _plan_checksum(payload: Mapping[str, Any]) -> str:
+    content = {key: value for key, value in payload.items() if key != "plan_sha256"}
+    encoded = json.dumps(content, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return sha256(encoded.encode()).hexdigest()
+
+
+def _replay_plan(payload: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, list[dict[str, str]]]]:
+    """Rebuild an intact local plan and identify jobs blocked by vanished files."""
+    request = _mapping(payload.get("request"), "Saved planner request")
+    checksum = payload.get("plan_sha256")
+    if request.get("version") != 1 or not isinstance(checksum, str):
+        raise ValueError("Unsupported localizer plan version or missing checksum.")
+    if _plan_checksum(payload) != checksum:
+        raise ValueError("Saved localizer plan was edited or damaged (checksum mismatch).")
+    document = _mapping(request.get("document"), "Saved localizer document")
+    settings = _mapping(document.get("localizer_fixed_effects"), "Saved localizer selection")
+    runs = settings.get("runs")
+    if not isinstance(runs, list) or not runs or not all(isinstance(row, Mapping) for row in runs):
+        raise ValueError("Expected explicit saved localizer runs.")
+    config = _parse_plan_config(document, min_complete_runs_override=None, case_sensitive_override=None)
+    previous = _mapping(payload.get("input_revisions"), "Input revisions")
+    paths = _PlanPaths(previous=previous)
+    plan = _build_plan(config, _mapping(request.get("roots"), "Saved roots"), paths)
+    if not plan.valid:
+        raise ValueError("Localizer plan no longer valid: " + " ".join(plan.errors))
+    for path, revision in paths.revisions.items():
+        if revision != previous.get(path):
+            raise ValueError(f"Changed localizer input: {path}.")
+    rebuilt = plan.to_dict()
+    if _plan_checksum(rebuilt) != checksum:
+        raise ValueError("Localizer plan differs from the current input inventory or regenerated jobs.")
+
+    blocked: dict[str, list[dict[str, str]]] = {}
+    if paths.absent:
+        for row in plan.inventory_rows:
+            job_id = _job_id(row.source_name, row.subject_id, row.session_id, row.task_id, row.contrast_id)
+            for kind, name in (("design_fsf", row.design_path), ("mask", row.mask_path),
+                               ("cope", row.cope_path), ("varcope", row.varcope_path)):
+                if name in paths.absent:
+                    blocked.setdefault(job_id, []).append({"input_kind": kind, "path": name, "status": "missing"})
+    return rebuilt, blocked
+
+
+def _plan_request(config: _PlanConfig, roots: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep only effective settings and values used by the source templates."""
+    def settings(**values: Any) -> dict[str, Any]:
+        return {key: value for key, value in values.items() if value is not None}
+
+    source_keys = {
+        "name", "id", "root_ref", "feat_dir_template", "path_template", "template",
+        "design_file", "mask_file", "mask_path",
+    }
+    selected = {run.source_name for run in config.runs}
+    standard = set(_SOURCE_NAMES).union(*_ENTITIES.values())
+    templates = {}
+    sources = []
+    for source in config.feat_sources:
+        names = set()
+        if source.name in selected:
+            names = {key for _, key, _, _ in Formatter().parse(source.feat_dir_template) if key}
+        templates[source.name] = names - standard
+        sources.append({k: v for k, v in source.fields.items() if k in source_keys or k in names})
+
+    def selection(row: Any) -> dict[str, Any]:
+        return {k: v for k, v in vars(row).items() if k != "fields" and v is not None}
+
+    runs = []
+    for run in config.runs:
+        extras = {k: v for k, v in run.fields.items() if k in templates[run.source_name]}
+        runs.append({**extras, **selection(run)})
+    return {
+        "version": 1,
+        "roots": dict(roots),
+        "document": {
+            "analysis_workflow": settings(name=config.workflow_name, runtime_tag=config.runtime_tag),
+            "localizer_fixed_effects": {
+                "feat_sources": sources,
+                "contrast_aliases": [selection(row) for row in config.contrast_aliases],
+                "run_exclusions": [selection(row) for row in config.run_exclusions],
+                "runs": runs,
+                "min_complete_runs": config.min_complete_runs,
+                "case_sensitive": config.case_sensitive,
+                "outputs": settings(
+                    root_ref=config.output_root_ref, path=config.output_subpath,
+                    output_dir_template=config.output_dir_template, work_dir_template=config.work_dir_template,
+                ),
+            },
+        },
+    }
+
+
+def _build_plan(
+    config: _PlanConfig, roots: Mapping[str, Any] | None, paths: _PlanPaths,
+) -> LocalizerFixedEffectsPlan:
     if config.errors:
         return LocalizerFixedEffectsPlan(
             status="error", errors=config.errors, warnings=config.warnings,
@@ -298,7 +403,7 @@ def plan_localizer_fixed_effects(
     excluded_rows: list[ExcludedRunRow] = []
     job_rows: list[SubjectLevelFfxJobPlanRow] = []
     output_rows: list[PlannedOutputPathRow] = []
-    paths = _PlanPaths()
+    named_roots: dict[str, str] = {}
 
     root_cache: dict[tuple[str, str], Path | None] = {}
     source_by_name = {source.name: source for source in config.feat_sources}
@@ -308,6 +413,7 @@ def plan_localizer_fixed_effects(
             roots,
             source.root_ref,
             role=f"feat_source:{source.name}",
+            named_roots=named_roots,
             missing_inputs=missing_inputs,
         )
 
@@ -326,6 +432,7 @@ def plan_localizer_fixed_effects(
             roots,
             config.output_root_ref,
             role="fixed_effects_output",
+            named_roots=named_roots,
             missing_inputs=missing_inputs,
         )
         if output_root is not None and config.output_subpath:
@@ -393,6 +500,7 @@ def plan_localizer_fixed_effects(
     if excluded_rows and not inventory_rows:
         errors.append("No localizer observations remain after exclusions and inventory checks.")
 
+    request = _plan_request(config, named_roots) if not errors and not missing_inputs else {}
     complete_rows = [row for row in inventory_rows if row.complete]
     groups: dict[tuple[str, str, str | None, str | None, str], list[RunLevelFeatInventoryRow]] = {}
     for row in complete_rows:
@@ -434,8 +542,8 @@ def plan_localizer_fixed_effects(
                 contrast_id=contrast_id,
                 rows=rows,
                 output_root=output_root,
-                output_dir_template=config.output_dir_template,
-                work_dir_template=config.work_dir_template,
+                output_dir_template=config.output_dir_template or _DEFAULT_OUTPUT_DIR_TEMPLATE,
+                work_dir_template=config.work_dir_template or _DEFAULT_WORK_DIR_TEMPLATE,
                 workflow_name=config.workflow_name,
                 runtime_tag=config.runtime_tag,
             )
@@ -486,7 +594,7 @@ def plan_localizer_fixed_effects(
         status=status,
         warnings=tuple(_dedupe(warnings)),
         errors=tuple(_dedupe(errors)),
-        feat_sources=config.feat_sources,
+        feat_sources=tuple(replace(source, fields={}) for source in config.feat_sources),
         contrast_aliases=config.contrast_aliases,
         run_exclusions=config.run_exclusions,
         inventory_rows=tuple(inventory_rows),
@@ -497,6 +605,8 @@ def plan_localizer_fixed_effects(
         root_ref_rows=tuple(root_ref_rows),
         min_complete_runs=config.min_complete_runs,
         executed=False,
+        request=request if not errors else {},
+        input_revisions=paths.revisions,
     )
 
 
@@ -675,7 +785,7 @@ def _parse_contrast_aliases(payload: Mapping[str, Any], errors: list[str]) -> li
             errors.extend(f"{label}[{index}]: {message}" for message in selector.errors)
             continue
         aliases.append(LocalizerContrastAliasSpec(
-            contrast_id=selector.identifier, aliases=selector.aliases, contrast_name=selector.title, fields=dict(row),
+            contrast_id=selector.identifier, aliases=selector.aliases, contrast_name=selector.title,
         ))
     for duplicate in _duplicates([alias.contrast_id for alias in aliases]):
         errors.append(f"{label} contains duplicate id: {duplicate}.")
@@ -718,7 +828,6 @@ def _parse_run_exclusions(payload: Mapping[str, Any], errors: list[str]) -> list
             session_id=_choice(fields, *_ENTITIES["session"]),
             task_id=_choice(fields, *_ENTITIES["task"]),
             run_id=_choice(fields, *_ENTITIES["run"]),
-            fields=dict(row),
         ))
     if _duplicates([item.id for item in exclusions]):
         raise ValueError("Provide a unique ID for each run exclusion.")
@@ -804,7 +913,7 @@ def _parse_output_settings(
     ffx_payload: Mapping[str, Any],
     workflow_payload: Mapping[str, Any],
     warnings: list[str],
-) -> tuple[str | None, str | None, str, str]:
+) -> tuple[str | None, str | None, str | None, str | None]:
     outputs = _nested((ffx_payload,), "outputs", "output")
     keys = ("output_root_ref", "output_dir_template", "work_dir_template")
     outputs = _merge(outputs, {key: ffx_payload[key] for key in keys if key in ffx_payload})
@@ -821,10 +930,8 @@ def _parse_output_settings(
     output_template = _choice(outputs, "output_dir_template", label=False)
     work_template = _choice(outputs, "work_dir_template", label=False)
     if output_template is None:
-        output_template = _DEFAULT_OUTPUT_DIR_TEMPLATE
         warnings.append("No localizer fixed-effects output_dir_template configured. Using a generic plan template.")
     if work_template is None:
-        work_template = _DEFAULT_WORK_DIR_TEMPLATE
         warnings.append("No localizer fixed-effects work_dir_template configured. Using a generic plan template.")
     return root_ref, subpath, output_template, work_template
 
@@ -835,15 +942,20 @@ def _record_root_ref(
     root_ref: str,
     *,
     role: str,
+    named_roots: dict[str, str],
     missing_inputs: list[MissingInputRow],
 ) -> Path | None:
     existing = next((row for row in rows if row.root_ref == root_ref and row.role == role), None)
     if existing is not None:
         return Path(existing.path) if existing.path is not None else None
     try:
-        root = _root_from_mapping(roots, root_ref, output=role == "fixed_effects_output")
+        root = _root_from_mapping(roots, root_ref)
         if root is None:
             raise ValueError(f"No concrete root was supplied for root_ref {root_ref!r}.")
+        named_roots[root_ref] = str(root)
+        root = root.resolve()
+        if role == "fixed_effects_output" and str(root) != named_roots[root_ref]:
+            raise ValueError(f"Choose an output root without symlinks: {named_roots[root_ref]}.")
     except (ValueError, OSError, RuntimeError) as exc:
         message = str(exc)
         rows.append(RootRefProvenanceRow(root_ref=root_ref, role=role, path=None, status="missing", message=message))
@@ -863,8 +975,6 @@ def _record_root_ref(
 def _root_from_mapping(
     roots: Mapping[str, str | Path | Mapping[str, Any]] | None,
     root_ref: str,
-    *,
-    output: bool,
 ) -> Path | None:
     if not isinstance(roots, Mapping) or root_ref not in roots:
         return None
@@ -876,10 +986,7 @@ def _root_from_mapping(
     path = Path(_text(str(raw), root_ref, label=False)).absolute()
     if ".." in path.parts or "{" in str(path) or "}" in str(path):
         raise ValueError(f"Use a concrete {root_ref} path without traversal: {path}.")
-    resolved = path.resolve()
-    if output and resolved != path:
-        raise ValueError(f"Choose an output root without symlinks: {path}.")
-    return resolved
+    return path
 
 
 def _path_key(path: Path) -> Path:
@@ -887,6 +994,7 @@ def _path_key(path: Path) -> Path:
 
 
 _ESTIMATE_NAME = re.compile(r"(?:var)?cope[0-9]+\.nii(?:\.gz)?", re.IGNORECASE)
+_REVISION_FIELDS = ("dev", "ino", "size", "mtime_ns", "ctime_ns")
 
 
 @dataclass
@@ -895,6 +1003,9 @@ class _PlanPaths:
 
     owners: dict[tuple[int, int], tuple[str, Path]] = field(default_factory=dict)
     protected: set[Path] = field(default_factory=set)
+    revisions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    previous: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    absent: set[str] = field(default_factory=set)
 
     def reserve(self, path: Path, root: Path, role: str) -> Path:
         resolved = path.resolve()
@@ -904,12 +1015,23 @@ class _PlanPaths:
             self.protected.update((_path_key(path), _path_key(resolved)))
         return resolved
 
-    def inspect(self, path: Path, root: Path, role: str) -> bool:
+    def inspect(self, path: Path, root: Path, role: str, *, required: bool = True) -> bool:
         resolved = self.reserve(path, root, role)
+        record = required and role != "FEAT directory"
+        name = str(path)
         try:
             info = resolved.stat()
         except FileNotFoundError:
-            return False
+            if not record or name not in self.previous:
+                return False
+            # Preserve this slot for comparison only. Its entire job is ineligible.
+            old = _mapping(self.previous[name], f"Saved revision for {path}")
+            if any(type(old.get(k)) is not int for k in _REVISION_FIELDS) or old["size"] < 0:
+                raise ValueError(f"Invalid saved revision for missing {role}: {path}.")
+            self.absent.add(name)
+            self.revisions[name] = {k: old[k] for k in _REVISION_FIELDS}
+            self._record_link(path, resolved)
+            return True
         expected = stat.S_ISDIR if role == "FEAT directory" else stat.S_ISREG
         if not expected(info.st_mode):
             raise ValueError(f"Wrong file type for {role}: {path}.")
@@ -919,7 +1041,42 @@ class _PlanPaths:
             if role != other_role or role not in ("mask", "design", "excluded estimate"):
                 raise ValueError(f"{role} {path} reuses {other_role} {other_path}. Supply distinct observations.")
         self.owners[key] = (role, path)
+        if record:
+            self.revisions[name] = {k: getattr(info, f"st_{k}") for k in _REVISION_FIELDS}
+            self._record_link(path, resolved)
         return True
+
+    def _record_link(self, path: Path, resolved: Path) -> None:
+        if path == resolved:
+            return
+        revision = self.revisions[str(path)]
+        revision["resolved"] = str(resolved)
+        try:
+            link = path.lstat()
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(link.st_mode):
+            revision["link"] = [link.st_dev, link.st_ino, link.st_ctime_ns]
+
+    def design(self, path: Path) -> FslContrastNameParseResult:
+        revision = self.revisions[str(path)]
+        if str(path) in self.absent:
+            # Replay only the contrast layout needed to check the skipped jobs.
+            old = self.previous[str(path)]
+            if not re.fullmatch(r"[0-9a-f]{64}", old["sha256"]):
+                raise ValueError(f"Invalid saved checksum for missing design: {path}.")
+            revision["sha256"] = old["sha256"]
+            text = "\n".join(
+                f"set fmri(conname_real.{index}) {shlex.quote(title)}"
+                for index, title in old["contrasts"]
+            )
+        else:
+            data = path.read_bytes()
+            revision["sha256"] = sha256(data).hexdigest()
+            text = data.decode("utf-8")
+        result = parse_fsl_design_contrast_names(text)
+        revision["contrasts"] = [[c.contrast_number, c.contrast_name] for c in result.contrasts]
+        return result
 
     def reserve_estimates(self, feat_dir: Path, root: Path, *, excluded: bool) -> None:
         # Check the stats directory itself before scanning any entries through it.
@@ -931,7 +1088,7 @@ class _PlanPaths:
                 if not (excluded or entry.is_symlink()) or not _ESTIMATE_NAME.fullmatch(entry.name):
                     continue
                 if excluded:
-                    self.inspect(Path(entry.path), root, "excluded estimate")
+                    self.inspect(Path(entry.path), root, "excluded estimate", required=False)
                 else:
                     # Even an unselected dangling link can name a future output.
                     self.reserve(Path(entry.path), root, "estimate")
@@ -1015,10 +1172,10 @@ def _inventory_run(
             paths.reserve_estimates(feat_dir, source_root, excluded=excluded)
         if excluded:
             if exists:
-                paths.inspect(design_path, source_root, "design")
-                paths.inspect(mask_path, source_root, "mask")
+                paths.inspect(design_path, source_root, "design", required=False)
+                paths.inspect(mask_path, source_root, "mask", required=False)
             return (), ()
-        if not exists:
+        if not exists and str(design_path) not in paths.previous:
             message = f"Missing FEAT directory: {feat_dir}."
             missing.append(_missing_for_run("feat_dir", message, run, source=source, path=feat_dir))
             base_errors.append(message)
@@ -1028,7 +1185,7 @@ def _inventory_run(
             base_errors.append(message)
         else:
             have_mask = paths.inspect(mask_path, source_root, "mask")
-            design_result = parse_fsl_design_contrast_names(design_path.read_text(encoding="utf-8"))
+            design_result = paths.design(design_path)
             base_warnings.extend(design_result.warnings)
             base_errors.extend(design_result.errors)
             resolver = resolve_contrast_aliases_to_cope_numbers(
@@ -1433,6 +1590,8 @@ def _json_safe_dataclass(value: Any) -> dict[str, Any]:
 
 
 def _json_safe(value: Any) -> Any:
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
     if is_dataclass(value) and not isinstance(value, type):
         return _json_safe_dataclass(value)
     if isinstance(value, Mapping):
@@ -1441,8 +1600,6 @@ def _json_safe(value: Any) -> Any:
         return [_json_safe(child) for child in value]
     if isinstance(value, Path):
         return value.as_posix()
-    if isinstance(value, (str, int, float, bool)) or value is None:
-        return value
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         return [_json_safe(child) for child in value]
     return str(value)

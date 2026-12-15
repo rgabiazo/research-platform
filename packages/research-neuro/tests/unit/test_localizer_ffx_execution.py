@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -54,12 +56,12 @@ def _document() -> dict[str, object]:
     }
 
 
-def _feat_dir(root: Path, run_id: str) -> Path:
-    return root / "participant-a" / "session-a" / "task-alpha" / f"{run_id}.feat"
+def _feat_dir(root: Path, run_id: str, session_id: str = "session-a") -> Path:
+    return root / "participant-a" / session_id / "task-alpha" / f"{run_id}.feat"
 
 
-def _write_feat(root: Path, run_id: str) -> Path:
-    feat_dir = _feat_dir(root, run_id)
+def _write_feat(root: Path, run_id: str, session_id: str = "session-a") -> Path:
+    feat_dir = _feat_dir(root, run_id, session_id)
     stats_dir = feat_dir / "stats"
     stats_dir.mkdir(parents=True)
     (feat_dir / "design.fsf").write_text('set fmri(conname_real.1) "contrast-alpha"\n', encoding="utf-8")
@@ -142,6 +144,231 @@ def _flag_path(argv: list[str], name: str) -> Path:
         if arg.startswith(prefix):
             return Path(arg.split("=", 1)[1])
     raise AssertionError(f"Missing {name}= flag")
+
+
+class LocalizerFfxReplayTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.roots = {"feat-root": self.root / "feat", "output-root": self.root / "output"}
+        self.document = _document()
+        config = self.document["localizer_fixed_effects"]
+        config["runs"] = [
+            dict(row, session_id=session)
+            for session in ("session-b", "session-a") for row in reversed(config["runs"])
+        ]
+        for row in config["runs"]:
+            run = row["run_id"]
+            feat = _write_feat(self.roots["feat-root"], run, row["session_id"])
+            if run == "run-b":
+                (feat / "design.fsf").write_text(
+                    'set fmri(conname_real.1) "other"\nset fmri(conname_real.2) "contrast-alpha"\n'
+                )
+                for kind in ("cope", "varcope"):
+                    (feat / f"stats/{kind}2.nii.gz").write_text(f"selected {kind}\n")
+        self.plan = plan_localizer_fixed_effects(self.document, roots=self.roots, min_complete_runs=2)
+        self.assertTrue(self.plan.valid, self.plan.errors)
+        self.payload = json.loads(json.dumps(self.plan.to_dict(), sort_keys=True))
+        self.second = self.plan.inventory_rows[0]
+
+    def assert_rejected(self, payload):
+        runner = FakeRunner()
+        self.assertFalse(validate_localizer_fixed_effects_execution_plan(payload)["valid"])
+        self.assertEqual(select_executable_localizer_ffx_jobs(payload), [])
+        result = execute_localizer_fixed_effects_plan(payload, runner=runner, missing_input_policy="skip")
+        self.assertEqual(result["status"], "error")
+        self.assertIn("regenerate", str(result["errors"]).lower())
+        self.assertFalse(result["executed"])
+        self.assertFalse(self.roots["output-root"].exists())
+        self.assertFalse(runner.calls)
+
+    def reseal(self, payload):
+        payload.pop("plan_sha256")
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        payload["plan_sha256"] = sha256(canonical.encode()).hexdigest()
+
+    def test_tuple_rows_report_regenerated_job_and_output_counts(self):
+        for key in ("ffx_job_rows", "output_path_rows"):
+            self.payload[key] = tuple(self.payload[key])
+        report = validate_localizer_fixed_effects_execution_plan(self.payload)
+        self.assertTrue(report["valid"], report["errors"])
+        self.assertEqual(report["job_count"], len(select_executable_localizer_ffx_jobs(self.payload)))
+        self.assertEqual(report["output_path_count"], len(self.plan.output_path_rows))
+
+    def test_replay_uses_run_specific_indices_in_saved_order(self):
+        for plan in (self.plan, self.payload):
+            validation = validate_localizer_fixed_effects_execution_plan(plan)
+            self.assertTrue(validation["valid"], validation)
+            self.assertEqual(select_executable_localizer_ffx_jobs(plan), self.payload["ffx_job_rows"])
+        runner = FakeRunner()
+        result = execute_localizer_fixed_effects_plan(self.payload, runner=runner)
+        self.assertEqual(result["status"], "ok", result["errors"])
+        for offset in (0, 3):
+            for index, kind in enumerate(("cope", "varcope")):
+                self.assertEqual([Path(p).name for p in runner.calls[offset + index][3:]],
+                                 [f"{kind}1.nii.gz", f"{kind}2.nii.gz"])
+
+    def test_edited_evidence_or_jobs_never_dispatch(self):
+        for edit in (
+            lambda p: p["inventory_rows"].pop(),
+            lambda p: p["inventory_rows"][0].update(cope_number=2.0),
+            lambda p: p["ffx_job_rows"][0].update(session_id="another"),
+            lambda p: p["output_path_rows"][0].update(status="failed"),
+            lambda p: p.update(executed=True),
+            lambda p: p.update(min_complete_runs=3),
+            lambda p: p.update(run_exclusions=[{"id": "never"}]),
+            lambda p: p.update(ffx_job_rows=p["ffx_job_rows"][:1], output_path_rows=p["output_path_rows"][:9]),
+        ):
+            payload = self.plan.to_dict()
+            edit(payload)
+            with self.subTest(edit=edit):
+                self.assert_rejected(payload)
+
+    def test_relinked_or_replaced_input_is_stale_even_if_metadata_is_copied(self):
+        path = Path(self.second.cope_path)
+        alias = path.with_name("other.nii.gz")
+        path.rename(alias)
+        path.symlink_to(alias)
+        self.assert_rejected(self.payload)
+        path.unlink()
+        alias.rename(path)
+        fresh = plan_localizer_fixed_effects(self.document, roots=self.roots)
+        info = path.stat()
+        path.write_bytes(b"x" * info.st_size)
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        self.assert_rejected(fresh)
+
+    def test_recomputed_checksum_does_not_authorize_changed_inputs_or_commands(self):
+        for field in ("swapped_roles", "fewer_runs", "float_index", "changed_argv", "output_owner"):
+            payload = self.plan.to_dict()
+            job = payload["ffx_job_rows"][0]
+            if field == "swapped_roles":
+                job["cope_inputs"], job["varcope_inputs"] = job["varcope_inputs"], job["cope_inputs"]
+                job["commands"][0][3:] = job["cope_inputs"]
+                job["commands"][1][3:] = job["varcope_inputs"]
+            elif field == "fewer_runs":
+                for i, key in enumerate(("cope_inputs", "varcope_inputs")):
+                    job[key].pop()
+                    job["commands"][i].pop()
+                job["run_ids"].pop()
+                job["complete_run_count"] = 1
+            elif field == "float_index":
+                payload["inventory_rows"][0]["contrast_number"] = 2.0
+            elif field == "changed_argv":
+                job["commands"][2].append("--unexpected")
+            else:
+                payload["output_path_rows"][0]["subject_id"] = "other"
+            self.reseal(payload)
+            with self.subTest(field=field):
+                self.assert_rejected(payload)
+
+    def test_missing_slot_cannot_have_malformed_revision_even_with_recomputed_checksum(self):
+        path = self.second.cope_path
+        Path(path).unlink()
+        self.payload["input_revisions"][path]["size"] = False
+        self.reseal(self.payload)
+        self.assert_rejected(self.payload)
+
+    def test_missing_design_suppresses_every_dependent_contrast(self):
+        self.document["localizer_fixed_effects"]["contrast_aliases"].append({"id": "beta", "aliases": "other"})
+        for row in self.plan.inventory_rows:
+            if row.run_id == "run-a":
+                fsf = Path(row.design_path)
+                fsf.write_text(fsf.read_text() + 'set fmri(conname_real.2) "other"\n')
+                for kind in ("cope", "varcope"):
+                    (fsf.parent / f"stats/{kind}2.nii.gz").write_text("synthetic")
+        plan = plan_localizer_fixed_effects(self.document, roots=self.roots)
+        self.assertTrue(plan.valid, plan.errors)
+        Path(self.second.design_path).unlink()
+        runner = FakeRunner()
+        result = execute_localizer_fixed_effects_plan(plan, runner=runner, missing_input_policy="skip")
+        self.assertEqual(result["status"], "warning", result["errors"])
+        self.assertEqual(len(result["skipped_job_rows"]), 2)
+        self.assertEqual(len(result["completed_job_rows"]), 2)
+        self.assertTrue(all("session-b" not in str(command) for command in runner.calls))
+
+    def test_output_link_after_planning_invalidates_before_overwrite(self):
+        output = _path_by_kind(self.plan, "output_cope")
+        output.parent.mkdir(parents=True)
+        output.symlink_to(self.second.cope_path)
+        runner = FakeRunner()
+        result = execute_localizer_fixed_effects_plan(self.plan, runner=runner, overwrite=True)
+        self.assertEqual(result["status"], "error")
+        self.assertFalse(runner.calls)
+        self.assertTrue(output.is_symlink())
+
+    def test_changed_design_is_stale_even_when_titles_still_resolve(self):
+        path = Path(self.second.design_path)
+        original = path.read_text()
+        for text in ("# changed\n" + original, original.replace("other", "unused"),
+                     'set fmri(conname_real.1) "contrast-alpha"\nset fmri(conname_real.2) "other"\n'):
+            with self.subTest(text=text):
+                path.write_text(text)
+                self.assert_rejected(self.plan)
+
+    def test_missing_file_fails_before_other_visit_or_skips_whole_job(self):
+        for field in ("cope_path", "varcope_path", "mask_path", "design_path"):
+            with self.subTest(field=field):
+                path = Path(getattr(self.second, field))
+                payload = plan_localizer_fixed_effects(self.document, roots=self.roots).to_dict()
+                content = path.read_bytes()
+                path.unlink()
+                runner = FakeRunner()
+                failed = execute_localizer_fixed_effects_plan(payload, runner=runner)
+                self.assertEqual(failed["status"], "error")
+                self.assertEqual(failed["failed_job_rows"][0]["reason"], "missing_inputs")
+                self.assertFalse(runner.calls)
+                self.assertEqual(select_executable_localizer_ffx_jobs(payload), [])
+                skipped = execute_localizer_fixed_effects_plan(
+                    payload, runner=runner, missing_input_policy="skip", overwrite=True,
+                )
+                self.assertEqual(skipped["status"], "warning", skipped["errors"])
+                self.assertEqual(len(skipped["skipped_job_rows"]), 1)
+                self.assertEqual(runner.calls, payload["ffx_job_rows"][0]["commands"])
+                path.write_bytes(content)
+
+    def test_skip_still_checks_missing_job_and_surviving_inputs(self):
+        Path(self.second.design_path).unlink()
+        self.payload["ffx_job_rows"][1]["run_ids"].pop()
+        self.assert_rejected(self.payload)
+        Path(self.plan.inventory_rows[-1].varcope_path).write_text("changed")
+        self.assert_rejected(self.plan)
+
+    def test_missing_directory_does_not_hide_stale_surviving_run(self):
+        feat = Path(self.second.feat_dir)
+        feat.rename(feat.with_suffix(".absent"))
+        runner = FakeRunner()
+        result = execute_localizer_fixed_effects_plan(self.plan, runner=runner, missing_input_policy="skip")
+        self.assertEqual(result["status"], "warning", result["errors"])
+        self.assertEqual(runner.calls, self.payload["ffx_job_rows"][0]["commands"])
+        before = _snapshot(self.roots["output-root"])
+        Path(self.plan.inventory_rows[1].mask_path).write_text("changed")
+        runner = FakeRunner()
+        result = execute_localizer_fixed_effects_plan(
+            self.plan, runner=runner, missing_input_policy="skip", overwrite=True,
+        )
+        self.assertEqual(result["status"], "error")
+        self.assertFalse(result["executed"])
+        self.assertFalse(runner.calls)
+        self.assertEqual(before, _snapshot(self.roots["output-root"]))
+
+    def test_request_is_detached_and_omits_unused_values(self):
+        config = self.document["localizer_fixed_effects"]
+        config["feat_sources"][0].update(note="irrelevant", assay="task-alpha")
+        config["feat_sources"][0]["feat_dir_template"] = "{subject}/{session}/{assay}/{run}.{suffix}"
+        for run in config["runs"]:
+            run.update(note="irrelevant", suffix="feat")
+        config["contrast_aliases"][0]["comment"] = "irrelevant"
+        self.roots["unrelated"] = self.root / "irrelevant"
+        plan = plan_localizer_fixed_effects(self.document, roots=self.roots, case_sensitive=False)
+        self.assertTrue(plan.valid, plan.errors)
+        config["contrast_aliases"][0]["aliases"].append("other")
+        config["runs"][0]["suffix"] = "changed"
+        self.assertNotIn("irrelevant", json.dumps(plan.to_dict()))
+        self.assertTrue(validate_localizer_fixed_effects_execution_plan(plan)["valid"])
+
+    def test_legacy_document_requires_regeneration(self):
+        self.payload.pop("request", None)
+        self.assert_rejected(self.payload)
 
 
 class LocalizerFfxExecutionTests(unittest.TestCase):

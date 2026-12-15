@@ -70,6 +70,9 @@ For [subject-level localizer fixed-effects planning](../../docs/roi-workflows.md
 use `plan_localizer_fixed_effects` from `research_platform.neuro.localizer_ffx`.
 Review the per-run title, COPE and VARCOPE mapping and exclusions before
 using a plan. The planner reads design metadata without running FSL.
+Keep the local inputs stable and
+[check saved plans](../../docs/roi-workflows.md#checking-a-saved-localizer-plan)
+before use. Regenerate older plans or plans whose inputs have changed.
 
 For a [standalone FEAT smoke check](../../docs/mvpa-crossnobis.md#standalone-feat-smoke-check),
 use the local command or `compute_manual_crossnobis_smoke` from

@@ -153,6 +153,43 @@ class LocalizerSelectionTests(unittest.TestCase):
             if value is not None:
                 with self.subTest(override=value):
                     self.invalid(_document(), min_complete_runs=value)
+
+    def test_request_records_only_effective_inputs_without_opening_images(self):
+        doc = _generic_workflow_document()
+        workflow = doc["analysis_workflow"]
+        workflow["unrelated"] = {"note": "unused"}
+        workflow["extensions"]["mvpa"]["localizer_fixed_effects"]["min_complete_runs"] = 3
+        read = Path.read_bytes
+
+        def design_only(path):
+            self.assertEqual(path.name, "design.fsf")
+            return read(path)
+
+        with patch.object(Path, "read_bytes", design_only):
+            plan = self.plan(doc, min_complete_runs=1, case_sensitive=False)
+        self.assertTrue(plan.valid, plan.errors)
+        request = plan.to_dict()["request"]
+        self.assertNotIn("unused", json.dumps(request))
+        selection = request["document"]["localizer_fixed_effects"]
+        self.assertEqual(selection["min_complete_runs"], 1)
+        self.assertFalse(selection["case_sensitive"])
+        self.assertEqual([r["run_id"] for r in selection["runs"]], ["run-a"])
+        self.assertEqual(len(plan.input_revisions), 4)
+        self.assertIn("sha256", plan.input_revisions[str(self.a / "design.fsf")])
+        image = plan.input_revisions[str(self.a / "stats/cope1.nii.gz")]
+        self.assertEqual(set(image), {"dev", "ino", "size", "mtime_ns", "ctime_ns"})
+
+    def test_unused_template_context_is_not_copied_to_plan(self):
+        config = _document()["localizer_fixed_effects"]
+        config["feat_sources"].append({
+            "name": "unused-source", "root_ref": "feat-root",
+            "feat_dir_template": "{extra}", "extra": {"note": "unused template data"},
+        })
+        for row in config["runs"]:
+            row["source"] = "localizer-source"
+        plan = self.plan(config)
+        self.assertTrue(plan.valid, plan.errors)
+        self.assertNotIn("unused template data", json.dumps(plan.request))
         self.assertEqual(self.plan(_document(min_complete_runs=3), min_complete_runs=2).min_complete_runs, 2)
 
     def test_explicit_run_and_source_identity(self):

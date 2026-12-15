@@ -799,6 +799,46 @@ independence, run assignments, common units and contrast direction
 yourself. Names and indexes cannot establish these facts or show that
 an FSL run succeeded.
 
+### Checking a saved localizer plan
+
+Keep the plan with the same local inputs. The recorded request keeps
+effective settings and template values. Free-form metadata no longer
+carries over as workflow settings. Validate the plan object, its
+`plan.to_dict()` mapping or the complete mapping read with `json.load()`.
+Even a failed check returns a nonempty report. Check its `valid` field.
+
+```python
+from research_platform.neuro.localizer_ffx_execution import validate_localizer_fixed_effects_execution_plan
+
+report = validate_localizer_fixed_effects_execution_plan(plan.to_dict())
+if not report["valid"]:
+    raise ValueError(report["errors"])
+print(report["job_count"], report["output_path_count"])
+```
+
+Validation regenerates jobs from the selection, templates and roots. It compares
+the inventory, commands, output ownership and input revisions before any
+dispatch. `select_executable_localizer_ffx_jobs` returns no jobs if any
+check fails. For an older, edited or stale plan, regenerate it with
+`plan_localizer_fixed_effects` and review the new inventory.
+
+If a required file disappears after planning,
+`execute_localizer_fixed_effects_plan` stops before the first job by
+default. With `missing_input_policy="skip"`, it skips every job that needs
+the missing design, mask, COPE or VARCOPE. It never combines fewer runs
+within an affected job. A changed surviving input still stops the batch.
+Inspect `skipped_job_rows` and `executed` in the execution result. When
+every job is skipped, the status is `warning` and no command runs.
+Deleting a symlink changes the recorded link identity and can require a
+new plan even when losing only its target would allow a skip.
+
+Use trusted plans and keep files stable through execution. The plan
+checksum detects accidental edits. It cannot authenticate the request.
+The checks include design file hashes, resolved paths and local file
+metadata (device, inode, size, modification and status-change times).
+They cannot prove image contents or guard against concurrent changes.
+Copies on another filesystem need a fresh plan.
+
 ## Example: Coordinate Sphere ROI
 
 For this example, use a project named `project-demo-roi`. Save the
