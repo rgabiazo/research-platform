@@ -60,11 +60,17 @@ def _command_digest(commands: dict) -> str:
     return hashlib.sha256(json.dumps(commands, sort_keys=True).encode()).hexdigest()
 
 
-def bind_commands(workspace: Path, root: Path, manifest: dict) -> None:
+def planned_command_digest(workspace: Path, root: Path, manifest: dict) -> str | None:
     hpc = manifest["hpc"]
-    if hpc.get("connection") or hpc.get("ssh_host"):
-        commands = render_stage_commands(manifest=manifest, **stage_options(workspace, root, manifest))
-        hpc["commands_sha256"] = _command_digest(commands)
+    if not (hpc.get("connection") or hpc.get("ssh_host")):
+        return None
+    return _command_digest(render_stage_commands(manifest=manifest, **stage_options(workspace, root, manifest)))
+
+
+def bind_commands(workspace: Path, root: Path, manifest: dict) -> None:
+    digest = planned_command_digest(workspace, root, manifest)
+    if digest is not None:
+        manifest["hpc"]["commands_sha256"] = digest
 
 
 def verify_commands(workspace: Path, root: Path, manifest: dict, stage: dict, submit: dict) -> None:

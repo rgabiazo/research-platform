@@ -77,6 +77,10 @@ def _parse_mapping(lines: list[str], index: int, indent: int) -> tuple[dict[str,
 
         key, raw_value = stripped.split(":", 1)
         key = key.strip()
+        if key.startswith(("'", '"')):
+            raise ValueError(f"Quoted key at YAML line {index + 1}. Use unquoted mapping keys.")
+        if key in mapping:
+            raise ValueError(f"Duplicate key at YAML line {index + 1}. Define each key only once per mapping.")
         raw_value = raw_value.strip()
         index += 1
         if raw_value:

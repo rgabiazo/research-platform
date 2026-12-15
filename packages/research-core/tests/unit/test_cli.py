@@ -1097,6 +1097,45 @@ class CoreCliTests(unittest.TestCase):
                     self.assertFalse(runs.exists())
                     self.assertFalse(batch.with_name("new.tsv").exists())
 
+    def test_bids_submission_rejects_invalid_profiles_before_any_run_or_discovery_writes(self):
+        runs, batch, cli = self._bids_submission_fixture()
+        config = runs.parents[1] / "site.yaml"
+        env = SLURM_ROOTS | {"RP_HPC_PROFILE": "site", "RP_SSH_CONFIG": "site.yaml"}
+        for case, extra_key in (("missing", None), ("duplicate", "host"), ("quoted", "'host'")):
+            if extra_key:
+                config.write_text(f"profiles:\n  site:\n    host: one.example\n    {extra_key}: two.example\n")
+            for mode in ("slurm", "submit", "discover"):
+                with self.subTest(case=case, mode=mode):
+                    run_id = f"{case}-{mode}"
+                    with self.assertRaisesRegex(SystemExit, "SSH profile config|YAML line"):
+                        if mode == "discover":
+                            cli("submit", run_id, "--discover", "--batch", run_id, roots=env)
+                        else:
+                            cli(mode, run_id, "--subject-id", "001", "--profile", "site", "--config", str(config))
+                    self.assertFalse(batch.with_name(f"{run_id}.tsv").exists())
+                    self.assertFalse(runs.exists())
+        for mode in ("plan", "local"):
+            self.assertEqual(cli(mode, mode, roots=env)[0], 0)
+        self.assertEqual(cli("slurm", "offline", roots=SLURM_ROOTS | {"RP_HPC_HOST": ""})[0], 0)
+        write_yaml(config, {"profiles": {"site": {"host": "cluster.example"}}})
+        code, _ = cli("submit", "ready", "--discover", "--batch", "ready", roots=env | {"RP_HPC_HOST": ""})
+        self.assertEqual(code, 0)
+        self.assertTrue(batch.with_name("ready.tsv").is_file())
+
+    def test_new_submission_requires_a_target_before_writing(self):
+        env = SLURM_ROOTS | {"RP_HPC_HOST": ""}
+        runs, batch, cli = self._bids_submission_fixture()
+        for name, extra in (("existing", ()), ("discover", ("--batch", "new", "--discover"))):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(SystemExit, "SSH host or profile"):
+                    cli("submit", name, *extra, roots=env)
+                self.assertFalse(batch.with_name("new.tsv").exists())
+                self.assertFalse(runs.exists())
+        runs, _, _, submit = self._tabular_submit_fixture()
+        with self.assertRaisesRegex(SystemExit, "SSH host or profile"):
+            submit("missing", roots=env)
+        self.assertFalse(runs.exists())
+
     def test_bids_submission_preprocessing_rejects_unreviewed_inputs(self):
         runs, batch, cli = self._bids_submission_fixture()
         for name in ("unfiltered", "dry", "relative", "residue", "linked", "script", "legacy"):
@@ -3038,6 +3077,7 @@ class CoreCliTests(unittest.TestCase):
                     error = self._run_cli_system_exit_for_workspace([*base, *extra], extra_env=env, **options)
                     self.assertIn("--profile", error)
                     self.assertFalse((root / "artifacts/runs/training").exists())
+            write_yaml(root / "custom.yaml", {"profiles": {"synthetic": {"host": "cluster.example"}}})
             env["RP_HPC_PROFILE"] = "synthetic"
             code, _ = self._run_cli_for_workspace([*base, "--role=robot", "--config=custom.yaml"], extra_env=env, **options)
             self.assertEqual(code, 0)
@@ -3066,6 +3106,123 @@ class CoreCliTests(unittest.TestCase):
             )
 
         return workspace / "artifacts/runs", workspace / table, spec, cli
+
+    def test_tabular_slurm_reviews_commands_only_with_a_configured_target(self):
+        runs, _, _, _ = self._tabular_submit_fixture()
+        root = runs.parents[1]
+        write_yaml(root / "site.yaml", {"profiles": {"site": {"host": "cluster.example"}}})
+        routes = [
+            ("fit", "train", "model"), ("score", "evaluate", "model"),
+            ("prep", "preprocess", "tabular"), ("summary", "analysis", "tabular", "--analysis", "summary"),
+        ]
+        for target in ("host", "profile", "offline"):
+            flags = ["--profile", "site", "--config", "site.yaml"] if target == "profile" else []
+            env = {**SLURM_ROOTS, "RP_HPC_HOST": "example-hpc" if target == "host" else ""}
+            for name, *route in routes:
+                with self.subTest(target=target, name=name):
+                    run_id = f"{target}-{name}"
+                    if name == "score":
+                        route.extend(["--input-run", f"{target}-fit"])
+                    code, _ = self._run_cli_for_workspace(
+                        ["run", "slurm", *route, "--run-id", run_id, *flags],
+                        workspace_root=root, artifact_root=runs.parent, extra_env=env,
+                    )
+                    self.assertEqual(code, 0)
+                    plan = load_yaml(runs / run_id / "run-manifest.yaml")
+                    if target == "offline":
+                        self.assertNotIn("commands_sha256", plan["hpc"])
+                    else:
+                        self.assertRegex(plan["hpc"].get("commands_sha256", ""), r"^[0-9a-f]{64}$")
+
+    def test_tabular_slurm_evaluation_reviews_effective_profile_and_transfer_filters(self):
+        runs, _, _, _ = self._tabular_submit_fixture()
+        root = runs.parents[1]
+        options = dict(workspace_root=root, artifact_root=runs.parent, extra_env=SLURM_ROOTS)
+        config = root / "site.yaml"
+        profile = ["--profile", "site", "--config", str(config)]
+        login = {"host": "cluster.example", "user": "researcher", "port": 2222}
+        site = {"roles": {"login": login}}
+        write_yaml(config, {"profiles": {"site": site}})
+        filters = root / "ops/sync/rsync"
+        (filters / "exclude.project-overlay.txt").touch()
+        train = ["run", "slurm", "train", "model", "--run-id", "fit", *profile]
+        self.assertEqual(self._run_cli_for_workspace(train, **options)[0], 0)
+        score = ["run", "slurm", "evaluate", "model", "--input-run", "fit", *profile, "--run-id"]
+        (filters / "exclude.workspace.txt").write_text("irrelevant\n")
+        site["roles"]["robot"] = {"host": "other.example"}
+        write_yaml(config, {"profiles": {"site": site, "other": {"host": "unrelated.example"}}})
+        self.assertEqual(self._run_cli_for_workspace([*score, "matched"], **options)[0], 0)
+
+        def refused(name):
+            error = self._run_cli_system_exit_for_workspace([*score, name], **options)
+            self.assertIn("Invalid SLURM training plan", error)
+            self.assertFalse((runs / name).exists())
+
+        for name in ("exclude.txt", "exclude.common.txt", "exclude.tabular-ml.txt", "exclude.project-overlay.txt"):
+            with self.subTest(policy=name):
+                path = filters / name
+                path.write_text("changed\n")
+                try:
+                    refused(name.replace(".", "-"))
+                finally:
+                    path.write_text("")
+        for key, change in (("host", "other.example"), ("user", "other"), ("port", 2223)):
+            with self.subTest(key=key):
+                write_yaml(config, {"profiles": {"site": {"roles": {"login": {**login, key: change}}}}})
+                refused(key)
+        with self.subTest(cause="duplicate host"):
+            config.write_text(
+                "profiles:\n  site:\n    roles:\n      login:\n        host: other.example\n"
+                "        host: cluster.example\n        user: researcher\n        port: 2222\n"
+            )
+            refused("duplicate-host")
+        with self.subTest(cause="missing profile"):
+            write_yaml(config, {"profiles": {}})
+            refused("missing-profile")
+        with self.subTest(cause="missing config"):
+            config.unlink()
+            refused("missing-config")
+
+    def test_tabular_slurm_rechecks_training_commands_during_evaluation_planning(self):
+        runs, _, _, _ = self._tabular_submit_fixture()
+        root = runs.parents[1]
+        config = self._write_ssh_profile_config(root)
+        options = dict(workspace_root=root, artifact_root=runs.parent, extra_env=SLURM_ROOTS)
+        profile = ["--profile", "interactive-login", "--config", str(config)]
+        train = ["run", "slurm", "train", "model", "--run-id", "fit", *profile]
+        self.assertEqual(self._run_cli_for_workspace(train, **options)[0], 0)
+        policy = root / "ops/sync/rsync/exclude.txt"
+        bind = core_cli.remote_run.bind_commands
+        profile_text = config.read_text()
+        for change in ("persistent", "temporary-host", "temporary-policy", "missing-profile"):
+            config.write_text(profile_text)
+
+            def change_at_render(workspace, run, manifest):
+                if manifest["workflow"]["action"] != "evaluate":
+                    return bind(workspace, run, manifest)
+                path = policy if change == "temporary-policy" else config
+                original = path.read_text()
+                if change == "temporary-policy":
+                    path.write_text("changed\n")
+                elif change != "missing-profile":
+                    path.write_text(original.replace("cluster.example", "other.example"))
+                bind(workspace, run, manifest)
+                if change.startswith("temporary"):
+                    path.write_text(original)
+                elif change == "missing-profile":
+                    config.unlink()
+
+            with self.subTest(change=change), mock.patch.object(
+                core_cli.remote_run, "bind_commands", side_effect=change_at_render,
+            ):
+                error = self._run_cli_system_exit_for_workspace(
+                    ["run", "slurm", "evaluate", "model", "--input-run", "fit", "--run-id", change, *profile],
+                    **options,
+                )
+                self.assertIn("planning evaluation", error)
+                if change == "missing-profile":
+                    self.assertIn("SSH profile config was not found", error)
+                self.assertFalse((runs / change).exists())
 
     def test_submit_acknowledgement_must_match_raw_command_and_job(self):
         for workflow in ("preprocess", "tabular"):
@@ -5116,13 +5273,14 @@ class CoreCliTests(unittest.TestCase):
             predictors = load_yaml(model)
             predictors["models"]["default"].update(positive_label="0", iterations=5, learning_rate=1)
             write_yaml(model, predictors)
-            train = self._plan_synthetic_slurm(root, "fit", "train", "model", "--profile", "synthetic")
+            profile = ("--profile", "interactive-login", "--config", str(self._write_ssh_profile_config(root)))
+            train = self._plan_synthetic_slurm(root, "fit", "train", "model", *profile)
             settings["preprocessing"]["split_seed"] = 11
             write_yaml(design, settings)
             predictors["models"]["default"].update(positive_label="1", iterations=7)
             write_yaml(model, predictors)
             score, = self._plan_synthetic_slurm(
-                root, "score", "evaluate", "model", "--input-run", "fit", "--profile", "synthetic",
+                root, "score", "evaluate", "model", "--input-run", "fit", *profile,
             )
             with chdir(root):
                 for command in train[:3]:
@@ -5151,7 +5309,7 @@ class CoreCliTests(unittest.TestCase):
 
     def test_tabular_slurm_evaluation_requires_intact_matching_training_plan(self):
         for case in ("table", "batch", "settings", "outputs", "digest", "state", "submit.sbatch",
-                     "execute.sh", "claim", "symlink", "workspace"):
+                     "execute.sh", "claim", "symlink", "workspace", "unreviewed"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 self._write_tabular_slurm_workspace(root)
@@ -5177,6 +5335,8 @@ class CoreCliTests(unittest.TestCase):
                         manifest["settings"]["model"]["iterations"] = 9
                     elif case == "outputs":
                         manifest["outputs"]["model"] = manifest["outputs"]["features_table"]
+                    elif case == "unreviewed":
+                        del manifest["hpc"]["commands_sha256"]
                     else:
                         del manifest["source_digests"]["input_table_sha256"]
                     # Matching file hashes alone cannot make an inconsistent plan valid.

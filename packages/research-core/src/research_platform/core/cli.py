@@ -28,7 +28,7 @@ from typing import Any, Iterator
 from urllib.parse import urlsplit
 
 from research_platform.hpc.bootstrap import build_bootstrap_execution_plan, execute_bootstrap_plan
-from research_platform.hpc.connection import build_manifest_hpc_connection_hint
+from research_platform.hpc.connection import build_manifest_hpc_connection_hint, resolve_hpc_connection
 from research_platform.hpc.manifest import read_status, read_run_manifest, write_run_manifest, write_status
 from research_platform.hpc.offline_validation import (
     render_hpc_validation_report,
@@ -11823,19 +11823,32 @@ def _merge_scaffold_runtime_compute_defaults(
     return merge_workspace_hpc_runtime_compute_defaults(compute_defaults, runtime_default)
 
 
+def _bids_plan_context(args: argparse.Namespace, project: str, *, mode: str) -> tuple[dict, dict | None]:
+    submit = mode == "submit"
+    discover = submit and args.discover
+    options = dict(batch_name=args.batch, allow_missing_batch=discover, require_default_batch=not discover)
+    if args.run_action == "analysis":
+        context = _build_analysis_context(project, stage_name=args.stage, model_ref=args.model, **options)
+    else:
+        context = _build_context(project, **options)
+    connection = _manifest_hpc_connection_hint(args)
+    if submit and not connection and not str(context["compute"]["slurm"].get("ssh_host") or "").strip():
+        raise RunLifecycleError("Configure an SSH host or profile before using run submit.")
+    if connection and mode in {"submit", "slurm"}:
+        try:
+            resolve_hpc_connection(manifest={"hpc": {"connection": connection}}, workspace_root=context["workspace_root"])
+        except (OSError, ValueError) as exc:
+            raise RunLifecycleError(f"Cannot review the SLURM connection. {exc}") from exc
+    return context, connection
+
+
 def _plan_run(args: argparse.Namespace, *, mode: str, execute: bool) -> int:
-    if args.run_action == "preprocess" and args.run_target == "bids":
-        context = _build_context(_resolve_project_name(args.project), batch_name=args.batch)
-        return _plan_bids_run(args, context=context, mode=mode, execute=execute)
-    if args.run_action == "analysis" and args.run_target == "bids":
-        _validate_analysis_run_cli_overrides(args)
-        context = _build_analysis_context(
-            _resolve_project_name(args.project),
-            batch_name=args.batch,
-            stage_name=getattr(args, "stage", None),
-            model_ref=getattr(args, "model", None),
-        )
-        return _plan_bids_analysis_run(args, context=context, mode=mode, execute=execute)
+    if args.run_target == "bids":
+        if args.run_action == "analysis":
+            _validate_analysis_run_cli_overrides(args)
+        context, connection = _bids_plan_context(args, _resolve_project_name(args.project), mode=mode)
+        planner = _plan_bids_analysis_run if args.run_action == "analysis" else _plan_bids_run
+        return planner(args, context=context, connection=connection, mode=mode, execute=execute)
     if args.run_action == "analysis" and args.run_target == "tabular":
         context = _build_project_hpc_context_for_tabular_analysis(_resolve_project_name(args.project))
         return _plan_tabular_analysis_run(args, context=context, mode=mode, execute=execute)
@@ -11876,27 +11889,27 @@ def _print_remote_submission_plan(
 
 
 def _plan_new_bids_submission(
-    args: argparse.Namespace, project: str, manifest: dict, claim: ExecutionClaim,
+    args: argparse.Namespace, project: str, context: dict, connection: dict | None, manifest: dict, claim: ExecutionClaim,
 ) -> dict | None:
-    discovery = expected = selectors = None
+    discovery = selectors = None
     if args.run_action == "analysis":
-        options = {"batch_name": args.batch, "stage_name": args.stage, "model_ref": args.model}
         if args.discover:
-            context = _build_analysis_context(project, **options, allow_missing_batch=True, require_default_batch=False)
             discovery, expected = _discover_analysis_bids_batch_for_submit(args, context=context)
-        context = _build_analysis_context(project, **options, expected_batch_rows=expected)
+            context = _build_analysis_context(
+                project, batch_name=args.batch, stage_name=args.stage, model_ref=args.model, expected_batch_rows=expected,
+            )
         _plan_bids_analysis_run(
-            args, context=context, mode="slurm", execute=False, quiet=True, claim=claim, review_result=manifest,
+            args, context=context, connection=connection, mode="slurm", execute=False,
+            quiet=True, claim=claim, review_result=manifest,
         )
     else:
         if args.discover:
-            context = _build_context(project, batch_name=args.batch, allow_missing_batch=True, require_default_batch=False)
             selectors = _resolve_bids_selection(_bids_run_batch_filters(args), context)
             discovery, expected = _discover_bids_batch_for_submit(context, selectors)
-        context = _build_context(project, batch_name=args.batch, expected_batch=expected)
+            context = _build_context(project, batch_name=args.batch, expected_batch=expected)
         _plan_bids_run(
-            args, context=context, mode="slurm", execute=False, quiet=True, selectors=selectors,
-            claim=claim, review_result=manifest,
+            args, context=context, connection=connection, mode="slurm", execute=False, quiet=True,
+            selectors=selectors, claim=claim, review_result=manifest,
         )
     return discovery
 
@@ -11926,16 +11939,16 @@ def _submit_remote_run(args: argparse.Namespace) -> int:
         if not existing:
             if bids:
                 project = _resolve_project_name(args.project)
-                if not args.profile and (args.role or args.config):
-                    apply_hpc_target_defaults(project_name=project, root=workspace)
-                    _manifest_hpc_connection_hint(args)
+                bids_context, connection = _bids_plan_context(args, project, mode="submit")
             else:
                 manifest, script, slurm, table = _tabular_submission_request(args, root, None)
+                if not manifest["hpc"].get("commands_sha256"):
+                    raise RunLifecycleError("Configure an SSH host or profile before using run submit.")
             claim = acquire_execution_claim(artifacts, run_id)
             if path_entry_exists(root):
                 raise RunLifecycleError.for_reuse(run_id, "the run root already exists")
             if bids:
-                discovery = _plan_new_bids_submission(args, project, manifest, claim)
+                discovery = _plan_new_bids_submission(args, project, bids_context, connection, manifest, claim)
             else:
                 claim.verify_ownership()
                 _write_new_tabular_run(
@@ -12109,10 +12122,10 @@ def _validate_analysis_run_cli_overrides(args: argparse.Namespace) -> None:
 
 def _plan_bids_run(
     args: argparse.Namespace, *, context: dict[str, Any], mode: str, execute: bool,
+    connection: dict[str, str] | None,
     quiet: bool = False, selectors: dict[str, object] | None = None,
     claim: ExecutionClaim | None = None, review_result: dict | None = None,
 ) -> int:
-    connection = _manifest_hpc_connection_hint(args)
     if selectors is None:
         selectors = _resolve_bids_selection(_bids_run_batch_filters(args), context)
     rows = _select_preprocessing_rows(context, context["batch"]["rows"], selectors)
@@ -12246,10 +12259,10 @@ def _plan_bids_analysis_run(
     context: dict[str, Any],
     mode: str,
     execute: bool,
+    connection: dict[str, str] | None,
     quiet: bool = False,
     claim: ExecutionClaim | None = None, review_result: dict | None = None,
 ) -> int:
-    connection = _manifest_hpc_connection_hint(args)
     context = _analysis_context_with_run_overrides(
         context=context,
         empty_ev_policy=getattr(args, "empty_ev_policy", None),
@@ -12710,6 +12723,18 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
             context=context, run_id=run_id, mode=mode, input_run=input_run, connection=connection,
             run_action=args.run_action, run_target=args.run_target, dry_run=args.dry_run,
         )
+        if input_run and input_run["manifest"]["execution"]["mode"] == "slurm":
+            for plan_root, plan in ((input_run["run_root"], input_run["manifest"]), (root, manifest)):
+                try:
+                    digest = remote_run.planned_command_digest(context["workspace_root"], plan_root, plan)
+                except (OSError, ValueError) as exc:
+                    raise RunLifecycleError(
+                        f"Cannot recheck SSH and transfer settings while planning evaluation. {exc}"
+                    ) from exc
+                if digest != plan["hpc"].get("commands_sha256"):
+                    raise RunLifecycleError(
+                        f"SSH target or transfer filters for {plan_root.name!r} changed while planning evaluation."
+                    )
     return _finalize_tabular_run(
         context=context, tsv_memo=tsv_memo, run_root_path=root, manifest=manifest,
         execute_script=script, slurm_script=slurm_script, command=manifest["execution"]["command"],
@@ -13142,7 +13167,6 @@ def _render_tabular_analysis(
         mode=mode,
         job_name=f"analysis-tabular-{run_id}",
         hpc_connection=_manifest_hpc_connection_hint(args),
-        review_exclusions=getattr(args, "run_command", None) == "submit",
     )
     return run_root_path, manifest, execute_script, slurm_script, command
 
@@ -13164,7 +13188,6 @@ def _tabular_submission_request(
     )
     if requested_root != root or slurm is None:
         raise RunLifecycleError.for_reuse(root.name, "the requested SLURM run changed")
-    remote_run.bind_commands(context["workspace_root"], root, manifest)
     manifest["plan_identity"] = build_plan_identity(manifest, execute_script=script, slurm_script=slurm)
     return manifest, script, slurm, table
 
@@ -13437,7 +13460,6 @@ def _complete_run_manifest(
     mode: str,
     job_name: str,
     hpc_connection: dict[str, str] | None = None,
-    review_exclusions: bool = False,
 ) -> tuple[dict[str, Any], bytes | None]:
     completed_manifest = dict(manifest)
     slurm_script_bytes: bytes | None = None
@@ -13480,11 +13502,15 @@ def _complete_run_manifest(
         if hpc_connection is not None:
             completed_manifest["hpc"]["connection"] = dict(hpc_connection)
         completed_manifest["provision"] = build_provision_plan(
-            context=context, manifest=completed_manifest, review_exclusions=review_exclusions,
+            context=context, manifest=completed_manifest, review_exclusions=True,
         )
         bootstrap = build_bootstrap_manifest(context=context, manifest=completed_manifest)
         if bootstrap is not None:
             completed_manifest["bootstrap"] = bootstrap
+        try:
+            remote_run.bind_commands(context["workspace_root"], run_root_path, completed_manifest)
+        except (OSError, ValueError) as exc:
+            raise RunLifecycleError(f"Cannot review the SLURM connection. {exc}") from exc
 
     publish_back_payload = dict(context.get("preprocessing", {}).get("publish_back", {}))
     if not publish_back_payload:
@@ -14697,14 +14723,9 @@ def _finalize_run(
         mode=mode,
         job_name=job_name,
         hpc_connection=hpc_connection,
-        review_exclusions=manifest["slice"] == "bids",
     )
     if slurm_script_bytes is not None:
         if manifest["slice"] == "bids":
-            try:
-                remote_run.bind_commands(context["workspace_root"], run_root_path, manifest)
-            except (OSError, ValueError) as exc:
-                raise RunLifecycleError(f"Cannot review the SLURM connection. {exc}") from exc
             manifest["plan_identity"] = build_plan_identity(
                 manifest, execute_script=None, slurm_script=slurm_script_bytes,
             )
@@ -14773,7 +14794,9 @@ def _load_slurm_tabular_input_run(
             run_action="train", run_target="model", dry_run=manifest["execution"]["dry_run"],
         )
         if build_plan_identity(expected, execute_script=script, slurm_script=slurm) != manifest["plan_identity"]:
-            raise RunLifecycleError("The source, batch, remote workspace or training plan has changed.")
+            raise RunLifecycleError(
+                "Check the source, batch, remote workspace, SSH target and transfer filters against the training plan."
+            )
     except (KeyError, TypeError, ValueError, OSError) as exc:
         raise RunLifecycleError(
             f"Invalid SLURM training plan {run_id!r}. Regenerate it with a new run id. {exc}"

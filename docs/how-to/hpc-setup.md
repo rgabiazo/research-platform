@@ -343,11 +343,24 @@ options in full, including `--execute`.
 
 When planning a BIDS or tabular run with a plain SSH host, omit `--role`
 and `--config`. These options require an SSH profile selected with
-`--profile` or through configured defaults.
+`--profile` or through configured defaults. Use unquoted keys in SSH profile
+YAML and define each key once per mapping. Different profiles can each
+have a `host` key. Values may be quoted.
+
+With an SSH host or a resolved profile, `rp run slurm` records
+`hpc.commands_sha256` for the rendered commands, effective SSH connection
+and applicable exclusion rules. A selected profile must resolve locally
+at planning time. With only the remote paths configured, you can inspect
+a plan offline. Configure an SSH host or profile and replan with a fresh
+ID before authorizing a transfer. For
+[paired tabular plans](../analysis-workflows.md#slurm-tabular-training-and-evaluation-plans),
+regenerate both runs.
 
 For all three submission workflows, configure an SSH connection and
 absolute POSIX paths for the remote workspace and any separate artifacts
-root before planning. Use named directories below `/`, with letters, digits
+root before planning. For a new BIDS submission, `run submit` requires
+an SSH host or a locally resolved profile before `--discover` writes a
+batch. Use named directories below `/`, with letters, digits
 and `/._-+@` only. Avoid `..` components, repeated separators and trailing
 slashes. With a fresh ID, `run submit` creates a local plan. Adding
 `--execute` on that first call also stages and submits immediately. To

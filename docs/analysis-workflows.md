@@ -326,12 +326,18 @@ the same project, batch and source bytes. Two sources are supported.
   under the training run's `outputs/` in the configured remote artifacts
   root. Check the paths in the generated evaluation command. It verifies
   all three file digests against the local receipt. Planning transfers no files.
-- For a `rp run slurm train model` plan, keep the remote workspace, profile
-  and training workload's resource settings unchanged. Evaluation can use
-  different resources. Plan both runs before staging. Keep the training
-  run unclaimed in `planned` state with its original scripts and
-  empty output, work and log directories. Regenerate older SLURM plans
-  with new run IDs.
+- For an `rp run slurm train model` plan, keep the remote workspace and
+  remote artifacts root unchanged. Preserve the SSH host or resolved
+  profile, applicable rsync exclusions and training resource settings.
+  Evaluation can use different resources. Repeat any explicit
+  `--profile`, `--role` and `--config` options on both commands. Keep the
+  training run unclaimed in `planned` state with its original scripts and
+  empty output, work and log directories.
+
+When a SLURM training plan specifies an SSH host or profile, Core checks
+the effective connection (including host, user and port) and the applicable
+exclusion file contents when rebuilding the training plan. After rendering
+evaluation, Core rechecks both plans against those settings.
 
 With a configured SLURM workspace, plan the two runs in this order.
 
@@ -343,6 +349,11 @@ rp run slurm evaluate model \
   --project project-pilot-tabular --batch toy_binary_logreg \
   --input-run tabular-slurm-train --run-id tabular-slurm-evaluate
 ```
+
+If an older plan with an SSH host or profile lacks `hpc.commands_sha256`,
+regenerate the pair with new IDs. With only the remote paths configured,
+you can plan both runs offline. Configure an SSH host or profile and replan
+both runs with new IDs before staging.
 
 Plan evaluation before any `rp hpc stage` call for the training run.
 Even a staging preview creates an `hpc/` directory that prevents reuse
