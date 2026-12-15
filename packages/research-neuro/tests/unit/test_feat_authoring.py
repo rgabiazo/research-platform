@@ -25,6 +25,78 @@ from research_platform.neuro.fsl.feat.authoring import (
 
 
 class FeatAuthoringTests(unittest.TestCase):
+    def test_serialized_evs_are_explicit_lists_of_unique_names(self):
+        model = init_model_document(name="task", options={}, template="basic")["model"]
+        model.pop("derivative_on")
+        model.pop("nonconvolved")
+        self.assertEqual(validate_model_document(model_name="task", document={"model": model}), [])
+        for field in ("ev_order", "derivative_on", "nonconvolved"):
+            for value in (
+                None, 1, "condition_a", {"condition_a": True}, ["condition_a condition_b"],
+                ["condition_a,condition_b"], [""], [False], ["condition_a"] * 2, ['a"b'], ["a\nb"],
+            ):
+                with self.subTest(field=field, value=value):
+                    errors = validate_model_document(model_name="task", document={"model": model | {field: value}})
+                    self.assertIn(f"model.{field}", " ".join(errors))
+
+    def test_invalid_contrasts_report_the_field(self):
+        document = init_model_document(name="task", options={}, template="basic")
+        contrast = document["model"]["contrasts"][0]
+        for name in (None, " ", 2, "a\nb", "a\tb", 'a"b', "a\\"):
+            with self.subTest(name=name):
+                contrast["name"] = name
+                errors = validate_model_document(model_name="task", document=document)
+                self.assertIn("model.contrasts[0].name", " ".join(errors))
+        contrast["name"] = "a + b #2"
+        for value in (
+            True, None, float("nan"), float("inf"), "1e+800", "-1e-901", "1_0",
+            "３", "1x", 10**400, 2**53 + 1, "9007199254740993",
+        ):
+            with self.subTest(value=value):
+                contrast["weights"] = [1, value]
+                errors = validate_model_document(model_name="task", document=document)
+                self.assertIn("model.contrasts[0].weights[1]", " ".join(errors))
+        contrast["weights"] = [0, "-0.0"]
+        self.assertIn("nonzero", " ".join(validate_model_document(model_name="task", document=document)))
+
+    def test_authoring_returns_only_valid_models_except_blank_draft(self):
+        for field, value in (
+            ("ev_order", ["a", "a"]), ("derivative_on", ["x"]), ("nonconvolved", ["a", "a"]),
+            ("contrasts", ["diff:1"]), ("contrasts", ["diff:0,0"]), ("contrasts", ["diff\n:1,0"]),
+            ("contrasts", {"diff:1,0": True}),
+        ):
+            options = {"ev_order": ["a", "b"], "contrasts": ["diff:1,-1"]} | {field: value}
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, field):
+                init_model_document(name="task", options=options)
+        draft = init_model_document(name="task", options={}, template="blank")
+        self.assertEqual(draft["model"]["contrasts"], [])
+
+    def test_template_cannot_discard_model_options(self):
+        defaults = dict(ev_order=[], derivative_on=[], nonconvolved=[], contrasts=[])
+        for template in ("blank", "basic"):
+            model = init_model_document(name="task", options=defaults, template=template)["model"]
+            self.assertEqual(model["derivative_on"], model["ev_order"])
+            for key in defaults:
+                options = defaults | {key: ["effect:1"] if key == "contrasts" else ["condition_a"]}
+                with self.subTest(template=template, key=key), self.assertRaisesRegex(ValueError, "template"):
+                    init_model_document(name="task", options=options, template=template)
+
+    def test_model_titles_must_be_literal_fsf_text(self):
+        for title in ("Cost[USD]", "cost]", "gain$USD", "cost\namount"):
+            for key, options in (
+                ("ev_order", {"ev_order": [title], "contrasts": ["gain:1,0" if "\n" in title else "gain:1"]}),
+                ("contrasts", {"ev_order": ["a"], "contrasts": [f"{title}:1"]}),
+            ):
+                with self.subTest(title=title, key=key), self.assertRaisesRegex(ValueError, key):
+                    init_model_document(name="task", options=options)
+
+    def test_wizard_aborts_on_interrupted_input(self):
+        for responses in ([], ["a", "", "", "effect:1"]):
+            with self.subTest(responses=responses), redirect_stdout(io.StringIO()):
+                with mock.patch("builtins.input", side_effect=[*responses, EOFError(), AssertionError("retry")]):
+                    with self.assertRaisesRegex(ValueError, "interrupted"):
+                        interactive_init_model_document(name="task")
+
     def test_validate_rejects_duplicate_evs(self) -> None:
         errors = validate_model_document(
             model_name="task_glm",

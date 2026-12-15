@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Any, Iterable, Mapping
+from decimal import Decimal
+from typing import Any, Mapping
+
+from .settings import finite_decimal
+
+
+FSF_TEXT_RULE = "Use printable text without double quotes, backslashes, dollar signs or square brackets."
 
 
 def run_patterns(root: str, suffix: str) -> list[str]:
@@ -123,18 +129,25 @@ def init_model_document(
     template: str | None = None,
 ) -> dict[str, Any]:
     if template is not None:
+        if any(options.values()):
+            raise ValueError("Choose a model template or supply explicit EV and contrast options separately.")
         document = _template_document(name=name, template=template)
+        if template == "blank":
+            return document
     else:
-        document = {
-            "model": {
-                "name": name,
-                "ev_order": _normalize_name_tokens(options.get("ev_order")),
-                "derivative_on": _normalize_name_tokens(options.get("derivative_on")),
-                "nonconvolved": _normalize_name_tokens(options.get("nonconvolved")),
-                "contrasts": [_parse_contrast_spec(raw) for raw in options.get("contrasts", []) or []],
-            }
+        contrasts = options.get("contrasts", [])
+        if not isinstance(contrasts, (list, tuple)):
+            raise ValueError("model.contrasts requires a list of name:w1,w2,... specifications.")
+        model = {
+            "name": name,
+            "ev_order": _cli_names("ev_order", options.get("ev_order")),
+            "derivative_on": _cli_names("derivative_on", options.get("derivative_on")),
+            "nonconvolved": _cli_names("nonconvolved", options.get("nonconvolved")),
+            "contrasts": [_parse_contrast_spec(raw) for raw in contrasts],
         }
-    return deepcopy(document)
+        document = {"model": model}
+    require_valid_model(name, document["model"])
+    return document
 
 
 def interactive_init_model_document(
@@ -145,44 +158,50 @@ def interactive_init_model_document(
     if template is not None:
         return init_model_document(name=name, options={}, template=template)
 
-    while True:
-        ev_order = _normalize_name_tokens(_prompt_value("EV order (space- or comma-separated): "))
-        if ev_order:
-            break
-        print("Provide at least one EV name.")
+    try:
+        ev_order = input("EV order (space- or comma-separated): ")
+        derivative_on = input("Derivative-on EVs (optional): ").strip()
+        nonconvolved = input("Nonconvolved EVs (optional): ").strip()
+        contrasts = []
+        print("Add one or more contrasts in the form name:w1,w2,...")
+        while value := input("Contrast (leave blank when done): ").strip():
+            contrasts.append(value)
+    except EOFError as exc:
+        raise ValueError("FEAT model input interrupted. Complete the prompts before saving.") from exc
 
-    derivative_on = _normalize_name_tokens(
-        _prompt_value("Derivative-on EVs (optional; space- or comma-separated): ")
-    )
-    nonconvolved = _normalize_name_tokens(
-        _prompt_value("Nonconvolved EVs (optional; space- or comma-separated): ")
-    )
-
-    contrasts: list[dict[str, Any]] = []
-    print("Add one or more contrasts in the form name:w1,w2,...")
-    while True:
-        raw_contrast = _prompt_value("Contrast (leave blank when done): ")
-        if raw_contrast is None:
-            continue
-        if not raw_contrast:
-            if contrasts:
-                break
-            print("Provide at least one contrast.")
-            continue
-        try:
-            contrasts.append(_parse_contrast_spec(raw_contrast))
-        except ValueError as exc:
-            print(str(exc))
-
-    return {
-        "model": {
-            "name": name,
+    return init_model_document(
+        name=name,
+        options={
             "ev_order": ev_order,
-            "derivative_on": derivative_on,
-            "nonconvolved": nonconvolved,
+            "derivative_on": derivative_on or [],
+            "nonconvolved": nonconvolved or [],
             "contrasts": contrasts,
-        }
-    }
+        },
+    )
+
+
+def is_fsf_literal(value: str) -> bool:
+    # Double-quoted FSF fields still allow Tcl substitution.
+    return bool(value) and value.isprintable() and not any(symbol in value for symbol in '"\\$[]')
+
+
+def _valid_title(value: object) -> bool:
+    return isinstance(value, str) and value == value.strip() and is_fsf_literal(value)
+
+
+def _ev_names(model: Mapping[str, Any], field: str, errors: list[str]) -> list[str]:
+    names = model.get(field, [])
+    if not isinstance(names, list) or any(
+        not _valid_title(name) or "," in name or " " in name for name in names
+    ):
+        errors.append(
+            f"model.{field} must be a YAML list of individual EV names without spaces or commas. {FSF_TEXT_RULE}"
+        )
+        return []
+    duplicates = _find_duplicates(names)
+    if duplicates:
+        errors.append(f"model.{field} contains duplicate EV names: {', '.join(duplicates)}.")
+    return names
 
 
 def validate_model_document(
@@ -191,42 +210,30 @@ def validate_model_document(
     document: Mapping[str, Any],
 ) -> list[str]:
     errors: list[str] = []
-    model = document.get("model")
+    model = document.get("model") if isinstance(document, Mapping) else None
     if not isinstance(model, Mapping):
         return ["Model document must contain a top-level 'model' mapping."]
 
     declared_name = model.get("name")
-    if not isinstance(declared_name, str) or not declared_name or declared_name != declared_name.strip():
-        errors.append("model.name must be a nonempty string without surrounding whitespace.")
+    if (
+        not isinstance(declared_name, str) or not declared_name or not declared_name.isprintable()
+        or declared_name != declared_name.strip()
+    ):
+        errors.append("model.name must be a nonempty printable string without surrounding whitespace.")
+    elif not isinstance(model_name, str) or not model_name:
+        errors.append("model.name requires a matching nonempty string model_ref.")
     elif declared_name != model_name:
         errors.append(f"model.name {declared_name!r} must match the file name {model_name!r}.")
 
-    ev_order = _normalize_name_tokens(model.get("ev_order"))
-    derivative_on = _normalize_name_tokens(model.get("derivative_on"))
-    nonconvolved = _normalize_name_tokens(model.get("nonconvolved"))
-
+    ev_order = _ev_names(model, "ev_order", errors)
     if not ev_order:
         errors.append("model.ev_order must define at least one EV.")
-    duplicate_evs = _find_duplicates(ev_order)
-    if duplicate_evs:
-        errors.append(f"model.ev_order contains duplicate EV names: {', '.join(duplicate_evs)}.")
-
-    ev_names = set(ev_order)
-    unknown_derivative = [name for name in derivative_on if name not in ev_names]
-    if unknown_derivative:
-        errors.append(
-            "model.derivative_on contains EV names not present in model.ev_order: "
-            + ", ".join(unknown_derivative)
-            + "."
-        )
-
-    unknown_nonconvolved = [name for name in nonconvolved if name not in ev_names]
-    if unknown_nonconvolved:
-        errors.append(
-            "model.nonconvolved contains EV names not present in model.ev_order: "
-            + ", ".join(unknown_nonconvolved)
-            + "."
-        )
+    derivative_on = _ev_names(model, "derivative_on", errors)
+    nonconvolved = _ev_names(model, "nonconvolved", errors)
+    for field, names in (("derivative_on", derivative_on), ("nonconvolved", nonconvolved)):
+        unknown = sorted(set(names).difference(ev_order))
+        if unknown:
+            errors.append(f"model.{field} contains EV names not present in model.ev_order: {', '.join(unknown)}.")
 
     overlap = sorted(set(derivative_on) & set(nonconvolved))
     if overlap:
@@ -245,26 +252,25 @@ def validate_model_document(
         if not isinstance(contrast_payload, Mapping):
             errors.append(f"{label} must contain a mapping.")
             continue
-        contrast_name = _optional_text(contrast_payload.get("name"))
-        if contrast_name is None:
-            errors.append(f"{label}.name must be defined.")
+        contrast_name = contrast_payload.get("name")
+        if not _valid_title(contrast_name):
+            errors.append(f"{label}.name must be a nonempty string without outer spaces. {FSF_TEXT_RULE}")
         else:
             contrast_names.append(contrast_name)
+
         weights = contrast_payload.get("weights")
         if not isinstance(weights, list):
             errors.append(f"{label}.weights must contain a list of numeric values.")
             continue
-        normalized_weights: list[float] = []
-        for weight_index, raw_weight in enumerate(weights):
-            try:
-                normalized_weights.append(float(raw_weight))
-            except (TypeError, ValueError):
-                errors.append(f"{label}.weights[{weight_index}] must be numeric.")
         if ev_order and len(weights) != len(ev_order):
-            errors.append(
-                f"{label}.weights must contain exactly {len(ev_order)} values to match model.ev_order."
-            )
-        _ = normalized_weights
+            errors.append(f"{label}.weights must contain exactly {len(ev_order)} values to match model.ev_order.")
+        try:
+            values = [_weight(f"{label}.weights[{i}]", raw) for i, raw in enumerate(weights)]
+        except ValueError as exc:
+            errors.append(str(exc))
+        else:
+            if not any(values):
+                errors.append(f"{label}.weights must contain at least one nonzero value.")
 
     duplicate_contrasts = _find_duplicates(contrast_names)
     if duplicate_contrasts:
@@ -273,6 +279,12 @@ def validate_model_document(
         )
 
     return errors
+
+
+def require_valid_model(model_name: str, model: Mapping[str, Any]) -> None:
+    errors = validate_model_document(model_name=model_name, document={"model": model})
+    if errors:
+        raise ValueError(" ".join(errors))
 
 
 def summarize_model_document(
@@ -284,19 +296,15 @@ def summarize_model_document(
     if not isinstance(model, Mapping):
         return f"FEAT first-level model: {model_name}\nInvalid document: missing top-level model mapping."
 
-    ev_order = _normalize_name_tokens(model.get("ev_order"))
-    derivative_on = _normalize_name_tokens(model.get("derivative_on"))
-    nonconvolved = _normalize_name_tokens(model.get("nonconvolved"))
-    contrasts_payload = model.get("contrasts")
-    contrast_names: list[str] = []
-    if isinstance(contrasts_payload, list):
-        for contrast_payload in contrasts_payload:
-            if isinstance(contrast_payload, Mapping):
-                name = _optional_text(contrast_payload.get("name"))
-                if name is not None:
-                    contrast_names.append(name)
-
     errors = validate_model_document(model_name=model_name, document=document)
+    ev_order = _ev_names(model, "ev_order", [])
+    derivative_on = _ev_names(model, "derivative_on", [])
+    nonconvolved = _ev_names(model, "nonconvolved", [])
+    contrasts = model.get("contrasts")
+    contrast_names = [
+        item["name"] for item in contrasts if isinstance(item, Mapping) and _valid_title(item.get("name"))
+    ] if isinstance(contrasts, list) else []
+
     lines = [
         f"FEAT first-level model: {model_name}",
         f"EV order ({len(ev_order)}): {', '.join(ev_order) if ev_order else '<none>'}",
@@ -352,48 +360,40 @@ def _template_document(*, name: str, template: str) -> dict[str, Any]:
     raise ValueError(f"Unsupported FEAT model template: {template!r}.")
 
 
-def _parse_contrast_spec(raw_value: Any) -> dict[str, Any]:
-    value = _optional_text(raw_value)
+def _weight(field: str, value: object) -> float:
+    number = finite_decimal(field, value)
+    if isinstance(value, int) or (isinstance(value, str) and value.lstrip("+-").isdigit()):
+        if Decimal(value) != number:
+            raise ValueError(f"{field} is an integer that cannot be represented exactly as a FEAT weight.")
+    return number
+
+
+def _parse_contrast_spec(value: str) -> dict[str, Any]:
+    if not isinstance(value, str) or ":" not in value:
+        raise ValueError("Contrast values must use the form name:w1,w2,...")
+    name, _, weights = value.partition(":")
+    return {
+        "name": name.strip(" "),
+        "weights": [
+            _weight(f"contrast {name!r} weight {i}", token.strip()) for i, token in enumerate(weights.split(","), 1)
+        ],
+    }
+
+
+def _cli_names(field: str, value: Any) -> list[str]:
     if value is None:
-        raise ValueError("Contrast values must use the form name:w1,w2,...")
-    name, separator, weights_value = value.partition(":")
-    contrast_name = name.strip()
-    if separator != ":" or not contrast_name:
-        raise ValueError("Contrast values must use the form name:w1,w2,...")
-    weights: list[int | float] = []
-    for weight_token in weights_value.split(","):
-        token = weight_token.strip()
-        if not token:
-            raise ValueError(f"Contrast {contrast_name!r} contains an empty weight.")
-        try:
-            numeric = float(token)
-        except ValueError as exc:
-            raise ValueError(f"Contrast {contrast_name!r} contains a non-numeric weight {token!r}.") from exc
-        weights.append(int(numeric) if numeric.is_integer() else numeric)
-    if not weights:
-        raise ValueError(f"Contrast {contrast_name!r} must define at least one weight.")
-    return {"name": contrast_name, "weights": weights}
-
-
-def _normalize_name_tokens(raw_value: Any) -> list[str]:
-    if raw_value is None:
         return []
-    tokens: list[str] = []
-    if isinstance(raw_value, str):
-        raw_items = raw_value.split()
-    elif isinstance(raw_value, Iterable):
-        raw_items = []
-        for item in raw_value:
-            raw_items.extend(str(item).split())
-    else:
-        raw_items = [str(raw_value)]
-
-    for raw_item in raw_items:
-        for token in str(raw_item).split(","):
-            normalized = token.strip()
-            if normalized:
-                tokens.append(normalized)
-    return tokens
+    items = [value] if isinstance(value, str) else value
+    if not isinstance(items, (list, tuple)) or any(not isinstance(item, str) or not item.strip() for item in items):
+        raise ValueError(f"model.{field} requires nonempty EV names.")
+    if any(not item.isprintable() for item in items):
+        raise ValueError(f"model.{field} contains nonprintable text. {FSF_TEXT_RULE}")
+    if not items:
+        return []
+    groups = " ".join(items).split(",")
+    if any(not group.strip() for group in groups):
+        raise ValueError(f"model.{field} contains an empty EV name.")
+    return [name for group in groups for name in group.split()]
 
 
 def _find_duplicates(values: list[str]) -> list[str]:
@@ -404,17 +404,3 @@ def _find_duplicates(values: list[str]) -> list[str]:
             duplicates.append(value)
         seen.add(value)
     return duplicates
-
-
-def _optional_text(value: Any) -> str | None:
-    if value is None:
-        return None
-    normalized = str(value).strip()
-    return normalized or None
-
-
-def _prompt_value(prompt: str) -> str | None:
-    try:
-        return input(prompt).strip()
-    except EOFError:
-        return None

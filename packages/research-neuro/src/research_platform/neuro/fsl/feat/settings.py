@@ -10,9 +10,8 @@ from typing import Any, Mapping
 _DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
-def _number(key: str, value: object, *, zero: bool = False) -> float:
-    domain = "nonnegative" if zero else "positive"
-    message = f"FEAT {key} must be a finite {domain} decimal number."
+def finite_decimal(key: str, value: object) -> float:
+    message = f"FEAT {key} must be a finite decimal number."
     if isinstance(value, str):
         if not _DECIMAL.fullmatch(value):
             raise ValueError(message)
@@ -24,8 +23,16 @@ def _number(key: str, value: object, *, zero: bool = False) -> float:
         raise ValueError(message) from exc
     if number == 0 and isinstance(value, str) and re.search("[1-9]", value.lower().partition("e")[0]):
         raise ValueError(f"FEAT {key} is too small to represent without rounding to zero.")
-    if not math.isfinite(number) or number < 0 or (not zero and number == 0):
+    if not math.isfinite(number):
         raise ValueError(message)
+    return number
+
+
+def _number(key: str, value: object, *, zero: bool = False) -> float:
+    number = finite_decimal(key, value)
+    if number < 0 or (not zero and number == 0):
+        domain = "nonnegative" if zero else "positive"
+        raise ValueError(f"FEAT {key} must be a finite {domain} decimal number.")
     return number
 
 

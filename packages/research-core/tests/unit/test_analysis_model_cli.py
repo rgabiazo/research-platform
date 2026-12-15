@@ -149,6 +149,119 @@ class AnalysisModelCliTests(unittest.TestCase):
                         main(args)
         return str(exc_info.exception)
 
+    def test_invalid_init_or_copy_never_replaces_existing_model(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self._write_workspace(root)
+        project = self._write_analysis_project(root)
+        self._write_model(project)
+        destination = project / "config/analysis/models/task_glm.yaml"
+        original = destination.read_bytes()
+        init = ["analysis", "model", "init", "task_glm", "--force"]
+        for weight in ("1e-901", "1e+800", "NaN", "1_0", "１", "9007199254740993", "", "bad", "0"):
+            with self.subTest(weight=weight):
+                error = self._run_cli_system_exit(
+                    [*init, "--ev-order", "a", "b", "--contrast", f"effect:{weight},0"], workspace_root=root,
+                )
+                self.assertIn("weight", error)
+                self.assertEqual(destination.read_bytes(), original)
+
+        for answers, field in (
+            (["a a", "", "", "effect:1,0", ""], "ev_order"),
+            (["a", "b", "", "effect:1", ""], "derivative_on"),
+            (["a", "", "b", "effect:1", ""], "nonconvolved"),
+            (["a", "", "", "effect:1", "effect:2", ""], "contrasts"),
+            (["a b", "", "", "effect:1", ""], "weights"),
+            (["a", "", "", "effect:bad", "effect:1", ""], "weight"),
+        ):
+            with self.subTest(answers=answers):
+                error = self._run_cli_system_exit([*init, "--interactive"], workspace_root=root, input_values=answers)
+                self.assertIn(field, error)
+                self.assertEqual(destination.read_bytes(), original)
+
+        source = destination.with_name("source.yaml")
+        for name, weights, field in (("other", [1, 0, 0], "model.name"), ("source", [0, 0, 0], "weights")):
+            with self.subTest(name=name):
+                document = load_yaml(destination)
+                document["model"]["name"] = name
+                document["model"]["contrasts"][0]["weights"] = weights
+                write_yaml(source, document)
+                error = self._run_cli_system_exit(
+                    ["analysis", "model", "copy", "source", "task_glm", "--force"], workspace_root=root,
+                )
+                self.assertIn(field, error)
+                self.assertEqual(destination.read_bytes(), original)
+
+    def test_explicit_model_options_cannot_disappear(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self._write_workspace(root)
+        project = self._write_analysis_project(root)
+        init = ["analysis", "model", "init", "task_glm", "--force", "--contrast", "diff:1,-1", "--ev-order", "a", "b"]
+        for extra in (
+            [""], ["--derivative-on", ""], ["--nonconvolved", " "], ["--contrast", ""], ["--contrast", "a\nb:1,0"],
+        ):
+            with self.subTest(extra=extra):
+                error = self._run_cli_system_exit([*init, *extra], workspace_root=root)
+                self.assertTrue("model." in error or "Contrast" in error, error)
+                self.assertFalse((project / "config/analysis/models/task_glm.yaml").exists())
+
+    def test_repeated_template_or_project_cannot_overwrite_model(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self._write_workspace(root)
+        project = self._write_analysis_project(root)
+        self._write_model(project)
+        path = project / "config/analysis/models/task_glm.yaml"
+        original = path.read_bytes()
+        for flags in (
+            ["--template", "basic", "--template", "blank"],
+            ["--project", "other", "--project", "project-default", "--template", "blank"],
+        ):
+            with self.subTest(flags=flags):
+                self._run_cli_system_exit(
+                    ["analysis", "model", "init", "task_glm", "--force", *flags], workspace_root=root,
+                )
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_indented_first_level_model_validates(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self._write_workspace(root)
+        project = self._write_analysis_project(root)
+        path = project / "config/analysis/models/task_glm.yaml"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "model:\n"
+            "  name: task_glm\n"
+            "  ev_order:\n"
+            "    - condition_a\n"
+            "    - condition_b\n"
+            "  contrasts:\n"
+            "    -\n"
+            "      name: a_minus_b\n"
+            "      weights:\n"
+            "        - 1\n"
+            "        - -1\n"
+        )
+        code, output = self._run_cli(["analysis", "model", "validate", "task_glm"], workspace_root=root)
+        self.assertEqual(code, 0, output)
+
+    def test_model_init_accepts_repeated_contrasts_only(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self._write_workspace(root)
+        project = self._write_analysis_project(root)
+        path = project / "config/analysis/models/task_glm.yaml"
+        init = ["analysis", "model", "init", "task_glm"]
+        values = ["--ev-order", "a, b", "--contrast", "diff:1,-1", "--contrast", "neg:-5e-324,0"]
+        for flag in ("--ev-order", "--derivative-on", "--nonconvolved"):
+            with self.subTest(flag=flag):
+                self._run_cli_system_exit([*init, "--force", flag, "a", flag, "b", *values], workspace_root=root)
+                self.assertFalse(path.exists())
+        self.assertEqual(self._run_cli([*init, *values], workspace_root=root)[0], 0)
+        model = load_yaml(path)["model"]
+        self.assertEqual(model["ev_order"], ["a", "b"])
+        self.assertEqual([c["weights"] for c in model["contrasts"]], [[1, -1], [-5e-324, 0]])
+        for template, status in (("blank", 1), ("basic", 0)):
+            self.assertEqual(self._run_cli([*init, "--template", template, "--force"], workspace_root=root)[0], 0)
+            self.assertEqual(self._run_cli(["analysis", "model", "validate", "task_glm"], workspace_root=root)[0], status)
+
     def test_init_writes_yaml_with_inferred_tool(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir)

@@ -494,16 +494,19 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_analysis_model_common_args(analysis_model_init)
     analysis_model_init.add_argument("name", help="Model file name without .yaml.")
     analysis_model_init.add_argument("--interactive", action="store_true", help="Launch the tool-specific interactive model wizard.")
-    analysis_model_init.add_argument("--template", choices=("blank", "basic"), default=None, help="Write a tool-specific starter template.")
+    analysis_model_init.add_argument(
+        "--template", action=_RunSelector, choices=("blank", "basic"),
+        help="Write a blank draft or a basic model with two EVs and both temporal derivatives.",
+    )
     analysis_model_init.add_argument("--force", action="store_true", help="Overwrite the destination file if it already exists.")
-    analysis_model_init.add_argument("--ev-order", nargs="+", default=None, help="Ordered EV names.")
-    analysis_model_init.add_argument("--derivative-on", nargs="+", default=None, help="EVs with temporal derivatives enabled.")
-    analysis_model_init.add_argument("--nonconvolved", nargs="+", default=None, help="EVs that should stay nonconvolved.")
+    analysis_model_init.add_argument("--ev-order", nargs="+", action=_RunSelector, help="EV names in contrast order, separated by spaces or commas.")
+    analysis_model_init.add_argument("--derivative-on", nargs="+", action=_RunSelector, help="EVs with temporal derivatives enabled.")
+    analysis_model_init.add_argument("--nonconvolved", nargs="+", action=_RunSelector, help="EVs that should stay nonconvolved.")
     analysis_model_init.add_argument(
         "--contrast",
         action="append",
         default=None,
-        help="Contrast spec in the form name:w1,w2,... Repeat for multiple contrasts.",
+        help="Use name:w1,w2,... with one finite weight per EV and at least one nonzero weight. Repeat for distinct contrasts.",
     )
     analysis_model_init.set_defaults(handler=_handle_analysis_model_init)
 
@@ -1302,7 +1305,7 @@ def _add_bids_run_filter_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_analysis_model_common_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--project", default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
+    parser.add_argument("--project", action=_RunSelector, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
     parser.add_argument("--tool", action=_RunSelector, help="Analysis tool name. Defaults to analysis.defaults.tool when configured.")
 
 
@@ -1855,6 +1858,12 @@ def _handle_analysis_bundle_plan(args: argparse.Namespace) -> int:
     return 0 if resolution.ready_for_planning else 1
 
 
+def _require_valid_analysis_model(adapter: Any, tool: str, name: str, document: dict[str, Any]) -> None:
+    errors = adapter.validate_model_document(model_name=name, document=document)
+    if errors:
+        raise SystemExit(json.dumps({"valid": False, "tool": tool, "model": name, "errors": errors}, indent=2))
+
+
 def _handle_analysis_model_init(args: argparse.Namespace) -> int:
     context = _build_analysis_model_project_context(_resolve_project_name(args.project))
     tool_name, _, adapter = _resolve_analysis_model_authoring_adapter(context=context, requested_tool=args.tool)
@@ -1862,56 +1871,27 @@ def _handle_analysis_model_init(args: argparse.Namespace) -> int:
     model_path = _analysis_model_path(context=context, model_name=model_name)
     _ensure_analysis_model_destination(path=model_path, force=bool(args.force))
 
-    if args.interactive and args.template is not None:
-        raise SystemExit(json.dumps({"error": "--interactive and --template cannot be combined."}, indent=2))
-
     options = _analysis_model_init_options(args)
-    if args.interactive:
-        if any(options.values()):
-            raise SystemExit(
-                json.dumps(
-                    {
-                        "error": (
-                            "--interactive cannot be combined with explicit FEAT model flags. "
-                            "Either use the wizard or pass the non-interactive flags."
-                        )
-                    },
-                    indent=2,
+    try:
+        if args.interactive and args.template is not None:
+            raise ValueError("--interactive and --template cannot be combined.")
+        if (args.interactive or args.template is not None) and any(options.values()):
+            mode = "--interactive" if args.interactive else "--template"
+            raise ValueError(f"{mode} cannot be combined with explicit FEAT model flags.")
+        if args.interactive:
+            document = adapter.interactive_init_model_document(name=model_name, template=None)
+        else:
+            if args.template is None and (not options["ev_order"] or not options["contrasts"]):
+                raise ValueError(
+                    "Incomplete FEAT model input. Provide --ev-order and at least one --contrast, "
+                    "or re-run with --interactive or --template."
                 )
-            )
-        document = adapter.interactive_init_model_document(name=model_name, template=None)
-    elif args.template is not None:
-        if any(options.values()):
-            raise SystemExit(
-                json.dumps(
-                    {
-                        "error": (
-                            "--template cannot be combined with explicit FEAT model flags. "
-                            "Either write a template or provide the non-interactive flags."
-                        )
-                    },
-                    indent=2,
-                )
-            )
-        document = adapter.init_model_document(name=model_name, options={}, template=args.template)
-    else:
-        if not options["ev_order"] or not options["contrasts"]:
-            raise SystemExit(
-                json.dumps(
-                    {
-                        "error": (
-                            "Incomplete FEAT model input. Provide --ev-order and at least one --contrast, "
-                            "or re-run with --interactive or --template."
-                        )
-                    },
-                    indent=2,
-                )
-            )
-        document = adapter.init_model_document(name=model_name, options=options, template=None)
-        errors = adapter.validate_model_document(model_name=model_name, document=document)
-        if errors:
-            raise SystemExit(json.dumps({"valid": False, "tool": tool_name, "model": model_name, "errors": errors}, indent=2))
+            document = adapter.init_model_document(name=model_name, options=options, template=args.template)
+    except ValueError as exc:
+        raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
 
+    if args.template != "blank":
+        _require_valid_analysis_model(adapter, tool_name, model_name, document)
     write_yaml(model_path, document)
     print(
         json.dumps(
@@ -1937,7 +1917,9 @@ def _handle_analysis_model_copy(args: argparse.Namespace) -> int:
     dest_path = _analysis_model_path(context=context, model_name=dest_name)
     document = _load_analysis_model_document(source_path)
     _ensure_analysis_model_destination(path=dest_path, force=bool(args.force))
+    _require_valid_analysis_model(adapter, tool_name, source_name, document)
     updated = adapter.rename_model_document(new_name=dest_name, document=document)
+    _require_valid_analysis_model(adapter, tool_name, dest_name, updated)
     write_yaml(dest_path, updated)
     print(
         json.dumps(
@@ -8613,10 +8595,10 @@ def _load_analysis_model_document(path: Path) -> dict[str, Any]:
 
 def _analysis_model_init_options(args: argparse.Namespace) -> dict[str, list[str]]:
     return {
-        "ev_order": _normalize_cli_multi_value(args.ev_order),
-        "derivative_on": _normalize_cli_multi_value(args.derivative_on),
-        "nonconvolved": _normalize_cli_multi_value(args.nonconvolved),
-        "contrasts": [value for value in (args.contrast or []) if _normalize_optional_cli_value(value) is not None],
+        "ev_order": args.ev_order or [],
+        "derivative_on": args.derivative_on or [],
+        "nonconvolved": args.nonconvolved or [],
+        "contrasts": args.contrast or [],
     }
 
 

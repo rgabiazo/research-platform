@@ -1907,6 +1907,23 @@ class AnalysisCliTests(unittest.TestCase):
         self.assertFalse((config.parent / "analysis/models/draft.yaml").exists())
         self.assertFalse((config.parent / "analysis/models/copied.yaml").exists())
 
+    def test_invalid_model_lists_and_weights_stop_config_and_planning(self):
+        root, cli, verify, batch, config = self._scope_fixture()
+        path = config.parent / "analysis/models/task_glm.yaml"
+        document = load_yaml(path)
+        for field, value in (
+            ("derivative_on", "condition_a condition_b"),
+            ("nonconvolved", None),
+            ("contrasts", [{"name": "diff", "weights": [1, "-1e-900", 0]}]),
+        ):
+            with self.subTest(field=field):
+                write_yaml(path, {"model": document["model"] | {field: value}})
+                self.assertEqual(cli("analysis", "model", "validate", "task_glm")[0], 1)
+                self._assert_invalid_analysis(cli, field)
+        verify.assert_not_called()
+        self.assertFalse((root / "artifacts/runs/invalid").exists())
+        self.assertFalse(batch.with_name("invalid.tsv").exists())
+
     def test_analysis_model_identity_cannot_be_shadowed_by_other_files(self):
         root, cli, verify, batch, config = self._scope_fixture()
         path = config.parent / "analysis/models/task_glm.yaml"

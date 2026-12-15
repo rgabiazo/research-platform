@@ -55,6 +55,7 @@ def build_runtime_plan(
     stage_config = dict(analysis_block.get("stage_config", {}))
     validation_config = dict(stage_config.get("validation", {}))
     settings = design_settings(stage_config.get("settings", {}))
+    model = load_model_spec(analysis_block.get("model_ref"), analysis_block.get("model"))
     output_config = dict(stage_config.get("outputs", {}))
     output_desc = _resolve_output_desc(output_config.get("desc"))
 
@@ -73,7 +74,6 @@ def build_runtime_plan(
         workspace_root=workspace_root,
     )
 
-    model = load_model_spec(str(analysis_block.get("model_ref", "default")), dict(analysis_block.get("model", {})))
     output_root = _resolve_manifest_path(workspace_root, manifest["execution"]["output_dir"])
     metadata = manifest.get("tool", {}).get("runtime_metadata", {})
     output_data_dirname = metadata.get("output_data_dirname") or "fsl_feat"

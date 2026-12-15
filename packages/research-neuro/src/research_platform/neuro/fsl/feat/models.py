@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import os
 import re
@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 from typing import Any
 
+from .authoring import FSF_TEXT_RULE, is_fsf_literal, require_valid_model
 from .settings import design_settings, validate_design_tr, validate_volume_count
 
 
@@ -46,25 +47,24 @@ class FeatFirstLevelPlan:
 
 
 def load_model_spec(model_ref: str, payload: dict[str, Any]) -> FeatFirstLevelModel:
-    ev_order = [str(name).strip() for name in payload.get("ev_order", []) if str(name).strip()]
-    derivative_on = [str(name).strip() for name in payload.get("derivative_on", []) if str(name).strip()]
-    nonconvolved = [str(name).strip() for name in payload.get("nonconvolved", []) if str(name).strip()]
-    contrasts_payload = payload.get("contrasts", [])
-    contrasts: list[FeatContrast] = []
-    for raw_contrast in contrasts_payload if isinstance(contrasts_payload, list) else []:
-        if not isinstance(raw_contrast, dict):
-            continue
-        name = str(raw_contrast.get("name", "")).strip()
-        weights = [float(weight) for weight in raw_contrast.get("weights", [])]
-        if name:
-            contrasts.append(FeatContrast(name=name, weights=weights))
+    require_valid_model(model_ref, payload)
     return FeatFirstLevelModel(
-        name=str(payload.get("name") or model_ref),
-        ev_order=ev_order,
-        derivative_on=derivative_on,
-        contrasts=contrasts,
-        nonconvolved=nonconvolved,
+        name=model_ref,
+        ev_order=list(payload["ev_order"]),
+        derivative_on=list(payload.get("derivative_on", [])),
+        nonconvolved=list(payload.get("nonconvolved", [])),
+        contrasts=[
+            FeatContrast(item["name"], [float(weight) for weight in item["weights"]])
+            for item in payload["contrasts"]
+        ],
     )
+
+
+def _fsf_path(field: str, path: Path) -> str:
+    value = str(path)
+    if not is_fsf_literal(value):
+        raise ValueError(f"Unsupported FSF {field} path. {FSF_TEXT_RULE}")
+    return f'"{value}"'
 
 
 def render_first_level_fsf(
@@ -75,6 +75,8 @@ def render_first_level_fsf(
     npts: int,
     settings: dict[str, Any],
 ) -> str:
+    # Direct callers can construct a model or mutate its lists after loading.
+    model = load_model_spec(model.name, asdict(model))
     parsed = design_settings(settings)
     validate_design_tr(tr, parsed["tr"])
     validate_volume_count(npts, parsed["delete_vols"])
@@ -96,7 +98,7 @@ def render_first_level_fsf(
         "set fmri(help_yn) 1",
         "set fmri(featwatcher_yn) 1",
         "set fmri(sscleanup_yn) 0",
-        f"set fmri(outputdir) \"{plan.out_dir}\"",
+        f"set fmri(outputdir) {_fsf_path('output directory', plan.out_dir)}",
         f"set fmri(tr) {tr}",
         f"set fmri(npts) {npts}",
         f"set fmri(ndelete) {parsed['delete_vols']}",
@@ -170,14 +172,14 @@ def render_first_level_fsf(
         f"set fmri(paradigm_hp) {parsed['hpf']}",
         "set fmri(fnirt_config) \"T1_2_MNI152_2mm\"",
         "set fmri(ncopeinputs) 0",
-        f"set feat_files(1) \"{plan.bold_path}\"",
+        f"set feat_files(1) {_fsf_path('BOLD', plan.bold_path)}",
     ]
 
     if plan.confounds_path is not None:
         lines.extend(
             [
                 "set fmri(confoundevs) 1",
-                f"set confoundev_files(1) \"{plan.confounds_path}\"",
+                f"set confoundev_files(1) {_fsf_path('confounds', plan.confounds_path)}",
             ]
         )
     else:
@@ -206,7 +208,7 @@ def render_first_level_fsf(
             ]
         )
         if not ev_is_empty and ev_path is not None:
-            lines.append(f"set fmri(custom{index}) \"{ev_path}\"")
+            lines.append(f"set fmri(custom{index}) {_fsf_path(ev_name + ' EV', ev_path)}")
         for other_index in range(1, evs_orig + 1):
             lines.append(f"set fmri(ortho{index}.{other_index}) 0")
 
@@ -219,13 +221,11 @@ def render_first_level_fsf(
                 f"set fmri(conname_orig.{contrast_index}) \"{contrast.name}\"",
             ]
         )
-        for ev_index in range(1, evs_orig + 1):
-            weight = contrast.weights[ev_index - 1] if ev_index - 1 < len(contrast.weights) else 0.0
-            lines.append(f"set fmri(con_orig{contrast_index}.{ev_index}) {weight}")
-
         real_weights: list[float] = []
-        for ev_index, ev_name in enumerate(model.ev_order, start=1):
-            real_weights.append(contrast.weights[ev_index - 1] if ev_index - 1 < len(contrast.weights) else 0.0)
+        for ev_index, weight in enumerate(contrast.weights, start=1):
+            lines.append(f"set fmri(con_orig{contrast_index}.{ev_index}) {weight}")
+            real_weights.append(weight)
+            ev_name = model.ev_order[ev_index - 1]
             if ev_name in derivative_on and ev_name not in empty_evs:
                 real_weights.append(0.0)
         for ev_index, weight in enumerate(real_weights, start=1):

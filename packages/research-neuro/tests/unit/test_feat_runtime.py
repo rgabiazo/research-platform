@@ -17,7 +17,9 @@ CORE_PACKAGE_ROOT = WORKSPACE_ROOT / "packages" / "research-core"
 sys.path.insert(0, str(PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(CORE_PACKAGE_ROOT / "src"))
 
-from research_platform.neuro.fsl.feat.models import preflight_feat_model
+from research_platform.neuro.fsl.feat.models import (
+    FeatContrast, FeatFirstLevelModel, FeatFirstLevelPlan, preflight_feat_model, render_first_level_fsf,
+)
 from research_platform.neuro.fsl.feat.runtime import _feat_output_parent, _feat_output_stem, build_runtime_plan
 
 
@@ -48,6 +50,114 @@ class FeatRuntimeBackendTests(unittest.TestCase):
         design = plan.parent / "fsf/sub-001/ses-01/sub-001_ses-01_task-rest_run-01.fsf"
         args = dict(manifest=manifest, workspace_root=str(root), plan_path=str(plan), command_script_path=str(script))
         return args, sidecar, design
+
+    def test_invalid_model_stops_planning_before_selection(self):
+        args, _, design = self.timing_batch()
+        analysis = args["manifest"]["analysis"]
+        model = analysis["model"]
+        contrast = model["contrasts"][0]
+        cases = [
+            ("name", "other"), ("name", 1), ("ev_order", ["a", "a", "b"]),
+            ("derivative_on", "condition_a"), ("nonconvolved", None),
+            ("derivative_on", ["button_press"]), ("nonconvolved", ["unknown"]),
+            ("contrasts", None), ("contrasts", []), ("contrasts", [None]),
+            ("contrasts", [contrast, contrast]),
+        ]
+        cases.extend(("contrasts", [dict(contrast, weights=w)]) for w in (
+            [1, -1], [1, -1, 0, 3], [0, 0, 0], [1, 0, "1e-900"], [0, True, 0],
+        ))
+        with mock.patch("research_platform.neuro.fsl.feat.runtime.resolve_first_level_inputs") as select:
+            select.return_value = ([], [])
+            for field, value in cases:
+                with self.subTest(field=field, value=value):
+                    analysis["model"] = model | {field: value}
+                    with self.assertRaisesRegex(ValueError, f"model[.]{field}"):
+                        build_runtime_plan(**args)
+            analysis["model"] = model
+            del analysis["model_ref"]
+            with self.assertRaisesRegex(ValueError, "model_ref"):
+                build_runtime_plan(**args)
+            select.assert_not_called()
+        self.assertFalse(design.exists())
+        self.assertFalse(Path(args["plan_path"]).exists())
+
+    def test_both_designs_keep_declared_order_derivatives_and_weights(self):
+        args, _, _ = self.timing_batch()
+        model = args["manifest"]["analysis"]["model"]
+        model["ev_order"] = ["condition_b", "button_press", "condition_a"]
+        model["contrasts"] = [
+            {"name": "b + a #2", "weights": ["-0.10000000000000002", "+5e-324", "1e-200"]},
+            {"name": "2", "weights": [0, -0.25, 0]},
+            {"name": "diff", "weights": [1, 0, -1]},
+        ]
+        steps = build_runtime_plan(**args)["steps"]
+        self.assertEqual(len(steps), 2)
+        weights = ((-0.10000000000000002, 5e-324, 1e-200), (0, -0.25, 0), (1, 0, -1))
+        for step in steps:
+            lines = Path(step["fsf_path"]).read_text().splitlines()
+            self.assertIn('set fmri(conname_orig.1) "b + a #2"', lines)
+            self.assertIn('set fmri(conname_real.2) "2"', lines)
+            for index, (conv, deriv) in enumerate(((3, 1), (0, 0), (3, 1)), 1):
+                self.assertIn(f'set fmri(evtitle{index}) "{model["ev_order"][index - 1]}"', lines)
+                self.assertIn(f"set fmri(convolve{index}) {conv}", lines)
+                self.assertIn(f"set fmri(deriv_yn{index}) {deriv}", lines)
+            for index, (a, b, c) in enumerate(weights, 1):
+                for mode, expected in (("orig", [a, b, c]), ("real", [a, 0, b, c, 0])):
+                    prefix = f"set fmri(con_{mode}{index}."
+                    actual = [float(line.split()[-1]) for line in lines if line.startswith(prefix)]
+                    self.assertEqual(actual, expected)
+
+    def test_fsf_paths_preserve_literal_text(self):
+        model = FeatFirstLevelModel("task", ["café+"], [], [FeatContrast("Δ #2 + 1", [1])])
+        path = Path("étude #2 + 1")
+        fields = dict(out_dir=path, bold_path=path, confounds_path=path, ev_paths_by_name={"café+": path})
+
+        def render(**paths):
+            plan = FeatFirstLevelPlan(
+                row={}, entities={}, bids_base="task", missing_evs=[], fsf_path=Path("design"), **paths,
+            )
+            return render_first_level_fsf(model=model, plan=plan, tr=1, npts=5, settings={})
+
+        text = render(**fields)
+        self.assertEqual(text.count(f'"{path}"'), 4)
+        self.assertIn('set fmri(conname_orig.1) "Δ #2 + 1"', text)
+        self.assertIn('set fmri(evtitle1) "café+"', text)
+        for key in fields:
+            for symbol in ('"', "\\", "\t", "\n", "$", "[", "]"):
+                bad = Path(f"site {symbol}x")
+                value = {"café+": bad} if key == "ev_paths_by_name" else bad
+                with self.subTest(field=key, symbol=symbol), self.assertRaisesRegex(ValueError, "FSF"):
+                    render(**(fields | {key: value}))
+
+    def test_invalid_output_directory_fails_before_preflight(self):
+        args, _, _ = self.timing_batch()
+        args["manifest"]["execution"]["output_dir"] = "site [one]"
+        with mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model") as check:
+            check.return_value = (True, "")
+            with self.assertRaisesRegex(ValueError, "FSF"):
+                build_runtime_plan(**args)
+            check.assert_not_called()
+        self.assertFalse(Path(args["plan_path"]).exists())
+        self.assertFalse(list((Path(args["workspace_root"]) / "site [one]").rglob("*.fsf")))
+
+    def test_direct_render_keeps_empty_column_and_rejects_wrong_counts(self):
+        contrast = FeatContrast("effect", [0.25, -0.5])
+        model = FeatFirstLevelModel("task", ["a", "b"], ["a", "b"], [contrast])
+        plan = FeatFirstLevelPlan(
+            row={}, entities={}, bids_base="task", bold_path=Path("bold"), confounds_path=None,
+            ev_paths_by_name={"b": Path("b.txt")}, missing_evs=[], out_dir=Path("out"),
+            fsf_path=Path("design"), empty_evs=["a"],
+        )
+        kwargs = dict(model=model, plan=plan, tr=1.0, npts=5, settings={})
+        lines = render_first_level_fsf(**kwargs).splitlines()
+        self.assertIn("set fmri(deriv_yn1) 0", lines)
+        self.assertIn("set fmri(con_real1.1) 0.25", lines)
+        self.assertIn("set fmri(con_real1.2) -0.5", lines)
+        self.assertIn("set fmri(con_real1.3) 0.0", lines)
+        for weights in ([1], [1, 0, 2]):
+            with self.subTest(weights=weights), self.assertRaisesRegex(ValueError, "weights"):
+                contrast.weights[:] = weights
+                render_first_level_fsf(**kwargs)
 
     def test_timing_published_in_seconds_with_original_evidence(self):
         args, sidecar, design = self.timing_batch()

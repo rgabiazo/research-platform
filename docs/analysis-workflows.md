@@ -1395,6 +1395,13 @@ analysis:
         - "{input_root}/{subject_dir}/{session_dir}/func/{bids_base}_desc-{ev_name}_events.txt"
 ```
 
+For FEAT root or confound pattern edits, use literal root names and
+`root_ref` values. To keep path placeholders in `local_root` or
+`remote_root`, change the environment values. Setting `--events-root`
+or `--confounds-root` writes a resolved path even when it points to the
+same directory as a placeholder. This can clear `remote_root`. Supply
+`--remote-events-root` or `--remote-confounds-root` as needed.
+
 Rules:
 
 - Choose a named `root_ref` or an inline `root` for each input. For older configurations with both, check the intended path. To keep the named root, move its remote path into that declaration and remove the inline `root` and `remote_root`.
@@ -1538,28 +1545,18 @@ This suppresses watcher/browser launch behavior while still generating the norma
 
 ### Model authoring
 
-`rp analysis model` authors FEAT models and keeps the model YAML files as the
-source of truth.
+`rp analysis model` manages first-level FEAT models in
+`project/<overlay>/config/analysis/models/<name>.yaml`. Each filename
+stem must match the nonempty string `model.name` exactly. Select a model
+for a run with `rp run ... analysis bids --model <name>`. The CLI can
+infer `--tool` from `analysis.defaults.tool`. Higher-level FEAT settings
+stay outside this command.
 
-Commands:
-
-- `rp analysis model init <name>`
-- `rp analysis model copy <source> <dest>`
-- `rp analysis model show <name>`
-- `rp analysis model validate <name>`
-- `rp analysis model validate --all`
-
-It is limited to FEAT first-level model authoring. It authors:
-
-- `model.ev_order`
-- `model.derivative_on`
-- `model.nonconvolved`
-- `model.contrasts`
-
-It does not move higher-level FEAT settings like `mode`, `z_thresh`, or `p_thresh` into the
-model-authoring CLI.
-
-Canonical non-interactive FEAT init:
+Choose one way to create a model. Supply explicit EVs and contrasts,
+use `--interactive` for guided entry, or select a template with
+`--template`. Supply each option once except `--contrast`, which you
+can repeat for distinct contrasts. Separate EV names with spaces or
+commas.
 
 ```bash
 rp analysis model init example_glm \
@@ -1571,7 +1568,9 @@ rp analysis model init example_glm \
   --contrast "condition_c_gt_others:-1,-1,2,0"
 ```
 
-Interactive FEAT init:
+For guided entry, leave optional EV lists blank to disable those options.
+Enter a blank line after the last contrast to finish. End of input aborts
+the wizard without saving.
 
 ```bash
 rp analysis model init example_glm \
@@ -1579,7 +1578,11 @@ rp analysis model init example_glm \
   --interactive
 ```
 
-Other model lifecycle helpers:
+Alternatively, `--template basic` starts with two conditions, temporal
+derivatives enabled for both and a contrast.
+`--template blank` creates a draft that needs EVs and contrasts before
+validation, copying or use. For ordinary models, `init` and `copy` check
+the model before writing, even with `--force`.
 
 ```bash
 rp analysis model copy example_glm example_glm_v2 \
@@ -1600,14 +1603,46 @@ rp analysis model validate --all \
   --project project-example-feat
 ```
 
-Rules:
+When editing YAML, use indented lists for EVs, contrasts and weights.
+Put the dash before each contrast on its own line. This minimal
+`task_glm.yaml` omits temporal derivatives.
 
-- `--tool` is optional when it can be inferred from `analysis.defaults.tool`.
-- `--interactive` is explicit; the CLI does not auto-enter wizard mode.
-- incomplete non-interactive FEAT init fails with a message that points users to `--interactive` or `--template`.
-- model files live under `project/<overlay>/config/analysis/models/<name>.yaml`.
-- Every filename stem must match the nonempty string `model.name` exactly.
-- `rp run ... analysis bids --model <name>` selects that file for the run.
+```yaml
+model:
+  name: task_glm
+  ev_order:
+    - condition_a
+    - condition_b
+  contrasts:
+    -
+      name: a_minus_b
+      weights:
+        - 1
+        - -1
+```
+
+- Give `ev_order` a nonempty list of unique EV names. Use one name per
+  item. Split older combined strings into separate items. Use printable
+  names without spaces or commas.
+- Use lists of unique names from `ev_order` for `derivative_on` and
+  `nonconvolved`. Omit either field or use `[]` to disable it. Replace
+  `null` with `[]`. This adapter excludes overlap between the two lists.
+- Add at least one entry to `contrasts`. Give each a unique printable
+  string `name` without outer whitespace. Spaces, `+` and `#` inside
+  titles are fine. Quote numeric-looking names in YAML.
+- Use printable text without double quotes, backslashes, dollar signs
+  or square brackets in EV names, contrast names and paths written into
+  the FSF. Check the full BOLD, confound, EV and output paths, including
+  parent directories. These restrictions keep quoted FSF fields literal.
+- Supply one `weights` list per contrast with one value per EV in
+  `ev_order`, including any empty EV. Give at least one EV a nonzero
+  weight. Negative-only and zero-sum contrasts are allowed. The renderer
+  inserts a zero after each EV with an active temporal derivative.
+- Use finite numbers or quoted decimal or scientific notation with ASCII
+  digits. CLI and quoted weights must fit a double without rounding a
+  nonzero value to zero. Plain integers must be exactly representable.
+  Quote very small YAML weights to check them before conversion. These
+  checks do not assess rank or contrast estimability.
 
 For older flat files, indent the model fields under a top-level `model`
 mapping. Give each model its own name and matching filename. For example,

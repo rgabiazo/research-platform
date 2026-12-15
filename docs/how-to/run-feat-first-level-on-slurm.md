@@ -180,7 +180,7 @@ Inspect the filtered batch and a representative synthetic FSF:
 cat "artifacts/runs/$PLAN_RUN_ID/inputs/$BATCH-filtered.tsv"
 
 FSF="artifacts/runs/$PLAN_RUN_ID/outputs/fsf/sub-synthetic01/ses-01/sub-synthetic01_ses-01_task-exampletask_run-01_desc-modelA.fsf"
-grep -n 'fmri(tr)\|fmri(npts)\|evs_real\|evtitle1\|shape1\|convolve1\|custom1' "$FSF"
+grep -n 'fmri(tr)\|fmri(npts)\|evs_real\|evtitle\|shape\|convolve\|custom\|deriv_yn\|con_orig\|con_real' "$FSF"
 ```
 
 Compare each step in `artifacts/runs/$PLAN_RUN_ID/outputs/fsl-feat-plan.json`
@@ -188,8 +188,11 @@ with the intended image, confounds and timing files. The scaffold's `task_glm`
 model needs a file for each of `condition_a`, `condition_b` and `button_press`.
 Compare `timing.tr_seconds` and `timing.nvols` with the FSF values and
 review [BOLD timing and volume count](../analysis-workflows.md#bold-timing-and-volume-count),
-especially any override. Check EV ordering, empty-EV policy, contrasts
-and registration settings before syncing.
+especially any override. Check EV ordering, empty-EV policy and registration
+settings before syncing. Compare `con_orig` weights with the
+[model](../analysis-workflows.md#model-authoring) in EV order. In
+`con_real`, expect an extra zero after each EV with `deriv_yn` set to 1.
+An empty EV keeps its original position and adds no derivative column.
 
 Make the same BOLD JSON files listed in `timing.metadata` available under
 the corresponding dataset roots on the cluster. Stage them separately
