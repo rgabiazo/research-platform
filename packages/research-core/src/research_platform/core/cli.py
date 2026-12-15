@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 from copy import deepcopy
 import hashlib
 import importlib.util
@@ -245,7 +246,9 @@ def main(argv: list[str] | None = None) -> int:
         else parser.parse_args(command_args)
     )
     try:
-        if command_args[:2] not in (["hpc", "setup"], ["hpc", "validate"]):
+        if args.handler is not _handle_analysis_design_configure_first_level and command_args[:2] not in (
+            ["hpc", "setup"], ["hpc", "validate"]
+        ):
             with suppress(WorkspaceRootNotFoundError):
                 load_local_hpc_env_defaults()
                 apply_hpc_target_defaults(project_name=None)
@@ -526,49 +529,48 @@ def _build_parser() -> argparse.ArgumentParser:
     analysis_design_configure_first = analysis_design_configure_targets.add_parser(
         "first-level",
         help="Configure first-level BIDS analysis inputs and settings.",
+        allow_abbrev=False,
     )
-    analysis_design_configure_first.add_argument("--project", required=True, help="Project overlay name.")
-    analysis_design_configure_first.add_argument("--bold-space", default=None, help="BIDS space label for BOLD inputs, e.g. T1w.")
-    analysis_design_configure_first.add_argument("--bold-desc", default=None, help="BIDS desc label for BOLD inputs, e.g. preproc.")
-    analysis_design_configure_first.add_argument("--events-root", default=None, help="Optional local first-level EV root.")
-    analysis_design_configure_first.add_argument("--remote-events-root", default=None, help="Optional remote first-level EV root.")
-    analysis_design_configure_first.add_argument("--confounds-root", default=None, help="Optional local first-level confounds root.")
-    analysis_design_configure_first.add_argument("--remote-confounds-root", default=None, help="Optional remote first-level confounds root.")
-    analysis_design_configure_first.add_argument(
+    add_design_option = partial(analysis_design_configure_first.add_argument, action=_RunSelector)
+    add_design_option("--project", required=True, help="Project overlay name.")
+    add_design_option("--bold-space", help="BIDS space label for BOLD inputs, e.g. T1w.")
+    add_design_option("--bold-desc", help="BIDS desc label for BOLD inputs, e.g. preproc.")
+    add_design_option("--events-root", help="Optional local first-level EV root.")
+    add_design_option("--remote-events-root", help="Optional remote first-level EV root.")
+    add_design_option("--confounds-root", help="Optional local first-level confounds root.")
+    add_design_option("--remote-confounds-root", help="Optional remote first-level confounds root.")
+    add_design_option(
         "--confounds-pattern",
-        default=None,
         help="Confound filename or pattern, e.g. desc-confounds_noGSR.txt.",
     )
-    analysis_design_configure_first.add_argument("--tr", type=float, default=None, help="TR in seconds.")
-    analysis_design_configure_first.add_argument("--hpf", type=float, default=None, help="High-pass filter cutoff in seconds.")
-    analysis_design_configure_first.add_argument("--smooth-mm", type=float, default=None, help="Spatial smoothing FWHM in mm.")
-    analysis_design_configure_first.add_argument("--norm", choices=("on", "off"), default=None, help="Intensity normalization.")
-    analysis_design_configure_first.add_argument(
+    add_design_option("--tr", help="Override the TR of every run with this positive number of seconds.")
+    add_design_option("--hpf", help="Positive high-pass filter cutoff in seconds.")
+    add_design_option("--smooth-mm", help="Nonnegative smoothing FWHM in mm. Use 0 for no smoothing.")
+    add_design_option("--norm", choices=("on", "off"), help="Intensity normalization.")
+    add_design_option(
         "--motion-correction",
         choices=("on", "off"),
-        default=None,
         help="Motion correction.",
     )
-    analysis_design_configure_first.add_argument(
+    add_design_option(
         "--slice-timing",
         choices=("on", "off"),
-        default=None,
-        help="Slice-timing correction.",
+        help="Use on for regular ascending order (FEAT 1). The order is not inferred from BIDS.",
     )
-    analysis_design_configure_first.add_argument("--bet", choices=("on", "off"), default=None, help="BET brain extraction.")
-    analysis_design_configure_first.add_argument("--prewhiten", choices=("on", "off"), default=None, help="FILM prewhitening.")
-    analysis_design_configure_first.add_argument(
+    add_design_option("--bet", choices=("on", "off"), help="BET brain extraction.")
+    add_design_option("--prewhiten", choices=("on", "off"), help="FILM prewhitening.")
+    add_design_option(
         "--empty-ev-policy",
         choices=("as_zero", "fail"),
-        default=None,
         help="How first-level FEAT should handle existing empty EV files.",
     )
-    analysis_design_configure_first.add_argument(
+    add_design_option(
         "--output-desc",
-        default=None,
         help="Optional BIDS-style desc label to append to generated analysis output names.",
     )
-    analysis_design_configure_first.add_argument("--dry-run", action="store_true", help="Print the updated YAML without writing it.")
+    analysis_design_configure_first.add_argument(
+        "--dry-run", action="count", default=0, help="Print the updated YAML without writing it."
+    )
     analysis_design_configure_first.set_defaults(handler=_handle_analysis_design_configure_first_level)
 
     analysis_roi = analysis_subparsers.add_parser(
@@ -1998,9 +2000,57 @@ def _handle_analysis_model_validate(args: argparse.Namespace) -> int:
     return 0 if valid else 1
 
 
+def _read_first_level_config(path: Path) -> tuple[bytes, int]:
+    if any(parent.is_symlink() for parent in reversed(path.parents)) or path.is_symlink():
+        raise ValueError("Use a direct project and config/analysis.yaml path without symbolic links.")
+    if not (path.parents[1] / "project.yaml").is_file() or not path.is_file():
+        raise ValueError("Expected an existing project with project.yaml and config/analysis.yaml.")
+    entry = path.lstat()
+    if entry.st_nlink != 1:
+        raise ValueError("Use a config/analysis.yaml file without hard links.")
+    return _stable_regular_file_bytes(path, label="config/analysis.yaml"), entry.st_mode & 0o777
+
+
+def _replace_first_level_config(path: Path, original: tuple[bytes, int], updated: str) -> None:
+    descriptor, scratch = tempfile.mkstemp(dir=path.parent, prefix=".analysis.", suffix=".tmp")
+    staged = os.fstat(descriptor)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(updated.encode("utf-8"))
+            handle.flush()
+            os.fchmod(handle.fileno(), original[1])
+            os.fsync(handle.fileno())
+        if _read_first_level_config(path) != original or not os.path.samestat(staged, os.lstat(scratch)):
+            raise ValueError("The configuration changed during editing. Review it before retrying.")
+        os.replace(scratch, path)
+    finally:
+        with suppress(FileNotFoundError):
+            if os.path.samestat(staged, os.lstat(scratch)):
+                os.unlink(scratch)
+
+
 def _handle_analysis_design_configure_first_level(args: argparse.Namespace) -> int:
-    context = _build_analysis_model_project_context(_resolve_project_name(args.project))
-    document = load_yaml(context["analysis_path"], resolve_env=False)
+    if args.dry_run > 1:
+        raise SystemExit("Supply --dry-run only once.")
+    root = workspace_root()
+    workspace = load_workspace_config(root)
+    # Retain the lexical path so that a linked projects directory is visible.
+    repos = workspace.get("repos", {})
+    if not isinstance(repos, dict):
+        raise SystemExit("WORKSPACE.yaml repos must contain a mapping.")
+    location = repos.get("project_root", "./project")
+    if not isinstance(location, str) or not location.strip() or location != location.strip():
+        raise SystemExit("WORKSPACE.yaml repos.project_root requires a nonempty path without outer whitespace.")
+    try:
+        projects = Path(location).expanduser()
+    except RuntimeError as exc:
+        raise SystemExit("Cannot expand WORKSPACE.yaml repos.project_root. Check the configured path.") from exc
+    path = root / projects / _validate_project_init_name(args.project) / "config" / "analysis.yaml"
+    try:
+        original = _read_first_level_config(path)
+        document = parse_yaml(original[0].decode("utf-8"), resolve_env=False)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot read config/analysis.yaml. {exc}") from exc
     if not isinstance(document, dict):
         raise SystemExit(json.dumps({"error": "config/analysis.yaml must contain a mapping."}, indent=2))
     analysis = document.get("analysis")
@@ -2038,20 +2088,35 @@ def _handle_analysis_design_configure_first_level(args: argparse.Namespace) -> i
     )
     _configure_first_level_evs_input(args=args, inputs=inputs, changed=changed)
     _configure_first_level_confounds_input(args=args, inputs=inputs, changed=changed)
-    _configure_first_level_stage(args=args, stage=stage, changed=changed)
+    tool, _, adapter = _resolve_analysis_model_authoring_adapter(
+        context={"analysis": analysis}, requested_tool=stage.get("tool")
+    )
+    configure = getattr(adapter, "configure_first_level_settings", None)
+    if not callable(configure):
+        raise SystemExit(f"Tool {tool!r} does not support first-level design configuration.")
+    try:
+        _configure_first_level_stage(args=args, stage=stage, changed=changed, configure=configure)
+        updated = dump_yaml(document)
+        if parse_yaml(updated, resolve_env=False) != document:
+            raise ValueError("Cannot preserve the design settings in YAML.")
+    except ValueError as exc:
+        raise SystemExit(f"Invalid config/analysis.yaml. {exc}") from exc
 
     if args.dry_run:
-        print(dump_yaml(document))
+        print(updated, end="")
         return 0
 
-    write_yaml(context["analysis_path"], document)
+    try:
+        _replace_first_level_config(path, original, updated)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot update config/analysis.yaml. {exc}") from exc
     print(
         json.dumps(
             {
                 "updated": True,
-                "project": context["project_name"],
+                "project": args.project,
                 "stage": "first_level",
-                "path": to_workspace_relative(context["analysis_path"], context["workspace_root"]),
+                "path": to_workspace_relative(path, root),
                 "changed": changed,
             },
             indent=2,
@@ -8654,6 +8719,7 @@ def _configure_first_level_stage(
     args: argparse.Namespace,
     stage: dict[str, Any],
     changed: list[str],
+    configure: Any,
 ) -> None:
     validation = stage.setdefault("validation", {})
     if not isinstance(validation, dict):
@@ -8669,16 +8735,7 @@ def _configure_first_level_stage(
         validation["empty_ev_policy"] = args.empty_ev_policy
         changed.append("analysis.stages.first_level.validation.empty_ev_policy")
 
-    for arg_name, setting_name in (
-        ("tr", "tr"),
-        ("hpf", "hpf"),
-        ("smooth_mm", "smooth_mm"),
-    ):
-        value = getattr(args, arg_name)
-        if value is not None:
-            settings[setting_name] = float(value)
-            changed.append(f"analysis.stages.first_level.settings.{setting_name}")
-
+    changes = {name: getattr(args, name) for name in ("tr", "hpf", "smooth_mm") if getattr(args, name) is not None}
     for arg_name, setting_name in (
         ("norm", "norm"),
         ("motion_correction", "mc"),
@@ -8688,8 +8745,10 @@ def _configure_first_level_stage(
     ):
         value = getattr(args, arg_name)
         if value is not None:
-            settings[setting_name] = 1 if value == "on" else 0
-            changed.append(f"analysis.stages.first_level.settings.{setting_name}")
+            changes[setting_name] = 1 if value == "on" else 0
+    stage["settings"] = configure(settings=settings, changes=changes)
+    removed = sorted(settings.keys() - stage["settings"].keys())
+    changed.extend(f"analysis.stages.first_level.settings.{key}" for key in (*changes, *removed))
 
     if args.output_desc is not None:
         outputs = stage.setdefault("outputs", {})

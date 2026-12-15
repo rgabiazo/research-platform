@@ -26,6 +26,7 @@ from .models import (
     write_text_file,
 )
 from .selection import _file_key, resolve_first_level_inputs
+from .settings import design_settings, validate_volume_count
 from ..timing import resolve_timing
 from ..common import (
     FslRuntimeBackendSpec,
@@ -53,7 +54,7 @@ def build_runtime_plan(
 
     stage_config = dict(analysis_block.get("stage_config", {}))
     validation_config = dict(stage_config.get("validation", {}))
-    settings = dict(stage_config.get("settings", {}))
+    settings = design_settings(stage_config.get("settings", {}))
     output_config = dict(stage_config.get("outputs", {}))
     output_desc = _resolve_output_desc(output_config.get("desc"))
 
@@ -119,6 +120,8 @@ def build_runtime_plan(
         )
         for resolved in resolved_inputs
     ]
+    for timing in timings:
+        validate_volume_count(timing.nvols, settings["delete_vols"])
     sidecars = {path for timing in timings for path, _ in timing.metadata}
     outputs.check_inputs(sidecars | {path.resolve() for path in sidecars})
 
@@ -213,6 +216,7 @@ def build_runtime_plan(
             "bids_base": plan.bids_base,
             "bold_path": str(plan.bold_path),
             "timing": timing.as_dict(),
+            "settings": settings | {"tr": tr},
             "confounds_path": str(plan.confounds_path) if plan.confounds_path else None,
             "ev_paths_by_name": {name: str(path) for name, path in plan.ev_paths_by_name.items()},
             "output_dir": str(out_dir),

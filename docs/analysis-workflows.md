@@ -1069,7 +1069,13 @@ the original `pixdim4` and `units`, and the metadata files and values.
 
 #### Design configure
 
-This example sets a one-second TR override. Omit `--tr` to retain the current setting.
+This example sets a one-second TR override for every selected run.
+Omitted options keep their current settings. To restore per-run TR
+inference, set `tr: null` in `config/analysis.yaml`. Add `--dry-run` to
+inspect the updated YAML before saving. Supply each option once with
+a nonempty value. Preview and save both check the resulting settings.
+They do not inspect the images. Runtime planning checks how many volumes
+will remain in each run.
 
 ```bash
 rp analysis design configure first-level \
@@ -1088,9 +1094,36 @@ rp analysis design configure first-level \
   --prewhiten on
 ```
 
-The command writes the same `config/analysis.yaml` fields consumed by current FEAT first-level
-runtime planning. Other BIDS analysis adapters can reuse the same config shape when they support
-these first-level settings.
+Use a direct project directory and a regular `config/analysis.yaml`
+without symbolic or hard links. A successful save atomically replaces
+that file. Avoid simultaneous edits because the command does not lock
+the file. Check `analysis.stages.first_level.settings` in the preview
+and compare each runtime step's `settings` with its generated FSF.
+
+| Setting | Accepted values and interpretation |
+| --- | --- |
+| `tr` | A positive number of seconds, or `null` for [run-specific inference](#bold-timing-and-volume-count). Use an unquoted plain number in YAML. |
+| `hpf` | Positive cutoff in seconds. High-pass filtering is enabled, so zero and negative values cannot turn it off. |
+| `smooth_mm` | Nonnegative smoothing width (FWHM) in millimetres. Zero disables smoothing. If the legacy `smooth` field is present too, the values must agree. An explicit `--smooth-mm` replaces both with a single `smooth_mm` value. |
+| `delete_vols` | YAML only. Use a nonnegative integer and leave at least two volumes in every run. This check alone cannot establish design rank. |
+| `norm`, `mc`, `bet`, `prewhiten` | Use `on` or `off` on the command line. In YAML use 0, 1, `false` or `true`. |
+| `slice_timing` | 0 disables correction, 1 selects regular ascending order, 2 regular descending and 5 interleaved even then odd zero-based indices. Modes 3 and 4 need an order or timing file that this renderer cannot supply. |
+
+**`--slice-timing on` always selects regular ascending order.** Check
+the acquisition order yourself. The command does not infer it from
+BIDS metadata. Set modes 2 or 5 directly in YAML when appropriate.
+
+If a key is absent, FEAT infers TR, uses a 100-second high-pass cutoff
+and 5 mm smoothing, enables normalization and prewhitening, and leaves
+volume deletion, motion correction, slice timing and BET off. Check the
+explicit values written by the project template. Generic and DeepPrep
+T1w projects set `norm: 0`, while fMRIPost-AROMA sets `norm: 1`.
+DeepPrep T1w also disables smoothing.
+
+Only `tr` accepts `null`. Use finite decimal numbers. The CLI accepts exponent notation for
+TR, cutoff and smoothing. Outside `tr`, quoted decimal numbers also
+work for cutoff and smoothing, and quoted integers work for counts
+and codes. Nonzero values that round to zero are rejected.
 
 #### Empty EV policy
 

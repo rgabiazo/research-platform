@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
@@ -741,6 +741,156 @@ class AnalysisCliTests(unittest.TestCase):
                     lines.append(f"sub-{subject}\t\ttask-{task}\trun-{run}\t  keep  ")
         batch.write_text("\n".join(lines) + "\n")
         return root, cli, verify, batch, config
+
+    def test_first_level_settings_invalid_or_duplicate_options_do_not_update_yaml(self):
+        root, cli, _, _, path = self._scope_fixture()
+        original = path.read_bytes()
+        for options in (
+            ["--tr", "0"], ["--tr=-1"], ["--tr=nan"], ["--hpf=inf"], ["--hpf=0"],
+            ["--tr=1_0"], ["--tr=1e-700"], ["--smooth-mm=1e-901"], ["--smooth-mm=-1"],
+            ["--tr=1", "--tr", "2"], ["--project", path.parents[1].name],
+            ["--slice-timing=on", "--slice-timing=off"], ["--confounds-root", " "],
+            ["--bold-desc="], ["--confounds-pattern=a", "--confounds-pattern=b"],
+            *([flag, str(root), flag, str(root / "study")] for flag in ("--events-root", "--confounds-root")),
+        ):
+            for preview in ([], ["--dry-run"]):
+                with self.subTest(options=options, preview=preview), redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        cli("analysis", "design", "configure", "first-level", *options, *preview)
+                    self.assertEqual(original, path.read_bytes())
+
+    def test_first_level_settings_validate_merged_document_and_allow_repairs(self):
+        _, cli, _, _, path = self._scope_fixture()
+        doc = load_yaml(path)
+        settings = doc["analysis"]["stages"]["first_level"]["settings"]
+        settings.update(mc=2, slice_timing=4, norm=1)
+        write_yaml(path, doc)
+        path.chmod(0o640)
+        command = ("analysis", "design", "configure", "first-level")
+        original = path.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "mc|slice_timing"):
+            cli(*command, "--bet=on")
+        self.assertEqual(path.read_bytes(), original)
+        changes = (
+            "--norm=off", "--motion-correction=off", "--slice-timing=on", "--smooth-mm=1e-6",
+            "--tr=1.2345678901234567", "--hpf=+2e+1",
+        )
+        with (
+            mock.patch("research_platform.core.cli.load_local_hpc_env_defaults", side_effect=AssertionError),
+            mock.patch("research_platform.core.cli.apply_hpc_target_defaults", side_effect=AssertionError),
+            mock.patch("research_platform.core.config.apply_hpc_target_defaults", side_effect=AssertionError),
+        ):
+            _, preview = cli(*command, *changes, "--dry-run")
+            self.assertEqual(path.read_bytes(), original)
+            cli(*command, *changes)
+        self.assertEqual(path.read_text().strip(), preview.strip())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        settings = load_yaml(path)["analysis"]["stages"]["first_level"]["settings"]
+        self.assertEqual((settings["norm"], settings["mc"], settings["slice_timing"]), (0, 0, 1))
+        self.assertEqual((settings["smooth_mm"], settings["tr"], settings["hpf"]), (1e-6, 1.2345678901234567, 20))
+
+    def test_first_level_settings_invalid_before_discovery_planning_or_verification(self):
+        for key, bad in (("hpf", -2), ("slice_timing", 4)):
+            root, cli, verify, batch, config = self._scope_fixture()
+            doc = load_yaml(config)
+            doc["analysis"]["stages"]["first_level"]["settings"][key] = bad
+            write_yaml(config, doc)
+            with self.subTest(key=key):
+                self._assert_invalid_analysis(cli, key)
+                with self.assertRaisesRegex(SystemExit, key):
+                    cli("run", "submit", "analysis", "bids", "--discover", "--batch", "new", "--run-id", "new")
+                verify.assert_not_called()
+                for name in ("invalid", "new"):
+                    self.assertFalse(batch.with_name(f"{name}.tsv").exists())
+                    self.assertFalse((root / "artifacts" / "runs" / name).exists())
+
+    def test_first_level_settings_explicit_smoothing_replaces_legacy_alias(self):
+        _, cli, _, _, path = self._scope_fixture()
+        args = ("analysis", "design", "configure", "first-level")
+        for legacy in (6, -1, "bad"):
+            doc = load_yaml(path)
+            settings = doc["analysis"]["stages"]["first_level"]["settings"]
+            settings.update(smooth=legacy, smooth_mm=5)
+            write_yaml(path, doc)
+            original = path.read_bytes()
+            with self.assertRaisesRegex(SystemExit, "smooth"):
+                cli(*args, "--bet=off")
+            _, preview = cli(*args, "--smooth-mm=0", "--dry-run")
+            self.assertEqual(path.read_bytes(), original)
+            _, result = cli(*args, "--smooth-mm=0")
+            self.assertIn("analysis.stages.first_level.settings.smooth", json.loads(result)["changed"])
+            self.assertEqual(preview, path.read_text())
+            updated = load_yaml(path)["analysis"]["stages"]["first_level"]["settings"]
+            settings.pop("smooth")
+            self.assertEqual(updated, settings | {"smooth_mm": 0})
+
+    def test_first_level_settings_require_valid_workspace_project_root(self):
+        root, cli, _, _, path = self._scope_fixture()
+        workspace = root / "WORKSPACE.yaml"
+        document = load_yaml(workspace)
+        original = path.read_bytes()
+        for repos in (None, [], "project", {"project_root": []}, {"project_root": 1}, {"project_root": " "}):
+            write_yaml(workspace, document | {"repos": repos})
+            with self.subTest(repos=repos), self.assertRaisesRegex(SystemExit, "repos"):
+                cli("analysis", "design", "configure", "first-level", "--hpf=100")
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_first_level_settings_failed_publication_preserves_original(self):
+        _, cli, _, _, path = self._scope_fixture()
+        original = path.read_bytes()
+        before = set(path.parent.iterdir())
+        with mock.patch("os.replace", side_effect=OSError("simulated replacement failure")):
+            with self.assertRaisesRegex(SystemExit, "Cannot update"):
+                cli("analysis", "design", "configure", "first-level", "--tr=1.5")
+        self.assertEqual(original, path.read_bytes())
+        self.assertEqual(before, set(path.parent.iterdir()))
+
+    def test_first_level_settings_explain_overrides_and_slice_order(self):
+        root, _, _, _, _ = self._scope_fixture()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            status = self._run_cli_for_workspace_system_exit(
+                ["analysis", "design", "configure", "first-level", "--help"],
+                workspace_root=root, artifact_root=root / "artifacts",
+            )
+        self.assertEqual(status, "0")
+        help_text = " ".join(output.getvalue().split())
+        self.assertIn("regular ascending", help_text)
+        self.assertIn("every run", help_text)
+
+    def test_first_level_settings_quoted_yaml_and_malformed_values(self):
+        _, cli, _, _, path = self._scope_fixture()
+        doc = load_yaml(path)
+        settings = doc["analysis"]["stages"]["first_level"]["settings"]
+        settings.update(hpf="1.2e2", smooth_mm="0.5", delete_vols="1", slice_timing="5")
+        write_yaml(path, doc)
+        args = ("analysis", "design", "configure", "first-level", "--prewhiten=on")
+        cli(*args)
+        self.assertEqual(load_yaml(path)["analysis"]["stages"]["first_level"]["settings"], settings)
+        for key, value in (("tr", "1.0"), ("hpf", "nan"), ("smooth_mm", "1e-900"), ("delete_vols", "0.1")):
+            saved = settings[key]
+            settings[key] = value
+            write_yaml(path, doc)
+            original = path.read_bytes()
+            with self.subTest(key=key), self.assertRaisesRegex(SystemExit, key):
+                cli(*args)
+            self.assertEqual(original, path.read_bytes())
+            settings[key] = saved
+
+    def test_first_level_settings_reject_linked_destinations(self):
+        for link in ("file", "hardlink", "config", "project", "projects"):
+            root, cli, _, _, path = self._scope_fixture()
+            original = path.read_bytes()
+            alias = {"config": path.parent, "project": path.parents[1], "projects": path.parents[2]}.get(link, path)
+            target = root / "separate"
+            alias.rename(target)
+            if link == "hardlink":
+                alias.hardlink_to(target)
+            else:
+                alias.symlink_to(target)
+            with self.subTest(link=link), self.assertRaisesRegex(SystemExit, "link"):
+                cli("analysis", "design", "configure", "first-level", "--tr=1.5")
+            self.assertEqual((target / path.relative_to(alias)).read_bytes(), original)
 
     def _mixed_scope(self):
         root, cli, verify, batch, config = self._scope_fixture()

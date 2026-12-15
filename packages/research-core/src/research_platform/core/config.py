@@ -1175,6 +1175,12 @@ def resolve_analysis_setup(
         if not isinstance(config, dict):
             raise ConfigurationParseError(f"Define analysis.inputs.{key} as a mapping in config/analysis.yaml.")
     tool, entry, adapter = resolve_analysis_tool(analysis, tool)
+    validate_stage = getattr(adapter, "validate_analysis_stage", None)
+    if callable(validate_stage):
+        try:
+            validate_stage(stage=settings, inputs=inputs)
+        except ValueError as exc:
+            raise ConfigurationParseError(f"Invalid analysis.stages.{stage} in config/analysis.yaml. {exc}") from exc
     return {
         "analysis_inputs": inputs,
         "analysis_stage_name": stage,

@@ -97,8 +97,10 @@ projects, remove preproc and wildcard fallback patterns from
 [Choose one image and compatible auxiliary files per run](../analysis-workflows.md#choose-one-input-per-run).
 
 Use `--template deepprep-t1w-first-level` when the configured BOLD input is a DeepPrep T1w-space
-derivative. Adjust design settings through `rp analysis design configure first-level` or project
-configuration, not one-off edits to generated FSFs.
+derivative. Preview [first-level design settings](../analysis-workflows.md#design-configure)
+with `rp analysis design configure first-level` and `--dry-run` before
+saving. Check any TR override across all runs. Only use `--slice-timing on`
+for a regular ascending acquisition that still needs correction.
 
 After the overlay exists, repeat offline validation with its target override:
 

@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 from typing import Any
 
+from .settings import design_settings, validate_design_tr, validate_volume_count
+
 
 @dataclass(frozen=True)
 class FeatContrast:
@@ -73,6 +75,9 @@ def render_first_level_fsf(
     npts: int,
     settings: dict[str, Any],
 ) -> str:
+    parsed = design_settings(settings)
+    validate_design_tr(tr, parsed["tr"])
+    validate_volume_count(npts, parsed["delete_vols"])
     version = _feat_header_version()
     evs_orig = len(model.ev_order)
     derivative_on = set(model.derivative_on)
@@ -80,15 +85,6 @@ def render_first_level_fsf(
     empty_evs = set(plan.empty_evs)
     evs_real = evs_orig + sum(1 for ev_name in model.ev_order if ev_name in derivative_on and ev_name not in empty_evs)
     ncon = len(model.contrasts)
-
-    delete_vols = int(_setting(settings, "delete_vols", default=0) or 0)
-    hpf = float(_setting(settings, "hpf", default=100.0))
-    smooth = float(_setting(settings, "smooth_mm", "smooth", default=5.0))
-    norm_yn = int(_setting(settings, "norm", default=1) or 0)
-    prewhiten_yn = int(_setting(settings, "prewhiten", default=1) or 0)
-    slice_timing = int(_setting(settings, "slice_timing", default=0) or 0)
-    bet_yn = int(_setting(settings, "bet", default=0) or 0)
-    mc_yn = int(_setting(settings, "mc", default=0) or 0)
 
     lines: list[str] = [
         "# FEAT version number",
@@ -103,7 +99,7 @@ def render_first_level_fsf(
         f"set fmri(outputdir) \"{plan.out_dir}\"",
         f"set fmri(tr) {tr}",
         f"set fmri(npts) {npts}",
-        f"set fmri(ndelete) {delete_vols}",
+        f"set fmri(ndelete) {parsed['delete_vols']}",
         "set fmri(tagfirst) 1",
         "set fmri(multiple) 1",
         "set fmri(inputtype) 2",
@@ -112,7 +108,7 @@ def render_first_level_fsf(
         "set fmri(critical_z) 5.3",
         "set fmri(noise) 0.66",
         "set fmri(noisear) 0.34",
-        f"set fmri(mc) {mc_yn}",
+        f"set fmri(mc) {parsed['mc']}",
         "set fmri(sh_yn) 0",
         "set fmri(regunwarp_yn) 0",
         "set fmri(gdc) \"\"",
@@ -120,17 +116,17 @@ def render_first_level_fsf(
         "set fmri(te) 0.0",
         "set fmri(signallossthresh) 10",
         "set fmri(unwarp_dir) y-",
-        f"set fmri(st) {slice_timing}",
+        f"set fmri(st) {parsed['slice_timing']}",
         "set fmri(st_file) \"\"",
-        f"set fmri(bet_yn) {bet_yn}",
-        f"set fmri(smooth) {smooth}",
-        f"set fmri(norm_yn) {norm_yn}",
+        f"set fmri(bet_yn) {parsed['bet']}",
+        f"set fmri(smooth) {parsed['smooth_mm']}",
+        f"set fmri(norm_yn) {parsed['norm']}",
         "set fmri(perfsub_yn) 0",
         "set fmri(temphp_yn) 1",
         "set fmri(templp_yn) 0",
         "set fmri(melodic_yn) 0",
         "set fmri(stats_yn) 1",
-        f"set fmri(prewhiten_yn) {prewhiten_yn}",
+        f"set fmri(prewhiten_yn) {parsed['prewhiten']}",
         "set fmri(motionevs) 0",
         "set fmri(motionevsbeta) \"\"",
         "set fmri(scriptevsbeta) \"\"",
@@ -171,7 +167,7 @@ def render_first_level_fsf(
         "set fmri(regstandard_dof) 12",
         "set fmri(regstandard_nonlinear_yn) 0",
         "set fmri(regstandard_nonlinear_warpres) 10",
-        f"set fmri(paradigm_hp) {hpf}",
+        f"set fmri(paradigm_hp) {parsed['hpf']}",
         "set fmri(fnirt_config) \"T1_2_MNI152_2mm\"",
         "set fmri(ncopeinputs) 0",
         f"set feat_files(1) \"{plan.bold_path}\"",
@@ -270,14 +266,6 @@ def validate_ev_files(ev_paths_by_name: dict[str, Path], *, ev_order: list[str])
         except Exception:
             problems.append(f"EV file contains non-numeric values: {path}")
     return problems
-
-
-def _setting(settings: dict[str, Any], *names: str, default: Any) -> Any:
-    for name in names:
-        value = settings.get(name)
-        if value is not None:
-            return value
-    return default
 
 
 def validate_confounds_rows(confounds_path: Path | None, *, npts: int) -> tuple[bool, str | None]:

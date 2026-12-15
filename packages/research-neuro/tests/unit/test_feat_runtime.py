@@ -106,6 +106,60 @@ class FeatRuntimeBackendTests(unittest.TestCase):
         self.assertFalse(Path(args["plan_path"]).exists())
         self.assertFalse(Path(args["command_script_path"]).exists())
 
+    def test_design_settings_rejected_before_writing_any_design(self):
+        args, _, design = self.timing_batch()
+        stage = args["manifest"]["analysis"]["stage_config"]
+        bad = [
+            None, [], {"smooth": 1, "smooth_mm": 2},
+            {"delete_vols": 4}, {"slice_timing": 3}, {"slice_timing": 4},
+            {"slice_timing": 6}, {"hpf": 0}, {"hpf": False}, {"smooth_mm": True},
+            {"smooth_mm": "1e-900"}, {"delete_vols": True},
+        ]
+        for key in ("hpf", "smooth", "smooth_mm", "delete_vols", "norm", "mc", "bet", "prewhiten", "slice_timing"):
+            bad.extend({key: value} for value in (-1, "", [], {}, "NaN", "1_0", float("inf")))
+        for key in ("delete_vols", "slice_timing", "norm", "mc", "bet", "prewhiten"):
+            bad.append({key: 1.5})
+        for settings in bad:
+            stage["settings"] = settings
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                build_runtime_plan(**args)
+        self.assertFalse(design.exists())
+        self.assertFalse(Path(args["plan_path"]).exists())
+
+    def test_delete_vols_checked_across_batch_before_first_design(self):
+        args, _, design = self.timing_batch()
+        args["manifest"]["analysis"]["stage_config"]["settings"]["delete_vols"] = 3
+        image = next(Path(args["workspace_root"]).rglob("*run-02*.nii.gz"))
+        header = nib.Nifti1Header(gzip.decompress(image.read_bytes()))
+        header["dim"][4] = 4
+        image.write_bytes(gzip.compress(header.binaryblock))
+        with self.assertRaisesRegex(ValueError, "delete_vols"):
+            build_runtime_plan(**args)
+        self.assertFalse(design.exists())
+
+    def test_design_settings_render_exact_modes_and_numeric_strings(self):
+        from research_platform.neuro.fsl.feat.adapter import FeatAnalysisAdapter
+
+        args, _, design = self.timing_batch()
+        stage = args["manifest"]["analysis"]["stage_config"]
+        for mode in (0, 1, 2, 5):
+            stage["settings"] = FeatAnalysisAdapter().configure_first_level_settings(
+                settings={
+                    "slice_timing": str(mode), "delete_vols": "3", "hpf": "+2e+1",
+                    "smooth_mm": 0, "smooth": 6 if mode else "0.0",
+                    "norm": True, "prewhiten": False, "bet": 1, "mc": 1,
+                },
+                changes={"bet": 0, "smooth_mm": "0"} if mode else {"bet": 0},
+            )
+            published = build_runtime_plan(**args)["steps"][0]["settings"]
+            self.assertEqual((published["tr"], published["slice_timing"], published["bet"]), (1, mode, 0))
+            expected = {
+                "st": mode, "ndelete": 3, "paradigm_hp": 20.0, "smooth": 0.0,
+                "norm_yn": 1, "prewhiten_yn": 0, "bet_yn": 0, "mc": 1,
+            }
+            for key, value in expected.items():
+                self.assertIn(f"set fmri({key}) {value}\n", design.read_text())
+
     def test_later_metadata_protected_from_all_outputs(self):
         for target in ("plan_path", "command_script_path", "symlink", "hardlink"):
             args, sidecar, design = self.timing_batch()
