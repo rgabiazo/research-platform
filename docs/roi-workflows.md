@@ -724,11 +724,80 @@ also tolerates an existing wrapper-style `flame1/stats/zstat1.nii.gz`. ROI
 sidecars record cached group maps with root/env references such as
 `${ROI_DERIV_ROOT:-}/loso_groupmaps/...` rather than local absolute paths.
 
-Subject-level fixed-effects planning/execution helpers exist in
-`research-neuro`, but thin `research-core` CLI orchestration for generating
-those FFX outputs from first-level localizer FEAT directories remains deferred.
-General group FEAT orchestration, SLURM/HPC staging, remote execution, and
-analysis-bids runtime stages remain deferred.
+## Planning subject-level localizer fixed effects in Python
+
+Use `research_platform.neuro.localizer_ffx.plan_localizer_fixed_effects`
+with a localizer document and a `roots` mapping from root names to local
+directories. The planner reads FEAT design metadata and checks paths.
+It writes nothing and runs no FSL commands. The ROI CLI consumes existing
+fixed-effects outputs. General group FEAT orchestration, scheduler staging,
+remote execution and analysis-bids runtime stages remain outside this workflow.
+
+This standalone example expects existing `sub-01/run-01.feat` and
+`sub-01/run-02.feat` directories under `example/first-level`.
+
+```python
+from research_platform.neuro.localizer_ffx import plan_localizer_fixed_effects
+
+document = {
+    "localizer_fixed_effects": {
+        "feat_sources": [{
+            "name": "visual",
+            "root_ref": "first",
+            "feat_dir_template": "sub-{subject_id}/run-{run_id}.feat",
+        }],
+        "contrast_aliases": {"light": ["Light versus dark"]},
+        "runs": [{"subject_id": "01", "run_id": run} for run in ("01", "02")],
+        "min_complete_runs": 2,
+        "outputs": {"root_ref": "combined"},
+    }
+}
+roots = {"first": "example/first-level", "combined": "example/combined"}
+plan = plan_localizer_fixed_effects(document, roots=roots)
+print(plan.status, plan.errors)
+```
+
+Keep cohort selectors, exclusions, contrast aliases and the run minimum
+under `localizer_fixed_effects`. Source and run rows can carry custom
+template fields. Use singular labels directly on explicit `runs` rows,
+including optional `session_id`, `task_id` and `source_name`. Omitting `source_name`
+selects every declared source. Alternatively, supply `cohort.subjects`
+and `cohort.runs` lists with optional `cohort.sessions` and `cohort.tasks`.
+The planner expands all combinations. Use exact string labels, including
+leading zeros. Each source, subject, session, task and run combination
+must be unique. To omit a run, add a `run_exclusions`
+entry with a unique `id`, optional `reason` and matching `selectors` such as
+`{subject_id: "01", run_id: "02"}`. Use these entries instead of cohort
+exclusion lists. Keep the remaining selection nonempty.
+
+The positive integer `min_complete_runs` defaults to 1. Choose a higher
+minimum to require more independent runs per job. Inspect `inventory_rows`,
+`excluded_run_rows` and `missing_input_rows`. Missing inputs or other
+errors invalidate the plan and leave no jobs. One run can be planned when
+the minimum is 1. This says nothing about population effects.
+
+Check each run's contrast title and number in the inventory. FEAT can assign
+different numbers to the same named contrast. Each job reports a first-level
+name or number only if all contributing runs agree on that field. Use
+`{contrast_id}` for a stable output name. Run tokens are unavailable in
+subject-level output and work templates. The planned fixed-effects output
+uses `stats/cope1.nii.gz` and `stats/varcope1.nii.gz`.
+
+Set `outputs.root_ref` for standalone plans. A workflow can instead use a
+single entry in `analysis_workflow.output_roots` or one named `runtime_root`.
+Keep work and output directories separate from each other and all FEAT
+inputs, including excluded runs. Use relative templates without `..` or
+symlink redirection.
+Runs can share designs or masks. Their FEAT directories, COPE and VARCOPE
+files must be distinct, including through links. Separate copies can still
+represent the same observation.
+
+The planner takes the mask from the first included run in sorted run-ID
+order. It checks image paths and file identity only. Verify that this mask
+covers common usable voxels across runs. Check registration, grids,
+independence, run assignments, common units and contrast direction
+yourself. Names and indexes cannot establish these facts or show that
+an FSL run succeeded.
 
 ## Example: Coordinate Sphere ROI
 

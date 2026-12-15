@@ -11,8 +11,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
 from itertools import product
+import os
 from pathlib import Path
+import re
+import stat
+from string import Formatter
 from typing import Any
+import unicodedata
 
 from research_platform.neuro.fsl.feat_design import (
     ContrastAliasCopeMapping,
@@ -21,7 +26,6 @@ from research_platform.neuro.fsl.feat_design import (
     resolve_contrast_aliases_to_cope_numbers,
 )
 from research_platform.neuro.fsl.flame import build_fixed_effects_command_plan
-from research_platform.utils.text import optional_text as _optional_text
 
 
 @dataclass(frozen=True)
@@ -272,11 +276,20 @@ def plan_localizer_fixed_effects(
     and ``mask.nii.gz``-style files.
     """
 
-    config = _parse_plan_config(
-        document,
-        min_complete_runs_override=min_complete_runs,
-        case_sensitive_override=case_sensitive,
-    )
+    try:
+        config = _parse_plan_config(
+            document,
+            min_complete_runs_override=min_complete_runs,
+            case_sensitive_override=case_sensitive,
+        )
+    except ValueError as exc:
+        return LocalizerFixedEffectsPlan(status="error", errors=(str(exc),))
+    if config.errors:
+        return LocalizerFixedEffectsPlan(
+            status="error", errors=config.errors, warnings=config.warnings,
+            feat_sources=config.feat_sources, contrast_aliases=config.contrast_aliases,
+            run_exclusions=config.run_exclusions, min_complete_runs=config.min_complete_runs,
+        )
     warnings = list(config.warnings)
     errors = list(config.errors)
     missing_inputs: list[MissingInputRow] = []
@@ -285,6 +298,7 @@ def plan_localizer_fixed_effects(
     excluded_rows: list[ExcludedRunRow] = []
     job_rows: list[SubjectLevelFfxJobPlanRow] = []
     output_rows: list[PlannedOutputPathRow] = []
+    paths = _PlanPaths()
 
     root_cache: dict[tuple[str, str], Path | None] = {}
     source_by_name = {source.name: source for source in config.feat_sources}
@@ -319,9 +333,11 @@ def plan_localizer_fixed_effects(
                 workflow_name=config.workflow_name,
                 runtime_tag=config.runtime_tag,
             )
-            rendered_subpath, subpath_messages = _render_template(config.output_subpath, output_context)
-            warnings.extend(subpath_messages)
-            output_root = output_root / rendered_subpath
+            try:
+                output_root = output_root / _render_template(config.output_subpath, output_context)
+            except ValueError as exc:
+                errors.append(str(exc))
+                output_root = None
 
     if not config.feat_sources:
         errors.append("At least one localizer FEAT source must be configured.")
@@ -330,42 +346,52 @@ def plan_localizer_fixed_effects(
     if not config.runs:
         errors.append("At least one localizer run must be configured or derivable from selectors.")
 
-    for run in config.runs:
-        exclusion_matches = [exclusion for exclusion in config.run_exclusions if _exclusion_matches(exclusion, run)]
-        if exclusion_matches:
-            for exclusion in exclusion_matches:
-                excluded_rows.append(
-                    ExcludedRunRow(
-                        exclusion_id=exclusion.id,
-                        source_name=run.source_name,
-                        subject_id=run.subject_id,
-                        session_id=run.session_id,
-                        task_id=run.task_id,
-                        run_id=run.run_id,
-                        reason=exclusion.reason,
-                    )
+    # Reserve exclusions before opening any design. Keep the original order within each inventory.
+    selections = [
+        (run, [item for item in config.run_exclusions if _exclusion_matches(item, run)])
+        for run in config.runs
+    ]
+    for run, exclusion_matches in sorted(selections, key=lambda item: not item[1]):
+        for exclusion in exclusion_matches:
+            excluded_rows.append(
+                ExcludedRunRow(
+                    exclusion_id=exclusion.id,
+                    source_name=run.source_name,
+                    subject_id=run.subject_id,
+                    session_id=run.session_id,
+                    task_id=run.task_id,
+                    run_id=run.run_id,
+                    reason=exclusion.reason,
                 )
-            continue
+            )
 
-        source = source_by_name.get(run.source_name)
-        if source is None:
-            message = f"No localizer FEAT source named {run.source_name!r} is configured."
-            missing_inputs.append(_missing_for_run("feat_source", message, run))
-            errors.append(message)
-            continue
-
+        source = source_by_name[run.source_name]
         source_root = root_cache.get(("source", source.root_ref))
-        run_rows, run_missing = _inventory_run(
-            source=source,
-            run=run,
-            source_root=source_root,
-            aliases=config.contrast_aliases,
-            workflow_name=config.workflow_name,
-            runtime_tag=config.runtime_tag,
-            case_sensitive=config.case_sensitive,
-        )
+        try:
+            run_rows, run_missing = _inventory_run(
+                source=source,
+                run=run,
+                source_root=source_root,
+                aliases=config.contrast_aliases,
+                workflow_name=config.workflow_name,
+                runtime_tag=config.runtime_tag,
+                case_sensitive=config.case_sensitive,
+                paths=paths,
+                excluded=bool(exclusion_matches),
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            message = f"Invalid FEAT inputs for {run.subject_id}/{run.run_id}: {exc}"
+            missing_inputs.append(_missing_for_run("feat_input", message, run, source=source))
+            continue
         inventory_rows.extend(run_rows)
         missing_inputs.extend(run_missing)
+
+    matched = {row.exclusion_id for row in excluded_rows}
+    for exclusion in config.run_exclusions:
+        if exclusion.id not in matched:
+            errors.append(f"Run exclusion {exclusion.id!r} matches no configured run.")
+    if excluded_rows and not inventory_rows:
+        errors.append("No localizer observations remain after exclusions and inventory checks.")
 
     complete_rows = [row for row in inventory_rows if row.complete]
     groups: dict[tuple[str, str, str | None, str | None, str], list[RunLevelFeatInventoryRow]] = {}
@@ -399,21 +425,30 @@ def plan_localizer_fixed_effects(
         if output_root is None:
             continue
 
-        job, paths = _plan_job(
-            source_name=source_name,
-            subject_id=subject_id,
-            session_id=session_id,
-            task_id=task_id,
-            contrast_id=contrast_id,
-            rows=rows,
-            output_root=output_root,
-            output_dir_template=config.output_dir_template,
-            work_dir_template=config.work_dir_template,
-            workflow_name=config.workflow_name,
-            runtime_tag=config.runtime_tag,
-        )
+        try:
+            job, planned_paths = _plan_job(
+                source_name=source_name,
+                subject_id=subject_id,
+                session_id=session_id,
+                task_id=task_id,
+                contrast_id=contrast_id,
+                rows=rows,
+                output_root=output_root,
+                output_dir_template=config.output_dir_template,
+                work_dir_template=config.work_dir_template,
+                workflow_name=config.workflow_name,
+                runtime_tag=config.runtime_tag,
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            errors.append(f"Invalid fixed-effects job {key}: {exc}")
+            continue
         job_rows.append(job)
-        output_rows.extend(paths)
+        output_rows.extend(planned_paths)
+
+    try:
+        paths.validate_destinations(job_rows, output_rows)
+    except (ValueError, OSError, RuntimeError) as exc:
+        errors.append(f"Invalid fixed-effects destination: {exc}")
 
     expected_groups = _expected_group_keys(config.runs, config.contrast_aliases, excluded_rows)
     observed_groups = set(groups)
@@ -457,8 +492,8 @@ def plan_localizer_fixed_effects(
         inventory_rows=tuple(inventory_rows),
         excluded_run_rows=tuple(excluded_rows),
         missing_input_rows=tuple(missing_inputs),
-        ffx_job_rows=tuple(job_rows),
-        output_path_rows=tuple(output_rows),
+        ffx_job_rows=tuple(job_rows) if not errors else (),
+        output_path_rows=tuple(output_rows) if not errors else (),
         root_ref_rows=tuple(root_ref_rows),
         min_complete_runs=config.min_complete_runs,
         executed=False,
@@ -473,57 +508,44 @@ def _parse_plan_config(
 ) -> _PlanConfig:
     errors: list[str] = []
     warnings: list[str] = []
-    if not isinstance(document, Mapping):
-        return _PlanConfig(
-            workflow_name=None,
-            runtime_tag=None,
-            feat_sources=(),
-            contrast_aliases=(),
-            run_exclusions=(),
-            runs=(),
-            output_root_ref=None,
-            output_subpath=None,
-            output_dir_template=_DEFAULT_OUTPUT_DIR_TEMPLATE,
-            work_dir_template=_DEFAULT_WORK_DIR_TEMPLATE,
-            min_complete_runs=1,
-            case_sensitive=True,
-            errors=("localizer fixed-effects document must contain a mapping.",),
-        )
+    document = _mapping(document, "localizer fixed-effects document")
 
-    workflow = document.get("analysis_workflow") if isinstance(document.get("analysis_workflow"), Mapping) else None
-    workflow_payload = workflow if isinstance(workflow, Mapping) else {}
-    mvpa_payload = _mvpa_payload(document)
-    ffx_payload = _ffx_payload(document, mvpa_payload)
-    source_payload = {**dict(mvpa_payload), **dict(ffx_payload)} if (mvpa_payload or ffx_payload) else document
-
-    workflow_name = _optional_text(workflow_payload.get("name"))
-    runtime_tag = _optional_text(workflow_payload.get("runtime_tag"))
+    workflow_payload = _mapping(document.get("analysis_workflow", {}), "analysis_workflow")
+    extensions = _mapping(workflow_payload.get("extensions", {}), "extensions")
+    mvpa_payload = _nested((extensions, workflow_payload, document), "mvpa", "mvpa_extension", "mvpa_workflow")
+    sections = ("localizer_fixed_effects", "localizer_ffx", "fixed_effects")
+    ffx_payload = _nested((document, mvpa_payload), *sections)
+    direct = _DIRECT_FFX_FIELDS.intersection(document)
+    misplaced = _DIRECT_FFX_FIELDS.intersection(workflow_payload) - {"outputs"}
+    if any(key in document or key in mvpa_payload for key in sections):
+        misplaced.update(direct)
+    if misplaced:
+        raise ValueError(f"Move settings {sorted(misplaced)} into the single localizer_fixed_effects section.")
+    if direct:
+        ffx_payload = document
+    source_payload = _merge(mvpa_payload, ffx_payload)
+    outer_keys = ("exclude", "run_exclusions", "excluded_runs", "exclusions", "run_inventory", "localizer_runs")
+    for scope in (document, workflow_payload):
+        source_payload = _merge(source_payload, {key: scope[key] for key in outer_keys if key in scope})
+    workflow_name = _choice(workflow_payload, "name")
+    runtime_tag = _choice(workflow_payload, "runtime_tag")
     feat_sources = tuple(_parse_feat_sources(source_payload, errors))
     contrast_aliases = tuple(_parse_contrast_aliases(source_payload, errors))
     run_exclusions = tuple(_parse_run_exclusions(source_payload, errors))
-    selectors = _selector_payload(document, workflow_payload, ffx_payload)
-    runs = tuple(_parse_runs(source_payload, selectors, feat_sources, errors))
+    runs = tuple(_parse_runs(source_payload, (document, workflow_payload, source_payload), feat_sources))
     output_root_ref, output_subpath, output_dir_template, work_dir_template = _parse_output_settings(
         ffx_payload,
         workflow_payload,
         warnings,
     )
-    configured_min = _optional_int(ffx_payload.get("min_complete_runs") if isinstance(ffx_payload, Mapping) else None)
-    if min_complete_runs_override is not None:
-        configured_min = min_complete_runs_override
-    if configured_min is None:
-        configured_min = 1
-    if configured_min < 1:
-        errors.append("min_complete_runs must be greater than or equal to 1.")
-        configured_min = 1
-
-    configured_case_sensitive = ffx_payload.get("case_sensitive", True)
-    if case_sensitive_override is not None:
-        configured_case_sensitive = case_sensitive_override
-    if not isinstance(configured_case_sensitive, bool):
-        errors.append("localizer_fixed_effects.case_sensitive must be a boolean.")
-        contrast_aliases = ()
-        configured_case_sensitive = True
+    configured_min = source_payload.get("min_complete_runs", 1)
+    minimum = configured_min if min_complete_runs_override is None else min_complete_runs_override
+    if any(type(value) is not int or value < 1 for value in (configured_min, minimum)):
+        raise ValueError("min_complete_runs must be a positive integer.")
+    configured_case = source_payload.get("case_sensitive", True)
+    case_sensitive = configured_case if case_sensitive_override is None else case_sensitive_override
+    if not isinstance(configured_case, bool) or not isinstance(case_sensitive, bool):
+        raise ValueError("localizer_fixed_effects.case_sensitive must be a boolean.")
 
     return _PlanConfig(
         workflow_name=workflow_name,
@@ -536,101 +558,116 @@ def _parse_plan_config(
         output_subpath=output_subpath,
         output_dir_template=output_dir_template,
         work_dir_template=work_dir_template,
-        min_complete_runs=configured_min,
-        case_sensitive=configured_case_sensitive,
+        min_complete_runs=minimum,
+        case_sensitive=case_sensitive,
         warnings=tuple(warnings),
         errors=tuple(errors),
     )
 
 
-def _mvpa_payload(document: Mapping[str, Any]) -> Mapping[str, Any]:
-    workflow = document.get("analysis_workflow")
-    if isinstance(workflow, Mapping):
-        extensions = workflow.get("extensions")
-        if isinstance(extensions, Mapping) and isinstance(extensions.get("mvpa"), Mapping):
-            return extensions["mvpa"]  # type: ignore[return-value]
-        if isinstance(workflow.get("mvpa"), Mapping):
-            return workflow["mvpa"]  # type: ignore[return-value]
-    for key in ("mvpa", "mvpa_extension", "mvpa_workflow"):
-        if isinstance(document.get(key), Mapping):
-            return document[key]  # type: ignore[return-value]
-    return {}
+def _mapping(raw: Any, label: str) -> Mapping[str, Any]:
+    if not isinstance(raw, Mapping) or not all(isinstance(k, str) for k in raw):
+        raise ValueError(f"{label} must be a mapping with named fields.")
+    return raw
 
 
-def _ffx_payload(document: Mapping[str, Any], mvpa_payload: Mapping[str, Any]) -> Mapping[str, Any]:
-    for payload in (document, mvpa_payload):
-        for key in ("localizer_fixed_effects", "localizer_ffx", "fixed_effects"):
-            if isinstance(payload.get(key), Mapping):
-                return payload[key]  # type: ignore[return-value]
-    if _looks_like_direct_ffx(document):
-        return document
-    return {}
+def _merge(*rows: Mapping[str, Any]) -> dict[str, Any]:
+    result = {}
+    for row in rows:
+        for key, value in row.items():
+            if key in result and (type(result[key]) is not type(value) or result[key] != value):
+                raise ValueError(f"Conflicting declarations for {key}.")
+            result[key] = value
+    return result
 
 
-def _looks_like_direct_ffx(document: Mapping[str, Any]) -> bool:
-    return any(
-        key in document
-        for key in (
-            "contrast_aliases",
-            "contrasts",
-            "feat_sources",
-            "localizer_feat_sources",
-            "output_dir_template",
+def _value(row: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
+    values = [row[key] for key in keys if key in row]
+    if not values:
+        return default
+    if values[0] is None or any(type(v) is not type(values[0]) or v != values[0] for v in values[1:]):
+        raise ValueError(f"Invalid or conflicting declarations for {' / '.join(keys)}.")
+    return values[0]
+
+
+def _nested(rows: Sequence[Mapping[str, Any]], *keys: str) -> Mapping[str, Any]:
+    declared = [(key, row[key]) for row in rows for key in keys if key in row]
+    if len(declared) > 1:
+        raise ValueError(f"Choose one section for {' / '.join(keys)}.")
+    if not declared:
+        return {}
+    key, value = declared[0]
+    return _mapping(value, key)
+
+
+def _text(value: Any, key: str, *, label: bool = True) -> str:
+    if not isinstance(value, str) or not value or not value.isprintable() or value != value.strip():
+        raise ValueError(f"{key} requires nonempty text without surrounding whitespace.")
+    if label and (value in (".", "..") or any(char in value for char in "/\\{}")):
+        raise ValueError(f"Use one literal label for {key}: {value!r}.")
+    return value
+
+
+def _choice(
+    row: Mapping[str, Any], *keys: str, required: bool = False, label: bool = True,
+) -> str | None:
+    value = _value(row, *keys)
+    if value is None and not required:
+        return None
+    return _text(value, keys[0], label=label)
+
+
+_FFX_SELECTION_FIELDS = {
+    "contrast_aliases", "contrasts", "localizer_contrasts", "pe_mapping_aliases",
+    "sources", "feat_sources", "localizer_feat_sources", "case_sensitive", "min_complete_runs",
+}
+_DIRECT_FFX_FIELDS = _FFX_SELECTION_FIELDS | {
+    "output", "outputs", "output_root_ref", "output_dir_template", "work_dir_template",
+}
+_MISPLACED_ROW_FIELDS = _FFX_SELECTION_FIELDS | {
+    "cohort", "selector", "selectors", "run_inventory", "localizer_runs", "source_names",
+    "subjects", "participants", "sessions", "tasks", "runs",
+    "subject_ids", "participant_ids", "session_ids", "task_ids", "run_ids",
+    "run_exclusions", "excluded_runs", "exclusions", "excluded", "exclude",
+}
+
+
+def _check_row_scope(row: Mapping[str, Any], label: str) -> None:
+    misplaced = _MISPLACED_ROW_FIELDS.intersection(row)
+    if misplaced:
+        raise ValueError(
+            f"Misplaced fields on {label}: {sorted(misplaced)}. Configure selection and run_exclusions "
+            "under localizer_fixed_effects. Use singular selectors directly on explicit run rows."
         )
-    )
 
 
 def _parse_feat_sources(payload: Mapping[str, Any], errors: list[str]) -> list[LocalizerFeatSourceSpec]:
     rows = _mapping_list(
-        _first_present(payload, "feat_sources", "localizer_feat_sources", "sources"),
-        "localizer_fixed_effects.feat_sources",
-        errors,
+        _value(payload, "feat_sources", "localizer_feat_sources", "sources"),
+        "localizer_fixed_effects.feat_sources", errors,
     )
-    sources: list[LocalizerFeatSourceSpec] = []
-    names: list[str] = []
+    sources = []
     for index, row in enumerate(rows):
-        label = f"localizer_fixed_effects.feat_sources[{index}]"
-        name = _optional_text(row.get("name") or row.get("id"))
-        root_ref = _optional_text(row.get("root_ref"))
-        template = _optional_text(
-            row.get("feat_dir_template")
-            or row.get("path_template")
-            or row.get("template")
-        )
-        if name is None:
-            errors.append(f"{label}.name must be defined.")
-            name = f"source-{index}"
-        if root_ref is None:
-            errors.append(f"{label}.root_ref must be defined.")
-            root_ref = ""
-        if template is None:
-            errors.append(f"{label}.feat_dir_template must be defined.")
-            template = ""
-        names.append(name)
-        sources.append(
-            LocalizerFeatSourceSpec(
-                name=name,
-                root_ref=root_ref,
-                feat_dir_template=template,
-                design_file=_optional_text(row.get("design_file")) or "design.fsf",
-                mask_file=_optional_text(row.get("mask_file") or row.get("mask_path")) or "mask.nii.gz",
-                fields=dict(row),
-            )
-        )
-    for duplicate in _duplicates(names):
-        errors.append(f"localizer_fixed_effects.feat_sources contains duplicate source name: {duplicate}.")
+        _check_row_scope(row, f"feat_sources[{index}]")
+        sources.append(LocalizerFeatSourceSpec(
+            name=_choice(row, "name", "id", required=True),
+            root_ref=_choice(row, "root_ref", required=True),
+            feat_dir_template=_choice(row, "feat_dir_template", "path_template", "template", required=True, label=False),
+            design_file=_choice(row, "design_file", label=False) or "design.fsf",
+            mask_file=_choice(row, "mask_file", "mask_path", label=False) or "mask.nii.gz",
+            fields=dict(row),
+        ))
+    for duplicate in _duplicates([source.name for source in sources]):
+        errors.append(f"Duplicate localizer FEAT source name: {duplicate}.")
     return sources
 
 
 def _parse_contrast_aliases(payload: Mapping[str, Any], errors: list[str]) -> list[LocalizerContrastAliasSpec]:
     keys = ("contrast_aliases", "contrasts", "localizer_contrasts")
     label = "localizer_fixed_effects.contrast_aliases"
-    supplied = [payload[key] for key in keys if payload.get(key) is not None]
-    if any(value != supplied[0] for value in supplied[1:]):
-        errors.append(f"{label} has conflicting declarations.")
-        return []
+    selected = _value(payload, *keys, default=payload.get("pe_mapping_aliases"))
     before = len(errors)
-    rows = _alias_rows(supplied[0] if supplied else payload.get("pe_mapping_aliases"), label, errors)
+    rows = _alias_rows(selected, label, errors)
     aliases = []
     for index, row in enumerate(rows):
         selector = _estimate_selector(row, contrast=True)
@@ -645,123 +682,122 @@ def _parse_contrast_aliases(payload: Mapping[str, Any], errors: list[str]) -> li
     return aliases if len(errors) == before else []
 
 
+_ENTITIES = {
+    "subject": ("subject_id", "subject", "participant_id", "participant"),
+    "session": ("session_id", "session"),
+    "task": ("task_id", "task"),
+    "run": ("run_id", "run"),
+}
+_SOURCE_NAMES = ("source_name", "source")
+
+
 def _parse_run_exclusions(payload: Mapping[str, Any], errors: list[str]) -> list[RunExclusionSpec]:
-    raw = _first_present(payload, "run_exclusions", "excluded_runs")
-    if raw is None and isinstance(payload.get("exclusions"), Mapping):
-        raw = payload["exclusions"].get("runs")  # type: ignore[index]
-    rows = _mapping_list(raw, "localizer_fixed_effects.run_exclusions", errors)
-    exclusions: list[RunExclusionSpec] = []
-    for index, row in enumerate(rows):
-        selectors = row.get("selectors") if isinstance(row.get("selectors"), Mapping) else {}
-        selector_payload = {**dict(selectors), **dict(row)}
-        exclusion_id = _optional_text(row.get("id") or row.get("name")) or f"run-exclusion-{index}"
-        exclusions.append(
-            RunExclusionSpec(
-                id=exclusion_id,
-                reason=_optional_text(row.get("reason")),
-                source_name=_optional_text(selector_payload.get("source_name") or selector_payload.get("source")),
-                subject_id=_entity_value(selector_payload, "subject"),
-                session_id=_entity_value(selector_payload, "session"),
-                task_id=_entity_value(selector_payload, "task"),
-                run_id=_entity_value(selector_payload, "run"),
-                fields=dict(row),
-            )
-        )
+    nested = _mapping(payload.get("exclusions", {}), "exclusions")
+    if set(nested) - {"runs"} or "exclude" in payload:
+        raise ValueError("Use run_exclusions with named selection fields.")
+    raw = _value(payload, "run_exclusions", "excluded_runs")
+    if "runs" in nested:
+        if raw is not None and nested["runs"] != raw:
+            raise ValueError("Conflicting run exclusions.")
+        raw = _value(nested, "runs")
+    allowed = set(_SOURCE_NAMES).union(*_ENTITIES.values())
+    exclusions = []
+    for row in _mapping_list(raw, "run_exclusions", errors):
+        selectors = _mapping(row.get("selectors", {}), "run exclusion selectors")
+        unknown = (set(row) - {"id", "name", "reason", "selectors"} | set(selectors)) - allowed
+        if unknown or ("selectors" in row and not selectors):
+            raise ValueError(f"Use nonempty run exclusion selectors. Unknown fields: {sorted(unknown)}.")
+        fields = _merge(row, selectors)
+        if not allowed.intersection(fields):
+            raise ValueError("Each run exclusion must select a source, subject, session, task or run.")
+        exclusions.append(RunExclusionSpec(
+            id=_choice(row, "id", "name", required=True),
+            reason=_choice(row, "reason", label=False),
+            source_name=_choice(fields, *_SOURCE_NAMES),
+            subject_id=_choice(fields, *_ENTITIES["subject"]),
+            session_id=_choice(fields, *_ENTITIES["session"]),
+            task_id=_choice(fields, *_ENTITIES["task"]),
+            run_id=_choice(fields, *_ENTITIES["run"]),
+            fields=dict(row),
+        ))
+    if _duplicates([item.id for item in exclusions]):
+        raise ValueError("Provide a unique ID for each run exclusion.")
     return exclusions
+
+
+def _cohort(
+    scopes: Sequence[Mapping[str, Any]], explicit: bool,
+) -> dict[str, tuple[str, ...]]:
+    names = {alias: entity for entity, keys in _ENTITIES.items() for alias in (*keys, entity + "s")}
+    names["participants"] = "subject"
+    selected = {}
+    for scope in scopes:
+        sections = [{key: value for key, value in scope.items() if key in names}]
+        if explicit and sections[0].get("runs") == scopes[-1].get("runs"):
+            sections[0].pop("runs", None)
+        for name in ("cohort", "selector", "selectors"):
+            if name in scope:
+                sections.append(_mapping(scope[name], name))
+        for section in sections:
+            for key, raw in section.items():
+                if key not in names:
+                    raise ValueError(f"Unknown cohort selector {key!r}. Use run_exclusions to exclude runs.")
+                if isinstance(raw, Mapping):
+                    if set(raw) - {"include", "values", "exclude"} or raw.get("exclude", []) != []:
+                        raise ValueError(f"Use include or values for {key} and run_exclusions to exclude runs.")
+                    raw = _value(raw, "include", "values")
+                if isinstance(raw, str):
+                    raw = (raw,)
+                if not isinstance(raw, (list, tuple)) or not raw:
+                    raise ValueError(f"Supply one or more labels for {key}.")
+                labels = tuple(_text(value, key) for value in raw)
+                if _duplicates(labels) or selected.setdefault(names[key], labels) != labels:
+                    raise ValueError(f"Duplicate or conflicting cohort selection for {key}.")
+    return selected
 
 
 def _parse_runs(
     payload: Mapping[str, Any],
-    selectors: Mapping[str, tuple[str, ...]],
+    scopes: Sequence[Mapping[str, Any]],
     feat_sources: Sequence[LocalizerFeatSourceSpec],
-    errors: list[str],
 ) -> list[LocalizerRunSpec]:
-    explicit = _explicit_run_rows(payload)
-    if explicit:
-        runs: list[LocalizerRunSpec] = []
-        source_names = tuple(source.name for source in feat_sources)
-        for index, row in enumerate(explicit):
-            subject_id = _entity_value(row, "subject")
-            run_id = _entity_value(row, "run")
-            if subject_id is None:
-                errors.append(f"localizer_fixed_effects.runs[{index}].subject_id must be defined.")
-                continue
-            if run_id is None:
-                errors.append(f"localizer_fixed_effects.runs[{index}].run_id must be defined.")
-                continue
-            requested_source = _optional_text(row.get("source_name") or row.get("source"))
-            row_sources = (requested_source,) if requested_source is not None else source_names
-            for source_name in row_sources:
-                runs.append(
-                    LocalizerRunSpec(
-                        source_name=source_name,
-                        subject_id=subject_id,
-                        session_id=_entity_value(row, "session"),
-                        task_id=_entity_value(row, "task"),
-                        run_id=run_id,
-                        fields=dict(row),
-                    )
-                )
-        return runs
-
-    subjects = selectors.get("subjects", ())
-    sessions = selectors.get("sessions", ()) or (None,)
-    tasks = selectors.get("tasks", ()) or (None,)
-    run_ids = selectors.get("runs", ())
+    raw = _value(payload, "runs", "run_inventory", "localizer_runs")
+    explicit = "run_inventory" in payload or "localizer_runs" in payload or (
+        isinstance(raw, (tuple, list)) and any(isinstance(item, Mapping) for item in raw)
+    )
+    selected = _cohort(scopes, explicit)
+    source_names = tuple(source.name for source in feat_sources)
     runs = []
-    for source, subject_id, session_id, task_id, run_id in product(feat_sources, subjects, sessions, tasks, run_ids):
-        if subject_id is None or run_id is None:
-            continue
-        runs.append(
-            LocalizerRunSpec(
-                source_name=source.name,
-                subject_id=subject_id,
-                session_id=session_id,
-                task_id=task_id,
-                run_id=run_id,
-            )
-        )
+    if explicit:
+        if selected or not isinstance(raw, (list, tuple)) or not raw:
+            raise ValueError("Supply explicit run rows or a cohort selection, without mixing them.")
+        for index, item in enumerate(raw):
+            row = _mapping(item, f"runs[{index}]")
+            _check_row_scope(row, f"runs[{index}]")
+            source = _choice(row, *_SOURCE_NAMES)
+            for name in (source,) if source is not None else source_names:
+                if name not in source_names:
+                    raise ValueError(f"No localizer FEAT source named {name!r} is configured.")
+                runs.append(LocalizerRunSpec(
+                    source_name=name,
+                    subject_id=_choice(row, *_ENTITIES["subject"], required=True),
+                    session_id=_choice(row, *_ENTITIES["session"]),
+                    task_id=_choice(row, *_ENTITIES["task"]),
+                    run_id=_choice(row, *_ENTITIES["run"], required=True),
+                    fields=dict(row),
+                ))
+    else:
+        runs = [LocalizerRunSpec(*values) for values in product(
+            source_names, selected.get("subject", ()), selected.get("session", (None,)),
+            selected.get("task", (None,)), selected.get("run", ()),
+        )]
+    seen = set()
+    for run in runs:
+        key = (run.source_name, run.subject_id, run.session_id, run.task_id, run.run_id)
+        if key in seen:
+            raise ValueError(f"Repeated localizer run {key}.")
+        seen.add(key)
     return runs
-
-
-def _explicit_run_rows(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    for key in ("runs", "run_inventory", "localizer_runs"):
-        raw = payload.get(key)
-        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
-            rows = [item for item in raw if isinstance(item, Mapping)]
-            if rows:
-                return rows
-    return []
-
-
-def _selector_payload(
-    document: Mapping[str, Any],
-    workflow_payload: Mapping[str, Any],
-    ffx_payload: Mapping[str, Any],
-) -> Mapping[str, tuple[str, ...]]:
-    source: dict[str, Any] = {}
-    for payload in (workflow_payload, ffx_payload, document):
-        for key in ("selector", "selectors"):
-            if isinstance(payload.get(key), Mapping):
-                source.update(payload[key])  # type: ignore[arg-type]
-        if isinstance(payload.get("cohort"), Mapping):
-            cohort = payload["cohort"]  # type: ignore[index]
-            if isinstance(cohort.get("subjects"), Mapping):
-                source["subjects"] = cohort["subjects"].get("include", cohort["subjects"].get("values"))  # type: ignore[index]
-            elif "subjects" in cohort:
-                source["subjects"] = cohort.get("subjects")
-            for key in ("sessions", "tasks", "runs"):
-                if key in cohort:
-                    source[key] = cohort.get(key)
-        for key in ("subjects", "sessions", "tasks", "runs"):
-            if key in payload:
-                source[key] = payload.get(key)
-    return {
-        "subjects": tuple(_string_sequence(source.get("subjects", source.get("subject")))),
-        "sessions": tuple(_string_sequence(source.get("sessions", source.get("session")))),
-        "tasks": tuple(_string_sequence(source.get("tasks", source.get("task")))),
-        "runs": tuple(_string_sequence(source.get("runs", source.get("run")))),
-    }
 
 
 def _parse_output_settings(
@@ -769,32 +805,28 @@ def _parse_output_settings(
     workflow_payload: Mapping[str, Any],
     warnings: list[str],
 ) -> tuple[str | None, str | None, str, str]:
-    output_payload = ffx_payload.get("outputs", ffx_payload.get("output", {}))
-    if not isinstance(output_payload, Mapping):
-        output_payload = {}
-    root_ref = _optional_text(output_payload.get("root_ref") or output_payload.get("output_root_ref"))
-    subpath = _optional_text(output_payload.get("path") or output_payload.get("relative_path"))
-    output_roots = workflow_payload.get("output_roots", workflow_payload.get("outputs", {}))
-    if root_ref is None and isinstance(output_roots, Mapping):
-        root_decl = output_roots.get("runtime_root") or next(iter(output_roots.values()), None)
-        if isinstance(root_decl, Mapping):
-            root_ref = _optional_text(root_decl.get("root_ref"))
-            subpath = subpath or _optional_text(root_decl.get("path") or root_decl.get("relative_path"))
-    output_dir_template = _optional_text(
-        output_payload.get("output_dir_template")
-        or ffx_payload.get("output_dir_template")
-    )
-    work_dir_template = _optional_text(
-        output_payload.get("work_dir_template")
-        or ffx_payload.get("work_dir_template")
-    )
-    if output_dir_template is None:
-        output_dir_template = _DEFAULT_OUTPUT_DIR_TEMPLATE
-        warnings.append("No localizer fixed-effects output_dir_template configured; using a generic plan template.")
-    if work_dir_template is None:
-        work_dir_template = _DEFAULT_WORK_DIR_TEMPLATE
-        warnings.append("No localizer fixed-effects work_dir_template configured; using a generic plan template.")
-    return root_ref, subpath, output_dir_template, work_dir_template
+    outputs = _nested((ffx_payload,), "outputs", "output")
+    keys = ("output_root_ref", "output_dir_template", "work_dir_template")
+    outputs = _merge(outputs, {key: ffx_payload[key] for key in keys if key in ffx_payload})
+    root_ref = _choice(outputs, "root_ref", "output_root_ref")
+    subpath = _choice(outputs, "path", "relative_path", label=False)
+    if root_ref is None:
+        roots = _nested((workflow_payload,), "output_roots", "outputs")
+        if len(roots) > 1 and "runtime_root" not in roots:
+            raise ValueError("Multiple workflow output roots. Set localizer_fixed_effects.outputs.root_ref.")
+        if roots:
+            declaration = _mapping(roots.get("runtime_root", next(iter(roots.values()))), "output root")
+            root_ref = _choice(declaration, "root_ref", required=True)
+            subpath = subpath or _choice(declaration, "path", "relative_path", label=False)
+    output_template = _choice(outputs, "output_dir_template", label=False)
+    work_template = _choice(outputs, "work_dir_template", label=False)
+    if output_template is None:
+        output_template = _DEFAULT_OUTPUT_DIR_TEMPLATE
+        warnings.append("No localizer fixed-effects output_dir_template configured. Using a generic plan template.")
+    if work_template is None:
+        work_template = _DEFAULT_WORK_DIR_TEMPLATE
+        warnings.append("No localizer fixed-effects work_dir_template configured. Using a generic plan template.")
+    return root_ref, subpath, output_template, work_template
 
 
 def _record_root_ref(
@@ -808,9 +840,12 @@ def _record_root_ref(
     existing = next((row for row in rows if row.root_ref == root_ref and row.role == role), None)
     if existing is not None:
         return Path(existing.path) if existing.path is not None else None
-    root = _root_from_mapping(roots, root_ref)
-    if root is None:
-        message = f"No concrete root was supplied for root_ref {root_ref!r}."
+    try:
+        root = _root_from_mapping(roots, root_ref, output=role == "fixed_effects_output")
+        if root is None:
+            raise ValueError(f"No concrete root was supplied for root_ref {root_ref!r}.")
+    except (ValueError, OSError, RuntimeError) as exc:
+        message = str(exc)
         rows.append(RootRefProvenanceRow(root_ref=root_ref, role=role, path=None, status="missing", message=message))
         missing_inputs.append(
             MissingInputRow(
@@ -828,15 +863,111 @@ def _record_root_ref(
 def _root_from_mapping(
     roots: Mapping[str, str | Path | Mapping[str, Any]] | None,
     root_ref: str,
+    *,
+    output: bool,
 ) -> Path | None:
-    if roots is None or root_ref not in roots:
+    if not isinstance(roots, Mapping) or root_ref not in roots:
         return None
     raw = roots[root_ref]
     if isinstance(raw, Mapping):
-        raw = raw.get("path", raw.get("root"))  # type: ignore[assignment]
-    if raw is None:
+        raw = _value(raw, "path", "root")
+    if not isinstance(raw, (str, Path)):
         return None
-    return Path(raw).resolve()
+    path = Path(_text(str(raw), root_ref, label=False)).absolute()
+    if ".." in path.parts or "{" in str(path) or "}" in str(path):
+        raise ValueError(f"Use a concrete {root_ref} path without traversal: {path}.")
+    resolved = path.resolve()
+    if output and resolved != path:
+        raise ValueError(f"Choose an output root without symlinks: {path}.")
+    return resolved
+
+
+def _path_key(path: Path) -> Path:
+    return Path(unicodedata.normalize("NFC", str(path).casefold()))
+
+
+_ESTIMATE_NAME = re.compile(r"(?:var)?cope[0-9]+\.nii(?:\.gz)?", re.IGNORECASE)
+
+
+@dataclass
+class _PlanPaths:
+    """Track physical observations and path prefixes without pairwise comparisons."""
+
+    owners: dict[tuple[int, int], tuple[str, Path]] = field(default_factory=dict)
+    protected: set[Path] = field(default_factory=set)
+
+    def reserve(self, path: Path, root: Path, role: str) -> Path:
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError(f"{role} escapes its configured source root: {path}.")
+        if role == "FEAT directory" or resolved != path:
+            self.protected.update((_path_key(path), _path_key(resolved)))
+        return resolved
+
+    def inspect(self, path: Path, root: Path, role: str) -> bool:
+        resolved = self.reserve(path, root, role)
+        try:
+            info = resolved.stat()
+        except FileNotFoundError:
+            return False
+        expected = stat.S_ISDIR if role == "FEAT directory" else stat.S_ISREG
+        if not expected(info.st_mode):
+            raise ValueError(f"Wrong file type for {role}: {path}.")
+        key = (info.st_dev, info.st_ino)
+        if key in self.owners:
+            other_role, other_path = self.owners[key]
+            if role != other_role or role not in ("mask", "design", "excluded estimate"):
+                raise ValueError(f"{role} {path} reuses {other_role} {other_path}. Supply distinct observations.")
+        self.owners[key] = (role, path)
+        return True
+
+    def reserve_estimates(self, feat_dir: Path, root: Path, *, excluded: bool) -> None:
+        # Check the stats directory itself before scanning any entries through it.
+        stats = self.reserve(feat_dir / "stats", root, "stats directory")
+        if not stats.is_dir():
+            return
+        with os.scandir(stats) as entries:
+            for entry in entries:
+                if not (excluded or entry.is_symlink()) or not _ESTIMATE_NAME.fullmatch(entry.name):
+                    continue
+                if excluded:
+                    self.inspect(Path(entry.path), root, "excluded estimate")
+                else:
+                    # Even an unselected dangling link can name a future output.
+                    self.reserve(Path(entry.path), root, "estimate")
+
+    def validate_destinations(
+        self, jobs: Sequence[SubjectLevelFfxJobPlanRow], outputs: Sequence[PlannedOutputPathRow],
+    ) -> None:
+        duplicates = _duplicates([job.job_id for job in jobs])
+        if duplicates:
+            raise ValueError(f"Duplicate job IDs {duplicates}. Choose distinct labels.")
+        trees = set()
+        for row in outputs:
+            path = Path(row.path)
+            if path.resolve() != path:
+                raise ValueError(f"Choose an output path without symlinks: {path}.")
+            directory = row.path_kind in ("work_dir", "output_dir")
+            if directory:
+                key = _path_key(path)
+                if key in trees:
+                    raise ValueError(f"Repeated work or output directory {path}.")
+                trees.add(key)
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                continue
+            if directory:
+                if not stat.S_ISDIR(info.st_mode):
+                    raise ValueError(f"Expected a directory at {path}.")
+            elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError(f"Expected a regular output file without extra links at {path}.")
+        for tree in trees:
+            if tree in self.protected or any(p in trees or p in self.protected for p in tree.parents):
+                raise ValueError(f"Overlapping work, output or input tree at {tree}.")
+        for path in self.protected:
+            if any(p in trees for p in path.parents):
+                raise ValueError(f"Input {path} lies inside a work or output tree.")
 
 
 def _inventory_run(
@@ -848,6 +979,8 @@ def _inventory_run(
     workflow_name: str | None,
     runtime_tag: str | None,
     case_sensitive: bool,
+    paths: _PlanPaths,
+    excluded: bool,
 ) -> tuple[tuple[RunLevelFeatInventoryRow, ...], tuple[MissingInputRow, ...]]:
     missing: list[MissingInputRow] = []
     rows: list[RunLevelFeatInventoryRow] = []
@@ -859,7 +992,7 @@ def _inventory_run(
         run_id=run.run_id,
         workflow_name=workflow_name,
         runtime_tag=runtime_tag,
-        extra={**dict(source.fields), **dict(run.fields)},
+        extra=_merge(source.fields, run.fields),
     )
     feat_dir: Path | None = None
     design_path: Path | None = None
@@ -867,24 +1000,34 @@ def _inventory_run(
     base_errors: list[str] = []
     base_warnings: list[str] = []
     alias_mappings: Mapping[str, ContrastAliasCopeMapping] = {}
+    have_mask = False
 
     if source_root is None:
+        if excluded:
+            return (), ()
         base_errors.append(f"Missing source root for root_ref {source.root_ref!r}.")
     else:
-        rendered_template, template_warnings = _render_template(source.feat_dir_template, context)
-        base_warnings.extend(template_warnings)
-        feat_dir = source_root / rendered_template
-        design_path = feat_dir / source.design_file
-        mask_path = feat_dir / source.mask_file
-        if not feat_dir.is_dir():
+        feat_dir = source_root / _render_template(source.feat_dir_template, context)
+        design_path = feat_dir / _relative_path(source.design_file)
+        mask_path = feat_dir / _relative_path(source.mask_file)
+        exists = paths.inspect(feat_dir, source_root, "FEAT directory")
+        if exists:
+            paths.reserve_estimates(feat_dir, source_root, excluded=excluded)
+        if excluded:
+            if exists:
+                paths.inspect(design_path, source_root, "design")
+                paths.inspect(mask_path, source_root, "mask")
+            return (), ()
+        if not exists:
             message = f"Missing FEAT directory: {feat_dir}."
             missing.append(_missing_for_run("feat_dir", message, run, source=source, path=feat_dir))
             base_errors.append(message)
-        elif not design_path.is_file():
+        elif not paths.inspect(design_path, source_root, "design"):
             message = f"Missing design.fsf: {design_path}."
             missing.append(_missing_for_run("design_fsf", message, run, source=source, path=design_path))
             base_errors.append(message)
         else:
+            have_mask = paths.inspect(mask_path, source_root, "mask")
             design_result = parse_fsl_design_contrast_names(design_path.read_text(encoding="utf-8"))
             base_warnings.extend(design_result.warnings)
             base_errors.extend(design_result.errors)
@@ -906,7 +1049,7 @@ def _inventory_run(
         cope_path = None
         varcope_path = None
         complete = False
-        if mapping is None and design_path is not None and design_path.is_file() and not base_errors:
+        if mapping is None and not base_errors:
             message = f"No contrast alias resolver row was produced for {alias.contrast_id!r}."
             row_errors.append(message)
             missing.append(_missing_for_run("contrast_alias", message, run, source=source, contrast_id=alias.contrast_id))
@@ -924,22 +1067,22 @@ def _inventory_run(
                         contrast_id=alias.contrast_id,
                     )
                 )
-            elif feat_dir is not None:
+            elif feat_dir is not None and source_root is not None:
                 cope_path = feat_dir / "stats" / str(mapping.cope_filename)
                 varcope_path = feat_dir / "stats" / str(mapping.varcope_filename)
-                if not cope_path.is_file():
+                if not paths.inspect(cope_path, source_root, "COPE"):
                     message = f"Missing COPE file: {cope_path}."
                     row_errors.append(message)
                     missing.append(_missing_for_run("cope", message, run, source=source, contrast_id=alias.contrast_id, path=cope_path))
-                if not varcope_path.is_file():
+                if not paths.inspect(varcope_path, source_root, "VARCOPE"):
                     message = f"Missing VARCOPE file: {varcope_path}."
                     row_errors.append(message)
                     missing.append(_missing_for_run("varcope", message, run, source=source, contrast_id=alias.contrast_id, path=varcope_path))
-                if mask_path is not None and not mask_path.is_file():
+                if not have_mask:
                     message = f"Missing mask file: {mask_path}."
                     row_errors.append(message)
                     missing.append(_missing_for_run("mask", message, run, source=source, contrast_id=alias.contrast_id, path=mask_path))
-                complete = not row_errors and cope_path.is_file() and varcope_path.is_file() and mask_path is not None and mask_path.is_file()
+                complete = not row_errors
 
         rows.append(
             RunLevelFeatInventoryRow(
@@ -982,6 +1125,8 @@ def _plan_job(
     runtime_tag: str | None,
 ) -> tuple[SubjectLevelFfxJobPlanRow, tuple[PlannedOutputPathRow, ...]]:
     first = rows[0]
+    contrast_name = _consensus({row.contrast_name for row in rows})
+    contrast_number = _consensus({row.contrast_number for row in rows})
     context = _run_template_context(
         source_name=source_name,
         subject_id=subject_id,
@@ -993,16 +1138,14 @@ def _plan_job(
         extra={
             "contrast_id": contrast_id,
             "contrast": contrast_id,
-            "contrast_name": first.contrast_name or "",
-            "contrast_number": first.contrast_number or "",
-            "cope_number": first.cope_number or "",
-            "varcope_number": first.varcope_number or "",
+            "contrast_name": contrast_name,
+            "contrast_number": contrast_number,
+            "cope_number": contrast_number,
+            "varcope_number": contrast_number,
         },
     )
-    output_dir_text, output_warnings = _render_template(output_dir_template, context)
-    work_dir_text, work_warnings = _render_template(work_dir_template, context)
-    output_dir = (output_root / output_dir_text).resolve()
-    work_dir = (output_root / work_dir_text).resolve()
+    output_dir = output_root / _render_template(output_dir_template, context)
+    work_dir = output_root / _render_template(work_dir_template, context)
     merged_cope = work_dir / "merged_cope.nii.gz"
     merged_varcope = work_dir / "merged_varcope.nii.gz"
     design_file = work_dir / "design.mat"
@@ -1019,7 +1162,6 @@ def _plan_job(
         merged_varcope_path=merged_varcope,
     )
     job_id = _job_id(source_name, subject_id, session_id, task_id, contrast_id)
-    warnings = tuple(output_warnings + work_warnings)
     job = SubjectLevelFfxJobPlanRow(
         job_id=job_id,
         source_name=source_name,
@@ -1027,8 +1169,8 @@ def _plan_job(
         session_id=session_id,
         task_id=task_id,
         contrast_id=contrast_id,
-        contrast_name=first.contrast_name,
-        contrast_number=first.contrast_number,
+        contrast_name=contrast_name,
+        contrast_number=contrast_number,
         complete_run_count=len(rows),
         run_ids=tuple(row.run_id for row in rows),
         cope_inputs=tuple(str(row.cope_path) for row in rows if row.cope_path is not None),
@@ -1037,7 +1179,6 @@ def _plan_job(
         output_dir=str(output_dir),
         work_dir=str(work_dir),
         commands=plan.commands,
-        warnings=warnings,
     )
     path_specs = (
         ("output_dir", output_dir),
@@ -1143,62 +1284,46 @@ def _run_template_context(
             "session_id": session_id or "",
             "task": task_id or "",
             "task_id": task_id or "",
-            "run": run_id or "",
-            "run_id": run_id or "",
+            "run": run_id,
+            "run_id": run_id,
         }
     )
     if extra:
-        context.update({str(key): "" if value is None else value for key, value in extra.items()})
+        context = _merge(context, extra)
     return context
 
 
 def _base_template_context(*, workflow_name: str | None, runtime_tag: str | None) -> dict[str, Any]:
     return {
-        "workflow": workflow_name or "",
-        "workflow_name": workflow_name or "",
-        "runtime_tag": runtime_tag or "",
+        "workflow": workflow_name,
+        "workflow_name": workflow_name,
+        "runtime_tag": runtime_tag,
     }
 
 
-def _render_template(template: str, context: Mapping[str, Any]) -> tuple[str, list[str]]:
-    warnings: list[str] = []
-    try:
-        rendered = template.format_map(_TemplateContext(context, warnings))
-    except ValueError as exc:
-        warnings.append(f"Could not fully render template {template!r}: {exc}.")
-        rendered = template
-    return rendered.strip("/"), warnings
+def _render_template(template: str, context: Mapping[str, Any]) -> Path:
+    for _, key, spec, conversion in Formatter().parse(template):
+        if key is None:
+            continue
+        if key not in context or spec or conversion or not key.isidentifier():
+            raise ValueError(f"Unknown or unsupported template field {key!r} in {template!r}.")
+        value = context[key]
+        if value is None:
+            hint = " Use {contrast_id} instead." if "contrast_id" in context else ""
+            raise ValueError(f"Field {key!r} is unavailable in {template!r}.{hint}")
+        if not isinstance(value, (str, int)) or isinstance(value, bool):
+            raise ValueError(f"Invalid template value for {key!r}.")
+    return _relative_path(template.format_map(context))
 
 
-class _TemplateContext(dict[str, Any]):
-    def __init__(self, context: Mapping[str, Any], warnings: list[str]) -> None:
-        super().__init__(context)
-        self._warnings = warnings
-
-    def __missing__(self, key: str) -> str:
-        self._warnings.append(f"Template placeholder {key!r} was not supplied.")
-        return "{" + key + "}"
-
-
-def _entity_value(row: Mapping[str, Any], entity: str) -> str | None:
-    keys = {
-        "subject": ("subject_id", "subject", "participant_id", "participant"),
-        "session": ("session_id", "session"),
-        "task": ("task_id", "task"),
-        "run": ("run_id", "run"),
-    }[entity]
-    for key in keys:
-        value = _optional_text(row.get(key))
-        if value is not None:
-            return value
-    return None
-
-
-def _first_present(payload: Mapping[str, Any], *keys: str) -> Any:
-    for key in keys:
-        if key in payload:
-            return payload[key]
-    return None
+def _relative_path(text: str) -> Path:
+    path = Path(text)
+    if (
+        not text or path.is_absolute() or ".." in path.parts or text.startswith("~")
+        or not text.isprintable() or any(c in text for c in "\\{}") or text[1:3] == ":/"
+    ):
+        raise ValueError(f"Use a concrete relative path without traversal: {text!r}.")
+    return path
 
 
 def _alias_rows(raw: Any, label: str, errors: list[str]) -> list[Mapping[str, Any]]:
@@ -1234,34 +1359,12 @@ def _mapping_list(raw: Any, label: str, errors: list[str]) -> list[Mapping[str, 
         if not isinstance(item, Mapping):
             errors.append(f"{label}[{index}] must be a mapping.")
             continue
-        rows.append(item)
+        rows.append(_mapping(item, label))
     return rows
 
 
-def _string_sequence(raw: Any) -> tuple[str, ...]:
-    if raw is None:
-        return ()
-    if isinstance(raw, str):
-        text = raw.strip()
-        return (text,) if text else ()
-    if isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
-        values: list[str] = []
-        for item in raw:
-            text = _optional_text(item)
-            if text is not None:
-                values.append(text)
-        return tuple(values)
-    text = _optional_text(raw)
-    return (text,) if text is not None else ()
-
-
-def _optional_int(value: Any) -> int | None:
-    if value is None or value == "":
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+def _consensus(values: set[Any]) -> Any:
+    return next(iter(values)) if len(values) == 1 else None
 
 
 def _duplicates(values: Sequence[str]) -> tuple[str, ...]:

@@ -66,6 +66,11 @@ direction and estimability. See
 [FEAT estimate numbers](../../docs/mvpa-crossnobis.md#feat-estimate-numbers)
 for supported layouts and contrast selection.
 
+For [subject-level localizer fixed-effects planning](../../docs/roi-workflows.md#planning-subject-level-localizer-fixed-effects-in-python),
+use `plan_localizer_fixed_effects` from `research_platform.neuro.localizer_ffx`.
+Review the per-run title, COPE and VARCOPE mapping and exclusions before
+using a plan. The planner reads design metadata without running FSL.
+
 For a [standalone FEAT smoke check](../../docs/mvpa-crossnobis.md#standalone-feat-smoke-check),
 use the local command or `compute_manual_crossnobis_smoke` from
 `research_platform.neuro.mvpa.manual_smoke` with the `analysis` extra.
