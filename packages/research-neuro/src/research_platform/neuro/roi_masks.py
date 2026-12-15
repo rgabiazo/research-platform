@@ -43,10 +43,11 @@ def validate_binary_mask(mask: Any, *, allow_empty: bool = False, label: str = "
     array = np.asarray(mask)
     if array.ndim != 3:
         raise ValueError(f"{label} must be a 3D mask.")
+    if array.dtype.kind not in "biuf":
+        raise ValueError(f"{label} must contain real scalar values.")
     if not np.all(np.isfinite(array)):
         raise ValueError(f"{label} must contain only finite values.")
-    unique_values = np.unique(array)
-    if not np.all(np.isin(unique_values, [0, 1])):
+    if not np.all((array == 0) | (array == 1)):
         raise ValueError(f"{label} must contain only binary values.")
     boolean_mask = array.astype(bool)
     if not allow_empty and not np.any(boolean_mask):

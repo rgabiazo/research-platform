@@ -733,3 +733,84 @@ def _plan(
             }
         ],
     }
+
+
+@pytest.mark.parametrize("role", ["pe", "mask", "noise"])
+@pytest.mark.parametrize("kind", ["complex64", "complex128", "wide", "scaled"])
+def test_image_precision_is_checked_separately_for_each_input(tmp_path: Path, role: str, kind: str) -> None:
+    paths = {name: _write_image(tmp_path / f"{name}.nii", np.ones((1, 1, 2))) for name in ("pe", "mask", "noise")}
+    if kind == "wide":
+        data = np.array([2**53, 2**53 + 1], dtype=np.int64)
+    elif kind == "scaled":
+        data = np.array([0, 1], dtype=np.int16)
+    else:
+        data = np.ones(2, dtype=kind)
+    image = nib.Nifti1Image(data.reshape(1, 1, 2), np.eye(4), dtype=data.dtype)
+    if kind == "scaled":
+        image.header.set_slope_inter(1, 2**53)
+    nib.save(image, paths[role])
+    result = extract_mvpa_patterns_from_discovery_plan(
+        _plan(paths["pe"], paths["mask"], noise_path=paths["noise"]), load_noise=True,
+    )
+    if role == "noise":
+        row, = result.pattern_rows
+        assert row.usable and not row.noise_usable and not row.noise_values
+        assert row.noise_status == "invalid_noise_image"
+    else:
+        assert not result.pattern_rows
+        assert result.qc_rows[0].status == ("invalid_pe_image" if role == "pe" else "invalid_roi_mask")
+
+
+def test_selected_integer_features_keep_their_unit_difference(tmp_path: Path) -> None:
+    values = np.array([2**53 - 1, 2**53, 2**53 + 1], dtype=np.int64)
+    pe = tmp_path / "pe.nii"
+    nib.save(nib.Nifti1Image(values.reshape(1, 1, 3), np.eye(4), dtype=values.dtype), pe)
+    mask = _write_image(tmp_path / "mask.nii", np.array([[[1, 1, 0]]], dtype=np.uint8))
+    result = extract_mvpa_patterns_from_discovery_plan(_plan(pe, mask, noise_path=pe), load_noise=True)
+    row, = result.pattern_rows
+    assert row.feature_values == (2**53 - 1, 2**53)
+    assert row.noise_values == row.feature_values
+
+
+@pytest.mark.parametrize("role", ["pe", "mask", "noise"])
+@pytest.mark.parametrize("suffix", [".nii", ".nii.gz"])
+def test_incomplete_voxel_data_has_image_specific_qc(tmp_path: Path, role: str, suffix: str) -> None:
+    import gzip
+
+    paths = {name: _write_image(tmp_path / f"{name}{suffix}", np.ones((1, 1, 3))) for name in ("pe", "mask", "noise")}
+    path = paths[role]
+    data = path.read_bytes()
+    if suffix == ".nii.gz":
+        data = gzip.compress(gzip.decompress(data)[:-10])
+    else:
+        data = data[:-10]
+    path.write_bytes(data)
+    assert nib.load(path).shape == (1, 1, 3)
+    plan = _plan(paths["pe"], paths["mask"], noise_path=paths["noise"])
+    result = extract_mvpa_patterns_from_discovery_plan(plan, load_noise=True)
+    if role == "noise":
+        row, = result.pattern_rows
+        assert row.usable and not row.noise_usable and not row.noise_values
+        assert row.noise_status == "invalid_noise_image"
+    else:
+        assert not result.pattern_rows
+        assert result.qc_rows[0].status == ("invalid_pe_image" if role == "pe" else "invalid_roi_mask")
+        with pytest.raises(ValueError, match="read"):
+            extract_mvpa_patterns_from_discovery_plan(plan, load_noise=True, fail_fast=True)
+
+
+@pytest.mark.parametrize("role", ["pe", "noise"])
+def test_narrow_integer_scaling_loss_keeps_input_specific_qc(tmp_path, role) -> None:
+    valid = _write_image(tmp_path / "valid.nii", np.ones((1, 1, 2)))
+    invalid = tmp_path / "invalid.nii"
+    image = nib.Nifti2Image(np.full((1, 1, 2), 5, dtype=np.int16), np.eye(4))
+    slope = 1 + 2**-52
+    image.header.set_slope_inter(slope, -5 * slope)
+    nib.save(image, invalid)
+    plan = _plan(invalid if role == "pe" else valid, valid, noise_path=invalid if role == "noise" else valid)
+    result = extract_mvpa_patterns_from_discovery_plan(plan, load_noise=True)
+    if role == "pe":
+        assert not result.pattern_rows and result.qc_rows[0].status == "invalid_pe_image"
+    else:
+        row, = result.pattern_rows
+        assert row.usable and not row.noise_usable and row.noise_status == "invalid_noise_image"

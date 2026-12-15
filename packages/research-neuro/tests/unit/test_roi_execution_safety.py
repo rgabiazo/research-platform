@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import csv
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -707,3 +708,74 @@ def _tree_snapshot(root: Path) -> tuple[tuple[str, str], ...]:
         else:
             rows.append((relative, "directory"))
     return tuple(rows)
+
+
+@pytest.mark.parametrize("case", ["finite", "invalid", "empty", "counts"])
+def test_generic_nifti_managed_support_and_qc(tmp_path: Path, case: str) -> None:
+    context = _context(tmp_path)
+    roi, extraction = _prepare_extraction(context)
+    metrics = ["voxel_count"] if case == "counts" else ["mean", "median"]
+    extraction["extraction_set"]["targets"][0]["metrics"] = metrics
+    options = dict(roi_set_document=roi, context=context)
+    action, = plan_roi_extraction(extraction, **options).actions
+    values = np.full((9, 9, 9), np.nan)
+    if case == "finite":
+        values[2:4, 2:4, 2:4] = np.array([1e30, 1, -1e30, 1, 0, np.inf, -np.inf, np.nan]).reshape(2, 2, 2)
+    if case in ("empty", "counts"):
+        _write_image(action.mask_path, np.zeros(values.shape, dtype=np.uint8))
+    _write_image(action.value_map_path, values)
+    result = run_roi_extraction(extraction, **options)
+    table_path, qc_path = result.tables
+    with table_path.open() as handle:
+        rows = list(csv.DictReader(handle, delimiter="\t"))
+    with qc_path.open() as handle:
+        qc, = csv.DictReader(handle, delimiter="\t")
+    assert qc["voxel_count"] == ("0" if case in ("empty", "counts") else "8")
+    assert qc["valid_voxel_count"] == ("5" if case == "finite" else "0")
+    if case in ("invalid", "empty"):
+        assert not rows
+        assert qc["included_in_values"] == "false"
+        assert ("empty_mask" if case == "empty" else "no_finite_voxels") in qc["exclude_reason"]
+        assert not qc.get("mean") and not qc.get("median")
+    else:
+        assert qc["included_in_values"] == "true"
+        assert (set(rows[0]) & set(roi_execution.DEFAULT_EXTRACTION_METRICS)) == set(metrics)
+        if case == "counts":
+            assert rows[0]["voxel_count"] == "0"
+        else:
+            assert float(rows[0]["mean"]) == 0.4
+
+
+@pytest.mark.filterwarnings("error:.*Casting complex values.*")
+@pytest.mark.parametrize("case", ["units", "value", "mask", "precision"])
+def test_generic_nifti_preflight_rejects_invalid_inputs(tmp_path: Path, case: str) -> None:
+    context = _context(tmp_path)
+    roi, extraction = _prepare_extraction(context)
+    options = dict(roi_set_document=roi, context=context)
+    plan = plan_roi_extraction(extraction, **options)
+    action, = plan.actions
+    image = nib.Nifti1Image(np.ones((9, 9, 9), dtype=float if case == "units" else complex), np.eye(4))
+    if case == "units":
+        image.header.set_xyzt_units(xyz="mm")
+    elif case == "precision":
+        image = nib.Nifti1Image(np.ones((9, 9, 9), dtype=np.int16), np.eye(4))
+        image.header.set_slope_inter(1, 2**53)
+    nib.save(image, action.mask_path if case == "mask" else action.value_map_path)
+    report = preflight_roi_extraction(extraction, **options)
+    assert not report.ready_for_execution
+    expected = {"units": "units", "precision": "binary64"}.get(case, "real scalar")
+    assert any(expected in message for message in report.errors)
+    assert not any(path.exists() for path in _extraction_output_paths(plan))
+
+
+def test_unreportable_generic_sum_aborts_transaction(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    roi, extraction = _prepare_extraction(context)
+    extraction["extraction_set"]["targets"][0]["metrics"] = ["sum"]
+    options = dict(roi_set_document=roi, context=context)
+    plan = plan_roi_extraction(extraction, **options)
+    _write_image(plan.actions[0].value_map_path, np.full((9, 9, 9), sys.float_info.max))
+    with pytest.raises(ValueError, match="sum"):
+        run_roi_extraction(extraction, **options)
+    assert not any(path.exists() for path in _extraction_output_paths(plan))
+    assert not list(tmp_path.rglob(".roi-runtime-*"))

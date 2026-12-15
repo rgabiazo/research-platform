@@ -269,6 +269,13 @@ be finite and agree to absolute tolerance `1e-5` with zero relative tolerance.
 A mask mismatch blocks the pattern. A noise mismatch leaves the PE pattern
 available without noise normalization. Check registration independently.
 
+Use real scalar 3D images and finite binary masks. Extraction checks
+the selected PE and variance voxels separately. Complex images and
+integer encodings that exceed the [regional extraction precision limits](roi-workflows.md#example-generic-nifti-extraction)
+fail the corresponding check. A failed variance check leaves the
+pattern usable without diagonal normalization. For a precision error,
+review the original storage type and scaling before re-exporting.
+
 Across runs, compare only patterns with matching `voxel_index_hash` values.
 Image extraction binds the ordered C-flat voxel indices to the PE shape,
 spatial unit and exact selected affine. Signed zeros are equivalent. Even

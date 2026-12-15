@@ -17,7 +17,7 @@ import statistics
 
 import numpy as np
 
-from research_platform.neuro.nifti import GeometryMismatchError, load_nifti_image, validate_compatible_geometry
+from research_platform.neuro.nifti import _image_values, _validate_image_grid, load_nifti_image
 from research_platform.neuro.roi_masks import validate_binary_mask
 from research_platform.utils.text import optional_text as _optional_text
 
@@ -531,28 +531,10 @@ def _extract_joined_candidate(
         _raise_if_fail_fast(fail_fast, qc)
         return None, qc
 
-    pe_values = np.asarray(pe_image.get_fdata(dtype=np.float64))
-    if pe_values.ndim != 3:
-        qc = _qc_row(
-            metadata,
-            status="invalid_pe_image",
-            usable=False,
-            reason="PE image must be 3D.",
-            pe_exists=pe_exists,
-            mask_exists=mask_exists,
-            noise_exists=noise_exists,
-            geometry_status="invalid",
-            mask_status="not_checked",
-            event_threshold_status=event_threshold_status,
-            noise_status=_not_checked_or_not_requested(load_noise),
-            warnings=row_warnings,
-            errors=(*row_errors, "PE image must be 3D."),
-        )
-        _raise_if_fail_fast(fail_fast, qc)
-        return None, qc
-
     try:
-        mask = validate_binary_mask(mask_image.get_fdata(), allow_empty=True, label="roi_mask")
+        mask = validate_binary_mask(
+            _image_values(mask_image, label="roi_mask"), allow_empty=True, label="roi_mask",
+        )
     except ValueError as exc:
         qc = _qc_row(
             metadata,
@@ -595,7 +577,27 @@ def _extract_joined_candidate(
         _raise_if_fail_fast(fail_fast, qc)
         return None, qc
 
-    selected_values = pe_values.ravel(order="C")[voxel_indices]
+    try:
+        selected_values = _image_values(pe_image, label="PE image", mask=mask)
+    except ValueError as exc:
+        qc = _qc_row(
+            metadata,
+            status="invalid_pe_image",
+            usable=False,
+            reason=str(exc),
+            pe_exists=pe_exists,
+            mask_exists=mask_exists,
+            noise_exists=noise_exists,
+            geometry_status="invalid",
+            mask_status="ok",
+            event_threshold_status=event_threshold_status,
+            noise_status=_not_checked_or_not_requested(load_noise),
+            warnings=row_warnings,
+            errors=(*row_errors, str(exc)),
+        )
+        _raise_if_fail_fast(fail_fast, qc)
+        return None, qc
+
     finite = np.isfinite(selected_values)
     valid_voxel_count = int(np.count_nonzero(finite))
     failure = None
@@ -634,7 +636,7 @@ def _extract_joined_candidate(
         metadata,
         pe_image,
         noise_exists=noise_exists,
-        voxel_indices=voxel_indices,
+        mask=mask,
         feature_count=len(feature_values),
         voxel_index_hash=voxel_index_hash,
         load_noise=load_noise,
@@ -720,7 +722,7 @@ def _extract_noise_values(
     pe_image: Any,
     *,
     noise_exists: bool | None,
-    voxel_indices: np.ndarray,
+    mask: np.ndarray,
     feature_count: int,
     voxel_index_hash: str,
     load_noise: bool,
@@ -757,16 +759,16 @@ def _extract_noise_values(
             warning=f"Noise image geometry does not match the PE image: {exc}",
         )
 
-    noise_values = np.asarray(noise_image.get_fdata(dtype=np.float64))
-    if noise_values.ndim != 3:
+    try:
+        selected_values = _image_values(noise_image, label="Noise image", mask=mask)
+    except ValueError as exc:
         return _NoiseExtraction(
             loaded=True,
             status="invalid_noise_image",
             usable=False,
-            warning="Noise image must be 3D.",
+            warning=str(exc),
         )
 
-    selected_values = noise_values.ravel(order="C")[voxel_indices]
     noise_feature_count = int(selected_values.size)
     if noise_feature_count != int(feature_count):
         return _NoiseExtraction(
@@ -1396,18 +1398,6 @@ def _path_exists(path: str | None) -> bool | None:
     if path is None:
         return None
     return Path(path).exists()
-
-
-def _validate_image_grid(pe_image: Any, other_image: Any) -> str:
-    validate_compatible_geometry(pe_image, other_image)
-    try:
-        unit = pe_image.header.get_xyzt_units()[0]
-        other_unit = other_image.header.get_xyzt_units()[0]
-    except (AttributeError, KeyError) as exc:
-        raise GeometryMismatchError("Invalid NIfTI spatial units.") from exc
-    if unit != other_unit:
-        raise GeometryMismatchError("NIfTI spatial units differ.")
-    return unit
 
 
 def _voxel_index_hash(pe_image: Any, spatial_unit: str, voxel_indices: np.ndarray) -> str:

@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from fractions import Fraction
+import math
 from pathlib import Path
 from typing import Any, Literal
+import zlib
 
 import numpy as np
 
@@ -83,6 +86,110 @@ def validate_compatible_geometry(
         atol=atol,
     ):
         raise GeometryMismatchError("Affine matrices differ beyond tolerance.")
+
+
+def _validate_image_grid(reference: Any, other: Any) -> str:
+    """Check the extraction grid, including declared spatial units."""
+    validate_compatible_geometry(reference, other)
+
+    def spatial_unit(image: Any) -> str:
+        header = getattr(image, "header", None)
+        if header is None:
+            return "unknown"
+        try:
+            return header.get_xyzt_units()[0]
+        except (AttributeError, KeyError, IndexError, TypeError) as exc:
+            raise GeometryMismatchError("Invalid NIfTI spatial units.") from exc
+
+    unit = spatial_unit(reference)
+    if unit != spatial_unit(other):
+        raise GeometryMismatchError("NIfTI spatial units differ.")
+    return unit
+
+
+def _validate_real_image(image: Any, *, label: str) -> None:
+    if len(image.shape) != 3:
+        raise ValueError(f"{label} must be a 3D image.")
+    dtype = getattr(getattr(image, "dataobj", None), "dtype", None)
+    if dtype is None and hasattr(image, "get_data_dtype"):
+        dtype = image.get_data_dtype()
+    if dtype is not None and np.dtype(dtype).kind not in "biuf":
+        raise ValueError(f"{label} must contain real scalar values.")
+
+
+def _check_integer_codes(values: np.ndarray, slope: float, offset: float, label: str) -> None:
+    wide = values.dtype.itemsize >= 8
+    if not (wide or offset):
+        return
+    magnitude = max(abs(int(values.min())), abs(int(values.max())))
+    if magnitude > 2**53:
+        raise ValueError(f"{label} contains integers outside the exact binary64 range ±2^53.")
+
+    # Bound significand width before multiplication. For narrower codes,
+    # ordinary rounding matters here only if the offset can amplify it.
+    numerator = abs(slope.as_integer_ratio()[0])
+    odd_part = numerator // (numerator & -numerator)
+    if magnitude * odd_part <= 2**53:
+        return
+    if not wide:
+        cancellation = -offset / slope
+        lo, hi = sorted((cancellation / 2, cancellation * 2))
+        if not np.any((values >= lo) & (values <= hi)):
+            return
+    raise ValueError(f"{label} integer scaling exceeds binary64 precision before the offset.")
+
+
+def _scaled_values(raw: np.ndarray, slope: float, offset: float, label: str) -> np.ndarray:
+    message = f"{label} scaling loses binary64 precision. Check the stored slope and offset."
+    try:
+        with np.errstate(over="raise", under="ignore", invalid="ignore"):
+            # Check the selected codes without probing the storage type's full range.
+            decoded = np.multiply(raw, slope, dtype=np.float64)
+            if offset:
+                decoded += offset
+    except FloatingPointError as exc:
+        raise ValueError(message) from exc
+
+    if raw.dtype.kind in "iu" and offset:
+        magnitude = max(abs(float(decoded.min())), abs(float(decoded.max())))
+        if abs(slope) < math.ulp(magnitude):
+            raise ValueError(message)
+    if np.any((decoded == offset) & (raw != 0)):
+        raise ValueError(message)
+    if offset:
+        # Distinguish exact cancellation from a rounded product yielding zero.
+        zeros = raw[decoded == 0]
+        if zeros.size and (
+            zeros.min() != zeros.max() or Fraction(float(zeros[0])) * Fraction(slope) != -offset
+        ):
+            raise ValueError(message)
+    return decoded
+
+
+def _image_values(image: Any, *, label: str, mask: np.ndarray | None = None) -> np.ndarray:
+    """Decode selected intensities in C order or read a mask at native width."""
+    _validate_real_image(image, label=label)
+    proxy = getattr(image, "dataobj", None)
+    # Select before scaling to avoid caching a full float64 volume.
+    slope, offset = 1.0, 0.0
+    if hasattr(proxy, "get_unscaled"):
+        slope, offset = float(proxy.slope), float(proxy.inter)
+    scaled = slope != 1 or offset != 0
+    try:
+        if proxy is None:
+            proxy = image.get_fdata()
+        values = np.asarray(proxy.get_unscaled() if scaled else proxy)
+    except (OSError, EOFError, zlib.error) as exc:
+        raise ValueError(f"Could not read {label} voxel data. Check the image file.") from exc
+    if values.dtype.kind not in "biuf" or values.shape != tuple(image.shape):
+        raise ValueError(f"{label} must contain real scalar values on the declared grid.")
+    if mask is not None:
+        values = values[mask]
+    if values.size and values.dtype.kind in "iu":
+        _check_integer_codes(values, slope, offset, label)
+    if values.size and scaled:
+        values = _scaled_values(values, slope, offset, label)
+    return values if mask is None else np.asarray(values, dtype=np.float64)
 
 
 def xyz_to_voxel(

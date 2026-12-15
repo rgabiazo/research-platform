@@ -50,6 +50,7 @@ DEFAULT_EXTRACTION_METRICS = (
     "voxel_count",
     "valid_voxel_count",
 )
+_SUPPORT_COUNTS = ("voxel_count", "valid_voxel_count")
 DEFAULT_FEATQUERY_METRICS = ("mean_cope", "roi_voxel_count")
 ANALYSIS_VALUES_COLUMN_ORDER = (
     "subject_id",
@@ -670,7 +671,7 @@ def run_roi_extraction(
                 mask_image,
                 roi_label=action.roi_label,
                 value_desc=_optional_text(action.metadata.get("value_desc")),
-                metrics=action.metrics,
+                metrics=tuple(dict.fromkeys((*action.metrics, *_SUPPORT_COUNTS))),
                 provenance={
                     key: value
                     for key, value in {
@@ -679,12 +680,19 @@ def run_roi_extraction(
                         "mask_path": str(action.mask_path),
                         **dict(action.metadata),
                     }.items()
-                    if value is not None
+                    if value is not None and key != "value_desc"
                 },
             )
             row = extraction_result_to_row(result)
+            row["metrics"] = list(action.metrics)
+            statistics = set(action.metrics).difference(_SUPPORT_COUNTS)
+            if statistics and not row["valid_voxel_count"]:
+                row["usable"] = False
+                row["qc_flags"] = "empty_mask" if not row["voxel_count"] else "no_finite_voxels"
+                for metric in statistics:
+                    row[metric] = None
             rows_by_table.setdefault(action.table_path, []).append(row)
-            executed.append(replace(action, result=dict(result.metrics)))
+            executed.append(replace(action, result={key: row[key] for key in action.metrics}))
 
         written_tables: list[Path] = []
         for table_path, rows in rows_by_table.items():
@@ -1197,27 +1205,34 @@ def _append_extraction_input_checks(checks: list[RoiExecutionCheck], plan: RoiEx
             expect_directory=False,
         )
         value_image = (
-            _load_preflight_image(checks, action.value_map_path, category="value_image", cache=image_cache)
+            _load_preflight_image(
+                checks, action.value_map_path, category="value_image", cache=image_cache, defer_data=True,
+            )
             if value_exists
             else None
         )
         mask_image = (
-            _load_preflight_image(checks, action.mask_path, category="roi_mask", cache=image_cache)
+            _load_preflight_image(checks, action.mask_path, category="roi_mask", cache=image_cache, defer_data=True)
             if mask_exists
             else None
         )
-        if mask_image is not None:
-            _append_binary_mask_check(checks, mask_image, path=action.mask_path, category="roi_mask")
-        if value_image is not None:
-            _append_3d_image_check(checks, value_image, path=action.value_map_path, category="value_image")
-        if value_image is not None and mask_image is not None:
-            _append_geometry_check(
-                checks,
-                value_image,
-                mask_image,
-                path=action.mask_path,
-                category="value_image_to_roi_mask",
-            )
+        if value_image is None or mask_image is None:
+            continue
+        from research_platform.neuro.roi_extraction import _selected_values
+
+        try:
+            _selected_values(value_image, mask_image)
+        except Exception as exc:
+            checks.append(_execution_check(
+                "image_geometry_compatible", "error",
+                f"Required images have incompatible geometry or data: {exc}",
+                path=action.mask_path, category="value_image_to_roi_mask",
+            ))
+        else:
+            checks.append(_execution_check(
+                "image_geometry_compatible", "ok", "Value image and binary mask have compatible grids.",
+                path=action.mask_path, category="value_image_to_roi_mask",
+            ))
 
 
 def _append_loso_input_checks(
@@ -1304,6 +1319,7 @@ def _load_preflight_image(
     *,
     category: str,
     cache: dict[Path, Any],
+    defer_data: bool = False,
 ) -> Any | None:
     resolved = Path(path)
     if resolved in cache:
@@ -1320,8 +1336,9 @@ def _load_preflight_image(
         return image
     try:
         image = _load_nifti_image(resolved)
-        # Force header/data access now rather than after the first output write.
-        image.get_fdata()
+        # Generic extraction checks selected data separately, before any cast.
+        if not defer_data:
+            image.get_fdata()
     except Exception as exc:
         checks.append(
             _execution_check(
@@ -1921,6 +1938,8 @@ def _plan_extraction_target(
 
 
 def _validate_generic_extraction_metrics(metrics: Sequence[str]) -> None:
+    if len(metrics) != len(set(metrics)):
+        raise ValueError("Generic extraction metrics must be distinct.")
     unknown = sorted(set(metrics) - set(DEFAULT_EXTRACTION_METRICS))
     if unknown:
         raise ValueError(f"Unsupported generic_nifti extraction metric(s): {', '.join(unknown)}.")
@@ -3315,7 +3334,14 @@ def _write_extraction_summary_tables(
     output.parent.mkdir(parents=True, exist_ok=True)
     delimiter = "\t" if output.suffix.lower() == ".tsv" else ","
 
-    values_rows = [row for row in row_list if _included_in_values(row)]
+    values_rows = []
+    for row in row_list:
+        if not _included_in_values(row):
+            continue
+        if row.get("backend") == "generic_nifti":
+            # QC keeps both counts, even when only statistics were requested.
+            row = {key: value for key, value in row.items() if key not in _SUPPORT_COUNTS or key in row["metrics"]}
+        values_rows.append(row)
     _write_rows(
         values_rows,
         output,
@@ -3382,7 +3408,9 @@ def _include_analysis_values_column(
     if column in VALUES_TABLE_EXCLUDED_COLUMNS:
         return False
     if column in VALUES_TABLE_METRIC_COLUMNS:
-        return bool(values_rows) and any(_cell_has_value(row.get(column)) for row in values_rows)
+        if not values_rows:
+            return any(row.get("backend") == "generic_nifti" and column in row["metrics"] for row in all_rows)
+        return any(_cell_has_value(row.get(column)) for row in values_rows)
     source_rows = values_rows if values_rows else all_rows
     return any(_cell_has_value(row.get(column)) for row in source_rows)
 

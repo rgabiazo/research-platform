@@ -131,6 +131,12 @@ the ignored artifact root. It does not alter the input dataset or publish a
 canonical derivative. Reusing an occupied configured destination fails before
 changing the existing result.
 
+For generic NIfTI summaries, compare `voxel_count` (mask size) with
+`valid_voxel_count` (finite selected intensities) in QC. Statistical rows
+need at least one finite value. Count-only requests retain zero counts.
+Check the [ROI workflow guide](../../docs/roi-workflows.md#example-generic-nifti-extraction)
+for image and grid requirements, scaling limits and reasons for excluded rows.
+
 The evidence verifies two nonempty seven-voxel masks on a synthetic regular
 grid. It does not establish anatomical validity, atlas validity, registration
 quality, or suitability for real imaging data.

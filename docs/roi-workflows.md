@@ -291,18 +291,19 @@ lists or create Cartesian combinations. The reference and value images must
 each be 3D and expose a finite 4x4 affine. The configured xyz coordinate is a
 world-millimetre coordinate, the radius must be positive, and the resulting
 sphere must contain at least one in-grid voxel. The value image and mask must
-have equal first-three-dimensional shapes and affines equal with relative
-tolerance zero and absolute tolerance `1e-5`. There is no resampling,
+have equal 3D shapes, matching spatial units and affines equal with
+relative tolerance zero and absolute tolerance `1e-5`. There is no resampling,
 registration, transform, or 4D time-series behavior in this path.
 
 Only finite selected values contribute to numeric summaries. `voxel_count`
-counts every voxel selected by the binary mask; `valid_voxel_count` counts the
-selected voxels whose value is finite. Review a difference between those counts
+counts every voxel selected by the binary mask. `valid_voxel_count` counts
+the selected voxels whose value is finite, including zeros. Review a difference between those counts
 before interpreting a summary. A successful one-ROI build produces one binary
 `*_mask.nii.gz` and one matching `*_mask.json` sidecar. Extraction produces one
 `*_roiextract.tsv` values table and one `*_roiextract_qc.tsv` audit table. With
-multiple configured ROI labels, the build produces a mask/sidecar pair per ROI
-and the extraction tables contain one row per planned ROI action.
+multiple configured ROI labels, the build produces a mask/sidecar pair per ROI.
+The QC table retains every action and both counts. The values table retains
+only included actions and the requested measurements.
 
 `runtime.existing_output: fail` preserves existing outputs. A collision or
 failed transaction is not a request to delete the old tree: inspect the mask
@@ -731,6 +732,12 @@ analysis-bids runtime stages remain deferred.
 
 ## Example: Coordinate Sphere ROI
 
+For this example, use a project named `project-demo-roi`. Save the
+following as `config/analysis/roi_sets/coordinate_examples.yaml` in the
+project. The built-in `project_roi_root` points to its `config/analysis`
+directory. Supply a 3D reference image at the indicated relative path
+with a millimetre grid covering the example coordinate.
+
 ```yaml
 roi_set:
   name: coordinate_examples
@@ -744,14 +751,18 @@ roi_set:
   runtime:
     existing_output: fail
   rois:
-    - label: SeedSphere
+    -
+      label: SeedSphere
       family: coordinate_sphere
       backend: generic_nifti
       desc: CoordinateSphere
       reference_image:
         root_ref: project_roi_root
-        pattern: fixtures/reference/sub-{subject}_ses-{session}_task-exampletask_space-MNI152NLin2009cAsym_desc-reference.nii.gz
-      coordinate: [0, -52, 26]
+        path: fixtures/reference/sub-001_ses-01_task-exampletask_space-MNI152NLin2009cAsym_desc-reference.nii.gz
+      coordinate:
+        - 0
+        - -52
+        - 26
       radius_mm: 6
 ```
 
@@ -930,38 +941,45 @@ build_functional_threshold_map_roi(
 
 ## Example: Generic NIfTI Extraction
 
-```yaml
-extraction_set:
-  name: modelA_timeseries
-  roi_set: modelA
-  targets:
-    - name: niftiTimeseries
-      backend: generic_nifti
-      desc: ModelATimeseries
-      inputs:
-        root_ref: derivative_root
-        pattern: sub-{subject}/ses-{session}/func/sub-{subject}_ses-{session}_task-exampletask_space-MNI152NLin2009cAsym_desc-preproc_bold.nii.gz
-      outputs:
-        table_desc: ModelATimeseries
-```
+Use a real scalar 3D value map and a 3D mask containing only finite
+zeros and ones. Both images must have the same shape and NIfTI spatial
+unit. Two `unknown` units can match. The selected affines must be finite
+and agree to absolute tolerance `1e-5` with zero relative tolerance.
+Verify anatomical alignment independently.
 
-Generic extraction is NIfTI summary extraction from a 3D value map and a
-3D ROI mask. It does not parse featquery output and does not run FSL.
+Generic extraction summarizes finite selected intensities, including
+zeros, in the decoded map's units. It performs no percent signal change
+conversion. Request any of `mean`, `median`, `sum`, `std`, `min`, `max`,
+`voxel_count` and `valid_voxel_count`. The population standard deviation
+(`std`, divisor N) is zero for one finite voxel.
 
-Supported metrics:
+Review `included_in_values` and `exclude_reason` in the managed QC table.
+When statistics were requested, an empty mask (`empty_mask`) or a nonempty
+mask with no finite intensities (`no_finite_voxels`) leaves the statistics
+blank in QC and excludes the row from values. Count-only requests keep
+zero counts. Recheck older tables for empty masks, nonfinite summaries and
+differences between the two voxel counts.
 
-- `mean`
-- `median`
-- `sum`
-- `std`
-- `min`
-- `max`
-- `voxel_count`
-- `valid_voxel_count`
+Extraction uses NiBabel's slope and offset with binary64 precision.
+Checks cover the mask and selected values. They reject overflow, a
+nonzero contribution lost entirely to the offset and spurious zeros
+from underflow or cancellation. Ordinary rounding can still occur.
+For integer images, one stored step must cover the binary64 spacing
+after applying a nonzero offset. Selected 64-bit integer codes must
+lie within ±`2^53`. For those codes, and for narrower integers at risk
+of cancellation, the largest absolute code times the odd part of the
+slope's binary fraction numerator must also be at most `2^53`. This
+conservative check can reject some exactly representable products.
 
-Generic extraction runs from config. If `roi_masks` are not supplied
-on the target, mask paths are inferred from the referenced `roi_set` and the
-same BIDS-like mask naming helper used during build.
+For a precision error, review the source encoding and re-export from
+the original values with an appropriate scale and offset. If a requested
+statistic overflows or a nonzero result rounds to zero, rescale the map
+or request just the statistics you need.
+
+Build `SeedSphere` using the [coordinate example](#example-coordinate-sphere-roi)
+and supply a matching 3D value map under `config/analysis/fixtures/value_maps`.
+Save this extraction set as `config/analysis/extraction_sets/generic_values.yaml`.
+The ROI label selects the mask path from the build configuration.
 
 ```yaml
 extraction_set:
@@ -978,14 +996,21 @@ extraction_set:
   runtime:
     existing_output: fail
   targets:
-    - name: GenericValues
+    -
+      name: GenericValues
       backend: generic_nifti
       desc: GenericValues
-      metrics: [mean, median, std, voxel_count, valid_voxel_count]
+      metrics:
+        - mean
+        - median
+        - std
+        - voxel_count
+        - valid_voxel_count
       inputs:
         root_ref: project_roi_root
-        pattern: fixtures/value_maps/sub-{subject}_ses-{session}_task-exampletask_desc-value_map.nii.gz
-      roi_labels: [SeedSphere]
+        path: fixtures/value_maps/sub-001_ses-01_task-exampletask_desc-value_map.nii.gz
+      roi_labels:
+        - SeedSphere
 ```
 
 ```bash
@@ -993,18 +1018,27 @@ rp analysis roi extraction run generic_values --project project-demo-roi
 rp analysis roi extraction run generic_values --project project-demo-roi --execute
 ```
 
-To extract from explicitly configured masks instead, add `roi_masks` to the
-target:
+To use an existing matching mask, keep `roi_set: coordinate_examples`
+and replace the target's `roi_labels` block with the following mapping
+at the same indentation as `inputs`. Supply the specified file under
+`config/analysis/fixtures/masks`.
 
 ```yaml
-      roi_masks:
-        - label: ManualMask
-          path: "${ROI_DERIV_ROOT:-artifacts/roi/project-demo-roi/derivatives}/roi/sub-{subject}/ses-{session}/func/sub-{subject}_ses-{session}_task-exampletask_space-MNI152NLin2009cAsym_label-ManualMask_desc-CuratedMask_mask.nii.gz"
+roi_masks:
+  -
+    label: ManualMask
+    root_ref: project_roi_root
+    path: fixtures/masks/sub-001_ses-01_task-exampletask_label-ManualMask_mask.nii.gz
 ```
 
-Callable usage:
+The Python helpers return NaN for statistics with no finite support.
+Check `valid_voxel_count` before writing a standalone row. In
+`build_extraction_result`, use `provenance` for extra metadata such as
+`subject_id`. Supply the ROI label, value description and metrics through
+their named arguments. Backend, measurement and QC fields are reserved.
 
 ```python
+from research_platform.neuro.nifti import load_nifti_image
 from research_platform.neuro.roi_extraction import (
     build_extraction_result,
     extraction_result_to_row,
@@ -1017,6 +1051,9 @@ result = build_extraction_result(
     roi_label="SeedSphere",
     value_desc="ExampleValueMap",
 )
+
+if not result.metrics["valid_voxel_count"]:
+    raise ValueError("Check the ROI mask and value image for finite overlap.")
 
 write_extraction_table(
     [extraction_result_to_row(result)],
