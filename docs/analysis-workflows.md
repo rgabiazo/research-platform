@@ -1548,6 +1548,14 @@ results. Start the managed workflow with empty `outputs/`. It saves
 command preview and designs. If any are missing or changed, preserve the
 old run and replan with a new ID.
 
+Keep each design's resolved BOLD, EV and confound files in place with
+one link per file. Managed execution repeats timing resolution with the
+same TR override, if any. Even a new matching timing sidecar can change
+the evidence and require a fresh run. Keep one BOLD image per FSL
+basename. Move competing files such as a second `.nii`, an Analyze
+pair or an extensionless copy elsewhere. These checks follow the
+design's selected paths without discovering additional runs.
+
 In direct adapter calls an identical generated `.fsf` can stay in place. To revise a
 different design at the same location, explicitly set `overwrite.design: true`
 in the stage and review the new file. Both switches take YAML booleans

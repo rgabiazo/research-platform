@@ -28,7 +28,9 @@ Each referenced fMRIPost-AROMA BIDS filter must be a regular file with
 one link and match the generated JSON exactly. The adapter accepts the
 current sorted key order and the earlier insertion order.
 
-Start the managed runner with empty `outputs/`. It records
+Start the managed runner with empty `outputs/` except for the required
+[DeepPrep BOLD-only Recon trees](../../docs/how-to/run-deepprep-on-slurm.md#check-the-execution-scope).
+The runner records
 `runtime-review.json` beside the run manifest and checks the batch,
 plan, executable preview and selected filters before use and before
 writing success markers. Dry runs permit only `--plan-only`. Even on
@@ -37,6 +39,15 @@ without running preprocessing or writing a success marker. Leave
 `--aggregate-only` to Snakemake, which supplies the unit dependencies.
 Invoked directly, it can write a completion marker without running units
 or checking their success.
+
+Keep the execution dataset stable after runtime planning. DeepPrep
+rechecks eligible T1w and BOLD inputs for each participant and task,
+or the required Recon files instead of T1w in BOLD-only mode.
+fMRIPost-AROMA rechecks matching raw and derivative BOLD files under
+the generated filters. Unit checks assume BIDS files belong under the
+correct participant directory. Initial review and aggregation scan the
+full requested scope. Transfer checks do not establish this membership.
+Review field maps, other sidecars and external dependencies separately.
 
 For missing, changed or older controls, preserve the run and choose a
 fresh ID. See [runtime plan and command preview](../../packages/research-neuro/README.md#runtime-plan-and-command-preview)

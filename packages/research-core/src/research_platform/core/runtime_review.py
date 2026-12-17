@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+from typing import Mapping
 
 from research_platform.hpc.remote import resolve_remote_run_root
 from research_platform.hpc.slurm import verify_slurm_time
@@ -243,6 +244,8 @@ def inspect_run(
         builder_options["legacy_defaults"] = defaults["tool"]
     tool = manifest["tool"]
     adapter = _adapter(tool, action, required_tool)
+    if callable(getattr(adapter, "verify_runtime_inputs", None)):
+        builder_options["managed"] = True
     output = root / "outputs"
     metadata = adapter.runtime_metadata(pipeline_defaults=defaults, output_dir=str(output))
     declared = tool["runtime_metadata"]
@@ -290,7 +293,7 @@ class Review:
             "plan_sha256": self.plan_sha256,
         }, sort_keys=True) + "\n").encode()
 
-    def check(self, *, first: bool = False) -> None:
+    def check(self, upcoming: Mapping | None = None, *, first: bool = False) -> None:
         run = self.run
         run.verify_inputs()
         if not first:
@@ -298,14 +301,20 @@ class Review:
             _same(sha256(_read(run.plan)).hexdigest(), self.plan_sha256, "runtime plan")
         preview = _read(run.preview, executable=True)
         _same(sha256(preview).hexdigest(), self.plan["command_script_sha256"], "command preview")
-        steps = self.plan["steps"] if first or self.unit is None else self.unit["steps"]
-        for step in steps:
+        unit = None if first else self.unit
+        if upcoming is not None:
+            unit = {"unit_id": upcoming["unit_id"], "steps": [upcoming]}
+        for step in (unit or self.plan)["steps"]:
             if "unit_control" in step:
                 control = step["unit_control"]
                 path = _path(control["path"], run.workspace)
                 if not path.is_relative_to(run.root / "outputs"):
                     raise ValueError("Expected a unit control under the run outputs.")
                 _same(sha256(_read(path)).hexdigest(), control["sha256"], str(path))
+        if run.builder_options.get("managed"):
+            run.adapter.verify_runtime_inputs(
+                manifest=run.manifest, workspace_root=run.workspace, plan=self.plan, unit=unit,
+            )
 
 
 def _check_selection(run: Run) -> None:
@@ -328,7 +337,10 @@ def review_plan(run: Run, unit_id: str | None) -> Review:
     fresh = not path_entry_exists(run.review)
     if fresh:
         output = run.root / "outputs"
-        if output.exists() and any(output.iterdir()):
+        # A managed builder accepting staged prerequisites must check the
+        # entire initial output boundary against its own selected units.
+        staged = run.builder_options.get("managed") and getattr(run.adapter, "checks_staged_inputs", False) is True
+        if not staged and output.exists() and any(output.iterdir()):
             raise ValueError("Expected empty outputs before the first runtime plan.")
         _check_selection(run)
         run.verify_inputs()

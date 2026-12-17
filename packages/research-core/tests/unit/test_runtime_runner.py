@@ -1,6 +1,7 @@
 """Exercise managed runners against CLI-generated runs without external processes."""
 
 from argparse import Namespace
+from contextlib import contextmanager
 from hashlib import sha256
 import importlib.util
 import io
@@ -49,7 +50,7 @@ class RuntimeRunnerTests(unittest.TestCase):
             for base, suffix in ((self.raw, ""), (self.derivative, "_space-MNI152NLin6Asym_res-2_desc-preproc")):
                 folder = base / subject / "func"
                 folder.mkdir(parents=True)
-                (folder / f"{subject}_task-rest{suffix}_bold.nii.gz").touch()
+                (folder / f"{subject}_task-rest{suffix}_bold.nii.gz").write_bytes(b"image")
             rows += subject + "\t\t\t\t  $" + "{MOCK_ROW}  \n"
         self.table.write_text(rows)
         self.runner = self.script("run_bids_preprocess")
@@ -64,8 +65,7 @@ class RuntimeRunnerTests(unittest.TestCase):
         runner.WORKSPACE_ROOT = self.workspace
         return runner
 
-    def generate(self, name="example", *, dry=False, mode="local", selectors=None):
-        tool = "fmripost_aroma"
+    def generate(self, name="example", *, dry=False, mode="local", selectors=None, tool="fmripost_aroma"):
         context = {
             "workspace_root": self.workspace, "paths": {"artifacts_root": self.workspace / "results"},
             "pipeline_root": self.pipeline, "pipeline_defaults": self.defaults,
@@ -79,6 +79,14 @@ class RuntimeRunnerTests(unittest.TestCase):
                       "source_sha256": sha256(self.table.read_bytes()).hexdigest(),
                       "rows": [{"subject_id": "sub-001"}, {"subject_id": "sub-002"}]},
         }
+        if tool == "deepprep":
+            context["dataset"].pop("input_derivative")
+            context["input_derivative_root"] = self.raw
+            context["preprocessing"].update(
+                inputs={"fs_license_file": "placeholder"},
+                tool_options={"bold_only": True, "bold_task_type": "rest"},
+                output={"unit_dir_template": "{task_id}-{subject_id}"},
+            )
         cli._plan_bids_run(Namespace(run_id=name, dry_run=dry), context=context, mode=mode,
                            connection=None, execute=False, quiet=True, selectors=selectors or {})
         self.root = self.workspace / "results/runs" / name
@@ -113,6 +121,145 @@ class RuntimeRunnerTests(unittest.TestCase):
         self.assertEqual(self.run.call_args.args[0], plan["units"][0]["steps"][0]["command"])
         self.run.assert_called_once()
         self.assertEqual(self.marker.read_text(), "unit_id=sub-001\nsteps=1\n")
+
+    def test_managed_aroma_rejects_empty_images_before_publication(self):
+        for root in (self.raw, self.derivative):
+            self.generate(f"empty-{root.name}")
+            self.run.reset_mock()
+            path = next((root / "sub-001/func").glob("*.nii.gz"))
+            path.write_bytes(b"")
+            with self.subTest(root=root):
+                self.refuse(*self.unit)
+                self.assertFalse(self.plan.exists())
+            path.write_bytes(b"image")
+
+    def test_managed_aroma_stops_before_launching_a_changed_later_step(self):
+        for root in (self.raw, self.derivative):
+            path = next((root / "sub-001/func").glob("*.nii.gz"))
+            for run in ("01", "02"):
+                path.with_name(path.name.replace("rest", f"rest_run-{run}")).write_bytes(b"image")
+            path.unlink()
+        for mode in ("unit", "full"):
+            for change in ("image", "filter", "unchanged"):
+                with self.subTest(mode=mode, change=change):
+                    self.generate(f"{mode}-{change}")
+                    self.saved["tool"]["options"] = {"runtime_grouping": "row"}
+                    write_yaml(self.manifest, self.saved)
+                    self.invoke("--plan-only")
+                    units = json.loads(self.plan.read_bytes())["units"]
+                    first, second = units[0]["steps"]
+                    selected = second["matched_runs"][0]["source_file"] if change == "image" else second["bids_filter_file"]
+
+                    def mutate(args, **kwargs):
+                        if change != "unchanged":
+                            Path(selected).write_text(f"changed-{mode}")
+                        return subprocess.CompletedProcess(args, 0)
+
+                    self.run.reset_mock()
+                    self.run.side_effect = mutate
+                    args = self.unit if mode == "unit" else ["--marker", str(self.complete)]
+                    if change == "unchanged":
+                        self.assertEqual(self.invoke(*args), 0)
+                        self.assertEqual(self.run.call_count, 2 if mode == "unit" else 3)
+                        continue
+                    with self.assertRaises(SystemExit):
+                        self.invoke(*args)
+                    self.assertEqual([call.args[0] for call in self.run.call_args_list], [first["command"]])
+                    self.assertFalse(self.marker.exists())
+                    self.assertFalse(self.complete.exists())
+
+    def test_managed_aroma_rechecks_the_selected_membership_on_both_sides(self):
+        self.invoke("--plan-only")
+        for root in (self.raw, self.derivative):
+            selected = next((root / "sub-001/func").glob("*.nii.gz"))
+            unrelated = selected.with_name(selected.name.replace("rest", "other"))
+            unrelated.touch()
+            self.assertEqual(self.invoke("--plan-only"), 0)
+            extra = selected.with_name(selected.name.replace("rest", "rest_acq-new"))
+            extra.touch()
+            with self.subTest(root=root):
+                self.refuse(*self.unit)
+            extra.unlink()
+            self.assertFalse(self.marker.exists())
+
+    def test_managed_aroma_selected_unit_and_aggregate_check_different_scopes(self):
+        self.invoke("--plan-only")
+        selected = next((self.raw / "sub-002/func").glob("*.nii.gz"))
+        (self.workspace / "alias").hardlink_to(selected)
+        with mock.patch("os.scandir", wraps=os.scandir) as scan:
+            self.assertEqual(self.invoke(*self.unit), 0)
+        visited = {Path(call.args[0]) for call in scan.call_args_list if not isinstance(call.args[0], int)}
+        for root in (self.raw, self.derivative):
+            self.assertIn(root / "sub-001/func", visited)
+            self.assertNotIn(root / "sub-002", visited)
+        self.run.reset_mock()
+        self.refuse("--aggregate-only", "--marker", str(self.complete))
+        self.assertFalse(self.complete.exists())
+
+    def test_managed_aroma_binds_inputs_before_publication_and_after_invocation(self):
+        raw = next((self.raw / "sub-001/func").glob("*.nii.gz"))
+        link = os.link
+
+        def change(source, target):
+            link(source, target)
+            if target == self.plan:
+                raw.write_bytes(b"replaced")
+
+        with mock.patch("os.link", side_effect=change):
+            self.refuse(*self.unit)
+        self.assertFalse((self.root / "runtime-review.json").exists())
+        self.generate("later")
+        self.runner = self.script("run_fmripost_aroma")
+        derivative = next((self.derivative / "sub-001/func").glob("*.nii.gz"))
+
+        def update(args, **kwargs):
+            derivative.unlink()
+            return subprocess.CompletedProcess(args, 0)
+
+        self.run.side_effect = update
+        with self.assertRaises(SystemExit):
+            self.invoke(*self.unit)
+        self.run.assert_called_once()
+        self.assertFalse(self.marker.exists())
+
+    def test_managed_aroma_rechecks_same_size_replacements_before_reuse(self):
+        for i, root in enumerate((self.raw, self.derivative)):
+            self.generate(f"changed-{i}")
+            selected = next((root / "sub-001/func").glob("*.nii.gz"))
+            selected.write_bytes(b"before")
+            self.invoke("--plan-only")
+            before = selected.stat()
+            selected.write_bytes(b"edited")
+            os.utime(selected, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.refuse("--plan-only")
+            self.refuse(*self.unit)
+
+    def test_managed_deepprep_accepts_only_staged_recon_and_binds_its_required_files(self):
+        self.generate("functional", tool="deepprep")
+        outputs = self.root / "outputs"
+        data = outputs / "deepprep_units"
+        for subject in ("sub-001", "sub-002"):
+            unit = data / f"rest-{subject}"
+            recon = unit / "Recon" / subject
+            for folder, files in {
+                "mri": "T1.mgz brainmask.mgz norm.mgz aseg.presurf.mgz aseg.mgz aparc+aseg.mgz extra.mgz",
+                "surf": "lh.pial lh.white rh.pial rh.white",
+                "label": "lh.cortex.label rh.cortex.label lh.aparc.annot rh.aparc.annot",
+            }.items():
+                (recon / folder).mkdir(parents=True)
+                for file in files.split():
+                    (recon / folder / file).write_bytes(b"example")
+        for extra in (outputs / "marker", data / "another", unit / "WorkDir", unit / "BOLD", unit / "Recon/sub-001"):
+            extra.mkdir()
+            with self.subTest(extra=extra):
+                self.refuse("--plan-only")
+                self.assertFalse(self.plan.exists())
+            extra.rmdir()
+        self.assertEqual(self.invoke("--plan-only"), 0)
+        (recon / "mri/extra.mgz").touch()
+        self.assertEqual(self.invoke("--plan-only"), 0)
+        (recon / "surf/rh.white").write_bytes(b"changed")
+        self.refuse("--unit-id", unit.name, "--marker", str(self.markers / f"{unit.name}.txt"))
 
     def test_unknown_first_unit_allows_corrected_id_without_rebuilding(self):
         other = self.markers / "SUB-001.txt"
@@ -328,8 +475,9 @@ class RuntimeRunnerTests(unittest.TestCase):
                     self.refuse("--plan-only")
                     self.assertFalse(self.plan.exists())
 
+    @contextmanager
     def select_mock_planner(self, tool):
-        """Use registered metadata and real publication, replacing only the external tool plan."""
+        """Use registered metadata and real publication with synthetic steps and no science inputs."""
         from research_platform.core import bids_run, tool_adapters
         from research_platform.neuro._runtime_controls import pending_controls, publish_files
 
@@ -384,7 +532,10 @@ class RuntimeRunnerTests(unittest.TestCase):
             publish_files(pending_controls(plan))
             return plan
 
-        return mock.patch.object(type(adapter), "build_runtime_plan", side_effect=build)
+        with mock.patch.object(type(adapter), "verify_runtime_inputs"), mock.patch.object(
+            type(adapter), "build_runtime_plan", side_effect=build,
+        ) as planner:
+            yield planner
 
     def test_preparation_whole_plan_and_unit_dispatch_across_scripts(self):
         for script, tool in (("run_bids_analysis", "feat"), ("run_bids_preprocess", "deepprep"),

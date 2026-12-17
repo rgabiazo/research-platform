@@ -32,6 +32,11 @@ review without running FEAT or writing a success marker. Leave
 Invoked directly, it can write a completion marker without running units
 or checking their success.
 
+The managed runner rechecks each selected BOLD file, its timing
+sources, EVs and any supplied confounds. It repeats timing resolution
+and checks for competing FSL image names without rediscovering runs.
+Keep these files and paths stable on the execution host.
+
 Keep the review and controls together. Preserve incomplete or older
 runs and choose a fresh run ID for changes.
 See [runtime plan and command preview](../../packages/research-neuro/README.md#runtime-plan-and-command-preview)

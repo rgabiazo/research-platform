@@ -20,6 +20,7 @@ from ..._bold import RUN_FIELDS
 from ..._container import manifest_profile
 from ..._runtime_controls import pending_controls, publish_files, write_preview, write_runtime_plan as write_runtime_plan
 from ..._runtime_files import completion_markers, output_path, reserve_targets
+from ..._runtime_inputs import input_sha256, verify_input_sha256
 from .models import (
     FeatFirstLevelModel,
     FeatFirstLevelPlan,
@@ -31,7 +32,7 @@ from .models import (
 )
 from .selection import resolve_first_level_inputs
 from .settings import design_settings, empty_ev_policy, validate_volume_count
-from ..timing import resolve_timing
+from ..timing import Timing, resolve_timing
 from ..common import (
     FslRuntimeBackendSpec,
     build_fsl_container_prepare_shell,
@@ -41,6 +42,7 @@ from ..common import (
     normalize_entity_label,
     resolve_fsl_container_runtime_image,
     resolve_fsl_runtime_backend,
+    unique_nifti_path,
 )
 
 
@@ -50,6 +52,7 @@ def build_runtime_plan(
     workspace_root: str,
     plan_path: str,
     command_script_path: str,
+    managed: bool = False,
 ) -> dict[str, Any]:
     analysis_block = manifest.get("analysis", {})
     stage_name = str(analysis_block.get("stage", "")).strip()
@@ -120,17 +123,12 @@ def build_runtime_plan(
     outputs.check_inputs(inputs)
     prior_designs = {path: _design_stat(path) for _, _, path in targets}
     timings = [
-        resolve_timing(
-            resolved["bold_path"],
-            override_tr=settings.get("tr"),
-            metadata_search_roots=[derivative_root],
-            raw_root=dataset_root,
-        )
+        _input_timing(resolved, settings, derivative_root, dataset_root, managed=managed)
         for resolved in resolved_inputs
     ]
-    for timing in timings:
+    for timing, _ in timings:
         validate_volume_count(timing.nvols, settings["delete_vols"])
-    sidecars = {path for timing in timings for path, _ in timing.metadata}
+    sidecars = {path for timing, _ in timings for path, _ in timing.metadata}
     outputs.check_inputs(sidecars | {path.resolve() for path in sidecars})
 
     backend_spec = _resolve_feat_runtime_backend(manifest)
@@ -150,7 +148,7 @@ def build_runtime_plan(
     environment_key = "container_env" if backend_spec.container else "env"
     designs: list[tuple[Path, str]] = []
 
-    for resolved, timing, (unit_label, out_dir, fsf_path) in zip(resolved_inputs, timings, targets, strict=True):
+    for resolved, (timing, digest), (unit_label, out_dir, fsf_path) in zip(resolved_inputs, timings, targets, strict=True):
         nvols, tr = timing.nvols, timing.tr_seconds
         ev_paths_by_name = {name: Path(path).resolve() for name, path in resolved["ev_paths_by_name"].items()}
         empty_evs, ev_problems = inspect_ev_files(
@@ -241,6 +239,8 @@ def build_runtime_plan(
                 "image_root": backend_spec.container.image_root,
             }
             step["container"] = image_details
+        if managed:
+            step["input_sha256"] = digest
         steps.append(step)
         units.append(
             {
@@ -290,6 +290,36 @@ def build_runtime_plan(
                 staged.replace(path)
     publish_files(controls)
     return plan
+
+
+def _input_timing(
+    inputs: Mapping, settings: Mapping, derivative: Path, dataset: Path, *, managed: bool,
+) -> tuple[Timing, str]:
+    bold = Path(inputs["bold_path"])
+    digest = ""
+    if managed:
+        text = [Path(path) for path in inputs["ev_paths_by_name"].values()]
+        if inputs.get("confounds_path"):
+            text.append(Path(inputs["confounds_path"]))
+        digest = input_sha256([bold], text=text)
+        unique_nifti_path(bold, tool="FEAT")
+    timing = resolve_timing(
+        bold, override_tr=settings.get("tr"), metadata_search_roots=[derivative], raw_root=dataset,
+    )
+    if managed and timing.metadata:
+        digest = input_sha256(text=(path for path, _ in timing.metadata), prior=digest)
+    return timing, digest
+
+
+def verify_runtime_inputs(*, manifest: Mapping, workspace_root: Path, plan: dict, unit: dict | None) -> None:
+    settings = design_settings(manifest["analysis"]["stage_config"].get("settings", {}))
+    derivative = _resolve_manifest_path(workspace_root, manifest["dataset"]["derivative_root"])
+    dataset = _resolve_manifest_path(workspace_root, manifest["dataset"]["root"])
+    for step in (unit or plan)["steps"]:
+        timing, digest = _input_timing(step, settings, derivative, dataset, managed=True)
+        if timing.as_dict() != step["timing"]:
+            raise ValueError(f"FEAT timing changed for {step['bold_path']}. Check the header and sidecars.")
+        verify_input_sha256(step, digest)
 
 
 def _products(model: FeatFirstLevelModel, waves: int, output_type: str) -> list[str]:

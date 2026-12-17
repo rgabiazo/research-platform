@@ -7,12 +7,14 @@ from typing import Any, Mapping
 
 from research_platform.utils.text import optional_text as _optional_text
 
-from .command import build_runtime_plan, compact_batch_columns, output_data_name, validate_runtime_profile
+from .command import build_runtime_plan, compact_batch_columns, output_data_name, validate_runtime_profile, verify_runtime_inputs
 from .scope import resolve_scope, runtime_units, validate_tool_options
 from .selection import discover_batch_rows, expected_remote_input_files, expected_remote_input_pairs
 
 
 class DeepPrepAdapter:
+    checks_staged_inputs = True
+    verify_runtime_inputs = staticmethod(verify_runtime_inputs)
     fill_blank_batch_fields = ("task_id",)
     verification_scope_note = (
         "Checked projected paths only. DeepPrep selects all eligible sessions and runs at execution, "
@@ -153,12 +155,14 @@ class DeepPrepAdapter:
         workspace_root: str,
         plan_path: str,
         command_script_path: str,
+        managed: bool = False,
     ) -> dict[str, Any]:
         return build_runtime_plan(
             manifest=manifest,
             workspace_root=workspace_root,
             plan_path=plan_path,
             command_script_path=command_script_path,
+            managed=managed,
         )
 
     def sync_entries(

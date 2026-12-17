@@ -14,6 +14,7 @@ import re
 import subprocess
 
 from ._process import process_returncode
+from .common import _FSL_SUFFIXES, _image_stem, unique_nifti_path
 
 
 CommandRunner = Callable[[Sequence[str]], Any]
@@ -22,11 +23,6 @@ SUPPORTED_FEATQUERY_METRICS = frozenset({"percent_signal_change", "mean_cope", "
 
 _SAFE_OUTPUT_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 _COPE = re.compile(r"((?:stats/)?cope(?P<index>[1-9][0-9]*))(\.nii(?:\.gz)?)?")
-_FSL_SUFFIXES = tuple(
-    image + compression
-    for image in (".nii", ".hdr", ".img")
-    for compression in ("", ".gz", ".bz2", ".zst")
-)
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
@@ -192,10 +188,6 @@ def execute_featquery_command_plan(
     return plan.report_path
 
 
-def _image_stem(path: Path) -> Path:
-    return path.with_name(re.sub(r"\.nii(?:\.gz)?$", "", path.name))
-
-
 def _conflicts_with_image(output: Path, image: Path) -> bool:
     # A new directory can become a competing FSL lookup even on a later query.
     output = Path(str(output).casefold())
@@ -207,16 +199,7 @@ def _conflicts_with_image(output: Path, image: Path) -> bool:
 
 
 def _nifti_input(path: Path) -> Path:
-    stem = _image_stem(path)
-    if stem == path and path.name.lower().endswith(_FSL_SUFFIXES):
-        raise ValueError(f"Unsupported featquery input {path}. Select a .nii or .nii.gz image.")
-    if stem.is_symlink() or stem.exists():
-        raise ValueError(f"Ambiguous featquery input. Move the competing extensionless path {stem}.")
-    choices = (Path(f"{stem}{suffix}") for suffix in _FSL_SUFFIXES)
-    found = [item for item in choices if item.is_symlink() or item.exists()]
-    if len(found) != 1 or path not in (stem, found[0]) or not found[0].name.endswith((".nii", ".nii.gz")):
-        raise ValueError(f"Keep one matching .nii or .nii.gz image for {path}. Check for missing or competing files.")
-    image = found[0]
+    image = unique_nifti_path(path, tool="featquery")
     if image.resolve(strict=True) != image or not image.is_file() or not image.stat().st_size:
         raise ValueError(f"Expected a nonempty regular NIfTI file without links for {path}.")
     return image

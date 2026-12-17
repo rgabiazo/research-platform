@@ -19,7 +19,7 @@ from .command import (
     build_batch_runtime_plan,
     denoising_method,
 )
-from .selection import discover_batch_rows, expected_remote_input_files, expected_remote_input_pairs
+from .selection import discover_batch_rows, expected_remote_input_files, expected_remote_input_pairs, verify_runtime_inputs
 
 _ALLOWED_TOOL_OPTIONS = frozenset(
     {
@@ -35,6 +35,7 @@ _ALLOWED_RUNTIME_GROUPINGS = frozenset({"compatible", "row"})
 
 
 class FmripostAromaAdapter:
+    verify_runtime_inputs = staticmethod(verify_runtime_inputs)
     fill_blank_batch_fields = ("session_id", "task_id", "run_id")
     verification_scope_note = (
         "derivative paths only. Raw BOLD availability is unchecked until runtime planning on the execution host."
@@ -228,6 +229,7 @@ class FmripostAromaAdapter:
         plan_path: str,
         command_script_path: str,
         legacy_defaults: dict[str, Any] | None = None,
+        managed: bool = False,
     ) -> dict[str, Any]:
         import os
 
@@ -272,6 +274,7 @@ class FmripostAromaAdapter:
             batch_path=batch_path,
             completion_markers=tuple(completion_markers(manifest, workspace_root)),
             _publish_controls=True,
+            _managed=managed,
             output_root=Path(workspace_root) / manifest["execution"]["output_dir"],
             work_root=Path(workspace_root) / manifest["execution"]["work_dir"],
             plan_path=plan_path,

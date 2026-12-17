@@ -16,7 +16,7 @@ from .authoring import (
     summarize_model_document,
     validate_model_document,
 )
-from .runtime import build_runtime_plan
+from .runtime import build_runtime_plan, verify_runtime_inputs
 from .settings import design_settings, empty_ev_policy, update_design_settings
 from .selection import (
     discover_batch_rows,
@@ -42,6 +42,7 @@ _SUPPORTED_SCAFFOLD_TEMPLATES = frozenset(
 
 
 class FeatAnalysisAdapter:
+    verify_runtime_inputs = staticmethod(verify_runtime_inputs)
     configure_first_level_inputs = staticmethod(configure_first_level_inputs)
 
     @staticmethod
@@ -205,12 +206,14 @@ class FeatAnalysisAdapter:
         workspace_root: str,
         plan_path: str,
         command_script_path: str,
+        managed: bool = False,
     ) -> dict[str, Any]:
         return build_runtime_plan(
             manifest=manifest,
             workspace_root=workspace_root,
             plan_path=plan_path,
             command_script_path=command_script_path,
+            managed=managed,
         )
 
     def build_publish_back_scaffold(

@@ -83,6 +83,25 @@ A crash or I/O failure may leave support files or incomplete controls.
 Preserve them for diagnosis and choose a fresh run if an exact repeat
 is unavailable. A matching pair alone cannot prove the inputs or results.
 
+The managed BIDS runners record `step.input_sha256` on the execution
+host. This digest covers selected paths and file revisions (device,
+inode, size, modification and change times in nanoseconds). FEAT also
+hashes EV, confound and observed timing metadata bytes. Selected images
+and required Recon files must be nonempty and use file revisions only.
+FEAT still accepts empty EVs under `empty_ev_policy: as_zero`.
+Keep these inputs stable, with
+one link per file and real parent directories. Copies, scratch moves
+or different filesystem views across compute nodes can invalidate the
+review. Preserve the old run and choose a fresh ID if inputs change.
+
+Each unit check covers its own steps. Plan review and aggregation cover
+all units. Between commands the runner rechecks run controls and the
+next step's selected inputs and design or filter, where applicable.
+These checks assume an exclusive workspace. They cannot
+detect every change during a command, authenticate unrecorded sidecars
+or external dependencies, or validate scientific results. Direct Python
+process execution does not perform the managed review.
+
 For Python callers, `build_batch_runtime_plan` for fMRIPost-AROMA normally
 prepares filters and returns the plan without writing the pair.
 `write_runtime_plan` and `write_command_script` each publish one file

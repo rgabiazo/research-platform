@@ -3,6 +3,7 @@ from __future__ import annotations
 from hashlib import sha256
 import gzip
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -490,6 +491,85 @@ class FeatRuntimeBackendTests(unittest.TestCase):
             path.write_text("".join(f"{i} 0\n" for i in range(10 + delete, 15)))
             paths.append(path)
         return args, paths, design
+
+    def test_managed_input_replay_keeps_explicit_images_timings_and_text(self):
+        from research_platform.neuro.fsl.feat.adapter import FeatAnalysisAdapter
+
+        adapter = FeatAnalysisAdapter()
+        for change in ("ev", "confound", "sidecar", "new-metadata", "bold"):
+            with self.subTest(change=change):
+                args, confounds, _ = self.confound_batch()
+                plan = adapter.build_runtime_plan(**args, managed=True)
+                step = plan["steps"][1]
+                review = dict(plan=plan, workspace_root=args["workspace_root"], manifest=args["manifest"])
+                adapter.verify_runtime_inputs(**review, unit=None)
+                metadata = Path(step["timing"]["metadata"][0]["path"])
+                if change == "new-metadata":
+                    Path(step["bold_path"].removesuffix(".nii.gz") + ".json").write_bytes(metadata.read_bytes())
+                else:
+                    path = {
+                        "ev": Path(step["ev_paths_by_name"]["condition_a"]),
+                        "confound": confounds[1], "sidecar": metadata, "bold": Path(step["bold_path"]),
+                    }[change]
+                    before = path.stat()
+                    data = path.read_bytes()
+                    if change in ("ev", "confound"):
+                        data = b"2" + data[1:]
+                    path.write_bytes(data)
+                    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                adapter.verify_runtime_inputs(**review, unit=plan["units"][0])
+                with self.assertRaisesRegex(ValueError, "changed|timing"):
+                    adapter.verify_runtime_inputs(**review, unit=None)
+
+    def test_managed_input_replay_accepts_an_explicit_zero_event_column(self):
+        from research_platform.neuro.fsl.feat.adapter import FeatAnalysisAdapter
+
+        args, _, _ = self.timing_batch()
+        analysis = args["manifest"]["analysis"]
+        analysis["stage_config"]["validation"]["empty_ev_policy"] = "as_zero"
+        evs = Path(analysis["input_roots"]["evs"]["path"])
+        next(evs.rglob("*run-01_desc-condition_a_events.txt")).write_bytes(b"")
+        adapter = FeatAnalysisAdapter()
+        plan = adapter.build_runtime_plan(**args, managed=True)
+        self.assertEqual(plan["steps"][0]["empty_evs"], ["condition_a"])
+        adapter.verify_runtime_inputs(plan=plan, workspace_root=args["workspace_root"], manifest=args["manifest"], unit=None)
+
+    def test_managed_input_replay_uses_the_files_seen_before_design_preflight(self):
+        from research_platform.neuro.fsl.feat.adapter import FeatAnalysisAdapter
+
+        adapter = FeatAnalysisAdapter()
+        args, confounds, _ = self.confound_batch()
+
+        def change_during_preflight(path, **kwargs):
+            confounds[0].write_text("5 0\n" * 5)
+            return True, "synthetic"
+
+        with mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", change_during_preflight):
+            plan = adapter.build_runtime_plan(**args, managed=True)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            adapter.verify_runtime_inputs(plan=plan, workspace_root=args["workspace_root"], manifest=args["manifest"], unit=None)
+
+    def test_managed_input_replay_detects_fsl_ambiguity_at_planning_and_review(self):
+        from research_platform.neuro.fsl.feat.adapter import FeatAnalysisAdapter
+
+        adapter = FeatAnalysisAdapter()
+        args, _, design = self.timing_batch()
+        root = Path(args["workspace_root"])
+        stem = str(next(root.rglob("*run-01*.nii.gz"))).removesuffix(".nii.gz")
+        alternate = Path(stem + ".nii")
+        alternate.touch()
+        with self.assertRaisesRegex(ValueError, "competing"):
+            adapter.build_runtime_plan(**args, managed=True)
+        self.assertFalse(design.exists())
+        alternate.unlink()
+        Path(stem + ".nii.backup").touch()
+        plan = adapter.build_runtime_plan(**args, managed=True)
+        for suffix in ("", ".nii.bz2", ".img.zst", ".hdr.gz"):
+            path = Path(stem + suffix)
+            path.symlink_to(root / "absent")
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, "competing"):
+                adapter.verify_runtime_inputs(plan=plan, workspace_root=root, manifest=args["manifest"], unit=None)
+            path.unlink()
 
     def test_later_input_or_preflight_error_preserves_every_design(self):
         args, confounds, first = self.confound_batch()

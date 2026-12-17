@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import runtime_review
 from .run_lifecycle import path_entry_exists
-from .runtime_plan import _validate_unit_id, execute_runtime_plan_steps, runtime_plan_units, write_runtime_plan_marker
+from .runtime_plan import _execute_steps, _validate_unit_id, runtime_plan_units, write_runtime_plan_marker
 
 
 def _arguments(argv: list[str] | None) -> argparse.Namespace:
@@ -33,9 +33,10 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
-def _execute_preprocessing(plan: dict, *, cwd: Path) -> int:
+def _execute_preprocessing(plan: dict, *, cwd: Path, review: runtime_review.Review | None = None) -> int:
     units = runtime_plan_units(plan, require_generated=True)
-    return execute_runtime_plan_steps([step for unit in units for step in unit["steps"]], cwd=cwd)
+    steps = [step for unit in units for step in unit["steps"]]
+    return _execute_steps(steps, cwd=cwd, before_later_step=review.check if review else None)
 
 
 def _execute(review: runtime_review.Review, marker: Path, args: argparse.Namespace, action: str) -> int:
@@ -46,7 +47,7 @@ def _execute(review: runtime_review.Review, marker: Path, args: argparse.Namespa
         if path_entry_exists(ready):
             runtime_review._read(ready)
         else:
-            code = execute_runtime_plan_steps([prep], cwd=run.workspace)
+            code = _execute_steps([prep], cwd=run.workspace)
             if code:
                 return code
             review.check()
@@ -59,14 +60,14 @@ def _execute(review: runtime_review.Review, marker: Path, args: argparse.Namespa
     elif review.unit:
         steps = review.unit["steps"]
         counts = {"step_count": len(steps), "unit_id": args.unit_id}
-        code = execute_runtime_plan_steps(steps, cwd=run.workspace)
+        code = _execute_steps(steps, cwd=run.workspace, before_later_step=review.check)
         if code:
             return code
     else:
         counts = {"step_count": len(plan["steps"]), "unit_count": len(plan["units"])}
         if not args.aggregate_only:
-            code = (_execute_preprocessing(plan, cwd=run.workspace) if action == "preprocess"
-                    else execute_runtime_plan_steps(plan["steps"], cwd=run.workspace))
+            code = (_execute_preprocessing(plan, cwd=run.workspace, review=review) if action == "preprocess"
+                    else _execute_steps(plan["steps"], cwd=run.workspace, before_later_step=review.check))
             if code:
                 return code
     review.check()

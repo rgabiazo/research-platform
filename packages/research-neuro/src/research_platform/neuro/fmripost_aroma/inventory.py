@@ -42,15 +42,18 @@ def _key(name: str, value: str) -> str:
     return (value.lstrip("0") or "0") if name == "run_id" and value else value.casefold()
 
 
-def _candidates(root: Path, derivative_root: Path | None, subjects: set[str]) -> Iterator[Path]:
+def _candidates(root: Path, derivative_root: Path | None, subjects: set[str], *, unit_only: bool) -> Iterator[Path]:
     raw = derivative_root is not None
     excluded = (*_EXCLUDED_ROOTS, "derivatives")
 
+    def include_root_name(name: str) -> bool:
+        if "" in subjects or not re.fullmatch(r"sub-[a-zA-Z0-9+]+", name):
+            return True
+        return name[4:].casefold() in subjects
+
     def in_scope(directory: Path) -> bool:
         parts = directory.relative_to(root).parts
-        if "" in subjects or not parts or not re.fullmatch(r"sub-[a-zA-Z0-9+]+", parts[0]):
-            return True
-        return parts[0][4:].casefold() in subjects
+        return not parts or include_root_name(parts[0])
 
     def scan_error(exc: OSError) -> None:
         directory = Path(exc.filename) if exc.filename else root
@@ -64,6 +67,7 @@ def _candidates(root: Path, derivative_root: Path | None, subjects: set[str]) ->
         dirs[:] = [
             name for name in dirs
             if not (folder == root and name in excluded) and folder / name != derivative_root
+            and (not unit_only or folder != root or include_root_name(name))
         ]
         for name in dirs:
             child = folder / name
@@ -125,6 +129,7 @@ def _read_run(path: Path, root: Path, *, raw: bool, require_func: bool) -> Deriv
 def inventory(
     root: Path, requests: Sequence[Mapping[str, Sequence[str]]], *,
     derivative_root: Path | None = None, require_func: bool = False,
+    unit_only: bool = False,
 ) -> list[list[DerivativeRun]]:
     """Read the tree once. A supplied derivative_root selects the raw query."""
     groups: list[list[DerivativeRun]] = [[] for _ in requests]
@@ -138,7 +143,7 @@ def inventory(
 
     seen: dict[tuple[int, int], Path] = {}
     related = defaultdict(dict)
-    for path in _candidates(root, derivative_root, set(by_subject)):
+    for path in _candidates(root, derivative_root, set(by_subject), unit_only=unit_only):
         # Scope before strict parsing, preserving repeated labels for diagnostics.
         labels: dict[str, set[str]] = defaultdict(set)
         for token in path.name.lstrip(".").split("_")[:-1]:

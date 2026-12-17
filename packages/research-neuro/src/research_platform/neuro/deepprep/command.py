@@ -19,6 +19,7 @@ from .._container import (
 )
 from .._runtime_controls import pending_controls, publish_files, write_preview, write_runtime_plan as write_runtime_plan
 from .._runtime_files import check_preprocessing_outputs, completion_markers, output_path, runtime_directory
+from .._runtime_inputs import input_sha256, verify_input_sha256
 from .scope import option_enabled, resolve_scope, runtime_units as _runtime_units_from_rows
 from .selection import inventory
 
@@ -56,6 +57,7 @@ def build_runtime_plan(
     workspace_root: str | Path,
     plan_path: str | Path,
     command_script_path: str | Path,
+    managed: bool = False,
 ) -> dict[str, Any]:
     workspace_root_path = Path(workspace_root).absolute()
     tool = manifest.get("tool", {})
@@ -79,6 +81,8 @@ def build_runtime_plan(
     plan_path_obj = output_path(plan_path)
     command_script_path_obj = output_path(command_script_path)
     _check_roles(raw_bids_root, output_root, work_root)
+    if managed:
+        _check_initial_outputs(output_data_root, units if scope.bold_only else [])
     inputs = inventory(raw_bids_root, scope, units=units)
     runtime_resources = _resolve_runtime_resources(manifest.get("resources"))
     runtime_backend = _resolve_runtime_backend(manifest)
@@ -115,8 +119,8 @@ def build_runtime_plan(
             raise ValueError(f"Missing DeepPrep {required} .nii.gz inputs for {key} under {raw_bids_root}. Rediscover.")
         if scope.bold_only:
             files["recon"] = _recon_files(unit_output_root, key[0])
-        for paths in files.values():
-            protected.update(paths)
+        selected = [path for paths in files.values() for path in paths]
+        protected.update(selected)
         directories.append(unit_work_root)
         for child in ("home", "nextflow", "nextflow-work", "tmp"):
             directories.append(unit_output_root / "WorkDir" / child)
@@ -159,6 +163,8 @@ def build_runtime_plan(
                 "command": command,
             }
         )
+        if managed:
+            steps[-1]["input_sha256"] = input_sha256(selected)
 
     units = _build_plan_units(steps, marker_root=unit_marker_root)
     plan = {
@@ -197,6 +203,47 @@ def build_runtime_plan(
         directory.mkdir(parents=True, exist_ok=True)
     publish_files(controls)
     return plan
+
+
+def _check_initial_outputs(data: Path, units: list[dict]) -> None:
+    """Only bold_only may start with the selected units' Recon trees."""
+    def expect(directory: Path, names: set[str]) -> None:
+        for entry in directory.iterdir():
+            if entry.name not in names or not stat.S_ISDIR(entry.lstat().st_mode):
+                raise ValueError(
+                    f"Unexpected path {entry}. Start with empty outputs except for the selected bold_only Recon trees."
+                )
+            names.remove(entry.name)
+        if names:
+            raise ValueError(f"Missing pre-staged DeepPrep bold_only Recon input directory: {directory / min(names)}")
+
+    if not data.parent.exists():
+        return  # Required files are checked separately by _recon_files.
+    expect(data.parent, {data.name} if units else set())
+    if units:
+        expect(data, {unit["unit_id"] for unit in units})
+        for unit in units:
+            output = data / unit["unit_id"]
+            expect(output, {"Recon"})
+            expect(output / "Recon", {f"sub-{unit['subject_label']}"})
+
+
+def verify_runtime_inputs(*, manifest: Mapping, workspace_root: Path, plan: dict, unit: dict | None) -> None:
+    scope = resolve_scope(
+        manifest["tool"].get("options", {}), manifest.get("selection", {}), filters=manifest["batch"].get("filters"),
+    )
+    steps = (unit or plan)["steps"]
+    units = [
+        {"subject_label": step["subject_id"].removeprefix("sub-"), "task_label": step["task_id"].removeprefix("task-")}
+        for step in steps
+    ]
+    inputs = inventory(runtime_directory(plan["raw_bids_root"]), scope, units=units)
+    for step, labels in zip(steps, units, strict=True):
+        subject = labels["subject_label"]
+        files = inputs.get((subject, labels["task_label"]), {})
+        if scope.bold_only:
+            files["recon"] = _recon_files(Path(step["output_dir"]), subject)
+        verify_input_sha256(step, input_sha256(path for paths in files.values() for path in paths))
 
 
 def _products(subject: str, bold: Sequence[Path], options: Mapping[str, Any]) -> list[str]:

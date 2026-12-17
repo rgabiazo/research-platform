@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 import unicodedata
 
 
@@ -242,6 +242,13 @@ def _matches_command(actual: object, expected: tuple[str, ...]) -> bool:
 def execute_runtime_plan_steps(
     steps: Sequence[Mapping[str, Any]], *, cwd: str | Path, container_prep: Mapping[str, Any] | None = None,
 ) -> int:
+    return _execute_steps(steps, cwd=cwd, container_prep=container_prep)
+
+
+def _execute_steps(
+    steps: Sequence[Mapping[str, Any]], *, cwd: str | Path, container_prep: Mapping[str, Any] | None = None,
+    before_later_step: Callable[[Mapping[str, Any]], None] | None = None,
+) -> int:
     if not _is_sequence(steps):
         raise ValueError("Runtime plan steps must be a sequence of objects.")
     if not steps:
@@ -250,12 +257,14 @@ def execute_runtime_plan_steps(
     # Snapshot only explicit overrides. Inherit the process environment at each launch.
     checked = []
     if container_prep is not None:
-        checked.append(_checked_step(container_prep, "container_prep"))
+        checked.append((container_prep, *_checked_step(container_prep, "container_prep")))
     for index, step in enumerate(steps):
-        checked.append(_checked_step(step, f"steps[{index}]"))
+        checked.append((step, *_checked_step(step, f"steps[{index}]")))
 
     directory = Path(cwd)
-    for field, command, overrides in checked:
+    for index, (step, field, command, overrides) in enumerate(checked):
+        if index and before_later_step is not None:
+            before_later_step(step)
         env = {**os.environ, **overrides} if overrides is not None else None
         issued = list(command)
         try:

@@ -14,6 +14,37 @@ from research_platform.utils.text import optional_text as _optional_text
 from .._container import check_apptainer_environment, profile_environment, selected_profile
 from .timing import resolve_timing
 
+_FSL_SUFFIXES = tuple(
+    image + compression
+    for image in (".nii", ".hdr", ".img")
+    for compression in ("", ".gz", ".bz2", ".zst")
+)
+
+
+def _image_stem(path: Path) -> Path:
+    return path.with_name(re.sub(r"\.nii(?:\.gz)?$", "", path.name))
+
+
+def unique_nifti_path(path: Path, *, tool: str) -> Path:
+    """Reject competing FSL lookup names, including dangling links."""
+    stem = _image_stem(path)
+    if stem == path and path.name.lower().endswith(_FSL_SUFFIXES):
+        raise ValueError(f"Unsupported {tool} input {path}. Select a .nii or .nii.gz image.")
+    found = []
+    for suffix in ("", *_FSL_SUFFIXES):
+        candidate = Path(f"{stem}{suffix}")
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if not suffix:
+            raise ValueError(f"Ambiguous {tool} input. Move the competing extensionless path {stem}.")
+        found.append(candidate)
+    if len(found) != 1 or path not in (stem, found[0]) or not found[0].name.endswith((".nii", ".nii.gz")):
+        raise ValueError(f"Keep one matching .nii or .nii.gz image for {path}. Check for missing or competing files.")
+    return found[0]
+
+
 _PLACEHOLDER_PATTERN = re.compile(r"{([A-Za-z0-9_]+)}")
 _ENTITY_PATTERNS = (
     ("subject_id", "sub"),

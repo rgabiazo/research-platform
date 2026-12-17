@@ -8,6 +8,8 @@ from typing import Any, Mapping, Sequence
 from research_platform.core import bids_batches
 from research_platform.core.tool_adapters import project_remote_inputs
 
+from .._runtime_files import runtime_directory
+from .._runtime_inputs import input_sha256, verify_input_sha256
 from .inventory import DerivativeRun, check_filter_label, inventory
 
 _UNSUPPORTED = {
@@ -113,19 +115,39 @@ def selected_runs(
     return result
 
 
-def verify_raw_inputs(root: Path, derivative_root: Path, steps: Sequence[Mapping[str, Any]]) -> set[Path]:
+def verify_raw_inputs(
+    root: Path, derivative_root: Path, steps: Sequence[dict], *, managed: bool = False,
+) -> set[Path]:
+    protected = set()
+    for step, files in zip(steps, _step_files(root, derivative_root, steps), strict=True):
+        protected.update(files)
+        if managed:
+            step["input_sha256"] = input_sha256(files)
+    return protected
+
+
+def _step_files(
+    root: Path, derivative_root: Path, steps: Sequence[Mapping[str, Any]], *, replay: bool = False, unit_only: bool = False,
+) -> list[set[Path]]:
+    """Return both sides of each step's filter, rechecking derivatives when reopening a plan."""
     queries = []
-    derivatives = {}
     for step in steps:
         payload = step["bids_filter"]
         query = {field: payload[key] for field, key in _FILTER_ENTITY_MAP if key in payload}
         query["subject_id"] = [normalize_entity_label(step["subject_id"], "sub")]
         queries.append(query)
+    if replay:
+        current = inventory(derivative_root, queries, require_func=True, unit_only=unit_only)
+        for step, runs in zip(steps, current, strict=True):
+            if set(runs) != {DerivativeRun(**run) for run in step["matched_runs"]}:
+                raise ValueError(f"Derivative BOLD inputs changed for {step['unit_id']} and filter {step['bids_filter']}.")
+    groups = inventory(root, queries, derivative_root=derivative_root, unit_only=unit_only)
+    derivatives = {}
+    for step in steps:
         for run in step["matched_runs"]:
             info = Path(run["source_file"]).stat()
             derivatives[info.st_dev, info.st_ino] = run["source_file"]
-    groups = inventory(root, queries, derivative_root=derivative_root)
-    inputs = set(map(Path, derivatives.values()))
+    inputs = []
     for step, matched in zip(steps, groups, strict=True):
         expected = {DerivativeRun(**run).identity: run["source_file"] for run in step["matched_runs"]}
         actual = {run.identity: run.source_file for run in matched}
@@ -136,13 +158,23 @@ def verify_raw_inputs(root: Path, derivative_root: Path, steps: Sequence[Mapping
                 f"Check raw functional BOLD files under {root} for {step['subject_id']} and "
                 f"filter {step['bids_filter']}. Missing raw counterparts for {missing}, extra raw matches {extra}."
             )
+        inputs.append({Path(path) for path in (*expected.values(), *actual.values())})
         for path in actual.values():
-            inputs.add(Path(path))
             info = Path(path).stat()
             alias = derivatives.get((info.st_dev, info.st_ino))
             if alias:
                 raise ValueError(f"Use distinct raw and derivative BOLD files: {path}, {alias}")
     return inputs
+
+
+def verify_runtime_inputs(*, manifest: Mapping, workspace_root: Path, plan: dict, unit: dict | None) -> None:
+    steps = (unit or plan)["steps"]
+    selected = _step_files(
+        runtime_directory(plan["raw_bids_root"]), runtime_directory(plan["derivative_root"]), steps,
+        replay=True, unit_only=unit is not None,
+    )
+    for step, files in zip(steps, selected, strict=True):
+        verify_input_sha256(step, input_sha256(files))
 
 
 def expected_remote_input_files(

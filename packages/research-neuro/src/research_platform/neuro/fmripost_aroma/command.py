@@ -114,6 +114,7 @@ def build_batch_runtime_plan(
     batch_path: Path | None = None,
     completion_markers: Sequence[Path] = (),
     _publish_controls: bool = False,
+    _managed: bool = False,
 ) -> dict[str, Any]:
     raw_root_path = Path(raw_bids_root).resolve()
     derivative_root_path = Path(derivative_root).resolve()
@@ -231,6 +232,7 @@ def build_batch_runtime_plan(
             }
         )
 
+    protected = verify_raw_inputs(raw_root_path, derivative_root_path, selected_steps, managed=_managed)
     units = _build_runtime_units(selected_steps, marker_root=unit_marker_root)
     plan = {
         "tool": "fmripost_aroma",
@@ -260,7 +262,6 @@ def build_batch_runtime_plan(
         "skipped_rows": [],
     }
     runtime_plan_units(plan, require_generated=True)
-    protected = verify_raw_inputs(raw_root_path, derivative_root_path, selected_steps)
     if batch_path is not None:
         protected.add(batch_path)
     directories = [output_data_root, unit_marker_root, templateflow_root]

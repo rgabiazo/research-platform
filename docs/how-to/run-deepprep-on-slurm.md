@@ -262,8 +262,17 @@ blocks its exclusive reservation. To plan a BOLD-only job, follow
 [separate staging and submission](hpc-setup.md#separate-staging-and-submission).
 After successful staging reserves the remote run, provide Recon on the
 execution host before standalone submission. Keep the staged controls
-unchanged. The runtime planner checks the pre-staged files. Live execution
-of this sequence remains unverified.
+unchanged. Only the selected units' Recon trees may be present under
+`outputs/` before the first runtime plan. Additional reconstruction files
+inside each selected subject's tree are fine. Prior `WorkDir`, `BOLD`,
+other units or old markers require a fresh run. Live execution of this
+sequence remains unverified.
+
+Keep the required Recon files and selected raw images stable from
+runtime planning through aggregation. The managed runner rechecks
+file revisions and the selected T1w and BOLD inventory as applicable
+to the mode. Transfer checks are separate. Review field maps,
+inherited metadata and other FreeSurfer files independently.
 
 ## Sync and verify
 

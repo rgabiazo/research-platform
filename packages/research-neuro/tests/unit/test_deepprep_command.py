@@ -19,7 +19,7 @@ def _write_images(raw, subject="sub-synthetic02", task="exampletask"):
     for folder, name in (("anat", "T1w"), ("func", f"task-{task}_bold")):
         path = raw / subject / folder / f"{subject}_{name}.nii.gz"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
+        path.write_bytes(b"image")
 
 
 class DeepPrepScopeTests(unittest.TestCase):
@@ -41,6 +41,66 @@ class DeepPrepScopeTests(unittest.TestCase):
             manifest=self.manifest, workspace_root=self.root, plan_path=directory / "plan.json",
             command_script_path=directory / "commands.sh",
         )
+
+    def test_managed_inputs_reject_empty_anatomy_and_functional_files(self):
+        from research_platform.neuro.deepprep.adapter import DeepPrepAdapter
+
+        (self.root / "batch.tsv").write_text("subject_id\ttask_id\n001\tA+B\n")
+        for path in self.raw.rglob("*.nii.gz"):
+            path.write_bytes(b"")
+            self.manifest["execution"]["output_dir"] = f"out-{path.parent.name}"
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "nonempty"):
+                DeepPrepAdapter().build_runtime_plan(
+                    manifest=self.manifest, workspace_root=self.root, plan_path=self.root / f"{path.stem}.json",
+                    command_script_path=self.root / f"{path.stem}.sh", managed=True,
+                )
+            path.write_bytes(b"image")
+
+    def test_managed_input_replay_selects_all_sessions_for_each_requested_task(self):
+        from research_platform.neuro.deepprep.adapter import DeepPrepAdapter
+
+        adapter = DeepPrepAdapter()
+        (self.root / "batch.tsv").write_text("subject_id\ttask_id\n001\tA+B\n001\tother\n")
+        func = self.raw / "sub-001/func"
+        (func / "sub-001_task-other_bold.nii.gz").write_bytes(b"image")
+        plan = adapter.build_runtime_plan(
+            manifest=self.manifest, workspace_root=self.root, plan_path=self.root / "plan.json",
+            command_script_path=self.root / "commands.sh", managed=True,
+        )
+        kwargs = dict(manifest=self.manifest, workspace_root=self.root, plan=plan)
+        (func / "sub-001_task-ignored_bold.nii.gz").touch()
+        adapter.verify_runtime_inputs(**kwargs, unit=None)
+        session = self.raw / "sub-001/ses-later/func"
+        session.mkdir(parents=True)
+        extra = session / "sub-001_ses-later_task-other_bold.nii.gz"
+        extra.write_bytes(b"image")
+        adapter.verify_runtime_inputs(**kwargs, unit=plan["units"][0])
+        with self.assertRaisesRegex(ValueError, "changed"):
+            adapter.verify_runtime_inputs(**kwargs, unit=None)
+        extra.unlink()
+        next(self.raw.rglob("*T1w.nii.gz")).write_bytes(b"changed")
+        for unit in plan["units"]:
+            with self.subTest(unit=unit["unit_id"]), self.assertRaisesRegex(ValueError, "changed"):
+                adapter.verify_runtime_inputs(**kwargs, unit=unit)
+
+    def test_managed_anatomy_requires_fresh_outputs_and_ignores_functional_changes(self):
+        from research_platform.neuro.deepprep.adapter import DeepPrepAdapter
+
+        adapter = DeepPrepAdapter()
+        self.manifest["tool"]["options"] = {"anat_only": True}
+        (self.root / "batch.tsv").write_text("subject_id\n001\n")
+        args = dict(
+            manifest=self.manifest, workspace_root=self.root, plan_path=self.root / "plan.json",
+            command_script_path=self.root / "commands.sh", managed=True,
+        )
+        old = self.root / "out/old"
+        old.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "empty outputs"):
+            adapter.build_runtime_plan(**args)
+        old.rmdir()
+        plan = adapter.build_runtime_plan(**args)
+        next(self.raw.rglob("*bold.nii.gz")).unlink()
+        adapter.verify_runtime_inputs(manifest=self.manifest, workspace_root=self.root, plan=plan, unit=None)
 
     def test_control_conflict_precedes_work_directories_and_plan(self):
         script = self.root / "commands.sh"
