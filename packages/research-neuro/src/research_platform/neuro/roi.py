@@ -54,6 +54,7 @@ ROI_CLEANUP_AFTER_ROI_BUILD_VALUES = frozenset({"none", "cache_only", "roi_runti
 ROI_CLEANUP_AFTER_EXTRACTION_VALUES = frozenset({"none", "roi_runtime"})
 EXTRACTION_CLEANUP_AFTER_EXTRACTION_VALUES = frozenset({"none", "extraction_runtime"})
 ROI_MASK_SOURCE_VALUES = frozenset({"roi_set_runtime", "roi_set_publication"})
+LOSO_FLAME1_BIDSLIKE_LAYOUT = "loso_flame1_bidslike"
 ROI_PUBLICATION_EXISTING_OUTPUT_VALUES = frozenset({"fail", "replace"})
 ROI_RUNTIME_EXISTING_OUTPUT_VALUES = frozenset({"fail", "replace"})
 
@@ -635,6 +636,35 @@ def _validate_extraction_runtime_cleanup(payload: Mapping[str, Any], label: str,
     )
 
 
+def _publication_enabled(options: Mapping[str, Any]) -> bool:
+    value = str(options.get("enabled", False)).strip().lower()
+    if value in {"false", "no", "off", "0"}:
+        return False
+    if value not in {"true", "yes", "on", "1"}:
+        raise ValueError("publication.enabled must be a boolean value.")
+    if str(options.get("layout", LOSO_FLAME1_BIDSLIKE_LAYOUT)).strip() != LOSO_FLAME1_BIDSLIKE_LAYOUT:
+        raise ValueError(f"publication.layout must be {LOSO_FLAME1_BIDSLIKE_LAYOUT} when enabled.")
+    return True
+
+
+def _publication_root_key(value: Any) -> tuple[str | None, Path]:
+    if isinstance(value, (str, Path)) and str(value).strip():
+        return None, Path(value)
+    if not isinstance(value, Mapping) or not value or set(value) - {"root_ref", "path", "subpath"}:
+        raise ValueError("publication.root must be a nonempty path or a root_ref/path mapping.")
+    paths = set()
+    for key in ("path", "subpath"):
+        if key not in value:
+            continue
+        raw = value[key]
+        if not isinstance(raw, (str, Path)) or not str(raw).strip() or configured_path_is_unsafe(str(raw)):
+            raise ValueError("publication.root.path must be relative and remain beneath its configured root.")
+        paths.add(Path(str(raw).strip()))
+    if len(paths) > 1:
+        raise ValueError("publication.root has conflicting path and subpath values.")
+    return _optional_text(value.get("root_ref")), next(iter(paths), Path("."))
+
+
 def _validate_publication(payload: Mapping[str, Any], label: str, errors: list[str]) -> None:
     if "publication" not in payload:
         return
@@ -649,13 +679,13 @@ def _validate_publication(payload: Mapping[str, Any], label: str, errors: list[s
             ROI_PUBLICATION_EXISTING_OUTPUT_VALUES,
             errors,
         )
-    root = publication.get("root") or publication.get("output_root")
-    if isinstance(root, Mapping):
-        subpath = root.get("path") or root.get("subpath")
-        if subpath is not None and configured_path_is_unsafe(str(subpath)):
-            errors.append(
-                f"{label}.publication.root.path must be relative and remain beneath its configured root."
-            )
+    try:
+        _publication_enabled(publication)
+        roots = {_publication_root_key(publication[key]) for key in ("root", "output_root") if key in publication}
+        if len(roots) > 1:
+            raise ValueError("publication.root and output_root conflict. Supply one destination.")
+    except ValueError as exc:
+        errors.append(f"{label}.{exc}")
 
 
 def _validate_runtime_output_paths(

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 import re
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 from ._roi_runtime_outputs import RoiRuntimeOutput, RoiRuntimeOutputError, _path_key as _key, _reject_symlink_ancestors
 from .fsl import featquery
@@ -32,6 +32,25 @@ def _protected_feat_path(path: Path, feat_dirs: set[Path]) -> bool:
         if parent.name.endswith((".feat", ".gfeat")):
             return True
     return False
+
+
+def extraction_inputs(actions: Sequence[Any], skipped: Sequence[Path] = ()) -> set[Path]:
+    """Protect scientific inputs and external reports across all targets."""
+    from research_platform.bids.roi import build_roi_sidecar_path
+
+    paths = set(skipped)
+    for action in actions:
+        mask = getattr(action, "mask_path", None)
+        if mask:
+            paths.update((Path(mask), build_roi_sidecar_path(Path(mask))))
+        image = getattr(action, "value_map_path", None)
+        if image:
+            paths.add(Path(image))
+        for name in ("feat_dir", "featquery_output_dir", "report_path"):
+            raw = action.metadata.get(name)
+            if raw:
+                paths.add(Path(raw))
+    return paths
 
 
 def validate_destinations(

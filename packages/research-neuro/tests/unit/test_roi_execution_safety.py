@@ -75,6 +75,18 @@ def test_generic_build_flags_are_checked_during_planning(tmp_path, field):
         plan_roi_build(document, context=context)
 
 
+def test_generic_planning_distinguishes_build_from_extraction_publication(tmp_path):
+    context = _context(tmp_path)
+    build, extraction = _prepare_extraction(context)
+    build["roi_set"]["publication"] = {"enabled": True}
+    with pytest.raises(ValueError, match="publication"):
+        plan_roi_build(build, context=context)
+    plan_roi_extraction(extraction, context=context, roi_set_document=build)
+    extraction["extraction_set"]["publication"] = {"enabled": True}
+    with pytest.raises(ValueError, match="publication"):
+        plan_roi_extraction(extraction, context=context, roi_set_document=build)
+
+
 def test_managed_peak_support_checks_selected_values(tmp_path):
     context = _context(tmp_path)
     document = _roi_document()

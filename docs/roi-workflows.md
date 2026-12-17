@@ -617,12 +617,28 @@ destinations. Temporary runtime trees are removed after success or a
 successfully rolled-back failure. FSL and ANTs remain advanced
 external-runtime integrations.
 
-Runtime execution and canonical publication are separate transaction
-boundaries. A publication failure leaves the already completed runtime set
-intact for inspection or retry; the publisher's own preflight and rollback
-leave canonical public destinations unchanged. It never leaves a half-written
-runtime set or a half-written canonical derivative after an ordinary
-validation, tool, or promotion failure.
+Runtime execution and canonical publication use separate transactions.
+Before cleanup, the managed command checks the exact published paths and
+verifies runtime tables and all published files against their expected contents.
+If publication is incomplete or verification fails, the command reports an
+error and retains completed runtime outputs. Inspect both locations before
+retrying.
+
+Canonical export supports LOSO group maps and masks and Featquery tables.
+Generic NIfTI builds and extractions write runtime outputs only. Leave
+publication disabled for these workflows and for mixed extraction sets.
+A mixed extraction set inherits publication from a referenced ROI set.
+If the ROI set enables publication, set `publication.enabled` to `false`
+on the extraction set to keep only runtime tables.
+Only the LOSO entries in a mixed build are published.
+For Featquery, give distinct sessions, tasks, directions and models separate
+summary tables and distinct publication names. Each QC table uses its values
+table's target metadata. Use one COPE and one alias per extraction contrast
+ID. The publisher requires unique, nonblank column
+names without surrounding whitespace and rows matching the header width.
+It removes private runtime columns, checks portable paths and verifies the
+staged CSV or TSV against the public rows before promotion. Keep the source
+files and directories stable through publication and cleanup.
 
 Runtime/cache folders are hidden by default and remain separate from the
 published derivative. New LOSO FLAME1 scaffolds also include config-driven
@@ -657,13 +673,28 @@ subject/session/task/direction/space/resolution/ROI-label entities; it does not
 glob the filesystem.
 
 Cleanup runs only after successful, complete publication. After ROI build
-publication, `roi_runtime` removes only the current ROI set's
+publication, `roi_runtime` can remove the current ROI set's
 `.cache/loso_groupmaps/<roi_set>/`, `loso_groupmaps/<roi_set>/`, and
 `rois/<roi_set>/` directories. `cache_only` remains available for legacy
 runtime-mask workflows and removes only `.cache/loso_groupmaps/<roi_set>/`.
-After successful featquery table publication, `extraction_runtime` removes only
-`roi_extract/<extraction_set>/`. Old configs without `runtime.cleanup` do not
-clean.
+After successful Featquery table publication, `extraction_runtime` can remove
+`roi_extract/<extraction_set>/`. Old configs without `runtime.cleanup` keep
+their runtime outputs.
+
+The managed command checks each directory against the current run's outputs.
+A newly committed FLAME work directory counts as one output. Cleanup skips
+linked paths, directories containing inputs or unrelated entries, and old
+locations left behind by output overrides. Mixed builds keep their runtime
+directories. Extraction keeps earlier ROI build directories because it cannot
+establish ownership of those files. Check the cleanup summary for skipped
+targets.
+
+Direct Python calls to `cleanup_after_loso_roi_build` or
+`cleanup_after_loso_featquery_extraction` now retain runtime directories by
+default. If migrating an existing script, verify successful publication,
+inspect the configured directories and confirm ownership of **all** their
+contents before passing `confirm_runtime_ownership=True`. The managed CLI
+uses its own record of committed outputs.
 
 Published maps and masks are independent copies, so later runtime changes do
 not alter the canonical derivative. Cleanup can reclaim the separate runtime

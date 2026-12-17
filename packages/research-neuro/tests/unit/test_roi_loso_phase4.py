@@ -1263,6 +1263,86 @@ class RoiLosoPhase4Tests(unittest.TestCase):
             self.assertFalse(any(root.rglob(".roi-runtime-*")))
 
     @unittest.skipIf(nib is None or np is None, "numpy and nibabel are required for LOSO NIfTI publication tests")
+    def test_loso_build_cleanup_keeps_inputs_and_unrelated_entries(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            context = _context(root)
+            document = _loso_document()
+            fields = document["roi_set"]
+            fields.update(
+                direction="AP", resolution="2",
+                publication={"enabled": True, "root": {"root_ref": "artifacts_root", "path": "public"}},
+                runtime={"cleanup": {"after_roi_build": "roi_runtime"}},
+            )
+            _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
+            relative = Path("roi-derivatives/rois/loso_demo/static.nii.gz")
+            mask = context.artifacts_root / relative
+            mask.parent.mkdir(parents=True)
+            nib.save(_image(np.ones((5, 5, 5))), mask)
+            fields["group_mask"] = {"root_ref": "artifacts_root", "path": str(relative)}
+            old_map = context.artifacts_root / "roi-derivatives/loso_groupmaps/loso_demo/other"
+            old_map.parent.mkdir(parents=True)
+            old_map.write_text("preserve")
+
+            def fake_execute(plan):
+                plan.work_dir.mkdir(parents=True, exist_ok=True)
+                data = np.zeros((5, 5, 5))
+                data[2, 2, 2] = 5.5
+                nib.save(_image(data), plan.output_zstat_path)
+                return plan.output_zstat_path
+
+            with (
+                mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_loso_fsl_tool),
+                mock.patch("research_platform.neuro.fsl.flame.execute_flame1_command_plan", side_effect=fake_execute),
+                mock.patch("research_platform.neuro.roi_cleanup.shutil") as cleanup,
+            ):
+                result = run_roi_build(document, context=context)
+            cleanup.rmtree.assert_called_once_with(context.artifacts_root / "roi-derivatives/.cache/loso_groupmaps/loso_demo")
+            targets = result.cleanup[0]["targets"]
+            self.assertEqual([target.get("reason") for target in targets], [None, "unverified_contents", "protected_input"])
+
+    @unittest.skipIf(nib is None or np is None, "numpy and nibabel are required for LOSO NIfTI publication tests")
+    def test_loso_build_refuses_changed_published_images_before_cleanup(self):
+        from research_platform.neuro import roi_publication
+
+        publish = roi_publication.publish_loso_roi_build_result
+
+        def fake_execute(plan):
+            data = np.zeros((5, 5, 5))
+            data[2, 2, 2] = 5.5
+            nib.save(_image(data), plan.output_zstat_path)
+            return plan.output_zstat_path
+
+        for kind in ("mask", "statmap"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                context = _context(root)
+                document = _loso_document()
+                document["roi_set"].update(
+                    direction="AP", resolution="2",
+                    publication={"enabled": True, "root": {"root_ref": "artifacts_root", "path": "public"}},
+                    runtime={"cleanup": {"after_roi_build": "roi_runtime"}},
+                )
+                _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
+
+                def substitute(*args, **kwargs):
+                    result = publish(*args, **kwargs)
+                    path = next(path for path in result.paths if path.name.endswith(f"_{kind}.nii.gz"))
+                    data = path.read_bytes()
+                    path.write_bytes(data[:1] if kind == "mask" else bytes([data[0] ^ 1]) + data[1:])
+                    return result
+
+                with (
+                    mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_loso_fsl_tool),
+                    mock.patch("research_platform.neuro.fsl.flame.execute_flame1_command_plan", side_effect=fake_execute),
+                    mock.patch.object(roi_publication, "publish_loso_roi_build_result", side_effect=substitute),
+                    mock.patch("research_platform.neuro.roi_cleanup.shutil") as cleanup,
+                ):
+                    with self.assertRaises(roi_publication.RoiPublicationError):
+                        run_roi_build(document, context=context)
+                    cleanup.rmtree.assert_not_called()
+
+    @unittest.skipIf(nib is None or np is None, "numpy and nibabel are required for LOSO NIfTI publication tests")
     def test_loso_build_publishes_bidslike_maps_masks_and_sidecars_when_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

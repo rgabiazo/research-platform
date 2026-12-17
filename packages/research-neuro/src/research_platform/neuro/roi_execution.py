@@ -23,19 +23,23 @@ from research_platform.neuro._roi_runtime_outputs import (
     RoiRuntimeOutput,
     RoiRuntimeOutputError,
     RoiRuntimeOutputTransaction,
+    _CsvDigest,
+    _delimiter,
     _named_root_relative_path as _runtime_output_relative_path,
+    _qc_summary_table_path,
     _reject_symlink_ancestors,
     _validate_staged_file,
     preflight_runtime_outputs,
 )
-from research_platform.neuro._roi_build_outputs import validate_build_destinations
-from research_platform.neuro._roi_extraction_outputs import validate_destinations
+from research_platform.neuro._roi_build_outputs import build_inputs, validate_build_destinations
+from research_platform.neuro._roi_extraction_outputs import extraction_inputs, validate_destinations
 from research_platform.neuro._roi_mask_evidence import load_mask_sidecar
 
 from research_platform.neuro.roi import (
     ExtractionSet,
     RoiDefinition,
     RoiSet,
+    _publication_enabled,
     parse_extraction_set_document,
     parse_roi_set_document,
     runtime_existing_output_policy,
@@ -380,6 +384,8 @@ def plan_roi_build(
     roi_set = load_roi_set_for_execution(document, validate_personal_paths=validate_personal_paths)
     generic_rois = tuple(roi for roi in roi_set.rois if roi.family != "loso_group_map")
     loso_rois = tuple(roi for roi in roi_set.rois if roi.family == "loso_group_map")
+    if not loso_rois and _publication_enabled(roi_set.fields.get("publication", {})):
+        raise ValueError("ROI build publication requires LOSO group maps. Disable publication for generic masks.")
     actions = tuple(_plan_build_action(roi_set, roi, context=context) for roi in generic_rois)
     if loso_rois:
         actions = actions + _plan_loso_build_actions(roi_set, loso_rois, context=context)
@@ -529,7 +535,9 @@ def run_roi_build(
         validate_build_destinations(plan.actions, (output.destination for output in transaction.outputs))
         transaction.promote()
     executed_actions = tuple(executed)
-    cleanup = _publish_loso_roi_build_if_enabled(document, actions=executed_actions, context=context)
+    cleanup = _publish_loso_roi_build_if_enabled(
+        document, actions=executed_actions, context=context, outputs=transaction.committed_kinds,
+    )
     return RoiBuildPlan(roi_set_name=plan.roi_set_name, actions=executed_actions, executed=True, cleanup=cleanup)
 
 
@@ -560,6 +568,11 @@ def plan_roi_extraction(
             f"Extraction set references ROI set {extraction_set.roi_set!r}, "
             f"but loaded ROI set is {roi_set.name!r}."
         )
+
+    if _publication_enabled(extraction_set.fields.get("publication", {})) and not any(
+        _extraction_backend(extraction_set, target) == "fsl_featquery" for target in extraction_set.targets
+    ):
+        raise ValueError("ROI extraction publication requires Featquery. Disable publication for generic tables.")
 
     actions: list[RoiExtractionAction] = []
     featquery_inputs: set[_FeatqueryInputs] = set()
@@ -770,9 +783,10 @@ def run_roi_extraction(
     tables = tuple(table_digests)
     cleanup = _publish_loso_featquery_if_enabled(
         extraction_document,
+        featquery_inputs=plan._featquery_inputs,
+        table_digests=table_digests,
         roi_set_document=roi_set_document,
         actions=executed_actions,
-        tables=tables,
         context=context,
     )
     return RoiExtractionPlan(
@@ -782,6 +796,7 @@ def run_roi_extraction(
         executed=True,
         tables=tables,
         cleanup=cleanup,
+        _featquery_inputs=plan._featquery_inputs,
     )
 
 
@@ -1756,15 +1771,21 @@ def _publish_loso_roi_build_if_enabled(
     *,
     actions: Sequence[RoiBuildAction],
     context: RoiExecutionContext,
+    outputs: Mapping[Path, str],
 ) -> tuple[Mapping[str, Any], ...]:
     if not any(action.family == "loso_group_map" for action in actions):
         return ()
     from research_platform.neuro.roi_cleanup import cleanup_after_loso_roi_build
-    from research_platform.neuro.roi_publication import publish_loso_roi_build_result
+    from research_platform.neuro.roi_publication import _ManagedPublication, publish_loso_roi_build_result
 
-    publication = publish_loso_roi_build_result(document, actions=actions, context=context)
+    managed = _ManagedPublication(actions)
+    publication = publish_loso_roi_build_result(document, actions=actions, context=context, _managed=managed)
+    managed.verify(publication)
     return cleanup_after_loso_roi_build(
         document,
+        # A mixed build can also contain ROI masks that weren't published.
+        _managed_outputs=outputs if all(action.family == "loso_group_map" for action in actions) else {},
+        _protected_inputs=build_inputs(actions),
         context=context,
         publication_complete=publication.complete,
         publication_root=publication.root,
@@ -1776,23 +1797,33 @@ def _publish_loso_featquery_if_enabled(
     *,
     roi_set_document: Mapping[str, Any] | None,
     actions: Sequence[RoiExtractionAction],
-    tables: Sequence[Path],
+    featquery_inputs: frozenset[_FeatqueryInputs],
+    table_digests: Mapping[Path, str],
     context: RoiExecutionContext,
 ) -> tuple[Mapping[str, Any], ...]:
     if not any(action.backend == "fsl_featquery" for action in actions):
         return ()
     from research_platform.neuro.roi_cleanup import cleanup_after_loso_featquery_extraction
-    from research_platform.neuro.roi_publication import publish_loso_featquery_extraction_result
+    from research_platform.neuro.roi_publication import _ManagedPublication, publish_loso_featquery_extraction_result
 
+    tables = tuple(table_digests)
+    managed = _ManagedPublication(actions, table_digests)
+
+    protected = tuple({path for item in featquery_inputs for path in item})
     publication = publish_loso_featquery_extraction_result(
         extraction_document,
+        _extra_inputs=protected,
+        _managed=managed,
         roi_set_document=roi_set_document,
         actions=actions,
         tables=tables,
         context=context,
     )
+    managed.verify(publication)
     return cleanup_after_loso_featquery_extraction(
         extraction_document,
+        _managed_outputs=dict.fromkeys(tables, "file"),
+        _protected_inputs=extraction_inputs(actions, protected),
         roi_set_document=roi_set_document,
         context=context,
         publication_complete=publication.complete,
@@ -3519,19 +3550,6 @@ def _write_extraction_rows(rows: Iterable[Mapping[str, Any]], output_path: str |
     return output
 
 
-class _CsvDigest:
-    def __init__(self) -> None:
-        self.digest = sha256()
-
-    def write(self, text: str) -> int:
-        self.digest.update(text.encode("utf-8"))
-        return len(text)
-
-
-def _delimiter(path: Path) -> str:
-    return "\t" if path.suffix.lower() == ".tsv" else ","
-
-
 def _serialize_rows(
     rows: Sequence[Mapping[str, Any]], handle: TextIO | _CsvDigest, fieldnames: Sequence[str], delimiter: str,
 ) -> None:
@@ -3621,16 +3639,6 @@ def _values_exclude_reason(row: Mapping[str, Any]) -> str:
     if _cell_has_value(row.get("warnings")):
         return "warnings_present"
     return "usable=false"
-
-
-def _qc_summary_table_path(values_path: Path) -> Path:
-    for suffix in (".tsv", ".csv"):
-        ending = f"_values{suffix}"
-        if values_path.name.endswith(ending):
-            return values_path.with_name(f"{values_path.name[: -len(ending)]}_qc{suffix}")
-    if values_path.stem.endswith("_values"):
-        return values_path.with_name(f"{values_path.stem[:-7]}_qc{values_path.suffix}")
-    return values_path.with_name(f"{values_path.stem}_qc{values_path.suffix}")
 
 
 def _cell_has_value(value: Any) -> bool:

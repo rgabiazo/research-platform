@@ -803,6 +803,159 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
         self.assertEqual(plan.cleanup[0]["policy"], "extraction_runtime")
         self.assertEqual(plan.cleanup[0]["targets"][0]["status"], "removed")
 
+    def test_managed_publication_retains_runtime_when_ownership_or_names_conflict(self):
+        for case in ("unrelated", "other_table", "duplicate", "pair", "psc_mask"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmpdir:
+                root, _, context = self._workspace_context(tmpdir)
+                self._write_feat_dir(root)
+                self._write_explicit_mask(root)
+                document = self._explicit_extraction_document()
+                fields = document["extraction_set"]
+                fields["runtime"] = {"cleanup": {"after_extraction": "extraction_runtime"}}
+                fields["publication"] = {"enabled": True, "root": {"root_ref": "artifacts_root", "path": "public"}}
+                target = fields["targets"][0]
+                runtime = root / "artifacts/roi-derivatives/roi_extract/featquery_values"
+                report = "Mean cope: 4.5\nVoxels = 19\n"
+                if case == "psc_mask":
+                    mask = runtime / "provided.nii.gz"
+                    _write_test_nifti(mask, binary=True)
+                    target["roi_masks"][0].update(
+                        root_ref="artifacts_root", pattern=str(mask.relative_to(context.artifacts_root)),
+                    )
+                    target.update(metrics=["percent_signal_change", "roi_voxel_count"],
+                                  featquery={"include_percent_signal_change": True})
+                    report = "Mean PSC: 1.5\nVoxels = 19\n"
+                if case == "duplicate":
+                    other = deepcopy(target)
+                    other.update(name="Other", desc="Other", featquery_output_name="fq_other")
+                    fields["targets"].append(other)
+                elif case != "psc_mask":
+                    runtime.mkdir(parents=True)
+                    (runtime / "unrelated").write_text("keep")
+                if case == "pair":
+                    fields["session"] = "ses-89"
+                    target.update(session="ses-01", outputs={"summary_table": "custom/part_qc_table.tsv"})
+                if case == "other_table":
+                    target["outputs"] = {"summary_table": "custom/values.tsv"}
+                with (
+                    mock.patch("research_platform.neuro.fsl.featquery.subprocess.run",
+                               side_effect=fake_featquery(report)),
+                    mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_featquery),
+                    mock.patch("research_platform.neuro.roi_cleanup.shutil") as cleanup,
+                ):
+                    if case == "duplicate":
+                        with self.assertRaisesRegex(ValueError, "duplicate"):
+                            run_roi_extraction(document, context=context)
+                        self.assertEqual(len(list(runtime.rglob("*.tsv"))), 4)
+                    else:
+                        result = run_roi_extraction(document, context=context)
+                        self.assertTrue(all(path.exists() for path in result.tables))
+                        if case == "psc_mask":
+                            self.assertEqual(result.cleanup[0]["targets"][0]["reason"], "protected_input")
+                        published = list((root / "artifacts/public").rglob("*.tsv"))
+                        self.assertEqual(len(published), 2)
+                        self.assertTrue(all("ses-01" in path.name for path in published))
+                    cleanup.rmtree.assert_not_called()
+
+    def test_managed_publication_verifies_runtime_and_published_tables_before_cleanup(self):
+        from dataclasses import replace
+        from research_platform.neuro import roi_publication
+
+        original = roi_publication.publish_loso_featquery_extraction_result
+        for case in ("scope", "input", "published", "metadata", "directory"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmpdir:
+                root, _, context = self._workspace_context(tmpdir)
+                self._write_feat_dir(root)
+                self._write_explicit_mask(root)
+                document = self._explicit_extraction_document()
+                fields = document["extraction_set"]
+                fields["runtime"] = {"cleanup": {"after_extraction": "extraction_runtime"}}
+                fields["publication"] = {"enabled": True, "root": {"root_ref": "artifacts_root", "path": "public"}}
+
+                def substitute(*args, **kwargs):
+                    table = kwargs["tables"][0]
+                    prior = table.read_bytes()
+                    if case == "input":
+                        table.write_bytes(prior.replace(b"4.5", b"9.5"))
+                    try:
+                        result = original(*args, **kwargs)
+                    finally:
+                        if case == "input":
+                            table.write_bytes(prior)
+                    if case == "scope":
+                        foreign = result.root / "other.tsv"
+                        foreign.write_text("unrelated")
+                        return replace(result, paths=(*result.paths[:-1], foreign))
+                    if case == "directory":
+                        table.unlink()
+                        table.mkdir()
+                        (table / "unrelated").write_text("keep")
+                    if case in {"published", "metadata"}:
+                        suffix = ".tsv" if case == "published" else ".json"
+                        next(path for path in result.paths if path.suffix == suffix).write_text("changed")
+                    return result
+
+                with (
+                    mock.patch("research_platform.neuro.fsl.featquery.subprocess.run",
+                               side_effect=fake_featquery("Mean cope: 4.5\nVoxels = 19\n")),
+                    mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_featquery),
+                    mock.patch.object(roi_publication, "publish_loso_featquery_extraction_result", side_effect=substitute),
+                    mock.patch("research_platform.neuro.roi_cleanup.shutil") as cleanup,
+                ):
+                    with self.assertRaises(roi_publication.RoiPublicationError):
+                        run_roi_extraction(document, context=context)
+                    cleanup.rmtree.assert_not_called()
+                    if case == "input":
+                        self.assertFalse((context.artifacts_root / "public").exists())
+
+    def test_cleanup_refuses_a_committed_table_replaced_by_a_directory(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            table = root / "artifacts/runtime/roi_extract/demo/values.tsv"
+            table.mkdir(parents=True)
+            (table / "unrelated").write_text("retain")
+            document = self._cleanup_extraction_document(
+                "demo", outputs={"root_ref": "artifacts_root", "path": "runtime"},
+                cleanup={"after_extraction": "extraction_runtime"},
+            )
+            with mock.patch("research_platform.neuro.roi_cleanup.shutil") as cleanup:
+                result = cleanup_after_loso_featquery_extraction(
+                    document, roi_set_document=None, context=context, publication_complete=True,
+                    publication_root=root / "public", _managed_outputs={table: "file"},
+                )
+            cleanup.rmtree.assert_not_called()
+            self.assertEqual(result[0]["targets"][0]["reason"], "unverified_contents")
+
+    def test_cleanup_refuses_linked_targets_or_uncertain_publication(self):
+        for case in ("leaf", "parent", "root", "null", "truthy", "alias", "unconfirmed"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmpdir:
+                root, _, context = self._workspace_context(tmpdir)
+                runtime = root / "artifacts/runtime"
+                target = runtime / "roi_extract/demo"
+                outside = runtime / "other" if case != "root" else root / "other"
+                outside.mkdir(parents=True)
+                if case in {"leaf", "parent", "root"}:
+                    link = {"leaf": target, "parent": target.parent, "root": runtime}[case]
+                    link.parent.mkdir(parents=True, exist_ok=True)
+                    link.symlink_to(outside, target_is_directory=True)
+                target.mkdir(parents=True, exist_ok=True)
+                document = self._cleanup_extraction_document(
+                    "demo", outputs={"root_ref": "artifacts_root", "path": "runtime"},
+                    cleanup={"after_extraction": "extraction_runtime"},
+                )
+                published = None if case == "null" else root / "public"
+                if case == "alias":
+                    published = target.with_name("DEMO")
+                with mock.patch("research_platform.neuro.roi_cleanup.shutil") as cleanup:
+                    ownership = {} if case == "unconfirmed" else {"confirm_runtime_ownership": True}
+                    result = cleanup_after_loso_featquery_extraction(
+                        document, roi_set_document=None, context=context, **ownership,
+                        publication_complete=1 if case == "truthy" else True, publication_root=published,
+                    )
+                    cleanup.rmtree.assert_not_called()
+                    if case == "unconfirmed":
+                        self.assertEqual(result[0]["reason"], "runtime_ownership_unconfirmed")
+
     def test_cleanup_cache_only_removes_only_current_loso_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root, _project_root, context = self._workspace_context(tmpdir)
@@ -825,6 +978,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                 context=context,
                 publication_complete=True,
                 publication_root=root / "artifacts" / "roi-loso-flame1",
+                confirm_runtime_ownership=True,
             )
             current_cache_exists = current_cache.exists()
             current_groupmaps_exists = current_groupmaps.exists()
@@ -865,6 +1019,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                 context=context,
                 publication_complete=True,
                 publication_root=root / "artifacts" / "roi-loso-flame1",
+                confirm_runtime_ownership=True,
             )
             current_exists = tuple(path.exists() for path in current_paths)
             sibling_exists = tuple(path.exists() for path in sibling_paths)
@@ -888,6 +1043,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                 context=context,
                 publication_complete=True,
                 publication_root=root / "artifacts" / "roi-loso-flame1",
+                confirm_runtime_ownership=True,
             )
 
         self.assertEqual(cleanup[0]["status"], "skipped")
@@ -914,6 +1070,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                 context=context,
                 publication_complete=True,
                 publication_root=root / "artifacts" / "roi-loso-flame1",
+                confirm_runtime_ownership=True,
             )
             current_exists = current.exists()
             sibling_exists = sibling.exists()
@@ -955,6 +1112,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                 context=context,
                 publication_complete=True,
                 publication_root=root / "artifacts" / "roi-loso-flame1",
+                confirm_runtime_ownership=True,
             )
             current_exists = tuple(path.exists() for path in current_paths)
             sibling_exists = tuple(path.exists() for path in sibling_paths)
@@ -1077,6 +1235,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                 context=context,
                 publication_complete=True,
                 publication_root=root / "artifacts" / "roi-loso-flame1",
+                confirm_runtime_ownership=True,
             )
             current_cache_exists = current_cache.exists()
 
@@ -1736,6 +1895,26 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
             self.assertEqual([action.mask_path for action in plan.actions], [mask, mask])
             self.assertEqual(plan.tables[0], project / "tables/memory_values.tsv")
             self.assertEqual(len(plan.tables), 2)
+
+            _write_test_nifti(project / "values.nii.gz", binary=False)
+            settings["targets"][1].update(
+                task="other", masks=[{"label": "SeedA", "path": str(mask.relative_to(project))}],
+            )
+            settings["runtime"] = {"existing_output": "replace"}
+            with (
+                mock.patch("research_platform.neuro.fsl.featquery.subprocess.run",
+                           side_effect=fake_featquery("Mean cope: 4.5\nVoxels = 19\n")),
+                mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_featquery),
+                mock.patch("research_platform.neuro.roi_cleanup.shutil") as cleanup,
+            ):
+                runtime = run_roi_extraction(doc, context=context, roi_set_document=self._coordinate_roi_document())
+                self.assertEqual(len(runtime.tables), 4)
+                settings["publication"] = {"enabled": True, "root": {"root_ref": "artifacts_root", "path": "published"}}
+                with self.assertRaisesRegex(ValueError, "separate extraction sets"):
+                    run_roi_extraction(doc, context=context, roi_set_document=self._coordinate_roi_document())
+                self.assertTrue(all(table.is_file() for table in runtime.tables))
+                self.assertFalse((context.artifacts_root / "published").exists())
+                cleanup.rmtree.assert_not_called()
 
     def test_target_paths_override_common_aliases_but_cannot_collide_by_case(self):
         with tempfile.TemporaryDirectory() as tmpdir:

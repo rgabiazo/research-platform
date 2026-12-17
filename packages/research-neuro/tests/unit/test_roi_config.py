@@ -191,6 +191,24 @@ class RoiConfigValidationTests(unittest.TestCase):
 
         self.assertFalse([error for error in errors if "personal absolute path" in error])
 
+    def test_publication_requires_unambiguous_settings(self):
+        document = _valid_extraction_set()
+        settings = document["extraction_set"]
+        for options in (
+            {"enabled": "ye"}, {"enabled": []}, {"enabled": None}, {"layout": "other"},
+            {"root": {}}, {"root": {"path": "a", "subpath": "b"}},
+            {"root": "a", "output_root": "b"}, {"root": {"root_ref": []}},
+        ):
+            settings["publication"] = {"enabled": True, **options}
+            with self.subTest(options=options):
+                self.assertTrue(validate_extraction_set_document(document))
+        for options in (
+            {"enabled": "off", "layout": "other"},
+            {"enabled": "yes", "root": {"path": "a", "subpath": "a"}},
+        ):
+            settings["publication"] = options
+            self.assertEqual(validate_extraction_set_document(document), [])
+
     def test_publication_existing_output_defaults_when_omitted(self) -> None:
         roi_document = _valid_roi_set()
         roi_document["roi_set"]["publication"] = {"enabled": True}  # type: ignore[index]
