@@ -25,7 +25,7 @@ import threading
 import time
 import webbrowser
 from datetime import datetime, timezone
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 
 from research_platform.hpc import attempts, jobs
@@ -149,6 +149,15 @@ from .run_lifecycle import (
     path_entry_exists,
     validate_run_id,
     verify_plan_identity,
+)
+from .runtime_plan import _matches_command
+from .tabular_status import (
+    LocalControls,
+    checked_status as _checked_tabular_status,
+    check_file as _check_tabular_control,
+    control_document as _tabular_control,
+    file_revision as _tabular_file_revision,
+    stable_regular_file_bytes as _stable_regular_file_bytes,
 )
 from .tabular_output_transaction import (
     FINAL_OUTPUT_DIRECTORY as TABULAR_FINAL_OUTPUT_DIRECTORY,
@@ -13534,46 +13543,31 @@ def _inspect_tabular_reviewed_plan(
     *,
     context: dict[str, Any],
     run_id: str,
-    requested_identity: dict[str, Any],
+    manifest: dict[str, Any],
     expected_workflow: dict[str, Any],
-    allow_claim: bool,
-) -> tuple[dict[str, Any], dict[str, Any], Path]:
+    local: LocalControls | None = None,
+) -> Path:
     run_root_path, work_dir, output_dir, log_dir, _, _ = _run_paths(context, run_id)
     _require_real_directory(run_root_path, run_id=run_id, label="run root")
     active_claim_path = claim_path(context["paths"]["artifacts_root"], run_id)
-    if not allow_claim and path_entry_exists(active_claim_path):
+    if path_entry_exists(active_claim_path):
         raise RunLifecycleError.for_reuse(run_id, "an execution claim already exists")
+    if local is not None and local.root != run_root_path:
+        raise RunLifecycleError.for_reuse(run_id, "the reviewed local run directory changed")
 
-    manifest_path = run_root_path / "run-manifest.yaml"
-    status_path = run_root_path / "status.yaml"
-    execute_path = run_root_path / "execute.sh"
-    manifest_bytes = _require_real_file(manifest_path, run_id=run_id, label="run manifest")
-    status_bytes = _require_real_file(status_path, run_id=run_id, label="run status")
-    execute_bytes = _require_real_file(execute_path, run_id=run_id, label="reviewed execution script")
-    try:
-        manifest = parse_yaml(manifest_bytes.decode("utf-8"), resolve_env=False)
-        status = parse_yaml(status_bytes.decode("utf-8"), resolve_env=False)
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise RunLifecycleError.for_reuse(run_id, "run control files are malformed") from exc
-    if not isinstance(manifest, dict) or not isinstance(status, dict):
-        raise RunLifecycleError.for_reuse(run_id, "run control files must be mappings")
-    if manifest.get("run_id") != run_id or status.get("run_id") != run_id:
-        raise RunLifecycleError.for_reuse(run_id, "run control files identify a different run")
-    required_status_keys = {"run_id", "state", "last_updated", "job_id", "mode"}
-    if not required_status_keys.issubset(status):
-        raise RunLifecycleError.for_reuse(run_id, "the run status is incomplete")
-    if not all(isinstance(status.get(key), str) for key in ("state", "last_updated", "job_id", "mode")):
-        raise RunLifecycleError.for_reuse(run_id, "the run status contains invalid metadata")
+    def reviewed(name: str, label: str) -> bytes:
+        if local is not None:
+            return local.files[name][1]
+        return _require_real_file(run_root_path / name, run_id=run_id, label=label)
+
+    _checked_tabular_status(
+        reviewed("status.yaml", "run status"), run_id=run_id, manifest=manifest,
+        state="planned", slurm=local is None,
+    )
+    execute_bytes = reviewed("execute.sh", "reviewed execution script")
     if manifest.get("slice") != "tabular" or manifest.get("workflow") != expected_workflow:
         raise RunLifecycleError.for_reuse(run_id, "the run is owned by a different workflow")
-    if status.get("state") != "planned":
-        raise RunLifecycleError.for_reuse(run_id, f"status is {status.get('state')!r}, not 'planned'")
-
-    execution = manifest.get("execution")
-    if not isinstance(execution, dict):
-        raise RunLifecycleError.for_reuse(run_id, "the run manifest has no complete execution mapping")
-    if status.get("mode") != execution.get("mode"):
-        raise RunLifecycleError.for_reuse(run_id, "the run status mode conflicts with the reviewed manifest")
+    execution = manifest["execution"]
     slurm_bytes: bytes | None = None
     expected_names = {"execute.sh", "run-manifest.yaml", "status.yaml", "work", "logs"}
     if execution.get("mode") == "slurm":
@@ -13608,9 +13602,7 @@ def _inspect_tabular_reviewed_plan(
         )
     except (TypeError, ValueError) as exc:
         raise RunLifecycleError.for_reuse(run_id, "the persisted plan identity or reviewed script is invalid") from exc
-    if manifest.get("plan_identity") != requested_identity:
-        raise RunLifecycleError.for_reuse(run_id, "the requested configuration or reviewed command plan has changed")
-    return manifest, status, run_root_path
+    return run_root_path
 
 
 def _reviewed_submission_files(root: Path, manifest: dict) -> tuple[dict[str, bytes], dict, dict]:
@@ -13692,10 +13684,11 @@ def _write_new_tabular_run(
     slurm_script: bytes | None,
     mode: str,
     claim: ExecutionClaim | None = None,
-) -> None:
+) -> LocalControls:
     reservation = RunReservation(run_root_path, outputs=mode == "slurm", claim=claim)
     try:
         _publish_initial_run(reservation, manifest, "planned", mode, execute_script, slurm_script)
+        return LocalControls(run_root_path, reservation.directories, reservation.published)
     except RunLifecycleError as exc:
         if reservation.status_may_be_published:
             raise _TabularStatusPersistenceError(
@@ -13737,20 +13730,27 @@ class _TabularStatusPersistenceError(RuntimeError):
         self.recovery_path = recovery_path
 
 
-def _write_tabular_status_atomic(*, run_root_path: Path, status: dict[str, Any]) -> None:
+def _write_tabular_status_atomic(
+    *, controls: LocalControls, claim: ExecutionClaim, status: dict[str, Any],
+    output: TabularOwnedStaging | None, check_evidence: Callable[[], None] | None,
+) -> None:
     """Durably replace status.yaml without exposing truncated YAML."""
 
+    run_root_path = controls.root
     status_path = run_root_path / "status.yaml"
+    controls.verify(claim, output)
     descriptor, temporary_name = tempfile.mkstemp(
         dir=run_root_path,
         prefix=".status.",
         suffix=".tmp",
     )
     temporary_path = Path(temporary_name)
-    temporary_identity = os.fstat(descriptor)
+    temporary_identity = None
     replacement_committed = False
+    replacing = False
     try:
         try:
+            temporary_identity = os.fstat(descriptor)
             payload = dump_yaml(status).encode("utf-8")
             view = memoryview(payload)
             while view:
@@ -13761,18 +13761,33 @@ def _write_tabular_status_atomic(*, run_root_path: Path, status: dict[str, Any])
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+        if check_evidence:
+            check_evidence()
+        controls.verify(claim, output, temporary_path)
+        _check_tabular_control(temporary_path, temporary_identity, payload)
+        replacing = True
         os.replace(temporary_path, status_path)
         replacement_committed = True
-        directory_descriptor = os.open(run_root_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        controls.files["status.yaml"] = temporary_identity, payload
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        directory_descriptor = os.open(run_root_path, flags)
         try:
+            if not os.path.samestat(os.fstat(directory_descriptor), controls.directories[run_root_path]):
+                raise RunLifecycleError("Run root changed during status replacement.")
             os.fsync(directory_descriptor)
         finally:
             os.close(directory_descriptor)
     except BaseException as exc:
+        if temporary_identity is None:
+            raise _TabularStatusPersistenceError(
+                f"Cannot verify the temporary status file. Preserve {temporary_path} for recovery.",
+                replacement_committed=False, recovery_path=temporary_path,
+            ) from exc
         try:
             current = os.lstat(temporary_path)
         except FileNotFoundError:
-            pass
+            # A rename can commit before os.replace returns to Python.
+            replacement_committed = replacing
         except OSError as cleanup_error:
             raise _TabularStatusPersistenceError(
                 "Atomic tabular status persistence failed and temporary cleanup state is "
@@ -13781,7 +13796,12 @@ def _write_tabular_status_atomic(*, run_root_path: Path, status: dict[str, Any])
                 recovery_path=temporary_path,
             ) from cleanup_error
         else:
-            if (current.st_dev, current.st_ino) == (temporary_identity.st_dev, temporary_identity.st_ino):
+            if not os.path.samestat(current, temporary_identity):
+                raise _TabularStatusPersistenceError(
+                    f"Temporary status was replaced. Preserve {temporary_path} for recovery.",
+                    replacement_committed=replacing, recovery_path=temporary_path,
+                ) from exc
+            if not replacement_committed:
                 try:
                     temporary_path.unlink()
                 except OSError as cleanup_error:
@@ -13793,32 +13813,35 @@ def _write_tabular_status_atomic(*, run_root_path: Path, status: dict[str, Any])
                     ) from cleanup_error
         state = status.get("state")
         raise _TabularStatusPersistenceError(
-            f"Atomic persistence of tabular status {state!r} failed"
-            + (" after replacement; durability is uncertain." if replacement_committed else "."),
+            f"Atomic persistence of tabular status {state!r} failed. {exc}"
+            + (" Replacement or durability is uncertain." if replacement_committed else ""),
             replacement_committed=replacement_committed,
         ) from exc
 
 
 def _write_tabular_terminal_status(
     *,
-    run_root_path: Path,
-    run_id: str,
+    controls: LocalControls,
+    claim: ExecutionClaim,
     state: str,
-    mode: str,
+    output: TabularOwnedStaging | None = None,
+    check_evidence: Callable[[], None] | None = None,
     transaction_manifest_sha256: str | None = None,
 ) -> None:
     status = {
-        "run_id": run_id,
+        "run_id": controls.root.name,
         "state": state,
         "last_updated": _timestamp(),
         "job_id": "",
-        "mode": mode,
+        "mode": "local",
     }
     if state == "succeeded":
         if transaction_manifest_sha256 is None:
             raise RunLifecycleError("A successful tabular run requires a verified transaction manifest.")
         status["transaction_manifest_sha256"] = transaction_manifest_sha256
-    _write_tabular_status_atomic(run_root_path=run_root_path, status=status)
+    _write_tabular_status_atomic(
+        controls=controls, claim=claim, status=status, output=output, check_evidence=check_evidence,
+    )
 
 
 def _transaction_json(
@@ -14158,6 +14181,58 @@ def _validate_tabular_scientific_contract(
     )
 
 
+def _launch_tabular_command(executable: str, *, script: bytes, cwd: Path, staging: Path) -> None:
+    expected = executable, "-s"
+    issued = list(expected)
+    output = str(staging)
+    env = {**os.environ, _TABULAR_OUTPUT_ROOT_VARIABLE: output}
+    try:
+        completed = subprocess.run(
+            issued, cwd=cwd, env=env, input=script, stdout=subprocess.DEVNULL, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TabularOutputTransactionError("Tabular command timed out. Check the process before retrying.") from exc
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
+        raise TabularOutputTransactionError(f"Run launch failed: {exc}") from exc
+    code = getattr(completed, "returncode", None)
+    if not _matches_command(issued, expected) or not _matches_command(getattr(completed, "args", None), expected):
+        raise TabularOutputTransactionError("Tabular process arguments are missing or inconsistent.")
+    if type(env.get(_TABULAR_OUTPUT_ROOT_VARIABLE)) is not str or env[_TABULAR_OUTPUT_ROOT_VARIABLE] != output:
+        raise TabularOutputTransactionError("The tabular process output directory changed during execution.")
+    if type(code) is not int or not -255 <= code <= 255:
+        raise TabularOutputTransactionError("The tabular process did not return a valid integer exit status.")
+    if code:
+        raise TabularOutputTransactionError(f"Scientific command sequence exited nonzero ({code}).")
+
+
+def _check_local_tabular_inputs(
+    context: dict[str, Any], manifest: dict[str, Any], tsv_memo: _TsvParseMemo,
+) -> Callable[[], None]:
+    """Keep the checked input revisions through the following status sync or launch."""
+
+    def revisions() -> dict[Path, tuple[int, ...]]:
+        if manifest.get("input_run"):
+            run_id = manifest["input_run"]["run_id"]
+            root = run_path(context["paths"]["artifacts_root"], run_id)
+            return _training_revisions(context, run_id, root)
+        if "analysis" in manifest:
+            paths = [_resolve_reference_path(context["workspace_root"], manifest["analysis"]["config"]["input_table"])]
+        else:
+            paths = [Path(context["batch"]["path"]), Path(context["feature_table_path"])]
+        return {path: _tabular_file_revision(path.lstat()) for path in paths}
+
+    before = revisions()
+    _revalidate_tabular_source_inputs(context=context, manifest=manifest)
+    _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
+
+    def check() -> None:
+        if revisions() != before:
+            raise RunLifecycleError("Tabular inputs changed during local execution.")
+
+    check()
+    return check
+
+
 def _finalize_tabular_run(
     *,
     context: dict[str, Any],
@@ -14208,134 +14283,46 @@ def _finalize_tabular_run(
     _revalidate_tabular_source_inputs(context=context, manifest=manifest)
     _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
     if exists:
-        _inspect_tabular_reviewed_plan(
-            context=context,
-            run_id=run_id,
-            requested_identity=requested_identity,
-            expected_workflow=expected_workflow,
-            allow_claim=False,
+        controls = LocalControls.read(
+            run_root_path, manifest_size=len(dump_yaml(manifest).encode()), script_size=len(execute_script),
         )
+        manifest = _tabular_control(controls.files["run-manifest.yaml"][1], run_id=run_id, label="run manifest")
+        _inspect_tabular_reviewed_plan(
+            context=context, run_id=run_id, manifest=manifest,
+            expected_workflow=expected_workflow, local=controls,
+        )
+        if manifest["plan_identity"] != requested_identity:
+            raise RunLifecycleError.for_reuse(run_id, "the requested configuration or reviewed command plan has changed")
 
     final_root = run_root_path / TABULAR_FINAL_OUTPUT_DIRECTORY
     claim = acquire_execution_claim(context["paths"]["artifacts_root"], run_id)
     staging: TabularOwnedStaging | None = None
     running_persisted = False
     promotion_committed = False
-    reviewed_execute_script = execute_script
-    run_root_identity: tuple[int, int] | None = None
     try:
-        if exists:
-            try:
-                stored_manifest, _, run_root_path = _inspect_tabular_reviewed_plan(
-                    context=context,
-                    run_id=run_id,
-                    requested_identity=requested_identity,
-                    expected_workflow=expected_workflow,
-                    allow_claim=True,
-                )
-            except BaseException:
-                claim.release()
-                raise
-            manifest = stored_manifest
-        else:
-            _write_new_tabular_run(
+        if not exists:
+            controls = _write_new_tabular_run(
                 run_root_path=run_root_path, manifest=manifest, execute_script=execute_script,
                 slurm_script=slurm_script, mode="local", claim=claim,
             )
-
-        run_root_identity = _real_directory_identity(
-            run_root_path,
-            label="Tabular run root",
-        )
-        reviewed_execute_script = _stable_regular_file_bytes(
-            run_root_path / "execute.sh",
-            label="Reviewed tabular execution script",
-        )
-        try:
-            verified_identity = verify_plan_identity(
-                manifest,
-                execute_script=reviewed_execute_script,
-            )
-        except (TypeError, ValueError) as exc:
-            raise RunLifecycleError.for_reuse(
-                run_id,
-                "the reviewed execution script changed after the execution claim was acquired",
-            ) from exc
-        if verified_identity != requested_identity:
-            raise RunLifecycleError.for_reuse(
-                run_id,
-                "the reviewed execution script changed after the execution claim was acquired",
-            )
-
-        # Close the claim/check race before announcing that computation began.
-        _revalidate_tabular_source_inputs(context=context, manifest=manifest)
-        _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
-        _require_unchanged_real_directory(
-            run_root_path,
-            expected_identity=run_root_identity,
-            label="Tabular run root",
-        )
+        controls.verify(claim)
         preflight_tabular_transaction_root(run_root_path)
-        try:
-            _write_tabular_terminal_status(
-                run_root_path=run_root_path,
-                run_id=run_id,
-                state="running",
-                mode="local",
-            )
-        except _TabularStatusPersistenceError as exc:
-            if exc.replacement_committed or exc.recovery_path is not None:
-                print(
-                    json.dumps(
-                        {
-                            "error": "Running-status durability is uncertain; the execution claim is retained for recovery.",
-                            "run_id": run_id,
-                            "claim": str(claim.path),
-                            "recovery_path": str(exc.recovery_path or (run_root_path / "status.yaml")),
-                            "detail": str(exc),
-                        },
-                        indent=2,
-                    )
-                )
-                return 1
-            raise
+        check_inputs = _check_local_tabular_inputs(context, manifest, tsv_memo)
+        _write_tabular_terminal_status(
+            controls=controls, claim=claim, state="running", check_evidence=check_inputs,
+        )
         running_persisted = True
+        controls.verify(claim)
+        check_inputs()
         staging = create_tabular_staging(run_root_path)
 
         if shutil.which(command[0]) is None:
             raise TabularOutputTransactionError(f"{command[0]} not found on PATH")
-        execution_environment = dict(os.environ)
-        execution_environment[_TABULAR_OUTPUT_ROOT_VARIABLE] = str(staging.path)
-        _revalidate_tabular_source_inputs(context=context, manifest=manifest)
-        _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
-        _require_unchanged_real_directory(
-            run_root_path,
-            expected_identity=run_root_identity,
-            label="Tabular run root",
+        _check_local_tabular_inputs(context, manifest, tsv_memo)
+        controls.verify(claim, staging)
+        _launch_tabular_command(
+            command[0], script=execute_script, cwd=context["workspace_root"], staging=staging.path,
         )
-        if _stable_regular_file_bytes(
-            run_root_path / "execute.sh",
-            label="Reviewed tabular execution script",
-        ) != reviewed_execute_script:
-            raise RunLifecycleError.for_reuse(
-                run_id,
-                "the reviewed execution script changed immediately before launch",
-            )
-        try:
-            completed = subprocess.run(
-                [command[0], "-s"],
-                cwd=context["workspace_root"],
-                env=execution_environment,
-                input=reviewed_execute_script,
-                stdout=subprocess.DEVNULL,
-                check=False,
-            )
-        except OSError as exc:
-            raise TabularOutputTransactionError(f"Run launch failed: {exc}") from exc
-        if completed.returncode != 0:
-            raise TabularOutputTransactionError(
-                f"Scientific command sequence exited nonzero ({completed.returncode})."
-            )
 
         validated_records = _validate_tabular_scientific_contract(
             context=context,
@@ -14360,31 +14347,29 @@ def _finalize_tabular_run(
         )
         _revalidate_tabular_source_inputs(context=context, manifest=manifest)
         _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
-        _require_unchanged_real_directory(
-            run_root_path,
-            expected_identity=run_root_identity,
-            label="Tabular run root",
-        )
+        controls.verify(claim, staging)
         _, sealed_digest = validate_sealed_tabular_transaction(
             staging,
             outputs=transaction_specs,
             expected_manifest=transaction_manifest,
             _tsv_memo=tsv_memo,
         )
-        _revalidate_tabular_source_inputs(context=context, manifest=manifest)
-        _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
-        _require_unchanged_real_directory(
-            run_root_path,
-            expected_identity=run_root_identity,
-            label="Tabular run root",
-        )
+        check_inputs = _check_local_tabular_inputs(context, manifest, tsv_memo)
+        controls.verify(claim, staging)
         promote_tabular_staging_no_replace(staging, final_root)
         promotion_committed = True
         promoted = TabularOwnedStaging(path=final_root, device=staging.device, inode=staging.inode)
         staging = None
-        _require_unchanged_real_directory(
-            run_root_path, expected_identity=run_root_identity, label="Tabular run root",
-        )
+        controls.verify(claim, promoted)
+        evidence = [final_root, final_root / "transaction-manifest.json"]
+        evidence.extend(final_root / spec.relative_path for spec in transaction_specs)
+        revisions = [_tabular_file_revision(path.lstat()) for path in evidence]
+
+        def check_success() -> None:
+            check_inputs()
+            if [_tabular_file_revision(path.lstat()) for path in evidence] != revisions:
+                raise RunLifecycleError("Committed tabular outputs changed during status publication.")
+
         _, promoted_digest = validate_sealed_tabular_transaction(
             promoted,
             outputs=transaction_specs,
@@ -14393,17 +14378,13 @@ def _finalize_tabular_run(
         )
         if promoted_digest != sealed_digest:
             raise TabularOutputTransactionError("The transaction manifest changed during promotion.")
-        _require_unchanged_real_directory(
-            run_root_path, expected_identity=run_root_identity, label="Tabular run root",
-        )
         try:
             _write_tabular_terminal_status(
-                run_root_path=run_root_path,
-                run_id=run_id,
-                state="succeeded",
-                mode="local",
-                transaction_manifest_sha256=promoted_digest,
+                controls=controls, claim=claim, state="succeeded", output=promoted,
+                check_evidence=check_success, transaction_manifest_sha256=promoted_digest,
             )
+            controls.verify(claim, promoted)
+            check_success()
         except KeyboardInterrupt:
             raise
         except BaseException as exc:
@@ -14415,7 +14396,7 @@ def _finalize_tabular_run(
                     {
                         "error": (
                             "Outputs were committed, but durable success-status persistence failed; "
-                            "the execution claim is retained for recovery."
+                            "preserve the run and any remaining claim for recovery."
                         ),
                         "run_id": run_id,
                         "claim": str(claim.path),
@@ -14458,15 +14439,10 @@ def _finalize_tabular_run(
                 and final_root not in remaining
                 and (staging is None or staging.path in remaining)
             ):
-                _require_unchanged_real_directory(
-                    run_root_path, expected_identity=run_root_identity, label="Tabular run root",
-                )
                 _write_tabular_terminal_status(
-                    run_root_path=run_root_path,
-                    run_id=run_id,
-                    state="failed",
-                    mode="local",
+                    controls=controls, claim=claim, state="failed", output=staging,
                 )
+                controls.verify(claim, staging)
         except BaseException as write_error:
             status_error = str(write_error)
         print(
@@ -14501,7 +14477,7 @@ def _finalize_tabular_run(
             print(
                 json.dumps(
                     {
-                        "error": "Tabular output promotion is committed or uncertain; the claim is retained for recovery.",
+                        "error": "Tabular output promotion is committed or uncertain. Preserve the run and any claim for recovery.",
                         "run_id": run_id,
                         "claim": str(claim.path),
                         "recovery_path": str(recovery_path),
@@ -14519,7 +14495,7 @@ def _finalize_tabular_run(
             print(
                 json.dumps(
                     {
-                        "error": "Tabular status replacement is committed or uncertain; the claim is retained for recovery.",
+                        "error": "Tabular status replacement is committed or uncertain. Preserve the run and any claim for recovery.",
                         "run_id": run_id,
                         "claim": str(claim.path),
                         "recovery_path": str(exc.recovery_path or (run_root_path / "status.yaml")),
@@ -14528,7 +14504,7 @@ def _finalize_tabular_run(
                     indent=2,
                 )
             )
-            return 1
+            return 130 if isinstance(exc.__cause__, KeyboardInterrupt) else 1
 
         if (
             isinstance(exc, TabularOutputTransactionError)
@@ -14549,6 +14525,9 @@ def _finalize_tabular_run(
             )
             return 1
 
+        if not running_persisted and isinstance(exc.__cause__, KeyboardInterrupt):
+            print(json.dumps({"error": str(exc), "run_id": run_id, "claim": str(claim.path)}))
+            return 130
         if not running_persisted:
             claim.release()
             if isinstance(exc, RunLifecycleError):
@@ -14577,26 +14556,25 @@ def _finalize_tabular_run(
                 )
                 return 1
         try:
-            _write_tabular_terminal_status(
-                run_root_path=run_root_path,
-                run_id=run_id,
-                state="failed",
-                mode="local",
-            )
+            _write_tabular_terminal_status(controls=controls, claim=claim, state="failed")
+            controls.verify(claim)
         except BaseException as status_error:
+            temporary = status_error.recovery_path if isinstance(status_error, _TabularStatusPersistenceError) else None
             print(
                 json.dumps(
                     {
                         "error": "Tabular execution failed and terminal-status persistence requires recovery.",
                         "run_id": run_id,
                         "claim": str(claim.path),
+                        "recovery_path": str(temporary or (run_root_path / "status.yaml")),
                         "detail": str(exc),
                         "status_error": str(status_error),
                     },
                     indent=2,
                 )
             )
-            return 1
+            interrupted = isinstance(status_error, KeyboardInterrupt) or isinstance(status_error.__cause__, KeyboardInterrupt)
+            return 130 if interrupted else 1
         try:
             claim.release()
         except RunLifecycleError as claim_error:
@@ -14702,19 +14680,16 @@ def _load_run(context: dict[str, Any], run_id: str) -> tuple[dict[str, Any], dic
 
 
 def _load_slurm_tabular_input_run(
-    context: dict[str, Any], run_id: str, *, connection: dict[str, str] | None, identity: dict[str, Any],
+    context: dict[str, Any], run_id: str, *, connection: dict[str, str] | None, manifest: dict[str, Any],
 ) -> dict[str, Any]:
     """Check the local training plan only. No scheduler or remote output is consulted."""
 
     try:
-        manifest, status, root = _inspect_tabular_reviewed_plan(
-            context=context, run_id=run_id, requested_identity=identity, allow_claim=False,
+        root = _inspect_tabular_reviewed_plan(
+            context=context, run_id=run_id, manifest=manifest,
             expected_workflow={"action": "train", "target": "model"},
         )
-        if (
-            status["mode"] != "slurm" or status["job_id"] or not status["last_updated"].strip()
-            or "transaction_manifest_sha256" in status or not manifest.get("training_sha256")
-        ):
+        if not manifest.get("training_sha256"):
             raise RunLifecycleError("Use an unsubmitted SLURM training plan with a training digest.")
         # Rebuild from the current workspace and source bytes with the original scientific choices.
         settings = manifest["settings"]
@@ -14740,37 +14715,35 @@ def _load_slurm_tabular_input_run(
     return {"run_id": run_id, "run_root": root, "manifest": manifest}
 
 
-def _tabular_file_revision(info: os.stat_result) -> tuple[int, ...]:
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+def _training_revisions(context: dict[str, Any], run_id: str, root: Path) -> dict[Path, tuple[int, ...]]:
+    _require_real_directory(root, run_id=run_id, label="input run root")
+    attempts.require_unused(root)
+    if path_entry_exists(claim_path(context["paths"]["artifacts_root"], run_id)):
+        raise RunLifecycleError.for_reuse(run_id, "the input run has an execution claim")
+    if tabular_staging_entries(root):
+        raise RunLifecycleError.for_reuse(run_id, "the input run has transaction recovery residue")
+    paths = [root, Path(context["batch"]["path"]), Path(context["feature_table_path"])]
+    revisions = {path: _tabular_file_revision(path.lstat()) for path in paths}
+    for path in root.iterdir():
+        info = path.lstat()
+        if path.name in {"run-manifest.yaml", "status.yaml", "execute.sh", "submit.sbatch"}:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RunLifecycleError.for_reuse(run_id, f"{path.name} must be a single-link regular file")
+        revisions[path] = _tabular_file_revision(info)
+        if path.name == TABULAR_FINAL_OUTPUT_DIRECTORY and stat.S_ISDIR(info.st_mode):
+            for output in path.iterdir():
+                revisions[output] = _tabular_file_revision(output.lstat())
+    return revisions
 
 
 @contextmanager
 def _stable_training_run(context: dict[str, Any], run_id: str, root: Path) -> Iterator[None]:
     """Detect changes around receipt verification or SLURM reconstruction without rereading large inputs."""
 
-    def snapshot() -> dict[Path, tuple[int, ...]]:
-        _require_real_directory(root, run_id=run_id, label="input run root")
-        if path_entry_exists(claim_path(context["paths"]["artifacts_root"], run_id)):
-            raise RunLifecycleError.for_reuse(run_id, "the input run has an execution claim")
-        if tabular_staging_entries(root):
-            raise RunLifecycleError.for_reuse(run_id, "the input run has transaction recovery residue")
-        paths = [root, Path(context["batch"]["path"]), Path(context["feature_table_path"])]
-        revisions = {path: _tabular_file_revision(path.lstat()) for path in paths}
-        for path in root.iterdir():
-            info = path.lstat()
-            if path.name in {"run-manifest.yaml", "status.yaml", "execute.sh", "submit.sbatch"}:
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise RunLifecycleError.for_reuse(run_id, f"{path.name} must be a single-link regular file")
-            revisions[path] = _tabular_file_revision(info)
-            if path.name == TABULAR_FINAL_OUTPUT_DIRECTORY and stat.S_ISDIR(info.st_mode):
-                for output in path.iterdir():
-                    revisions[output] = _tabular_file_revision(output.lstat())
-        return revisions
-
     try:
-        before = snapshot()
+        before = _training_revisions(context, run_id, root)
         yield
-        if snapshot() != before:
+        if _training_revisions(context, run_id, root) != before:
             raise RunLifecycleError.for_reuse(run_id, "the input training run or its sources changed during verification")
     except RunLifecycleError:
         raise
@@ -14793,48 +14766,19 @@ def _load_tabular_input_run(
             run_id=run_id,
             label="input run manifest",
         )
-        manifest = parse_yaml(manifest_bytes.decode("utf-8"), resolve_env=False)
-        if not isinstance(manifest, dict):
-            raise RunLifecycleError.for_reuse(run_id, "the input run manifest must be a mapping")
+        manifest = _tabular_control(manifest_bytes, run_id=run_id, label="input run manifest")
         execution = manifest.get("execution")
         if allow_slurm_plan and isinstance(execution, dict) and execution.get("mode") == "slurm":
-            return _load_slurm_tabular_input_run(
-                context, run_id, connection=connection, identity=manifest.get("plan_identity", {}),
-            )
-        status_bytes = _require_real_file(
-            run_root_path / "status.yaml",
-            run_id=run_id,
-            label="input run status",
-        )
+            return _load_slurm_tabular_input_run(context, run_id, connection=connection, manifest=manifest)
+        status_bytes = _require_real_file(run_root_path / "status.yaml", run_id=run_id, label="input run status")
+        status = _checked_tabular_status(status_bytes, run_id=run_id, manifest=manifest, state="succeeded")
         execute_bytes = _require_real_file(
-            run_root_path / "execute.sh",
-            run_id=run_id,
-            label="input reviewed execution script",
+            run_root_path / "execute.sh", run_id=run_id, label="input reviewed execution script",
         )
-        try:
-            status = parse_yaml(status_bytes.decode("utf-8"), resolve_env=False)
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise RunLifecycleError.for_reuse(run_id, "the input control files are malformed") from exc
-        if not isinstance(status, dict):
-            raise RunLifecycleError.for_reuse(run_id, "the input control files are not mappings")
-        if manifest.get("run_id") != run_id or status.get("run_id") != run_id:
-            raise RunLifecycleError.for_reuse(run_id, "the input control files identify another run")
-        required_status_keys = {"run_id", "state", "last_updated", "job_id", "mode"}
-        if not required_status_keys.issubset(status) or not all(
-            isinstance(status.get(key), str) for key in required_status_keys
-        ):
-            raise RunLifecycleError.for_reuse(run_id, "the input run status is incomplete")
-        workflow = manifest.get("workflow")
-        if manifest.get("slice") != "tabular" or workflow != {"action": "train", "target": "model"}:
+        if manifest.get("slice") != "tabular" or manifest.get("workflow") != {"action": "train", "target": "model"}:
             raise RunLifecycleError.for_reuse(run_id, "the input is not a local tabular train-model run")
-        if status.get("state") != "succeeded" or status.get("mode") != "local":
-            raise RunLifecycleError.for_reuse(run_id, "the input training transaction is not locally succeeded")
-        if status["job_id"] or not status["last_updated"].strip():
-            raise RunLifecycleError.for_reuse(run_id, "the local training status has a job ID or missing timestamp")
         if not isinstance(manifest.get("project"), dict) or not isinstance(manifest.get("batch"), dict):
             raise RunLifecycleError.for_reuse(run_id, "the input project and batch must be mappings")
-        if not isinstance(execution, dict) or execution.get("mode") not in {"plan", "local"}:
-            raise RunLifecycleError.for_reuse(run_id, "the input training plan is remote or malformed")
         if manifest.get("project", {}).get("name") != context["project"]["name"]:
             raise RunLifecycleError.for_reuse(run_id, "the input run belongs to a different project")
         expected_project_root = to_workspace_relative(
@@ -14918,42 +14862,6 @@ def _load_tabular_input_run(
         "output_records": [record.to_dict() for record in records],
         "consumed": consumed,
     }
-
-
-def _stable_regular_file_bytes(path: Path, *, label: str) -> bytes:
-    """Read one regular nonsymlink file while detecting in-read replacement."""
-
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise RunLifecycleError(f"{label} could not be opened safely: {path}") from exc
-    try:
-        before = os.fstat(descriptor)
-        import stat
-
-        if not stat.S_ISREG(before.st_mode):
-            raise RunLifecycleError(f"{label} is not a regular file: {path}")
-        chunks: list[bytes] = []
-        while True:
-            chunk = os.read(descriptor, 1024 * 1024)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        after = os.fstat(descriptor)
-        if _tabular_file_revision(before) != _tabular_file_revision(after):
-            raise RunLifecycleError(f"{label} changed while it was hashed: {path}")
-        current = os.lstat(path)
-        if stat.S_ISLNK(current.st_mode) or (current.st_dev, current.st_ino) != (after.st_dev, after.st_ino):
-            raise RunLifecycleError(f"{label} changed filesystem identity while it was hashed: {path}")
-        return b"".join(chunks)
-    finally:
-        os.close(descriptor)
 
 
 def _stable_regular_file_sha256(path: Path, *, label: str) -> str:

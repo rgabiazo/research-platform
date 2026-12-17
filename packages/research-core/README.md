@@ -114,9 +114,21 @@ this exact output set beneath the run:
 After the atomic rename, Core verifies the final directory and files again
 before recording `succeeded` and `transaction_manifest_sha256` in `status.yaml`.
 The local CLI reports the absolute final paths by logical name in `outputs`.
-Local evaluation requires the original project input table and a training
-manifest matching the digest in the training status. Preserve older training
-runs without this digest and train again under a new run ID.
+Local execution requires an unchanged plan with no existing execution claim
+or scheduler attempt. Core creates its own claim and checks that it remains
+empty and belongs to the run. It rechecks the control files before launch and
+promotion, then checks both the current and staged status before replacement.
+It compares file identities, sizes and modification and change times across
+the final status sync to detect changes to verified inputs and outputs.
+These checks assume a cooperative workspace. They cannot prevent concurrent
+writes or changes after the checks finish.
+
+Local evaluation requires a successful local training transaction for the
+same project and batch, with the original input table. The training status
+records the SHA-256 digest of `outputs/transaction-manifest.json`, the receipt
+for the published outputs. Preserve older runs missing this digest or runs
+with conflicting records, including any claim or scheduler attempt. Check
+for active work before training again under a new run ID.
 
 The manifest records byte sizes and TSV row counts as integers. Each local
 verification reads and hashes the files again. Within one command, Core can
@@ -134,6 +146,8 @@ reserves that ID for a prior submission attempt. New plans create scripts
 and the manifest exclusively, then write the initial status last. Wait for
 the command to succeed. A visible `status.yaml` can precede directory sync
 and final checks.
+If a local command reports uncertain completion, preserve the status,
+outputs and any temporary files it lists, even if `succeeded` is visible.
 If publication stops partway through, preserve the directory and any
 execution claim. Check local processes and scheduler jobs before using a
 fresh run ID. Never delete a claim to force a retry. Run material under

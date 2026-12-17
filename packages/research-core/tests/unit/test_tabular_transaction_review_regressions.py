@@ -794,6 +794,290 @@ def test_staged_scientific_output_hard_link_is_rejected_without_touching_source(
     assert outside.stat().st_nlink == 2
 
 
+@pytest.mark.parametrize("previous", [False, True])
+@pytest.mark.parametrize("point,change", [
+    ("running", "status"), ("running", "script"), ("running", "job"),
+    ("running", "lost rename"), ("running", "interrupted rename"),
+    ("succeeded", "temporary"), ("succeeded", "temporary link"),
+    ("succeeded", "features"), ("succeeded", "receipt"), ("succeeded", "table"),
+    ("succeeded", "manifest"), ("succeeded", "status"), ("succeeded", "job"),
+    ("succeeded", "claim"), ("succeeded", "logs"),
+    ("directory", "status"), ("directory", "job"), ("directory", "features"),
+    ("directory", "table"), ("directory", "claim"),
+    ("failed", "status"), ("failed", "interrupted rename"), ("interrupt", "status"),
+])
+def test_local_status_handoff(tmp_path, monkeypatch, previous, point, change):
+    _, _, table = _write_workspace(tmp_path)
+    options = dict(workspace_root=tmp_path, artifact_root=tmp_path / "artifacts")
+    root = tmp_path / "artifacts/runs/check"
+    status = root / "status.yaml"
+    claim = root.parent / ".check.claim"
+    if previous:
+        assert _run_cli(_preprocess_args(root.name, execute=False), **options)[0] == 0
+    fired = False
+    sync, replace = os.fsync, os.replace
+
+    def after_sync(fd):
+        nonlocal fired
+        sync(fd)
+        if fired or not status.exists() or "rename" in change:
+            return
+        if point == "directory":
+            if not os.path.samestat(os.fstat(fd), root.stat()) or load_yaml(status)["state"] != "succeeded":
+                return
+        else:
+            staged = next(root.glob(".status.*.tmp"), None)
+            expected = "failed" if point == "interrupt" else point
+            if staged is None or load_yaml(staged)["state"] != expected:
+                return
+        fired = True
+        if change == "temporary":
+            staged.write_bytes(staged.read_bytes().replace(b"succeeded", b"submitted"))
+        elif change == "temporary link":
+            staged.unlink()
+            staged.symlink_to(status)
+        elif change == "claim":
+            (claim / "other").touch()
+        elif change == "logs":
+            (root / "logs" / "other").touch()
+        elif change == "script":
+            script = root / "execute.sh"
+            copy = tmp_path / "copy"
+            copy.write_bytes(script.read_bytes())
+            copy.replace(script)
+        else:
+            path = {
+                "status": status, "job": root.parent / ".check.job", "manifest": root / "run-manifest.yaml",
+                "features": root / "outputs/features.tsv", "receipt": root / "outputs/transaction-manifest.json",
+                "table": table,
+            }[change]
+            path.write_text("foreign")
+
+    def after_replace(src, dest):
+        nonlocal fired
+        replace(src, dest)
+        if dest == status and not fired and "rename" in change and load_yaml(status)["state"] == point:
+            fired = True
+            if change == "interrupted rename":
+                raise KeyboardInterrupt
+            raise OSError("lost acknowledgement")
+
+    def launch(command, **kwargs):
+        if point == "interrupt":
+            raise KeyboardInterrupt
+        if point == "failed":
+            return subprocess.CompletedProcess(command, 7)
+        return _mocked_success(command, **kwargs)
+
+    monkeypatch.setattr(os, "fsync", after_sync)
+    monkeypatch.setattr(os, "replace", after_replace)
+    monkeypatch.setattr(core_cli.shutil, "which", lambda _: "/bin/bash")
+    with mock.patch.object(core_cli.subprocess, "run", side_effect=launch) as process:
+        code, output = _run_cli(_preprocess_args(root.name, execute=True), **options)
+    assert fired
+    assert code == (130 if point == "interrupt" or change == "interrupted rename" else 1), output
+    if point == "running":
+        process.assert_not_called()
+    if change == "status":
+        assert status.read_text() == "foreign"
+    elif point == "failed" and "rename" in change:
+        assert load_yaml(status)["state"] == "failed"
+    elif point != "directory":
+        assert load_yaml(status)["state"] in {"planned", "running"}
+    if change == "temporary link":
+        assert next(root.glob(".status.*.tmp")).is_symlink()
+    if point != "running" or "rename" in change:
+        assert claim.is_dir() and str(claim) in output
+
+
+@pytest.mark.parametrize("previous", [False, True])
+@pytest.mark.parametrize("state", ["running", "failed", "succeeded"])
+@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
+def test_unverified_status_temporary_is_closed_and_preserved(tmp_path, monkeypatch, previous, state, failure):
+    _write_workspace(tmp_path)
+    options = dict(workspace_root=tmp_path, artifact_root=tmp_path / "artifacts")
+    root = tmp_path / "artifacts/runs/check"
+    if previous:
+        assert _run_cli(_preprocess_args(root.name, execute=False), **options)[0] == 0
+    fstat = os.fstat
+    interrupted = []
+
+    def inspect(fd):
+        info = fstat(fd)
+        path = next(root.glob(".status.*.tmp"), None)
+        if path and not interrupted and os.path.samestat(info, path.lstat()):
+            if (state == "running") == (load_yaml(root / "status.yaml")["state"] == "planned"):
+                interrupted.append((fd, path))
+                raise failure("cannot inspect status")
+        return info
+
+    def launch(command, **kwargs):
+        if state == "failed":
+            return subprocess.CompletedProcess(command, 7)
+        return _mocked_success(command, **kwargs)
+
+    monkeypatch.setattr(os, "fstat", inspect)
+    monkeypatch.setattr(core_cli.shutil, "which", lambda _: "/bin/bash")
+    with mock.patch.object(core_cli.subprocess, "run", side_effect=launch) as process:
+        code, output = _run_cli(_preprocess_args(root.name, execute=True), **options)
+    [(fd, path)] = interrupted
+    try:
+        fstat(fd)
+    except OSError:
+        pass
+    else:
+        os.close(fd)
+        pytest.fail("The status temporary descriptor was left open")
+    assert code == (130 if failure is KeyboardInterrupt else 1), output
+    assert process.call_count == int(state != "running")
+    recovery = json.loads(output)
+    assert path.read_bytes() == b""
+    if state == "succeeded":
+        assert str(path) in recovery["recovery_paths"]
+    else:
+        assert str(path) == recovery["recovery_path"]
+    assert (root.parent / ".check.claim").is_dir()
+    assert (root / "outputs").exists() == (state == "succeeded")
+    assert load_yaml(root / "status.yaml")["state"] == ("planned" if state == "running" else "running")
+
+
+@pytest.mark.parametrize("defect", ["job", "attempt", "extra", "timestamp", "malformed", "linked"])
+def test_planned_status_rejects_conflicting_local_controls(tmp_path, defect):
+    _write_workspace(tmp_path)
+    options = dict(workspace_root=tmp_path, artifact_root=tmp_path / "artifacts")
+    root = tmp_path / "artifacts/runs/check"
+    assert _run_cli(_preprocess_args(root.name, execute=False), **options)[0] == 0
+    status = root / "status.yaml"
+    if defect == "attempt":
+        (root.parent / ".check.job").symlink_to("missing")
+    elif defect == "linked":
+        os.link(status, tmp_path / "other")
+    else:
+        changed = {
+            "job": {"job_id": "819"}, "extra": {"transaction_manifest_sha256": "a" * 64},
+            "timestamp": {"last_updated": " "}, "malformed": {"last_updated": "unknown"},
+        }
+        write_yaml(status, load_yaml(status) | changed[defect])
+    previous = status.read_bytes()
+    with mock.patch.object(core_cli.subprocess, "run", side_effect=_mocked_success) as process:
+        assert _run_cli(_preprocess_args(root.name, execute=True), **options)[0] == 1
+    process.assert_not_called()
+    assert status.read_bytes() == previous
+    assert not (root.parent / ".check.claim").exists()
+
+
+@pytest.mark.parametrize("point", ["child", "temporary", "return"])
+@pytest.mark.parametrize("change", ["claim", "job", "status.yaml", "outputs/model.json"])
+def test_evaluation_status_still_requires_training_evidence(tmp_path, monkeypatch, point, change):
+    _write_workspace(tmp_path)
+    options = dict(workspace_root=tmp_path, artifact_root=tmp_path / "artifacts")
+    training = _plan_and_execute_train(run_id="training", **options)
+    root = training.parent / "evaluation"
+    sync, write = os.fsync, core_cli._write_tabular_terminal_status
+
+    def change_training():
+        if change in ("claim", "job"):
+            (training.parent / f".training.{change}").mkdir()
+        else:
+            (training / change).write_text("foreign")
+
+    def after_child(command, **kwargs):
+        reply = _mocked_success(command, **kwargs)
+        if point == "child":
+            change_training()
+        return reply
+
+    def after_sync(fd):
+        sync(fd)
+        if point == "temporary" and (root / "outputs").exists() and next(root.glob(".status.*.tmp"), None):
+            change_training()
+
+    def after_write(**kwargs):
+        write(**kwargs)
+        if point == "return" and kwargs["state"] == "succeeded":
+            change_training()
+
+    monkeypatch.setattr(os, "fsync", after_sync)
+    monkeypatch.setattr(core_cli, "_write_tabular_terminal_status", after_write)
+    monkeypatch.setattr(core_cli.shutil, "which", lambda _: "/bin/bash")
+    with mock.patch.object(core_cli.subprocess, "run", side_effect=after_child):
+        code, output = _run_cli([
+            "run", "local", "evaluate", "model", "--project", "test-tabular", "--input-run", "training",
+            "--run-id", "evaluation", "--execute",
+        ], **options)
+    assert code == 1, output
+    assert load_yaml(root / "status.yaml")["state"] == {
+        "child": "failed", "temporary": "running", "return": "succeeded",
+    }[point]
+    assert (root.parent / ".evaluation.claim").is_dir() == (point != "child")
+    assert (root / "outputs").exists() == (point != "child")
+    if point != "child":
+        assert "recovery" in output
+
+
+@pytest.mark.parametrize("previous", [False, True])
+@pytest.mark.parametrize("boundary", ["running", "launch", "promotion"])
+def test_local_status_change_during_source_check(tmp_path, monkeypatch, previous, boundary):
+    _write_workspace(tmp_path)
+    options = dict(workspace_root=tmp_path, artifact_root=tmp_path / "artifacts")
+    root = tmp_path / "artifacts/runs/check"
+    status = root / "status.yaml"
+    if previous:
+        assert _run_cli(_preprocess_args(root.name, execute=False), **options)[0] == 0
+    check = core_cli._revalidate_tabular_source_inputs
+
+    def check_then_change(**kwargs):
+        check(**kwargs)
+        if not (root.parent / ".check.claim").exists():
+            return
+        staging = next(root.glob(".outputs.*.staging"), None)
+        if (boundary == "running" and not staging) or (
+            staging and (boundary == "launch" or (staging / "transaction-manifest.json").exists())
+        ):
+            status.write_bytes(b"foreign")
+
+    monkeypatch.setattr(core_cli, "_revalidate_tabular_source_inputs", check_then_change)
+    monkeypatch.setattr(core_cli.shutil, "which", lambda _: "/bin/bash")
+    with mock.patch.object(core_cli.subprocess, "run", side_effect=_mocked_success) as process:
+        code, output = _run_cli(_preprocess_args(root.name, execute=True), **options)
+    assert code == 1, output
+    assert process.call_count == int(boundary == "promotion")
+    assert status.read_bytes() == b"foreign"
+    assert not (root / "outputs").exists()
+
+
+@pytest.mark.parametrize("defect", ["bool", "float", "missing", "wrong", "mutated", "environment", "timeout", "signal"])
+def test_invalid_local_process_result_cannot_commit(tmp_path, defect):
+    _write_workspace(tmp_path)
+    root = tmp_path / "artifacts/runs/check"
+
+    def launch(command, **kwargs):
+        _write_mock_outputs(kwargs)
+        args = command.copy()
+        if defect == "missing":
+            return None
+        if defect == "timeout":
+            raise subprocess.TimeoutExpired(command, 1)
+        if defect == "environment":
+            kwargs["env"].pop("RP_TABULAR_OUTPUT_ROOT")
+        if defect == "mutated":
+            command.clear()
+        if defect == "wrong":
+            args.clear()
+        return subprocess.CompletedProcess(args, {"bool": False, "float": 0.0, "signal": -9}.get(defect, 0))
+
+    with mock.patch.object(core_cli.subprocess, "run", side_effect=launch), mock.patch.object(
+        core_cli.shutil, "which", return_value="/bin/bash",
+    ):
+        code, output = _run_cli(
+            _preprocess_args(root.name, execute=True), workspace_root=tmp_path, artifact_root=tmp_path / "artifacts",
+        )
+    assert code == 1 and output
+    assert load_yaml(root / "status.yaml")["state"] == "failed"
+    assert not (root / "outputs").exists() and not list(root.glob(".outputs.*.staging"))
+    assert not (root.parent / ".check.claim").exists()
+
+
 def test_running_status_parent_fsync_failure_retains_claim_and_reports_uncertainty(
     tmp_path: Path,
 ) -> None:
@@ -809,9 +1093,9 @@ def test_running_status_parent_fsync_failure_retains_claim_and_reports_uncertain
     original_writer = core_cli._write_tabular_status_atomic
     original_fsync = os.fsync
 
-    def status_writer(*, run_root_path: Path, status: dict[str, object]) -> None:
+    def status_writer(*, status: dict[str, object], **kwargs) -> None:
         if status.get("state") != "running":
-            original_writer(run_root_path=run_root_path, status=status)
+            original_writer(status=status, **kwargs)
             return
 
         def fail_directory_sync(descriptor: int) -> None:
@@ -820,7 +1104,7 @@ def test_running_status_parent_fsync_failure_retains_claim_and_reports_uncertain
             original_fsync(descriptor)
 
         with mock.patch.object(core_cli.os, "fsync", side_effect=fail_directory_sync):
-            original_writer(run_root_path=run_root_path, status=status)
+            original_writer(status=status, **kwargs)
 
     with mock.patch.object(core_cli, "_write_tabular_status_atomic", side_effect=status_writer), mock.patch(
         "research_platform.core.cli.subprocess.run",
@@ -909,9 +1193,9 @@ def test_success_status_parent_fsync_failure_retains_claim_and_reports_uncertain
     original_writer = core_cli._write_tabular_status_atomic
     original_fsync = os.fsync
 
-    def status_writer(*, run_root_path: Path, status: dict[str, object]) -> None:
+    def status_writer(*, status: dict[str, object], **kwargs) -> None:
         if status.get("state") != "succeeded":
-            original_writer(run_root_path=run_root_path, status=status)
+            original_writer(status=status, **kwargs)
             return
 
         def fail_directory_sync(descriptor: int) -> None:
@@ -920,7 +1204,7 @@ def test_success_status_parent_fsync_failure_retains_claim_and_reports_uncertain
             original_fsync(descriptor)
 
         with mock.patch.object(core_cli.os, "fsync", side_effect=fail_directory_sync):
-            original_writer(run_root_path=run_root_path, status=status)
+            original_writer(status=status, **kwargs)
 
     with mock.patch.object(core_cli, "_write_tabular_status_atomic", side_effect=status_writer), mock.patch(
         "research_platform.core.cli.shutil.which", return_value="/bin/bash"
@@ -1052,21 +1336,20 @@ def test_replaced_reviewed_script_cannot_supply_unreviewed_execution_bytes(tmp_p
         workspace_root=workspace_root,
         artifact_root=artifact_root,
     )[0] == 0
-    original_inspector = core_cli._inspect_tabular_reviewed_plan
+    acquire = core_cli.acquire_execution_claim
     replaced = False
 
-    def inspect_then_replace(**kwargs: object):
+    def claim_then_replace(*args):
         nonlocal replaced
-        result = original_inspector(**kwargs)
-        if kwargs.get("allow_claim") is True and not replaced:
-            replaced = True
-            run_root = result[2]
-            replacement = run_root / ".unreviewed-execute.sh"
-            replacement.write_bytes(b"#!/usr/bin/env bash\nexit 77\n")
-            os.replace(replacement, run_root / "execute.sh")
+        result = acquire(*args)
+        replaced = True
+        run_root = artifact_root / "runs" / run_id
+        replacement = run_root / ".unreviewed-execute.sh"
+        replacement.write_bytes(b"#!/usr/bin/env bash\nexit 77\n")
+        os.replace(replacement, run_root / "execute.sh")
         return result
 
-    with mock.patch.object(core_cli, "_inspect_tabular_reviewed_plan", side_effect=inspect_then_replace), mock.patch(
+    with mock.patch.object(core_cli, "acquire_execution_claim", side_effect=claim_then_replace), mock.patch(
         "research_platform.core.cli.shutil.which", return_value="/bin/bash"
     ), mock.patch(
         "research_platform.core.cli.subprocess.run",
@@ -1586,6 +1869,25 @@ def _plan_slurm_evaluation(options):
     )
 
 
+@pytest.mark.parametrize("mode", ["plan", "local", "slurm"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_unchanged_training_plan_can_supply_evaluation(tmp_path, mode, dry_run):
+    _write_workspace(tmp_path)
+    options = dict(workspace_root=tmp_path, artifact_root=tmp_path / "artifacts")
+    train = ["train", "model", "--project", "test-tabular", "--run-id", "training"]
+    with mock.patch.object(core_cli.shutil, "which", return_value="/bin/bash"), mock.patch.object(
+        core_cli.subprocess, "run", side_effect=_mocked_success,
+    ) as process:
+        code, output = _run_cli(["run", mode, *train] + (["--dry-run"] if dry_run else []), **options)
+        assert code == 0, output
+        if mode != "slurm":
+            code, output = _run_cli(["run", "local", *train, "--execute"], **options)
+            assert code == 0, output
+        code, output = _plan_slurm_evaluation(options)
+        assert code == 0, output
+        assert process.call_count == int(mode != "slurm")
+
+
 def _training_for_evaluation(tmp_path, source):
     root = tmp_path / "workspace"
     artifacts = root / "artifacts"
@@ -1605,7 +1907,7 @@ def _training_for_evaluation(tmp_path, source):
 @pytest.mark.parametrize("source", ["local", "slurm"])
 @pytest.mark.parametrize("change", [
     "claim", "status.yaml", "run-manifest.yaml", "execute.sh", "root", "table", "batch", "inventory", "output",
-    "hardlink",
+    "hardlink", "attempt",
 ])
 @pytest.mark.parametrize("phase", ["validation", "evaluation"])
 def test_evaluation_rechecks_training_evidence_after_validation(tmp_path, monkeypatch, source, change, phase):
@@ -1627,6 +1929,8 @@ def test_evaluation_rechecks_training_evidence_after_validation(tmp_path, monkey
         changed = True
         if change == "claim":
             (training.parent / ".training.claim").mkdir()
+        elif change == "attempt":
+            (training.parent / ".training.job").mkdir()
         elif change == "root":
             training.rename(training.parent / "moved")
             training.mkdir()
@@ -1652,8 +1956,10 @@ def test_evaluation_rechecks_training_evidence_after_validation(tmp_path, monkey
 
 @pytest.mark.parametrize(("source", "change"), [
     *((source, change) for source in ("local", "slurm")
-      for change in ("job", "last_updated", "run-manifest.yaml", "status.yaml", "execute.sh")),
-    ("local", "project"), ("local", "batch"), ("slurm", "receipt"), ("slurm", "submit.sbatch"),
+      for change in ("job", "last_updated", "timestamp", "timezone", "extra", "submission_identity",
+                     "attempt", "broken", "run-manifest.yaml", "status.yaml", "execute.sh")),
+    ("local", "project"), ("local", "batch"), ("local", "omit"), ("local", "false"), ("local", "string"),
+    ("slurm", "receipt"), ("slurm", "submit.sbatch"),
 ])
 def test_evaluation_refuses_contradictory_or_linked_training_controls(tmp_path, source, change):
     training, _, _, options = _training_for_evaluation(tmp_path, source)
@@ -1662,6 +1968,25 @@ def test_evaluation_refuses_contradictory_or_linked_training_controls(tmp_path, 
         write_yaml(status, dict(load_yaml(status), job_id="7"))
     elif change == "last_updated":
         write_yaml(status, dict(load_yaml(status), last_updated=" "))
+    elif change in {"timestamp", "timezone"}:
+        value = "invalid-time" if change == "timestamp" else "2020-01-01T00:00:00"
+        write_yaml(status, dict(load_yaml(status), last_updated=value))
+    elif change == "extra":
+        write_yaml(status, dict(load_yaml(status), scheduler_state="failed"))
+    elif change == "attempt":
+        (training.parent / ".training.job").mkdir()
+    elif change == "broken":
+        (training.parent / ".training.job").symlink_to("absent")
+    elif change in {"submission_identity", "omit", "false", "string"}:
+        path = training / "run-manifest.yaml"
+        manifest = core_cli.parse_yaml(path.read_text(), resolve_env=False)
+        if change == "submission_identity":
+            manifest[change] = {}
+        elif change == "omit":
+            manifest["execution"].pop("dry_run")
+        else:
+            manifest["execution"]["dry_run"] = False if change == "false" else "yes"
+        write_yaml(path, manifest)
     elif change == "receipt":
         write_yaml(status, dict(load_yaml(status), transaction_manifest_sha256="a" * 64))
     elif change in ("project", "batch"):

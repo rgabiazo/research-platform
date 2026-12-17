@@ -1282,7 +1282,10 @@ class CoreCliTests(unittest.TestCase):
                 else:
                     code, output = execute()
                     self.assertNotEqual(code, 0)
-                    self.assertIn("retained", output)
+                    recovery = json.loads(output)
+                    self.assertIn("recovery", recovery["error"])
+                    self.assertEqual(recovery["claim"], str(claim))
+                    self.assertEqual(recovery["recovery_path"], str(status))
                     self.assertTrue(claim.is_dir())
                     self.assertEqual(load_yaml(status)["state"], "planned")
                     self.assertEqual(status.stat().st_nlink, 2 if case == "cleanup" else 1)
@@ -1366,7 +1369,10 @@ class CoreCliTests(unittest.TestCase):
                             workspace_root=runs.parents[1], artifact_root=runs.parent,
                         )
                         self.assertNotEqual(code, 0)
-                        self.assertIn("retained", output)
+                        recovery = json.loads(output)
+                        self.assertIn("recovery", recovery["error"])
+                        self.assertEqual(recovery["claim"], str(claim))
+                        self.assertEqual(recovery["recovery_path"], str(status))
                         self.assertTrue(claim.is_dir())
                     self.assertEqual(injected, [case])
                     launch.assert_not_called()
@@ -6498,8 +6504,8 @@ class CoreCliTests(unittest.TestCase):
 
     def test_tabular_fresh_execution_records_truthful_terminal_states(self) -> None:
         cases = (
-            ("success", subprocess.CompletedProcess(["bash"], 0), 0, "succeeded", False),
-            ("nonzero", subprocess.CompletedProcess(["bash"], 7), 1, "failed", False),
+            ("success", subprocess.CompletedProcess(["bash", "-s"], 0), 0, "succeeded", False),
+            ("nonzero", subprocess.CompletedProcess(["bash", "-s"], 7), 1, "failed", False),
             ("interrupt", KeyboardInterrupt(), 130, "failed", True),
             ("launch-error", OSError("synthetic launch failure"), 1, "failed", False),
         )

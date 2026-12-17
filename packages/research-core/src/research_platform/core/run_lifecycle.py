@@ -207,6 +207,7 @@ class RunReservation:
         self.claim = claim
         self.status_may_be_published = False
         self.directories: dict[Path, os.stat_result] = {}
+        self.published: dict[str, tuple[os.stat_result, bytes]] = {}
         validate_run_id(root.name)
         try:
             root.parent.mkdir(parents=True, exist_ok=True)
@@ -279,6 +280,7 @@ class RunReservation:
             finally:
                 os.close(descriptor)
             verify()
+            self.published = {name: (written[name], data) for name, data in controls.items() if data is not None}
         except (OSError, RunLifecycleError) as exc:
             if self.status_may_be_published and "status.yaml" not in written:
                 # The link can commit before its response or temporary cleanup fails.
