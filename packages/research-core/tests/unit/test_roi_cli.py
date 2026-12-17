@@ -214,35 +214,31 @@ class RoiCliTests(unittest.TestCase):
                 return action
         raise AssertionError(f"Option {option!r} not found.")
 
-    def _existing_runtime_path_mocks(self, *roots: Path) -> tuple[object, object]:
-        real_exists = Path.exists
-        real_stat = Path.stat
-        root_texts = tuple(
-            dict.fromkeys(
-                text
-                for root in roots
-                for text in (
-                    root.as_posix().rstrip("/"),
-                    root.resolve(strict=False).as_posix().rstrip("/"),
-                )
-            )
-        )
+    def _write_scaffold_ffx_inputs(self, workspace: Path) -> Path:
+        root = workspace / "first-level"
+        for subject in ("sub-001", "sub-002"):
+            folder = root / subject / "ses-01" / f"{subject}_ses-01_task-exampletask_dir-AP_desc-ModelAFFX.gfeat/cope1.feat"
+            (folder / "stats").mkdir(parents=True)
+            for name in ("stats/cope1.nii.gz", "stats/varcope1.nii.gz", "mask.nii.gz"):
+                (folder / name).write_bytes(b"input")
+        group = root / "higher_level/group_ses-01_task-exampletask_dir-AP_desc-ModelAFFX_FLAME1/cope1.gfeat"
+        group.mkdir(parents=True)
+        (group / "mask.nii.gz").write_bytes(b"group")
+        return root
 
-        def is_under_runtime_root(path: Path) -> bool:
-            text = path.as_posix()
-            return any(text == root or text.startswith(f"{root}/") for root in root_texts)
-
-        def exists(path: Path) -> bool:
-            if path.suffix == ".json" and is_under_runtime_root(path):
-                return False
-            return True if is_under_runtime_root(path) else real_exists(path)
-
-        def stat(path: Path, *args: object, **kwargs: object) -> os.stat_result:
-            if is_under_runtime_root(path):
-                return os.stat_result((0, 0, 0, 0, 0, 0, 1, 0, 0, 0))
-            return real_stat(path, *args, **kwargs)
-
-        return mock.patch.object(Path, "exists", exists), mock.patch.object(Path, "stat", stat)
+    def _write_env_inputs(self, workspace: Path) -> tuple[Path, Path]:
+        home = workspace / "home/alice"
+        feat_root = home / "feat"
+        self._write_loso_inputs(workspace, nifti_masks=False, derivative=feat_root)
+        stats = feat_root / "sub-001/ses-01/func/sub-001_ses-01_task-memory_model-ModelA.feat/stats"
+        stats.mkdir(parents=True)
+        (stats / "cope1.nii.gz").write_bytes(b"cope")
+        derivatives = home / "derivatives"
+        masks = derivatives / "rois/env_loso/sub-001/ses-01/func"
+        masks.mkdir(parents=True)
+        mask = masks / "sub-001_ses-01_task-memory_space-MNI152NLin2009cAsym_label-SeedA_desc-CondA_mask.nii.gz"
+        mask.write_bytes(b"mask")
+        return feat_root, derivatives
 
     def test_roi_lifecycle_commands_list_show_and_validate_configs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -1908,14 +1904,9 @@ class RoiCliTests(unittest.TestCase):
                 ],
                 workspace_root=workspace_root,
             )
-            feat_root, _deriv_root = self._synthetic_personal_env_roots()
+            feat_root = self._write_scaffold_ffx_inputs(workspace_root)
             runtime_root = project_root / "derivatives" / ".research-platform" / "roi-loso-flame1-runtime"
             published_root = project_root / "derivatives" / "roi-loso-flame1"
-            exists_patch, stat_patch = self._existing_runtime_path_mocks(
-                feat_root,
-                project_root / "sub-001",
-                project_root / "sub-002",
-            )
 
             with mock.patch.dict(
                 os.environ,
@@ -1924,11 +1915,10 @@ class RoiCliTests(unittest.TestCase):
                 },
                 clear=False,
             ):
-                with exists_patch, stat_patch:
-                    code, output = self._run_cli(
-                        ["analysis", "roi", "build", "loso_scaffold", "--project", "project-default"],
-                        workspace_root=workspace_root,
-                    )
+                code, output = self._run_cli(
+                    ["analysis", "roi", "build", "loso_scaffold", "--project", "project-default"],
+                    workspace_root=workspace_root,
+                )
 
             payload = json.loads(output)
             self.assertEqual(code, 0)
@@ -1993,21 +1983,15 @@ class RoiCliTests(unittest.TestCase):
             )
             extraction_path = project_root / "config" / "analysis" / "extraction_sets" / "loso_featquery.yaml"
             extraction_set = load_yaml(extraction_path, resolve_env=False)["extraction_set"]
-            feat_root, _deriv_root = self._synthetic_personal_env_roots()
+            feat_root = self._write_scaffold_ffx_inputs(workspace_root)
             runtime_root = project_root / "derivatives" / ".research-platform" / "roi-loso-flame1-runtime"
             published_root = project_root / "derivatives" / "roi-loso-flame1"
-            exists_patch, stat_patch = self._existing_runtime_path_mocks(
-                feat_root,
-                project_root / "sub-001",
-                project_root / "sub-002",
-            )
 
             with mock.patch.dict(os.environ, {"ROI_FEAT_ROOT": str(feat_root)}, clear=False):
-                with exists_patch, stat_patch:
-                    code, output = self._run_cli(
-                        ["analysis", "roi", "extraction", "run", "loso_featquery", "--project", "project-default"],
-                        workspace_root=workspace_root,
-                    )
+                code, output = self._run_cli(
+                    ["analysis", "roi", "extraction", "run", "loso_featquery", "--project", "project-default"],
+                    workspace_root=workspace_root,
+                )
 
             payload = json.loads(output)
             action = payload["actions"][0]
@@ -2261,7 +2245,7 @@ class RoiCliTests(unittest.TestCase):
 
             with (
                 mock.patch("research_platform.neuro.roi_execution.RoiRuntimeOutputTransaction") as transaction,
-                mock.patch("research_platform.neuro.fsl.featquery.execute_featquery_command_plan") as runner,
+                mock.patch("research_platform.neuro.fsl.featquery.subprocess.run") as runner,
                 mock.patch("research_platform.neuro.roi_execution._write_extraction_summary_tables") as writer,
             ):
                 code, output = self._run_cli(
@@ -2311,6 +2295,28 @@ class RoiCliTests(unittest.TestCase):
             self.assertNotIn("-p", command_check["command"])
             self.assertEqual(command_check["command"][-1], command_check["roi_mask_path"])
 
+    def test_extraction_doctor_reports_a_collision_with_valid_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            workspace = Path(tmp_dir)
+            project = self._write_workspace(workspace)
+            self._write_env_placeholder_featquery_extraction_set(project)
+            feat_root, derivatives = self._write_env_inputs(workspace)
+            config = project / "config/analysis/extraction_sets/env_featquery_values.yaml"
+            document = load_yaml(config, resolve_env=False)
+            document["extraction_set"]["targets"][0]["featquery_output_name"] = "reg"
+            write_yaml(config, document)
+            code, output = self._run_cli(
+                ["analysis", "roi", "extraction", "doctor", "env_featquery_values", "--project", "project-default"],
+                workspace_root=workspace,
+                extra_env={"ROI_FEAT_ROOT": str(feat_root), "ROI_DERIV_ROOT": str(derivatives)},
+            )
+            payload = json.loads(output)
+            self.assertEqual(code, 1)
+            self.assertTrue(payload["schema_valid"])
+            self.assertFalse(payload["ready_for_execution"])
+            self.assertTrue(any("reserved FEAT" in error for error in payload["errors"]))
+            self.assertTrue(any(check.get("action") for check in payload["checks"] if check["status"] == "error"))
+
     def test_extraction_validate_uses_raw_env_placeholder_paths_for_personal_path_policy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir)
@@ -2341,8 +2347,7 @@ class RoiCliTests(unittest.TestCase):
             workspace_root = Path(tmp_dir)
             project_root = self._write_workspace(workspace_root)
             self._write_env_placeholder_featquery_extraction_set(project_root)
-            feat_root, deriv_root = self._synthetic_personal_env_roots()
-            exists_patch, stat_patch = self._existing_runtime_path_mocks(feat_root, deriv_root)
+            feat_root, deriv_root = self._write_env_inputs(workspace_root)
 
             with mock.patch.dict(
                 os.environ,
@@ -2352,11 +2357,10 @@ class RoiCliTests(unittest.TestCase):
                 },
                 clear=False,
             ):
-                with exists_patch, stat_patch:
-                    code, output = self._run_cli(
-                        ["analysis", "roi", "extraction", "doctor", "env_featquery_values", "--project", "project-default"],
-                        workspace_root=workspace_root,
-                    )
+                code, output = self._run_cli(
+                    ["analysis", "roi", "extraction", "doctor", "env_featquery_values", "--project", "project-default"],
+                    workspace_root=workspace_root,
+                )
 
             payload = json.loads(output)
             feat_dir_checks = [item for item in payload["checked_inputs"] if item["kind"] == "feat_dir"]
@@ -2375,8 +2379,7 @@ class RoiCliTests(unittest.TestCase):
             workspace_root = Path(tmp_dir)
             project_root = self._write_workspace(workspace_root)
             self._write_env_placeholder_featquery_extraction_set(project_root)
-            feat_root, deriv_root = self._synthetic_personal_env_roots()
-            exists_patch, stat_patch = self._existing_runtime_path_mocks(feat_root, deriv_root)
+            feat_root, deriv_root = self._write_env_inputs(workspace_root)
 
             with mock.patch.dict(
                 os.environ,
@@ -2386,11 +2389,10 @@ class RoiCliTests(unittest.TestCase):
                 },
                 clear=False,
             ):
-                with exists_patch, stat_patch:
-                    code, output = self._run_cli(
-                        ["analysis", "roi", "extraction", "run", "env_featquery_values", "--project", "project-default"],
-                        workspace_root=workspace_root,
-                    )
+                code, output = self._run_cli(
+                    ["analysis", "roi", "extraction", "run", "env_featquery_values", "--project", "project-default"],
+                    workspace_root=workspace_root,
+                )
 
             payload = json.loads(output)
             action = payload["actions"][0]
@@ -2406,8 +2408,7 @@ class RoiCliTests(unittest.TestCase):
             project_root = self._write_workspace(workspace_root)
             self._write_env_placeholder_loso_roi_set(project_root)
             self._write_env_roi_set_ref_featquery_extraction_set(project_root)
-            feat_root, deriv_root = self._synthetic_personal_env_roots()
-            exists_patch, stat_patch = self._existing_runtime_path_mocks(feat_root, deriv_root)
+            feat_root, deriv_root = self._write_env_inputs(workspace_root)
 
             with mock.patch.dict(
                 os.environ,
@@ -2417,11 +2418,10 @@ class RoiCliTests(unittest.TestCase):
                 },
                 clear=False,
             ):
-                with exists_patch, stat_patch:
-                    code, output = self._run_cli(
-                        ["analysis", "roi", "extraction", "doctor", "env_loso_featquery", "--project", "project-default"],
-                        workspace_root=workspace_root,
-                    )
+                code, output = self._run_cli(
+                    ["analysis", "roi", "extraction", "doctor", "env_loso_featquery", "--project", "project-default"],
+                    workspace_root=workspace_root,
+                )
 
             payload = json.loads(output)
             roi_mask_checks = [item for item in payload["checked_inputs"] if item["kind"] == "roi_mask"]
@@ -2430,7 +2430,7 @@ class RoiCliTests(unittest.TestCase):
             self.assertTrue(payload["schema_valid"])
             self.assertFalse(payload["ready_for_execution"])
             failed_checks = [check for check in payload["checks"] if check["status"] != "ok"]
-            self.assertTrue(failed_checks)
+            self.assertTrue(failed_checks, (payload["errors"], roi_mask_checks))
             self.assertTrue(all(check.get("action") for check in failed_checks))
             self.assertEqual(payload["roi_set"], "env_loso")
             self.assertEqual(payload["expected_actions"], 1)
@@ -2443,8 +2443,7 @@ class RoiCliTests(unittest.TestCase):
             project_root = self._write_workspace(workspace_root)
             self._write_env_placeholder_loso_roi_set(project_root)
             self._write_env_roi_set_ref_featquery_extraction_set(project_root)
-            feat_root, deriv_root = self._synthetic_personal_env_roots()
-            exists_patch, stat_patch = self._existing_runtime_path_mocks(feat_root, deriv_root)
+            feat_root, deriv_root = self._write_env_inputs(workspace_root)
 
             with mock.patch.dict(
                 os.environ,
@@ -2454,11 +2453,10 @@ class RoiCliTests(unittest.TestCase):
                 },
                 clear=False,
             ):
-                with exists_patch, stat_patch:
-                    code, output = self._run_cli(
-                        ["analysis", "roi", "extraction", "run", "env_loso_featquery", "--project", "project-default"],
-                        workspace_root=workspace_root,
-                    )
+                code, output = self._run_cli(
+                    ["analysis", "roi", "extraction", "run", "env_loso_featquery", "--project", "project-default"],
+                    workspace_root=workspace_root,
+                )
 
             payload = json.loads(output)
             action = payload["actions"][0]
@@ -2836,8 +2834,10 @@ class RoiCliTests(unittest.TestCase):
             },
         )
 
-    def _write_loso_inputs(self, workspace_root: Path, *, nifti_masks: bool) -> None:
-        derivative = workspace_root / "datasets" / "demo-derivatives"
+    def _write_loso_inputs(
+        self, workspace_root: Path, *, nifti_masks: bool, derivative: Path | None = None,
+    ) -> None:
+        derivative = derivative or workspace_root / "datasets" / "demo-derivatives"
         group_mask = derivative / "group" / "ses-01" / "func" / "group_ses-01_task-memory_space-MNI152NLin2009cAsym_mask.nii.gz"
         group_mask.parent.mkdir(parents=True, exist_ok=True)
         if nifti_masks and nib is not None and np is not None:

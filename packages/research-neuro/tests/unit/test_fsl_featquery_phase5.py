@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+from copy import deepcopy
 import json
 from pathlib import Path
 import sys
@@ -34,9 +35,11 @@ from research_platform.neuro.roi_cleanup import cleanup_after_loso_featquery_ext
 from research_platform.neuro.roi_execution import (
     RoiExecutionContext,
     _qc_summary_table_path,
+    _summary_layout,
     _write_extraction_summary_tables,
     plan_roi_build,
     plan_roi_extraction,
+    preflight_roi_extraction,
     run_roi_extraction,
 )
 from research_platform.neuro.roi_publication import (
@@ -227,7 +230,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                 Path(tmpdir)
                 / "group_ses-01_task-memory_desc-ModelAFeatquery_values.tsv"
             )
-            _write_extraction_summary_tables([self._summary_writer_row(mean_psc=1.25)], values_path)
+            _write_extraction_summary_tables(_summary_layout([self._summary_writer_row(mean_psc=1.25)]), values_path)
 
             values_header, values_rows = self._read_tsv(values_path)
             qc_header, qc_rows = self._read_tsv(
@@ -256,10 +259,10 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             values_path = Path(tmpdir) / "group_ses-01_task-memory_desc-ModelAFeatquery_values.tsv"
             _write_extraction_summary_tables(
-                [
+                _summary_layout([
                     self._summary_writer_row(subject_id="sub-002", mean_psc=None),
                     self._summary_writer_row(subject_id="sub-003", mean_psc=""),
-                ],
+                ]),
                 values_path,
             )
 
@@ -272,10 +275,10 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             values_path = Path(tmpdir) / "group_ses-01_task-memory_desc-ModelAFeatquery_values.tsv"
             _write_extraction_summary_tables(
-                [
+                _summary_layout([
                     self._summary_writer_row(subject_id="sub-002", mean_psc=None),
                     self._summary_writer_row(subject_id="sub-003", mean_psc=0.5),
-                ],
+                ]),
                 values_path,
             )
 
@@ -298,10 +301,10 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             values_path = Path(tmpdir) / "group_ses-01_task-memory_desc-ModelAFeatquery_values.tsv"
             _write_extraction_summary_tables(
-                [
+                _summary_layout([
                     self._summary_writer_row(subject_id="sub-002", session_id="ses-01"),
                     self._summary_writer_row(subject_id="002", session_id="01"),
-                ],
+                ]),
                 values_path,
             )
 
@@ -318,7 +321,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
     def test_summary_writer_uses_values_stem_for_qc_table(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             values_path = Path(tmpdir) / "group_ses-01_task-memory_desc-ModelAFeatquery_values.tsv"
-            written = _write_extraction_summary_tables([self._summary_writer_row()], values_path)
+            written = _write_extraction_summary_tables(_summary_layout([self._summary_writer_row()]), values_path)
 
         self.assertEqual(written[0].name, "group_ses-01_task-memory_desc-ModelAFeatquery_values.tsv")
         self.assertEqual(written[1].name, "group_ses-01_task-memory_desc-ModelAFeatquery_qc.tsv")
@@ -327,7 +330,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             values_path = Path(tmpdir) / "group_ses-01_task-memory_desc-ModelAFeatquery_values.tsv"
             _write_extraction_summary_tables(
-                [
+                _summary_layout([
                     self._summary_writer_row(subject_id="sub-002", usable=True, qc_flags="pass"),
                     self._summary_writer_row(
                         subject_id="sub-003",
@@ -335,7 +338,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                         qc_flags="missing_report_values",
                         warnings="Missing requested featquery report value(s): mean_cope.",
                     ),
-                ],
+                ]),
                 values_path,
             )
 
@@ -1173,6 +1176,328 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                     run_roi_extraction(document, context=context)
             self.assertEqual([call.args[0] for call in find_fsl_tool.call_args_list], ["featquery"])
 
+    def test_replace_requires_a_recognizable_report_in_nonempty_query_directories(self):
+        for text in (
+            None, "hello", "Mean: 1", "Mean: 1\nMedian COPE: 0", "Voxels: 2",
+            "1 stats/cope2 10 0 0 1 1 1 2 1 0 1 2", "1 stats/cope1 10 0 0 1 1 1 2 1",
+        ):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmpdir:
+                root, _, context = self._workspace_context(tmpdir)
+                self._write_feat_dir(root)
+                self._write_explicit_mask(root)
+                doc = self._explicit_extraction_document()
+                doc["extraction_set"]["runtime"] = {"existing_output": "replace"}
+                action = plan_roi_extraction(doc, context=context).actions[0]
+                output = Path(action.metadata["featquery_output_dir"])
+                output.mkdir()
+                (output / "notes").write_text("keep")
+                if text is not None:
+                    (output / "report.txt").write_text(text)
+                self._refused_before_dispatch(doc, context)
+                self.assertEqual((output / "notes").read_text(), "keep")
+
+    def _refused_before_dispatch(self, doc, context):
+        check = preflight_roi_extraction(
+            doc, context=context, command_finder=fake_find_featquery, validate_personal_paths=False,
+        )
+        self.assertFalse(check.ready_for_execution)
+        with (
+            mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_featquery),
+            mock.patch("research_platform.neuro.fsl.featquery.subprocess.run") as run,
+            self.assertRaises(RoiRuntimeOutputError),
+        ):
+            run_roi_extraction(doc, context=context, validate_personal_paths=False)
+        run.assert_not_called()
+
+    def test_replacement_protects_all_inputs_and_output_roles(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, project, context = self._workspace_context(tmpdir)
+            feat = self._write_feat_dir(root)
+            mask = self._write_explicit_mask(root)
+            original = self._explicit_extraction_document()
+            original["extraction_set"]["runtime"] = {"existing_output": "replace"}
+            for name in ("stats", "reg", "seed.feat", "custom"):
+                folder = feat / name
+                folder.mkdir(exist_ok=True)
+                (folder / "report.txt").write_text("Mean cope: 1")
+            for name in ("STATS", "reg", "seed.feat"):
+                doc = deepcopy(original)
+                doc["extraction_set"]["targets"][0]["featquery_output_name"] = name
+                with self.subTest(name=name):
+                    self._refused_before_dispatch(doc, context)
+            (project / "linked").symlink_to(root)
+            (project / "alias.tsv").symlink_to(mask)
+            for path in (
+                mask, feat / "design.mat", feat / "stats" / "summary.csv", feat / "mean_func.nii.gz",
+                feat / "seed.feat" / "summary.tsv", feat / "custom" / "summary.tsv",
+                "linked/table.tsv", "alias.tsv", "notes.txt",
+            ):
+                doc = deepcopy(original)
+                target = doc["extraction_set"]["targets"][0]
+                target.update(featquery_output_name="custom", outputs={"summary_table": str(path)})
+                with self.subTest(path=path):
+                    self._refused_before_dispatch(doc, context)
+
+            nested = feat / "custom" / "seed.nii.gz"
+            _write_test_nifti(nested, binary=True)
+            absent = feat / "custom" / "missing.nii.gz"
+            sidecar = build_roi_sidecar_path(absent)
+            sidecar.write_text("{}")
+            # A query may collide with a skipped target's FEAT tree, mask or sidecar.
+            for skip, directory, roi in (
+                (None, feat, nested),
+                ("feat_dir", root / "absent.feat", nested),
+                ("roi_mask", feat / "custom", root / "absent.nii.gz"),
+                ("roi_mask", feat, absent),
+            ):
+                doc = deepcopy(original)
+                targets = doc["extraction_set"]["targets"]
+                targets[0]["featquery_output_name"] = "custom"
+                other = dict(
+                    targets[0], name="Other", desc="Other", featquery_output_name="second",
+                    inputs={"feat_dir": str(directory)}, roi_masks=[{"label": "SeedA", "path": str(roi)}],
+                )
+                if skip:
+                    other["missing"] = {skip: "skip"}
+                targets.append(other)
+                for reverse in (True, False):
+                    targets.reverse()
+                    with self.subTest(skip=skip, roi=roi, reverse=reverse):
+                        plan = plan_roi_extraction(doc, context=context, validate_personal_paths=False)
+                        self.assertEqual(len(plan.actions), 1 if skip else 2)
+                        self._refused_before_dispatch(doc, context)
+            self.assertTrue(nested.is_file())
+            self.assertEqual(sidecar.read_text(), "{}")
+
+    def test_changed_featquery_mean_fails_before_replacing_query_directory(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            self._write_feat_dir(root)
+            self._write_explicit_mask(root)
+            doc = self._explicit_extraction_document()
+            doc["extraction_set"]["runtime"] = {"existing_output": "replace"}
+            action = plan_roi_extraction(doc, context=context).actions[0]
+            report = Path(action.metadata["report_path"])
+            report.parent.mkdir()
+            report.write_text("Mean PSC: 0.25")
+
+            def change(*args, **kwargs):
+                paths = _write_extraction_summary_tables(*args, **kwargs)
+                data = paths[0].read_bytes()
+                self.assertIn(b"4.5", data)
+                paths[0].write_bytes(data.replace(b"4.5", b"4.5000000000001"))
+                return paths
+
+            with (
+                mock.patch(
+                    "research_platform.neuro.fsl.featquery.subprocess.run",
+                    side_effect=fake_featquery("Mean cope: 4.5\nVoxels: 19"),
+                ) as run,
+                mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_featquery),
+                mock.patch("research_platform.neuro.roi_execution._write_extraction_summary_tables", side_effect=change),
+                self.assertRaisesRegex(RoiRuntimeOutputError, "table"),
+            ):
+                run_roi_extraction(doc, context=context)
+            run.assert_called_once()
+            self.assertEqual(report.read_text(), "Mean PSC: 0.25")
+            self.assertFalse(action.table_path.exists())
+
+    def test_conflicting_destinations_cannot_fall_back_to_a_different_path(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            self._write_feat_dir(root)
+            self._write_explicit_mask(root)
+            _write_test_nifti(context.resolve_root_ref("feat_root") / "different.feat/stats/cope1.nii.gz", binary=False)
+            for update in (
+                {"output_name": "other"}, {"outputs": {"output_name": "other"}},
+                {"feat_dir": {"root_ref": "feat_root", "path": "different.feat"}},
+                {"outputs": {"summary_table": "a.tsv", "summary_table_path": "b.tsv"}},
+                {"outputs": {"summary_table": {"path": "a.tsv", "pattern": "b.tsv"}}},
+                {"outputs": {"summary_table": {"root_ref": "", "path": "fallback.tsv"}}},
+                {"outputs": {"summary_table": ""}}, {"value_image": "stats/cope2"},
+                {"outputs": {"summary_table": False}}, {"outputs": {"summary_table": "a.csv", "format": "tsv"}},
+                {"outputs": {"format": "csv", "extension": ".tsv"}},
+                {"outputs": {"root": "a", "output_root": "b"}},
+                {"outputs": {"root_ref": "project_root", "path": "a", "subpath": "b"}},
+                {"masks": [{"label": "SeedB", "path": "another.nii.gz"}]},
+                {"outputs": {"summary_table": {"path": ["a.tsv"]}}},
+                {"outputs": {"summary_table": " a.tsv"}},
+                {"inputs": {"feat_dir": ["a.feat"]}},
+                {"featquery_output_name": " changed"},
+                {"inputs": ["other.feat"], "feat_dir": {
+                    "root_ref": "feat_root",
+                    "pattern": "{subject_dir}/{session_dir}/func/sub-{subject_id}_{session_dir}_task-{task_id}_model-{model}.feat",
+                }},
+            ):
+                doc = self._explicit_extraction_document()
+                doc["extraction_set"]["targets"][0].update(update)
+                with self.subTest(update=update):
+                    self._refused_before_dispatch(doc, context)
+
+    def test_feat_dir_root_and_inherited_table_format_are_binding(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, project, context = self._workspace_context(tmpdir)
+            self._write_feat_dir(root)
+            self._write_explicit_mask(root)
+            doc = self._explicit_extraction_document()
+            settings = doc["extraction_set"]
+            settings["outputs"]["summary_table"] = "shared.tsv"
+            settings["provenance"] = {"outputs": {"summary_table": "notes.tsv"}}
+            with self.subTest(source="provenance"):
+                self.assertEqual(plan_roi_extraction(doc, context=context).tables, (project / "shared.tsv",))
+            del settings["provenance"]
+            target = settings["targets"][0]
+            for key in ("format", "extension"):
+                target["outputs"] = {key: "csv"}
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "format"):
+                    plan_roi_extraction(doc, context=context)
+            del target["outputs"]
+            pattern = target["inputs"].pop("feat_dir")
+            for spec in (pattern, [pattern], {"root_ref": "project_root", "path": pattern}):
+                target["feat_dir"] = spec
+                with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, "Conflicting"):
+                    plan_roi_extraction(doc, context=context)
+            target["feat_dir"] = {"root_ref": "feat_root", "path": pattern}
+            self.assertEqual(plan_roi_extraction(doc, context=context).tables, (project / "shared.tsv",))
+
+    def test_featquery_root_override_keeps_every_directory_and_does_not_replace_a_root_query(self):
+        for names in (["one.feat", "two.feat"], ["two.feat", "one.feat"]):
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as tmpdir:
+                root, _, context = self._workspace_context(tmpdir)
+                self._write_explicit_mask(root)
+                base = context.resolve_root_ref("feat_root")
+                for directory in [base, *(base / name for name in names)]:
+                    _write_test_nifti(directory / "stats/cope1.nii.gz", binary=False)
+                sentinel = base / "query" / "notes"
+                sentinel.parent.mkdir()
+                sentinel.write_text("keep")
+                (sentinel.parent / "report.txt").write_text("Mean cope: 2")
+                doc = self._explicit_extraction_document()
+                settings = doc["extraction_set"]
+                settings["runtime"] = {"existing_output": "replace"}
+                settings["feat_dirs"] = {"root_ref": "feat_root", "patterns": names}
+                settings["targets"][0].update(inputs={"feat_root_ref": "feat_root"}, featquery_output_name="query")
+                with (
+                    mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_featquery),
+                    mock.patch("research_platform.neuro.fsl.featquery.subprocess.run",
+                               side_effect=fake_featquery("Mean cope: 1\nVoxels: 2")) as runner,
+                ):
+                    run_roi_extraction(doc, context=context)
+                self.assertTrue(sentinel.exists())
+                self.assertEqual(sentinel.read_text(), "keep")
+                self.assertEqual([call.args[0][2] for call in runner.call_args_list], [str(base / n) for n in names])
+
+    def test_featquery_directory_selection_across_scopes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, project, context = self._workspace_context(tmpdir)
+            self._write_explicit_mask(root)
+            base = context.resolve_root_ref("feat_root")
+            names = ["one.feat", "two.feat"]
+            for directory in (base, project):
+                for name in names:
+                    (directory / name).mkdir(parents=True)
+            shared = {"root_ref": "project_root", "patterns": names}
+            nested = {"feat_root_ref": "feat_root", "patterns": names}
+            for common, override, expected in (
+                ({}, {"inputs": nested}, [base / n for n in names]),
+                ({"inputs": {"feat_root_ref": "feat_root"}}, {"inputs": {"feat_dir": names[0]}}, [base / names[0]]),
+                ({"feat_dirs": shared}, {"feat_dir": {"root_ref": "feat_root"}}, [base / n for n in names]),
+                ({"inputs": nested}, {"inputs": {"root_ref": "project_root"}}, [project / n for n in names]),
+                ({"feat_dirs": [shared]}, {"inputs": {"feat_root_ref": "feat_root"}}, [base / n for n in names]),
+                ({"feat_dirs": shared}, {"inputs": {"feat_root_ref": "feat_root", "feat_dir": names[1]}}, [base / names[1]]),
+                ({}, {"inputs": {"feat_root_ref": "feat_root"}}, [base]),
+            ):
+                with self.subTest(common=common, override=override):
+                    doc = self._directory_document(common, override)
+                    plan = plan_roi_extraction(doc, context=context)
+                    self.assertEqual([Path(a.metadata["feat_dir"]) for a in plan.actions], expected)
+
+    def test_ambiguous_featquery_directory_or_mask_cannot_default_to_root(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, project, context = self._workspace_context(tmpdir)
+            mask = self._write_explicit_mask(root)
+            base = context.resolve_root_ref("feat_root")
+            for directory in (base, project, base / "one.feat", project / "one.feat"):
+                _write_test_nifti(directory / "stats/cope1.nii.gz", binary=False)
+            inherited = {"inputs": {"feat_root_ref": "feat_root"}}
+            spec = {"root_ref": "feat_root", "feat_dir": "one.feat"}
+            conflict = dict(spec, patterns=["other.feat"])
+            for common, override in (
+                (inherited, {"feat_dir": "one.feat"}),
+                ({}, {"inputs": spec, "outputs": {"summary_table": {"path": "a.tsv", "patterns": ["b.tsv"]}}}),
+                ({"feat_dirs": [spec, {"root_ref": "project_root", "path": "one.feat"}]},
+                 {"inputs": {"root_ref": "feat_root"}}),
+                ({"feat_dirs": [spec]}, {"feat_dirs": [{"root_ref": "project_root"}, {"root_ref": "feat_root"}]}),
+                ({}, {"inputs": conflict}),
+                ({}, {"feat_dirs": [conflict]}),
+                ({"feat_dirs": [{"root_ref": ["feat_root"], "path": "one.feat"}]}, {"inputs": spec}),
+                ({"inputs": {"patterns": ["one.feat"], "path": "one.feat"}}, {"inputs": spec}),
+                ({"outputs": {"summary_table": {"path": "a.tsv", "patterns": ["b.tsv"]}}},
+                 {"inputs": spec, "outputs": {"summary_table": "c.tsv"}}),
+                ({}, {"inputs": {"root_ref": "feat_root", "paterns": ["one.feat"]}}),
+                ({}, {"inputs": spec, "roi_masks": [
+                    {"label": "SeedA", "path": str(mask), "patterns": ["other.nii.gz"]},
+                ]}),
+            ):
+                with self.subTest(common=common, override=override):
+                    self._refused_before_dispatch(self._directory_document(common, override), context)
+
+    def _directory_document(self, common, override):
+        doc = self._explicit_extraction_document()
+        doc["extraction_set"].update(common)
+        target = doc["extraction_set"]["targets"][0]
+        target.pop("inputs")
+        target.update(override)
+        return doc
+
+    def test_mixed_targets_can_keep_a_featquery_specific_table_and_override_shared_masks(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, project, context = self._workspace_context(tmpdir)
+            self._write_feat_dir(root)
+            mask = self._write_explicit_mask(root)
+            doc = self._explicit_extraction_document()
+            settings = doc["extraction_set"]
+            settings["roi_set"] = "coordinate"
+            settings["roi_masks"] = [{"label": "Other", "path": "other.nii.gz"}]
+            target = settings["targets"][0]
+            target["masks"] = target.pop("roi_masks")
+            target["outputs"] = {"summary_table": {"root_ref": "project_root", "path": "tables/memory_values.tsv"}}
+            settings["targets"].append({
+                "name": "Generic", "backend": "generic_nifti", "metrics": ["mean"],
+                "value_map": "values.nii.gz", "masks": target["masks"],
+            })
+            plan = plan_roi_extraction(doc, context=context, roi_set_document=self._coordinate_roi_document())
+            self.assertEqual([action.mask_path for action in plan.actions], [mask, mask])
+            self.assertEqual(plan.tables[0], project / "tables/memory_values.tsv")
+            self.assertEqual(len(plan.tables), 2)
+
+    def test_target_paths_override_common_aliases_but_cannot_collide_by_case(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, project, context = self._workspace_context(tmpdir)
+            self._write_feat_dir(root)
+            self._write_explicit_mask(root)
+            doc = self._explicit_extraction_document()
+            settings = doc["extraction_set"]
+            settings["outputs"]["summary_table"] = {"path": "first.tsv"}
+            first = settings["targets"][0]
+            first["outputs"] = {"summary_table_path": {"path": "second.csv"}, "output_name": first["featquery_output_name"]}
+            self.assertEqual(plan_roi_extraction(doc, context=context).tables, (context.project_root / "second.csv",))
+            second = dict(first, name="Other", featquery_output_name="other", outputs={"summary_table": "SECOND.csv"})
+            settings["targets"].append(second)
+            self._refused_before_dispatch(doc, context)
+            first["outputs"]["summary_table_path"]["path"] = "caf\u00e9.csv"
+            second["outputs"]["summary_table"] = "cafe\u0301.csv"
+            self._refused_before_dispatch(doc, context)
+
+    def test_readiness_rejects_a_linked_cope_selected_by_stem(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            image = self._write_feat_dir(root) / "stats/cope1.nii.gz"
+            self._write_explicit_mask(root)
+            other = image.rename(root / "other.nii.gz")
+            image.symlink_to(other)
+            self._refused_before_dispatch(self._explicit_extraction_document(), context)
+
     def test_featquery_failure_preserves_existing_output_and_cleans_staging(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root, _project_root, context = self._workspace_context(tmpdir)
@@ -1185,6 +1510,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
             sentinel = output_dir / "sentinel.txt"
             sentinel.parent.mkdir(parents=True)
             sentinel.write_text("keep\n", encoding="utf-8")
+            (output_dir / "report.txt").write_text("Mean cope: 1\n")
 
             fail_after_partial_output = fake_featquery("partial\n", fail=True)
 
@@ -1231,6 +1557,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
             stale = output_dir / "stale.txt"
             stale.parent.mkdir(parents=True)
             stale.write_text("replace me\n", encoding="utf-8")
+            (output_dir / "report.txt").write_text("Mean: 1\nVoxels: 19\n")
 
             fake_execute = fake_featquery("Mean cope: 4.5\nVoxels = 19\n")
 
@@ -1262,6 +1589,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
             directory_sentinel = output_dir / "sentinel.txt"
             directory_sentinel.parent.mkdir(parents=True)
             directory_sentinel.write_text("keep directory\n", encoding="utf-8")
+            (output_dir / "report.txt").write_text("1 stats/cope1 0 0 0 0 0 0 0 0 0 0 0\n")
             table_sentinels: dict[Path, str] = {}
             for table_path in (planned.tables[0], _qc_summary_table_path(planned.tables[0])):
                 table_path.parent.mkdir(parents=True, exist_ok=True)

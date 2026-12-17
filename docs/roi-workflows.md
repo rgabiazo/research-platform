@@ -532,13 +532,66 @@ to `replace` only after reviewing the complete plan and deliberately choosing
 to replace that runtime output set. This policy is independent of
 `publication.existing_output`, and scaffold `--force` never changes it.
 
+For extraction, review the values and QC tables and every query directory
+across all targets. Keep these destinations distinct, including by case
+and Unicode spelling. Protect inputs even for skipped targets. Keep
+outputs away from FEAT's own files and directories, including `stats`,
+`reg`, `logs`, `design.*` and child FEAT analyses. Avoid symbolic links
+and use ordinary, unlinked `.tsv` or `.csv` files for replacement tables.
+
+Only `fsl_featquery` supports an explicit `outputs.summary_table`.
+Generic NIfTI computes its table name, so in a mixed extraction set put
+this setting on the Featquery target. A relative string starts at the
+project root. This target uses the named root `project_root`.
+
+```yaml
+featquery_output_name: "fq_{roi_label}_cope{cope}"
+outputs:
+  summary_table:
+    root_ref: project_root
+    path: tables/memory_values.tsv
+  format: tsv
+```
+
+This writes `tables/memory_values.tsv` and `tables/memory_qc.tsv`.
+Without a trailing `_values` in the stem, QC adds `_qc` before the suffix.
+Target settings override shared settings. To switch an inherited TSV to
+CSV, supply a new `.csv` filename and matching `format` or `extension`
+on the target. Use one spelling per setting in each scope. The aliases
+`summary_table_path` and `output_name` work when unambiguous.
+Keep runtime settings outside `provenance`. If paths collide, choose a
+fresh filename or query name, then recheck the plan and doctor output.
+
+For several FEAT directories under one named root, use `inputs.patterns`.
+Changing only the input root keeps all shared patterns in order.
+A relative `inputs.feat_dir` can inherit the shared named root when
+there is one shared directory specification. When replacing several
+patterns or switching roots, give the target both `inputs.feat_root_ref`
+and its new path or patterns. Use `project_root` for project-relative
+paths. Specify one path per mask and per summary table.
+
+For generated table names, a target’s `outputs.root_ref` replaces the
+entire shared output root. Repeat `outputs.path` on that target to keep
+the same subdirectory.
+
+**Replacing a query replaces its entire directory**, including unrelated
+files beside `report.txt`. An empty directory is eligible. A nonempty
+directory needs a regular, single-link report with a matching positional
+COPE row, an explicit mean COPE or PSC label, or a compatible mean and
+voxel count. This check cannot establish ownership. Inspect the directory
+first. If the report is missing or you are unsure about any contents,
+choose a fresh output name.
+
 Before execution writes anything, the runtime preflight checks every input and
 planned destination, including duplicate paths, unexpected file types,
 symbolic-link parents, image readability, and geometry. Generic NIfTI
 mask/sidecar and values/QC sets are rendered under same-filesystem temporary
 roots, validated, and promoted transactionally. Featquery runs into a hidden
 same-filesystem output name and promotes the completed directory with its
-tables. LOSO zstats, sidecars, generated masks, work trees, and final ROI files
+tables. Before promotion, extraction checks the complete staged values and
+QC files against the expected headers, rows and cells in order. Keep inputs
+and destinations stable during execution. LOSO zstats, sidecars, generated
+masks, work trees, and final ROI files
 also use same-filesystem candidates; a complete reusable cache set is copied
 into candidates before validation rather than modified in place. FSL receives
 only candidate paths, while recorded provenance retains the reviewed logical

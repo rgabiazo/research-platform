@@ -86,7 +86,9 @@ contrasts selected by the ROIs. Check `handoff.valid` first. In a valid
 handoff, an available job has no matched ROI input.
 
 For [FEAT ROI extraction](../../docs/roi-workflows.md#percent-signal-change-with-fsl-featquery),
-keep one image per COPE and mask stem. Review past PSC commands that
+keep one image per COPE and mask stem. Review each planned output before
+using `runtime.existing_output: replace`. This replaces the whole query
+directory, including other files beside the report. Review past PSC commands that
 passed `.nii` or `.nii.gz` to `featquery -p` because FSL may have returned
 a raw mean. The current command passes the extensionless COPE for PSC.
 

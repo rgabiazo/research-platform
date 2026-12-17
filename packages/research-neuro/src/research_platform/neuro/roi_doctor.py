@@ -22,6 +22,8 @@ from research_platform.neuro.roi import (
 )
 from research_platform.neuro.roi_execution import (
     RoiExecutionContext,
+    _extraction_set_common_fields,
+    _roi_set_common_fields,
     plan_roi_extraction,
 )
 from research_platform.utils.text import optional_text as _optional_text
@@ -115,7 +117,7 @@ def doctor_roi_set(
             )
             preflight_payload = preflight.to_dict()
             preflight_ready = bool(preflight_payload.get("ready_for_execution", False))
-            checks.extend(_preflight_check_rows(preflight_payload, skip_configuration=True))
+            checks.extend(_preflight_check_rows(preflight_payload))
         except (ValueError, RuntimeError, FileNotFoundError, ImportError) as exc:
             checks.append(
                 _actionable_check(
@@ -263,7 +265,7 @@ def doctor_extraction_set(
             )
             preflight_payload = preflight.to_dict()
             preflight_ready = bool(preflight_payload.get("ready_for_execution", False))
-            checks.extend(_preflight_check_rows(preflight_payload, skip_configuration=True))
+            checks.extend(_preflight_check_rows(preflight_payload, include_planning_errors=True))
         except (ValueError, RuntimeError, FileNotFoundError, ImportError) as exc:
             checks.append(
                 _actionable_check(
@@ -345,7 +347,7 @@ def _schema_check(label: str, errors: Sequence[str]) -> dict[str, Any]:
 def _preflight_check_rows(
     payload: Mapping[str, Any],
     *,
-    skip_configuration: bool,
+    include_planning_errors: bool = False,
 ) -> list[dict[str, Any]]:
     raw_checks = payload.get("checks", ())
     if not isinstance(raw_checks, Sequence) or isinstance(raw_checks, (str, bytes)):
@@ -355,7 +357,7 @@ def _preflight_check_rows(
         if not isinstance(raw, Mapping):
             continue
         check_id = str(raw.get("check_id", raw.get("id", "preflight")))
-        if skip_configuration and check_id == "configuration_valid":
+        if check_id == "configuration_valid" and not (include_planning_errors and raw.get("category") == "planning"):
             continue
         rows.append(_actionable_check({**dict(raw), "check_id": check_id}))
     return rows
@@ -742,26 +744,7 @@ def _include_percent_signal_change_configured(*payloads: Mapping[str, Any]) -> b
     return False
 
 
-def _roi_set_common_fields(roi_set: RoiSet) -> dict[str, Any]:
-    return {
-        **dict(roi_set.fields),
-        "name": roi_set.name,
-        "roi_set": roi_set.name,
-        "desc": roi_set.desc,
-        "backend": roi_set.backend,
-        **dict(roi_set.provenance if isinstance(roi_set.provenance, Mapping) else {}),
-    }
 
-
-def _extraction_set_common_fields(extraction_set: ExtractionSet) -> dict[str, Any]:
-    return {
-        **dict(extraction_set.fields),
-        "name": extraction_set.name,
-        "extraction_set": extraction_set.name,
-        "roi_set": extraction_set.roi_set,
-        "backend": extraction_set.backend,
-        **dict(extraction_set.provenance if isinstance(extraction_set.provenance, Mapping) else {}),
-    }
 
 
 def _payload_name(document: Mapping[str, Any], key: str) -> str:

@@ -219,6 +219,21 @@ def test_extraction_preflight_is_read_only_and_detects_incompatible_geometry(tmp
     assert not list(tmp_path.rglob(".roi-runtime-*"))
 
 
+@pytest.mark.parametrize("update", [
+    {"outputs": {"summary_table": "elsewhere.tsv"}},
+    {"value_map": "elsewhere.nii.gz"},
+    {"inputs": {"pattern": "a.nii.gz", "patterns": ["b.nii.gz"]}},
+    {"roi_masks": [{"label": "SeedA", "path": "a.nii.gz"}],
+     "masks": [{"label": "SeedA", "path": "b.nii.gz"}]},
+])
+def test_generic_extraction_does_not_ignore_explicit_paths(tmp_path: Path, update: dict) -> None:
+    context = _context(tmp_path)
+    roi_document, document = _prepare_extraction(context)
+    document["extraction_set"]["targets"][0].update(update)
+    with pytest.raises(ValueError, match="summary_table|Conflicting"):
+        plan_roi_extraction(document, roi_set_document=roi_document, context=context)
+
+
 def test_extraction_collision_fails_before_table_writes(tmp_path: Path) -> None:
     context = _context(tmp_path)
     roi_document, extraction_document = _prepare_extraction(context)
@@ -291,6 +306,74 @@ def test_configured_extraction_replacement_is_deterministic(tmp_path: Path) -> N
     assert second.executed
     assert _hashes(paths) == first_hashes
     assert not list(tmp_path.rglob(".roi-runtime-*"))
+
+
+@pytest.mark.parametrize("extension", ["tsv", "csv"])
+@pytest.mark.parametrize("corruption", [
+    "layout", "changed", "dropped", "duplicated", "extra", "linked", "blank", "redirected", "order", "encoding",
+])
+def test_exact_staged_values_and_qc_are_required_before_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extension: str, corruption: str,
+) -> None:
+    context = _context(tmp_path)
+    rois, document = _prepare_extraction(context, existing_output="replace")
+    document["extraction_set"]["outputs"]["format"] = extension
+    if corruption == "order":
+        inputs = document["extraction_set"]["targets"][0]["inputs"]
+        document["extraction_set"]["targets"][0]["inputs"] = [dict(inputs, desc="first"), dict(inputs, desc="second")]
+    options = dict(roi_set_document=rois, context=context)
+    plan = plan_roi_extraction(document, **options)
+    sentinels = _seed_sentinels(_extraction_output_paths(plan))
+    original = roi_execution._write_extraction_summary_tables
+
+    def corrupt(layout, *args, **kwargs):
+        if corruption == "layout":
+            layout[0][0][0]["subject_id"] = "other"
+            return original(layout, *args, **kwargs)
+        paths = original(layout, *args, **kwargs)
+        path = paths[1] if corruption in ("changed", "linked", "blank") else paths[0]
+        data = path.read_bytes()
+        if corruption == "linked":
+            (tmp_path / "alias").hardlink_to(path)
+        elif corruption == "redirected":
+            return paths[::-1]
+        elif corruption == "changed":
+            assert b"true" in data
+            path.write_bytes(data.replace(b"true", b"false"))
+        elif corruption == "dropped":
+            path.write_bytes(data.splitlines(keepends=True)[0])
+        elif corruption == "duplicated":
+            path.write_bytes(data + data.splitlines(keepends=True)[-1])
+        elif corruption == "order":
+            header, first, second = data.splitlines(keepends=True)
+            assert first != second
+            path.write_bytes(header + second + first)
+        elif corruption == "encoding":
+            path.write_bytes(data + b"\xff")
+        elif corruption == "extra":
+            path.write_bytes(data.replace(b"\r\n", b",extra\r\n"))
+        else:
+            path.write_bytes(data + b"\r\n")
+        return paths
+
+    monkeypatch.setattr(roi_execution, "_write_extraction_summary_tables", corrupt)
+    with pytest.raises(RoiRuntimeOutputError):
+        run_roi_extraction(document, **options)
+    assert _read_paths(sentinels) == sentinels
+    assert not list(tmp_path.rglob(".roi-runtime-*"))
+
+
+def test_replacement_never_unlinks_a_hardlinked_table(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    rois, document = _prepare_extraction(context, existing_output="replace")
+    options = dict(roi_set_document=rois, context=context)
+    action = plan_roi_extraction(document, **options).actions[0]
+    action.table_path.parent.mkdir(parents=True)
+    action.table_path.hardlink_to(action.mask_path)
+    assert not preflight_roi_extraction(document, **options).ready_for_execution
+    with pytest.raises(RoiRuntimeOutputError):
+        run_roi_extraction(document, **options)
+    assert action.table_path.samefile(action.mask_path)
 
 
 def test_extraction_writer_failure_leaves_no_partial_tables(

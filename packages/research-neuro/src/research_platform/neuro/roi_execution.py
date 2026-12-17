@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from string import Formatter
-from typing import Any
+from typing import Any, NamedTuple, TextIO
 import csv
 import json
 import os
@@ -22,9 +22,11 @@ from research_platform.neuro._roi_runtime_outputs import (
     RoiRuntimeOutput,
     RoiRuntimeOutputError,
     RoiRuntimeOutputTransaction,
+    _reject_symlink_ancestors,
     preflight_runtime_outputs,
 )
 from research_platform.neuro._roi_path_safety import configured_path_is_unsafe
+from research_platform.neuro._roi_extraction_outputs import validate_destinations
 
 from research_platform.neuro.roi import (
     ExtractionSet,
@@ -36,6 +38,7 @@ from research_platform.neuro.roi import (
     validate_roi_sidecar_document,
 )
 from research_platform.utils.text import optional_text as _optional_text
+from research_platform.utils.hashing import file_sha256
 
 
 SUPPORTED_BUILD_FAMILIES = frozenset({"coordinate_sphere", "manual_mask", "functional_threshold_map", "loso_group_map"})
@@ -287,6 +290,13 @@ class RoiExtractionAction:
         )
 
 
+class _FeatqueryInputs(NamedTuple):
+    feat_dir: Path
+    image: Path
+    mask: Path
+    sidecar: Path
+
+
 @dataclass(frozen=True)
 class RoiExtractionPlan:
     """Plan or execution summary for a ROI extraction set."""
@@ -297,6 +307,7 @@ class RoiExtractionPlan:
     executed: bool = False
     tables: tuple[Path, ...] = ()
     cleanup: tuple[Mapping[str, Any], ...] = ()
+    _featquery_inputs: frozenset[_FeatqueryInputs] = field(default_factory=frozenset, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return _json_ready(
@@ -526,14 +537,18 @@ def plan_roi_extraction(
         )
 
     actions: list[RoiExtractionAction] = []
+    featquery_inputs: set[_FeatqueryInputs] = set()
     for target in extraction_set.targets:
-        actions.extend(_plan_extraction_target(extraction_set, target, roi_set, context=context))
+        actions.extend(_plan_extraction_target(
+            extraction_set, target, roi_set, context=context, featquery_inputs=featquery_inputs,
+        ))
     return RoiExtractionPlan(
         extraction_set_name=extraction_set.name,
         roi_set_name=roi_set.name if roi_set is not None else (extraction_set.roi_set or "<explicit masks>"),
         actions=tuple(actions),
         executed=False,
         tables=_unique_paths(action.table_path for action in actions),
+        _featquery_inputs=frozenset(featquery_inputs),
     )
 
 
@@ -602,7 +617,11 @@ def preflight_roi_extraction(
             validate_personal_paths=validate_personal_paths,
         )
         outputs = _extraction_runtime_outputs(plan)
-    except (ImportError, RuntimeError, ValueError) as exc:
+        validate_destinations(plan, outputs, existing_output=existing_output)
+    except RoiRuntimeOutputError as exc:
+        checks.append(_execution_check(_runtime_output_failure_check_id(exc), "error", str(exc), category="output"))
+        return _preflight_result(checks, existing_output=existing_output)
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
         checks.append(_execution_check(_planning_failure_check_id(exc), "error", str(exc), category="planning"))
         return _preflight_result(checks, existing_output=existing_output)
 
@@ -645,6 +664,7 @@ def run_roi_extraction(
     rows_by_table: dict[Path, list[dict[str, Any]]] = {}
     executed: list[RoiExtractionAction] = []
     outputs = _extraction_runtime_outputs(plan)
+    validate_destinations(plan, outputs, existing_output=preflight.existing_output)
     table_outputs = tuple(output for output in outputs if output.kind == "file")
     with RoiRuntimeOutputTransaction(outputs, existing_output=preflight.existing_output) as transaction:
         featquery_candidates = {
@@ -695,24 +715,16 @@ def run_roi_extraction(
             rows_by_table.setdefault(action.table_path, []).append(row)
             executed.append(replace(action, result={key: row[key] for key in action.metrics}))
 
-        written_tables: list[Path] = []
+        table_digests: dict[Path, str] = {}
         for table_path, rows in rows_by_table.items():
-            candidate = transaction.candidate_path(table_path)
-            qc_candidate = transaction.candidate_path(_qc_summary_table_path(table_path))
-            staged_tables = _write_extraction_summary_tables(rows, candidate, qc_output_path=qc_candidate)
-            expected_candidates = (
-                candidate,
-                qc_candidate,
-            )
-            if tuple(staged_tables) != expected_candidates:
-                raise RoiRuntimeOutputError("ROI extraction staged an unexpected summary-table destination set.")
-            written_tables.extend((table_path, _qc_summary_table_path(table_path)))
-        _validate_staged_extraction_outputs(table_outputs, transaction)
+            table_digests.update(_stage_summary_tables(rows, table_path, transaction))
+        _validate_staged_extraction_outputs(table_outputs, transaction, table_digests)
         _validate_staged_featquery_outputs(executed, transaction)
+        validate_destinations(plan, outputs, existing_output=preflight.existing_output)
         transaction.promote()
 
     executed_actions = tuple(executed)
-    tables = tuple(written_tables)
+    tables = tuple(table_digests)
     cleanup = _publish_loso_featquery_if_enabled(
         extraction_document,
         roi_set_document=roi_set_document,
@@ -1610,17 +1622,17 @@ def _build_action_reference_path(
 def _validate_staged_extraction_outputs(
     outputs: Sequence[RoiRuntimeOutput],
     transaction: RoiRuntimeOutputTransaction,
+    expected: Mapping[Path, str],
 ) -> None:
     for output in outputs:
         path = transaction.candidate_path(output.destination)
-        delimiter = "\t" if output.destination.suffix.lower() == ".tsv" else ","
         try:
-            with path.open(newline="", encoding="utf-8") as handle:
-                reader = csv.DictReader(handle, delimiter=delimiter)
-                if not reader.fieldnames:
-                    raise ValueError("table header is empty")
-                list(reader)
-        except (OSError, UnicodeError, csv.Error, ValueError) as exc:
+            _reject_symlink_ancestors(path)
+            if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+                raise ValueError("Expected a single regular table without links.")
+            if file_sha256(path) != expected[output.destination]:
+                raise ValueError("Staged table differs from the extraction results.")
+        except (OSError, KeyError, ValueError) as exc:
             raise RoiRuntimeOutputError(f"ROI extraction staged an invalid {output.category}.") from exc
 
 
@@ -1871,6 +1883,7 @@ def _plan_extraction_target(
     roi_set: RoiSet | None,
     *,
     context: RoiExecutionContext,
+    featquery_inputs: set[_FeatqueryInputs],
 ) -> list[RoiExtractionAction]:
     fields = dict(target.fields)
     common = _extraction_set_common_fields(extraction_set)
@@ -1881,7 +1894,9 @@ def _plan_extraction_target(
             "supported backends: generic_nifti, fsl_featquery."
         )
     if backend == "fsl_featquery":
-        return _plan_fsl_featquery_target(extraction_set, target, roi_set, context=context)
+        return _plan_fsl_featquery_target(
+            extraction_set, target, roi_set, context=context, featquery_inputs=featquery_inputs,
+        )
     if roi_set is None:
         raise ValueError("generic_nifti extraction requires roi_set or roi_set_ref.")
 
@@ -1890,23 +1905,23 @@ def _plan_extraction_target(
     _validate_generic_extraction_metrics(metrics)
     value_specs = _value_map_specs(fields)
     mask_specs = _roi_mask_specs(fields, roi_set, context=context, entities=entities)
-    output_root, pipeline_name = _resolve_output_root(
-        fields,
-        common,
-        context=context,
-        default_root=_default_roi_derivative_root(context),
-    )
+    outputs = _extraction_outputs(common, fields, context=context)
+    if "summary_table" in outputs:
+        raise ValueError(
+            "generic_nifti computes table names. Remove summary_table and summary_table_path "
+            "or move the setting to a specific fsl_featquery target."
+        )
     table_path = _build_roi_extraction_table_path(
-        output_root,
+        outputs["root"],
         entities=entities,
         extraction_desc=_table_desc(target),
-        pipeline_name=pipeline_name,
-        extension=_table_extension(fields, common),
+        pipeline_name=outputs["pipeline_name"],
+        extension=outputs["extension"],
     )
 
     actions: list[RoiExtractionAction] = []
     for value_index, value_spec in enumerate(value_specs):
-        value_map_path = _resolve_path_spec(
+        value_map_path = _extraction_path(
             value_spec,
             context=context,
             entities={**entities, "target": target.name, "target_name": target.name, "value_index": value_index},
@@ -1949,30 +1964,30 @@ def _plan_fsl_featquery_target(
     roi_set: RoiSet | None,
     *,
     context: RoiExecutionContext,
+    featquery_inputs: set[_FeatqueryInputs],
 ) -> list[RoiExtractionAction]:
     from research_platform.neuro.fsl.featquery import build_featquery_command_plan
 
     fields = dict(target.fields)
     common = _extraction_set_common_fields(extraction_set)
     merged = _merge_nested(common, fields)
+    for scope in (common, fields):
+        masks = _setting((scope, ("roi_masks", "masks")), compound=True)
+        if masks is not None:
+            merged["roi_masks"] = masks
     metrics = tuple(_string_list(merged.get("metrics") or DEFAULT_FEATQUERY_METRICS, label="metrics"))
     include_percent_signal_change = _featquery_include_percent_signal_change(merged)
     _validate_featquery_metrics(metrics, include_percent_signal_change=include_percent_signal_change)
-    feat_dir_specs = _feat_dir_specs(merged)
-    output_name_template = _featquery_output_name_template(merged)
-    value_image_template = _featquery_value_image_template(merged)
+    feat_dir_specs = _feat_dir_specs(common, fields)
+    outputs = _extraction_outputs(common, fields, context=context)
+    output_name_template = outputs.get("output_name", "fq_{extraction_set}_{roi_label}_{source_contrast}_cope{cope}")
+    value_image_template = outputs.get("value_image", "stats/cope{cope}")
     environment = _featquery_environment(merged)
     explicit_masks = _has_explicit_roi_masks(merged)
     build_actions = (
         ()
         if explicit_masks or roi_set is None
         else plan_roi_build({"roi_set": roi_set.fields}, context=context, validate_personal_paths=False).actions
-    )
-    output_root, _pipeline_name = _resolve_output_root(
-        fields,
-        common,
-        context=context,
-        default_root=_default_roi_derivative_root(context),
     )
 
     actions: list[RoiExtractionAction] = []
@@ -1992,8 +2007,7 @@ def _plan_fsl_featquery_target(
                 "roi_set": roi_set.name if roi_set is not None else extraction_set.roi_set,
             }
             table_path = _featquery_summary_table_path(
-                merged,
-                output_root=output_root,
+                outputs,
                 extraction_set=extraction_set,
                 target=target,
                 entities=entities,
@@ -2007,7 +2021,7 @@ def _plan_fsl_featquery_target(
                 entities=entities,
             )
             for feat_index, feat_spec in enumerate(feat_dir_specs):
-                feat_dir = _resolve_path_spec(
+                feat_dir = _extraction_path(
                     feat_spec,
                     context=context,
                     entities={**entities, "feat_index": feat_index},
@@ -2026,6 +2040,12 @@ def _plan_fsl_featquery_target(
                         include_percent_signal_change=include_percent_signal_change,
                         environment=environment,
                     )
+                    # Skipping a row must never allow another output to replace its inputs.
+                    value_map = command_plan.feat_dir / command_plan.value_image
+                    featquery_inputs.add(_FeatqueryInputs(
+                        command_plan.feat_dir, value_map, command_plan.roi_mask_path,
+                        _build_roi_sidecar_path(command_plan.roi_mask_path),
+                    ))
                     missing_inputs: list[str] = []
                     warnings: list[str] = []
                     if not feat_dir.exists():
@@ -2070,7 +2090,7 @@ def _plan_fsl_featquery_target(
                             target_name=target.name,
                             backend="fsl_featquery",
                             roi_label=roi_spec.roi_label,
-                            value_map_path=command_plan.feat_dir / command_plan.value_image,
+                            value_map_path=value_map,
                             mask_path=command_plan.roi_mask_path,
                             table_path=table_path,
                             metrics=metrics,
@@ -2232,61 +2252,111 @@ def _featquery_contrasts(fields: Mapping[str, Any]) -> tuple[_FslFeatqueryContra
     return (_FslFeatqueryContrast(source_contrast=contrast_id, cope=cope, desc=_bids_label(contrast_id), fields={}),)
 
 
-def _feat_dir_specs(fields: Mapping[str, Any]) -> tuple[Any, ...]:
-    raw = fields.get("feat_dirs", fields.get("feat_dir", fields.get("cope_dirs", fields.get("cope_dir"))))
-    inputs = fields.get("inputs")
-    if raw is None and isinstance(inputs, Mapping):
-        raw = {
-            "root_ref": inputs.get("feat_root_ref") or inputs.get("root_ref"),
-            "pattern": inputs.get("feat_dir_pattern")
-            or inputs.get("feat_dir")
-            or inputs.get("cope_dir_pattern")
-            or inputs.get("cope_dir")
-            or inputs.get("pattern"),
-            "path": inputs.get("path"),
-        }
-    if raw is None:
+_FEAT_PATH_KEYS = ("pattern", "path", "feat_dir_pattern", "feat_dir", "cope_dir_pattern", "cope_dir")
+
+
+def _feat_paths(raw: Any) -> tuple[dict[str, Any], ...]:
+    specs = []
+    for item in _patterns_to_specs(raw):
+        if isinstance(item, Mapping):
+            unknown = item.keys() - {*_FEAT_PATH_KEYS, "root_ref", "feat_root_ref"}
+            if unknown:
+                raise ValueError(f"Unknown FEAT directory settings {sorted(map(str, unknown))}. Use path or patterns.")
+        spec = _canonical_path_spec(item)
+        if not spec:
+            raise ValueError("Supply a FEAT directory path, patterns or an exact root_ref.")
+        specs.append(spec)
+    return tuple(specs)
+
+
+def _feat_dir_specs(
+    common: Mapping[str, Any], fields: Mapping[str, Any],
+) -> tuple[dict[str, Any], ...]:
+    selected: tuple[dict[str, Any], ...] = ()
+    for scope in (common, fields):
+        raw = _setting((scope, ("feat_dirs", "feat_dir", "cope_dirs", "cope_dir")), compound=True)
+        inputs = scope.get("inputs", {})
+        if not isinstance(inputs, Mapping):
+            raise ValueError("Use a mapping for fsl_featquery inputs, or feat_dirs for a list of directories.")
+        paths = {k: v for k, v in inputs.items() if k not in {"value_image", "value_image_path"}}
+        if paths.get("root_ref") is None:
+            paths.pop("root_ref", None)
+        nested = _feat_paths(paths) if paths else ()
+        current = _feat_paths(raw) if raw is not None else nested
+        if not current:
+            continue
+        if nested and current != nested:
+            repeated_root = len(nested) == 1 and "pattern" not in nested[0] and all(
+                spec.get("root_ref", "project_root") == nested[0]["root_ref"]
+                and ("root_ref" in spec or not Path(spec["pattern"]).is_absolute())
+                for spec in current
+            )
+            if not repeated_root:
+                raise ValueError("Conflicting FEAT directory declarations. Choose feat_dir or inputs.feat_dir.")
+
+        roots = {spec.get("root_ref", "project_root") for spec in selected}
+        if any("pattern" in spec for spec in selected) and any("pattern" not in spec for spec in current):
+            if len(roots) > 1 or len(current) > 1:
+                raise ValueError("Ambiguous FEAT roots. Supply a root_ref and path for each target directory.")
+            current = tuple({**spec, **current[0]} for spec in selected)
+        elif roots - {"project_root"} and any(
+            "root_ref" not in spec and not Path(spec["pattern"]).is_absolute() for spec in current
+        ):
+            if raw is not None or len(selected) != 1:
+                raise ValueError("Ambiguous relative FEAT directory. Specify the target root_ref and path together.")
+            # A nested inputs.feat_dir can inherit one shared named root.
+            current = tuple({"root_ref": selected[0]["root_ref"], **spec} for spec in current)
+        selected = current
+    if not selected:
         raise ValueError("fsl_featquery targets must define feat_dir, feat_dirs, or inputs.feat_dir.")
-    if isinstance(raw, list):
-        return tuple(_canonical_path_spec(item) for item in raw)
-    specs = _patterns_to_specs(raw)
-    return tuple(_canonical_path_spec(item) for item in specs)
+    return selected
 
 
 def _patterns_to_specs(raw: Any) -> tuple[Any, ...]:
-    if isinstance(raw, Mapping) and isinstance(raw.get("patterns"), list):
-        return tuple({**dict(raw), "pattern": pattern, "patterns": None} for pattern in raw["patterns"])
-    return (raw,)
+    specs = []
+    items = raw if isinstance(raw, list) else [raw]
+    for item in items:
+        if not isinstance(item, Mapping) or "patterns" not in item:
+            specs.append(item)
+            continue
+        if any(key in item for key in _FEAT_PATH_KEYS):
+            raise ValueError("Conflicting extraction paths. Choose a single path or patterns.")
+        shared = dict(item)
+        patterns = shared.pop("patterns")
+        if not isinstance(patterns, list) or not patterns:
+            raise ValueError("Supply a nonempty list of extraction patterns.")
+        specs.extend({**shared, "pattern": pattern} for pattern in patterns)
+    return tuple(specs)
 
 
-def _canonical_path_spec(raw: Any) -> Any:
+def _canonical_path_spec(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
-        return raw
+        raw = {"pattern": raw}
     spec = dict(raw)
-    if spec.get("root_ref") is None and spec.get("feat_root_ref") is not None:
-        spec["root_ref"] = spec.get("feat_root_ref")
-    for source_key in ("feat_dir_pattern", "feat_dir", "cope_dir_pattern", "cope_dir", "mask_pattern", "mask"):
-        if spec.get("pattern") is None and spec.get(source_key) is not None:
-            spec["pattern"] = spec.get(source_key)
-    return spec
+    if spec.get("root_ref") is None:
+        spec.pop("root_ref", None)
+    root = _setting((spec, ("feat_root_ref", "root_ref")))
+    if "patterns" in spec:
+        raise ValueError("Specify one ROI mask path per entry instead of patterns.")
+    pattern = _setting((spec, (*_FEAT_PATH_KEYS, "mask_pattern", "mask")))
+    return {k: v for k, v in (("pattern", pattern), ("root_ref", root)) if v is not None}
 
 
-def _featquery_value_image_template(fields: Mapping[str, Any]) -> str:
-    inputs = fields.get("inputs") if isinstance(fields.get("inputs"), Mapping) else {}
-    value = fields.get("value_image") or inputs.get("value_image") or inputs.get("value_image_path") or "stats/cope{cope}"
-    return str(value)
-
-
-def _featquery_output_name_template(fields: Mapping[str, Any]) -> str:
-    outputs = fields.get("outputs") if isinstance(fields.get("outputs"), Mapping) else {}
-    value = (
-        fields.get("featquery_output_name")
-        or fields.get("output_name")
-        or outputs.get("featquery_output_name")
-        or outputs.get("output_name")
-        or "fq_{extraction_set}_{roi_label}_{source_contrast}_cope{cope}"
-    )
-    return str(value)
+def _setting(*sources: tuple[Mapping[str, Any], tuple[str, ...]], compound: bool = False) -> Any:
+    """Read equivalent spellings within one declaration scope."""
+    supplied = [(key, fields[key]) for fields, keys in sources for key in keys if key in fields]
+    if not supplied:
+        return None
+    first = supplied[0][1]
+    for key, value in supplied:
+        if isinstance(value, (str, Path)):
+            if not str(value) or str(value) != str(value).strip():
+                raise ValueError(f"Supply a nonempty {key} without surrounding whitespace or omit it.")
+        elif not compound or not isinstance(value, (Mapping, list)) or not value:
+            raise ValueError(f"Supply a valid {key} or omit it.")
+        if value != first:
+            raise ValueError(f"Conflicting extraction settings for {supplied[0][0]} and {key}. Choose one value.")
+    return first
 
 
 def _featquery_environment(fields: Mapping[str, Any]) -> dict[str, str]:
@@ -2317,30 +2387,27 @@ def _featquery_setting_values(fields: Mapping[str, Any], setting_name: str) -> t
 
 
 def _featquery_summary_table_path(
-    fields: Mapping[str, Any],
+    outputs: Mapping[str, Any],
     *,
-    output_root: Path,
     extraction_set: ExtractionSet,
     target: Any,
     entities: Mapping[str, Any],
     context: RoiExecutionContext,
 ) -> Path:
-    outputs = fields.get("outputs") if isinstance(fields.get("outputs"), Mapping) else {}
-    explicit = outputs.get("summary_table") or outputs.get("summary_table_path")
+    explicit = outputs.get("summary_table")
     if explicit is not None:
-        return _resolve_path_spec(explicit, context=context, entities=entities, label="outputs.summary_table")
+        return _extraction_path(explicit, context=context, entities=entities, label="outputs.summary_table")
 
     from research_platform.bids.roi import build_roi_group_extraction_table_path
 
-    extension = _table_extension(fields, {})
-    table_root = output_root / "roi_extract" / extraction_set.name
+    table_root = outputs["root"] / "roi_extract" / extraction_set.name
     return build_roi_group_extraction_table_path(
         table_root,
         session_id=_optional_text(entities.get("session_id")),
         task_id=str(entities["task_id"]),
         extraction_desc=_bids_label(_table_desc(target) or extraction_set.name),
         pipeline_name=None,
-        extension=extension,
+        extension=outputs["extension"],
     )
 
 
@@ -2352,7 +2419,7 @@ def _fsl_roi_mask_specs(
     context: RoiExecutionContext,
     entities: Mapping[str, Any],
 ) -> tuple[_FslRoiMaskSpec, ...]:
-    raw_masks = fields.get("roi_masks", fields.get("masks"))
+    raw_masks = fields.get("roi_masks")
     requested_labels = _optional_string_set(fields.get("roi_labels"))
     if raw_masks is not None:
         if not isinstance(raw_masks, list) or not raw_masks:
@@ -2360,13 +2427,13 @@ def _fsl_roi_mask_specs(
         specs: list[_FslRoiMaskSpec] = []
         for index, raw in enumerate(raw_masks):
             spec_map = _mapping_value(raw)
-            roi_label = _optional_text(spec_map.get("label") or spec_map.get("roi_label"))
+            roi_label = _setting((spec_map, ("label", "roi_label")))
             if roi_label is None:
                 raise ValueError(f"roi_masks[{index}] must define label or roi_label.")
             if requested_labels is not None and roi_label not in requested_labels:
                 continue
             path_spec = _canonical_path_spec(spec_map)
-            mask_path = _resolve_path_spec(
+            mask_path = _extraction_path(
                 path_spec,
                 context=context,
                 entities={**entities, "roi_label": roi_label},
@@ -2462,6 +2529,9 @@ def _load_roi_sidecar(mask_path: Path) -> Mapping[str, Any]:
     from research_platform.bids.roi import build_roi_sidecar_path
 
     sidecar_path = build_roi_sidecar_path(mask_path)
+    _reject_symlink_ancestors(sidecar_path)
+    if sidecar_path.is_symlink():
+        raise ValueError(f"ROI sidecar is a symbolic link. Supply a regular file at {sidecar_path}.")
     if not sidecar_path.exists():
         return {}
     try:
@@ -2777,7 +2847,6 @@ def _roi_set_common_fields(roi_set: RoiSet) -> dict[str, Any]:
         "roi_set": roi_set.name,
         "desc": roi_set.desc,
         "backend": roi_set.backend,
-        **dict(roi_set.provenance if isinstance(roi_set.provenance, Mapping) else {}),
     }
 
 
@@ -2788,7 +2857,6 @@ def _extraction_set_common_fields(extraction_set: ExtractionSet) -> dict[str, An
         "extraction_set": extraction_set.name,
         "roi_set": extraction_set.roi_set,
         "backend": extraction_set.backend,
-        **dict(extraction_set.provenance if isinstance(extraction_set.provenance, Mapping) else {}),
     }
 
 
@@ -2854,23 +2922,87 @@ def _method_desc(roi_set: RoiSet, roi: RoiDefinition) -> str:
 def _table_desc(target: Any) -> str:
     outputs = target.fields.get("outputs")
     if isinstance(outputs, Mapping):
-        table_desc = _optional_text(outputs.get("table_desc")) or _optional_text(outputs.get("desc"))
+        table_desc = _setting((outputs, ("table_desc", "desc")))
         if table_desc:
             return table_desc
     return target.desc or target.name
 
 
-def _table_extension(fields: Mapping[str, Any], common: Mapping[str, Any]) -> str:
-    outputs = fields.get("outputs") if isinstance(fields.get("outputs"), Mapping) else common.get("outputs")
-    extension = ".tsv"
-    if isinstance(outputs, Mapping):
-        extension = _optional_text(outputs.get("extension")) or extension
-        table_format = _optional_text(outputs.get("format"))
-        if table_format:
-            if table_format not in {"tsv", "csv"}:
-                raise ValueError("extraction outputs.format must be either tsv or csv.")
-            extension = f".{table_format}"
-    return extension if extension.startswith(".") else f".{extension}"
+def _extraction_outputs(
+    common: Mapping[str, Any], fields: Mapping[str, Any], *, context: RoiExecutionContext,
+) -> dict[str, Any]:
+    """Apply target overrides only after reconciling aliases in each scope."""
+    options: dict[str, Any] = {"root": _default_roi_derivative_root(context), "pipeline_name": "roi", "extension": ".tsv"}
+    for scope in (common, fields):
+        outputs = scope.get("outputs", {})
+        if not isinstance(outputs, Mapping):
+            raise ValueError("Extraction outputs must be a mapping.")
+        root = _setting((scope, ("derivative_root", "output_root")),
+                        (outputs, ("derivative_root", "root", "output_root")), compound=True)
+        path = _setting((outputs, ("path", "subpath")))
+        if "root_ref" in outputs or path is not None:
+            if root is not None:
+                raise ValueError("Choose one extraction output root or root_ref and path.")
+            root = {}
+            if "root_ref" in outputs:
+                root["root_ref"] = _setting((outputs, ("root_ref",)))
+            if path is not None:
+                root["path"] = _runtime_output_relative_path(path, label="outputs.path")
+        if root is not None:
+            options["root"] = _extraction_path(root, context=context, entities={}, label="outputs.root")
+        if "pipeline_name" in outputs:
+            options["pipeline_name"] = _setting((outputs, ("pipeline_name",)))
+
+        table = _setting((outputs, ("summary_table", "summary_table_path")), compound=True)
+        if table is not None:
+            options["summary_table"] = table
+        else:
+            table = options.get("summary_table")
+        extensions = []
+        for key in ("format", "extension"):
+            if key in outputs:
+                extensions.append("." + str(outputs[key]).removeprefix("."))
+        if table is not None:
+            relative = _single_path(table, "outputs.summary_table") if isinstance(table, Mapping) else table
+            extensions.append(Path(str(relative)).suffix.lower())
+        if extensions:
+            if len(set(extensions)) != 1 or extensions[0] not in {".csv", ".tsv"}:
+                raise ValueError("Choose a .csv or .tsv summary table with matching format and extension.")
+            options["extension"] = extensions[0]
+
+        name_keys = ("featquery_output_name", "output_name")
+        name = _setting((scope, name_keys), (outputs, name_keys))
+        image = _setting((scope, ("value_image",)), (_mapping_value(scope.get("inputs")), ("value_image", "value_image_path")))
+        if name is not None:
+            if not isinstance(name, str):
+                raise ValueError("Supply a single featquery output name or template.")
+            options["output_name"] = name
+        if image is not None:
+            options["value_image"] = image
+    return options
+
+
+def _single_path(spec: Mapping[str, Any], label: str) -> str | Path | None:
+    if "patterns" in spec:
+        raise ValueError(f"{label} requires a single path. Remove patterns.")
+    return _setting((spec, ("path", "pattern")))
+
+
+def _extraction_path(
+    spec: Any, *, context: RoiExecutionContext, entities: Mapping[str, Any], label: str,
+) -> Path:
+    """Preserve configured paths until link checks have seen every component."""
+    if isinstance(spec, (str, Path)):
+        spec = {"path": spec}
+    if isinstance(spec, Mapping):
+        _single_path(spec, label)
+        if "root_ref" in spec:
+            _setting((spec, ("root_ref",)))
+    path = _resolve_path_spec(spec, context=context, entities=entities, label=label, preserve_links=True)
+    _reject_symlink_ancestors(path)
+    if path.is_symlink():
+        raise RoiRuntimeOutputError(f"{label} is a symbolic link: {path}. Select the actual path.")
+    return path
 
 
 def _resolve_output_root(
@@ -2996,9 +3128,12 @@ def _resolve_path_spec(
     context: RoiExecutionContext,
     entities: Mapping[str, Any],
     label: str,
+    preserve_links: bool = False,
 ) -> Path:
     if isinstance(spec, (str, Path)):
-        return _resolve_project_relative_path(context, _render_template(str(spec), entities, label=label))
+        if not preserve_links:
+            return _resolve_project_relative_path(context, _render_template(str(spec), entities, label=label))
+        spec = {"path": spec}
     if not isinstance(spec, Mapping):
         raise ValueError(f"{label} must be a path string or mapping.")
 
@@ -3017,7 +3152,8 @@ def _resolve_path_spec(
         return base / _runtime_output_relative_path(rendered, label=label)
     _reject_project_parent_traversal(rendered, label=label)
     path = Path(rendered).expanduser()
-    return path.resolve() if path.is_absolute() else (base / path).resolve()
+    candidate = path if path.is_absolute() else base / path
+    return candidate if preserve_links else candidate.resolve()
 
 
 def _resolve_project_relative_path(context: RoiExecutionContext, value: str) -> Path:
@@ -3072,17 +3208,10 @@ def _coverage_mask_paths(
 
 
 def _value_map_specs(fields: Mapping[str, Any]) -> tuple[Any, ...]:
-    raw = fields.get("inputs", fields.get("value_map", fields.get("value_maps")))
+    raw = _setting((fields, ("inputs", "value_map", "value_maps")), compound=True)
     if raw is None:
         raise ValueError("generic_nifti extraction targets must define inputs or value_map.")
-    if isinstance(raw, Mapping):
-        patterns = raw.get("patterns")
-        if isinstance(patterns, list):
-            return tuple({**dict(raw), "pattern": pattern, "patterns": None} for pattern in patterns)
-        return (raw,)
-    if isinstance(raw, list):
-        return tuple(raw)
-    return (raw,)
+    return _patterns_to_specs(raw)
 
 
 def _roi_mask_specs(
@@ -3092,20 +3221,20 @@ def _roi_mask_specs(
     context: RoiExecutionContext,
     entities: Mapping[str, Any],
 ) -> tuple[tuple[str, Path], ...]:
-    raw_masks = fields.get("roi_masks", fields.get("masks"))
+    raw_masks = _setting((fields, ("roi_masks", "masks")), compound=True)
     if raw_masks is not None:
         if not isinstance(raw_masks, list) or not raw_masks:
             raise ValueError("roi_masks must contain a non-empty list when declared.")
         resolved: list[tuple[str, Path]] = []
         for index, spec in enumerate(raw_masks):
             spec_map = _mapping_value(spec)
-            roi_label = _optional_text(spec_map.get("label") or spec_map.get("roi_label"))
+            roi_label = _setting((spec_map, ("label", "roi_label")))
             if roi_label is None:
                 raise ValueError(f"roi_masks[{index}] must define label or roi_label.")
             resolved.append(
                 (
                     roi_label,
-                    _resolve_path_spec(spec, context=context, entities={**entities, "roi_label": roi_label}, label=f"roi_masks[{index}]"),
+                    _extraction_path(spec, context=context, entities={**entities, "roi_label": roi_label}, label=f"roi_masks[{index}]"),
                 )
             )
         return tuple(resolved)
@@ -3318,39 +3447,61 @@ def _unique_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
     return tuple(output)
 
 
-def _write_extraction_summary_tables(
-    rows: Iterable[Mapping[str, Any]],
-    output_path: str | Path,
-    *,
-    qc_output_path: str | Path | None = None,
-) -> tuple[Path, ...]:
+_SummaryTable = tuple[list[dict[str, Any]], list[str]]
+_SummaryLayout = tuple[_SummaryTable, _SummaryTable]
+
+
+def _summary_layout(rows: Iterable[Mapping[str, Any]]) -> _SummaryLayout:
     row_list = [_normalize_summary_row(row) for row in rows]
     if not row_list:
         raise ValueError("At least one extraction row is required.")
 
-    output = Path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    delimiter = "\t" if output.suffix.lower() == ".tsv" else ","
-
     values_rows = []
+    qc_rows = []
     for row in row_list:
-        if not _included_in_values(row):
+        included = _included_in_values(row)
+        qc_rows.append(_qc_summary_row(row, included=included))
+        if not included:
             continue
         if row.get("backend") == "generic_nifti":
             # QC keeps both counts, even when only statistics were requested.
             row = {key: value for key, value in row.items() if key not in _SUPPORT_COUNTS or key in row["metrics"]}
         values_rows.append(row)
-    _write_rows(
-        values_rows,
-        output,
-        fieldnames=_analysis_values_fieldnames(row_list, values_rows),
-        delimiter=delimiter,
+    return (
+        (values_rows, _analysis_values_fieldnames(row_list, values_rows)),
+        (qc_rows, _ordered_fieldnames(qc_rows)),
     )
 
-    qc_rows = [_qc_summary_row(row, included=_included_in_values(row)) for row in row_list]
+
+def _stage_summary_tables(
+    rows: Iterable[Mapping[str, Any]], output: Path, transaction: RoiRuntimeOutputTransaction,
+) -> dict[Path, str]:
+    destinations = (output, _qc_summary_table_path(output))
+    layout = _summary_layout(rows)
+    digests = {}
+    for path, (records, columns) in zip(destinations, layout, strict=True):
+        sink = _CsvDigest()
+        _serialize_rows(records, sink, columns, _delimiter(output))
+        digests[path] = sink.digest.hexdigest()
+
+    values, qc = (transaction.candidate_path(path) for path in destinations)
+    staged = _write_extraction_summary_tables(layout, values, qc_output_path=qc)
+    if tuple(staged) != (values, qc):
+        raise RoiRuntimeOutputError("ROI extraction staged an unexpected summary-table destination set.")
+    return digests
+
+
+def _write_extraction_summary_tables(
+    layout: _SummaryLayout,
+    output_path: str | Path,
+    *,
+    qc_output_path: str | Path | None = None,
+) -> tuple[Path, ...]:
+    output = Path(output_path)
     qc_output = Path(qc_output_path) if qc_output_path is not None else _qc_summary_table_path(output)
-    qc_output.parent.mkdir(parents=True, exist_ok=True)
-    _write_rows(qc_rows, qc_output, fieldnames=_ordered_fieldnames(qc_rows), delimiter=delimiter)
+    for path, (records, columns) in zip((output, qc_output), layout, strict=True):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_rows(records, path, fieldnames=columns, delimiter=_delimiter(output))
     return (output, qc_output)
 
 
@@ -3365,11 +3516,30 @@ def _write_extraction_rows(rows: Iterable[Mapping[str, Any]], output_path: str |
     return output
 
 
+class _CsvDigest:
+    def __init__(self) -> None:
+        self.digest = sha256()
+
+    def write(self, text: str) -> int:
+        self.digest.update(text.encode("utf-8"))
+        return len(text)
+
+
+def _delimiter(path: Path) -> str:
+    return "\t" if path.suffix.lower() == ".tsv" else ","
+
+
+def _serialize_rows(
+    rows: Sequence[Mapping[str, Any]], handle: TextIO | _CsvDigest, fieldnames: Sequence[str], delimiter: str,
+) -> None:
+    writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter=delimiter, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+
+
 def _write_rows(rows: Sequence[Mapping[str, Any]], output: Path, *, fieldnames: Sequence[str], delimiter: str) -> None:
     with output.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter=delimiter, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
+        _serialize_rows(rows, handle, fieldnames, delimiter)
 
 
 def _ordered_fieldnames(rows: Iterable[Mapping[str, Any]]) -> list[str]:
