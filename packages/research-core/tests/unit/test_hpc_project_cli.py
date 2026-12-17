@@ -5417,6 +5417,35 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
             self.assertEqual(verify()[0], 0)
             self.assertEqual(probe.call_args.kwargs["paths"], ["/A", "/B", "/remote/é x", "/remote//extra"])
 
+    def _path_probe_reply(self, *, stdout, returncode=0, stderr="", wrong_command=False):
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("research_platform.core.cli._load_default_hpc_settings"))
+        self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
+
+        def reply(command, **_):
+            args = command.copy()
+            if wrong_command:
+                args[-1] = "different probe"
+            return subprocess.CompletedProcess(args, returncode, stdout, stderr)
+
+        return mock.patch("research_platform.hpc.remote.subprocess.run", side_effect=reply)
+
+    def test_hpc_verify_data_rejects_present_reply_for_a_different_command(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self._write_overlay_workspace(
+            root, hpc_data_roots=[{"local_path": "datasets/example", "remote_root": "/remote/example"}],
+        )
+        config = self._write_ssh_config(root)
+        with self._path_probe_reply(stdout="present\t/remote/example\n", wrong_command=True) as run:
+            message = self._run_cli_system_exit(
+                ["hpc", "verify", "data", "--project", "project-demo-notebook",
+                 "--profile", "interactive-login", "--config", str(config)],
+                workspace_root=root, artifact_root=root / "artifacts",
+            )
+        run.assert_called_once()
+        self.assertIn("/remote/example", run.call_args.args[0][-1])
+        self.assertIn("issued SSH command", message)
+
     def test_hpc_verify_data_reports_present_remote_roots_and_row_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir)
@@ -5448,17 +5477,13 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 "/remote/studies/project-external-bids/derivatives/deepprep-bold/"
                 "sub-002/ses-01/func/sub-002_ses-01_task-memory_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"
             )
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
+            with self._path_probe_reply(
                 stdout=(
                     "present\t/remote/studies/project-external-bids\n"
                     "present\t/remote/studies/project-external-bids/derivatives/deepprep-bold\n"
                     f"present\t{remote_file}\n"
                 ),
-                stderr="",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed) as remote_run_mock:
+            ) as remote_run_mock:
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -5508,13 +5533,9 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 ],
             )
             ssh_config = self._write_ssh_config(workspace_root)
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
+            with self._path_probe_reply(
                 stdout="present\t/remote/private-data\n",
-                stderr="",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed):
+            ):
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -5553,13 +5574,9 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 include_canonical_fields=False,
             )
             ssh_config = self._write_ssh_config(workspace_root)
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
+            with self._path_probe_reply(
                 stdout="present\t/remote/tabular-inputs\n",
-                stderr="",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed):
+            ):
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -5621,17 +5638,13 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 "/remote/studies/project-external-bids/derivatives/deepprep-bold/"
                 "sub-002/ses-01/func/sub-002_ses-01_task-memory_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"
             )
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
+            with self._path_probe_reply(
                 stdout=(
                     "present\t/remote/studies/project-external-bids\n"
                     "present\t/remote/studies/project-external-bids/derivatives/deepprep-bold\n"
                     f"missing\t{remote_file}\n"
                 ),
-                stderr="",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed):
+            ):
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -5682,13 +5695,11 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 encoding="utf-8",
             )
             ssh_config = self._write_ssh_config(workspace_root)
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
+            with self._path_probe_reply(
                 returncode=255,
                 stdout="",
                 stderr="ssh: connect to host cluster.example port 22: Operation timed out\n",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed):
+            ):
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -5745,17 +5756,13 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 "/remote/studies/project-external-bids/derivatives/deepprep-bold/"
                 "sub-004/ses-01/func/sub-004_ses-01_task-rest_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"
             )
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
+            with self._path_probe_reply(
                 stdout=(
                     "present\t/remote/studies/project-external-bids\n"
                     "present\t/remote/studies/project-external-bids/derivatives/deepprep-bold\n"
                     f"present\t{remote_file}\n"
                 ),
-                stderr="",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed):
+            ):
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -5806,17 +5813,13 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 "/remote/studies/project-external-bids/derivatives/deepprep-bold/"
                 "sub-004/ses-01/func/sub-004_ses-01_task-rest_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"
             )
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
+            with self._path_probe_reply(
                 stdout=(
                     "present\t/remote/studies/project-external-bids\n"
                     "present\t/remote/studies/project-external-bids/derivatives/deepprep-bold\n"
                     f"present\t{remote_file}\n"
                 ),
-                stderr="",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed):
+            ):
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -5863,16 +5866,12 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 encoding="utf-8",
             )
             ssh_config = self._write_ssh_config(workspace_root)
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
+            with self._path_probe_reply(
                 stdout=(
                     "present\t/remote/studies/project-external-bids\n"
                     "present\t/remote/studies/project-external-bids/derivatives/deepprep-bold\n"
                 ),
-                stderr="",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed):
+            ):
                 exit_code, output = self._run_cli(
                     [
                         "hpc",

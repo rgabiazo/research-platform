@@ -368,6 +368,11 @@ one unambiguous reply. Invalid replies raise `ValueError`. A nonzero
 transport exit returns no path results. If the command exceeds system
 limits, split the request into smaller batches.
 
+Custom runners must leave the issued SSH arguments unchanged and return
+them in `CompletedProcess.args` as a list or tuple of strings. A successful
+probe requires an exact match. These checks cannot identify the machine
+behind an SSH alias.
+
 Presence does not prove scheduler, runtime, software, quota, or full dataset
 readiness.
 

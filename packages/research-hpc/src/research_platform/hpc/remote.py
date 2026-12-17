@@ -527,11 +527,17 @@ def verification_paths(paths: list[str | PurePosixPath] | tuple[str | PurePosixP
     return list(unique)
 
 
+def _verification_code(value: object) -> int:
+    if type(value) is not int or not -255 <= value <= 255:
+        raise ValueError(_INVALID_VERIFICATION)
+    return value
+
+
 def verified_path_status(paths: list[str], report: dict[str, Any]) -> dict[str, bool]:
     """Require exactly one boolean result per requested path after a successful probe."""
-    if not isinstance(report, dict) or type(report.get("returncode")) is not int:
+    if not isinstance(report, dict):
         raise ValueError(_INVALID_VERIFICATION)
-    if report["returncode"] != 0:
+    if _verification_code(report.get("returncode")) != 0:
         return {}
     rows = report.get("paths")
     expected = set(paths)
@@ -551,6 +557,13 @@ def verified_path_status(paths: list[str], report: dict[str, Any]) -> dict[str, 
     if "ok" in report and report["ok"] is not all(statuses.values()):
         raise ValueError(_INVALID_VERIFICATION)
     return statuses
+
+
+def _matches_probe(args: object, command: list[str]) -> bool:
+    return (
+        isinstance(args, (list, tuple)) and len(args) == len(command)
+        and all(type(arg) is str and arg == expected for arg, expected in zip(args, command))
+    )
 
 
 def verify_remote_paths(
@@ -575,16 +588,18 @@ def verify_remote_paths(
         workspace_root=workspace_root,
     )
     command = _build_remote_path_verify_command(connection, requested)
+    issued = command.copy()
     run = subprocess.run if runner is None else runner
     try:
-        completed = run(command, check=False, text=True, capture_output=True)
-        code, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
+        completed = run(issued, check=False, text=True, capture_output=True)
+        code = _verification_code(completed.returncode)
+        if code == 0 and (not _matches_probe(issued, command) or not _matches_probe(completed.args, command)):
+            raise ValueError("Remote verification did not confirm the issued SSH command. Check the runner arguments.")
+        stdout, stderr = completed.stdout, completed.stderr
     except OSError as exc:
         raise ValueError(f"Remote verification failed. Check SSH or try a smaller batch. {exc}") from exc
     except (AttributeError, TypeError, UnicodeError) as exc:
         raise ValueError(_INVALID_VERIFICATION) from exc
-    if type(code) is not int:
-        raise ValueError(_INVALID_VERIFICATION)
     if code != 0:
         stdout = stdout if isinstance(stdout, str) else ""
         stderr = stderr if isinstance(stderr, str) else ""
