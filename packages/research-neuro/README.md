@@ -92,6 +92,12 @@ voxels after omission gives `no_support`. Unavailable locations in
 `result.voxel_psc` are NaN. Overflow and nonzero results rounded to zero
 raise an error even with omission enabled.
 
+For aligned NIfTI files and an ROI mask, see
+[percent signal change from fitted images](../../docs/roi-workflows.md#percent-signal-change-from-fitted-images).
+Use `research_platform.neuro.psc_files.compute_psc_from_files` to check the
+grid and declared inputs or read COPE heights from a selected FEAT directory.
+Pass `plan_only=True` to defer voxel checks and calculation.
+
 ## Reading FEAT design metadata
 
 Use `parse_fsl_design_ev_titles` and `map_conditions_to_pe_numbers` from

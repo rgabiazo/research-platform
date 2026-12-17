@@ -1377,6 +1377,11 @@ blank in QC and excludes the row from values. Count-only requests keep
 zero counts. Recheck older tables for empty masks, nonfinite summaries and
 differences between the two voxel counts.
 
+When loading single-file NIfTI images, the reader checks the on-disk
+format marker and voxel data offset. Data must start on a whole byte
+at or beyond byte 352 for NIfTI-1 or 544 for NIfTI-2. Infinite scaling
+slopes are invalid. A zero or undefined slope leaves values unscaled.
+
 Extraction applies the stored slope and offset to the mask and selected
 values. When the offset nearly cancels a rounded product, extraction
 rechecks the combined signal using exact ratios before rounding to
@@ -1485,6 +1490,87 @@ write_extraction_table(
     "datasets/example/derivatives/roi/sub-001/func/sub-001_task-exampletask_desc-ExampleValueMap_roiextract.tsv",
 )
 ```
+
+## Percent signal change from fitted images
+
+Use this Python function with an already fitted signed contrast, its
+matched mean signal and an aligned binary ROI. It uses the equal-voxel
+mean of `100 × scaled effect / baseline`. A ratio of regional means or
+an average of run percentages can give different results.
+
+```python
+from research_platform.neuro.psc_files import compute_psc_from_files
+
+inputs = dict(
+    mask="roi.nii.gz", estimate="coefficient.nii.gz", baseline="mean_signal.nii.gz",
+    contrast_id="task_minus_rest", level="run", scaling="height", height=1.5,
+)
+plan = compute_psc_from_files(**inputs, plan_only=True)
+print(plan["shape"], plan["spatial_units"], plan["deferred_checks"])
+result = compute_psc_from_files(**inputs)
+print(result["status"], result["valid_voxel_count"], result["mean_psc"])
+```
+
+Replace the paths and example height with values from your model. Use
+`scaling="height"` to multiply a coefficient by one positive effective
+contrast height. Use `scaling="signal"` without a height for an effect
+already in baseline units. Never supply an existing percentage. For
+`level="fixed_effects"`, use `scaling="fixed_heights"` only if the fitted
+estimate requires both a fixed `height` and a recorded `mean_run_height`.
+
+For FEAT, let the service read the images and factors from the selected
+directory. This example uses source contrast 2 and local contrast 1.
+
+```python
+result = compute_psc_from_files(
+    mask="roi.nii.gz", level="fixed_effects", feat_dir="model.gfeat/cope2.feat",
+    cope=2, local_cope=1,
+)
+```
+
+The local index selects `stats/cope1` and its positive `design.con`
+`/PPheights` entry. Fixed effects also require one positive scalar in
+`design.lcon`. For fixed effects, omitting `local_cope` requires a matching
+`.gfeat/copeN.feat` folder with one contrast confirmed by
+`/NumContrasts 1` or a one-row `/Matrix`. A renamed fixed-effects
+directory requires both indices.
+For a run, set `level="run"` and supply its FEAT directory and `cope`.
+The local index matches `cope`, and `design.lcon` and `design.lev` must
+be absent. Each directory needs a unique `mean_func` baseline and one
+image for the selected COPE.
+
+Check `design_evidence`. A supplied matrix (`matrix`) must agree with the
+design dimensions and have a nonzero selected row. Without a matrix,
+`declared_count` records a supplied contrast count. A height vector
+alone (`heights_only`) supplies a factor for an explicit or run index
+without confirming the number of contrasts. The local design provides
+`local_contrast_name` when available. An optional `contrast_id` labels
+the analysis separately.
+
+Verify model level, contrast direction, signal units, contributing runs
+and anatomical alignment independently. [FSL's guide](https://fsl.fmrib.ox.ac.uk/fsl/docs/task_fmri/feat/featquery.html)
+describes effective heights. [Featquery 2104.0](https://git.fmrib.ox.ac.uk/fsl/feat5/-/blob/2104.0/featquery?ref_type=tags)
+uses the local height and recorded lower-level height. This Python route
+requires the applicable factors and baseline and makes no FSL calls.
+Design scaling and event timing affect interpretation. For single-event
+amplitudes, see [Mumford, pp. 2–5](https://jeanettemumford.org/assets/files/perchange_guide.pdf)
+and [Pernet (2014)](https://pmc.ncbi.nlm.nih.gov/articles/PMC3896880/).
+
+Supply stable, distinct regular files without symbolic or hard links.
+Use real scalar `.nii` or `.nii.gz` images of at most 64 bits per voxel
+with three nonempty axes, the same shape and matching spatial units.
+The [grid and binary64 decoding limits](#example-generic-nifti-extraction)
+apply, and each image needs a coded qform or sform. For independently
+verified corresponding arrays without coded geometry, use the
+[array function](../packages/research-neuro/README.md#percent-signal-change-in-python).
+
+Planning reads headers and design metadata. Execution rechecks inputs,
+requires finite mask values of exactly 0 or 1 and returns a dictionary
+with resolved paths, grid, factors, status and counts. Neither mode
+writes files. A selected nonfinite estimate or nonfinite or nonpositive
+baseline withholds the mean by default. Use `invalid_voxels="omit"`
+to allow partial support. Only `ok` and `partial` have a mean in percent.
+An empty mask gives `no_support`. Precision and range errors still raise.
 
 ## Example: FSL Featquery Extraction
 

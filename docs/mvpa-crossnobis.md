@@ -413,7 +413,9 @@ boundaries. Extraction does not resample images.
 A mask mismatch blocks the pattern. A noise mismatch leaves the PE pattern
 available without noise normalization. Check registration independently.
 
-Use real scalar 3D images and finite binary masks. Extraction checks
+Use real scalar 3D images and finite binary masks. For single-file
+NIfTI inputs, the reader checks the format marker and whole-byte
+data offset and rejects infinite scaling slopes. Extraction checks
 the selected PE and variance voxels separately. Complex images and
 integer encodings that exceed the [regional extraction precision limits](roi-workflows.md#example-generic-nifti-extraction),
 including the rounding limit for integer images with a nonzero offset,

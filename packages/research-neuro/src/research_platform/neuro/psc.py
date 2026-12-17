@@ -8,6 +8,7 @@ from fractions import Fraction
 from itertools import chain
 import math
 import sys
+from typing import Any
 
 import numpy as np
 
@@ -119,6 +120,26 @@ def _selected(array: np.ndarray, mask: np.ndarray | None, name: str) -> np.ndarr
     return np.asarray(values, dtype=np.float64)
 
 
+def _validate_settings(
+    contrast_id: str | None, level: str, scaling: str | None, height: float | None,
+    mean_run_height: float | None, invalid_voxels: str,
+) -> dict[str, Any]:
+    if contrast_id is None or scaling is None:
+        raise ValueError("Specify contrast_id and scaling for the supplied estimate.")
+    contrast_id = _label(contrast_id, "contrast_id")
+    level = _label(level, "level", ("run", "fixed_effects"))
+    scaling = _label(scaling, "scaling", ("signal", "height", "fixed_heights"))
+    invalid_voxels = _label(invalid_voxels, "invalid_voxels", ("fail", "omit"))
+    if scaling == "fixed_heights" and level != "fixed_effects":
+        raise ValueError("fixed_heights requires fixed_effects.")
+    height = _height(height, "height", scaling != "signal")
+    mean_run_height = _height(mean_run_height, "mean_run_height", scaling == "fixed_heights")
+    return dict(
+        contrast_id=contrast_id, level=level, scaling=scaling, height=height,
+        mean_run_height=mean_run_height, invalid_voxels=invalid_voxels,
+    )
+
+
 def compute_percent_signal_change(
     estimate: np.ndarray | list | tuple,
     baseline: np.ndarray | list | tuple,
@@ -144,15 +165,10 @@ def compute_percent_signal_change(
     "omit" uses only finite estimates with positive finite baselines.
     Unavailable voxels are NaN. A nonrepresentable result raises ValueError.
     """
-    contrast_id = _label(contrast_id, "contrast_id")
-    level = _label(level, "level", ("run", "fixed_effects"))
-    scaling = _label(scaling, "scaling", ("signal", "height", "fixed_heights"))
-    invalid_voxels = _label(invalid_voxels, "invalid_voxels", ("fail", "omit"))
-    if scaling == "fixed_heights" and level != "fixed_effects":
-        raise ValueError("fixed_heights requires fixed_effects.")
-    height = _height(height, "height", scaling != "signal")
-    mean_run_height = _height(mean_run_height, "mean_run_height", scaling == "fixed_heights")
-    weight = 100 * Fraction(height or 1) * Fraction(mean_run_height or 1)
+    settings = _validate_settings(
+        contrast_id, level, scaling, height, mean_run_height, invalid_voxels,
+    )
+    weight = 100 * Fraction(settings["height"] or 1) * Fraction(settings["mean_run_height"] or 1)
 
     estimates = _array(estimate, "estimate")
     baselines = _array(baseline, "baseline")
@@ -189,7 +205,7 @@ def compute_percent_signal_change(
     # A range error in an eligible voxel must also surface in strict mode.
     percentages, mean = _percentages(x, b, weight)
     status = "partial" if invalid else "ok"
-    if invalid and invalid_voxels == "fail":
+    if invalid and settings["invalid_voxels"] == "fail":
         status = "invalid_voxels"
     elif not n:
         status = "no_support"
@@ -206,8 +222,7 @@ def compute_percent_signal_change(
         voxel_psc=output, mean_psc=mean, mask_voxel_count=n + invalid, valid_voxel_count=n,
         invalid_voxel_count=invalid, nonfinite_estimate_count=bad_x, nonfinite_baseline_count=bad_b,
         nonpositive_baseline_count=nonpositive,
-        contrast_id=contrast_id, status=status, level=level, scaling=scaling, height=height,
-        mean_run_height=mean_run_height, invalid_voxels=invalid_voxels,
+        status=status, **settings,
     )
 
 

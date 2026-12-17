@@ -12,6 +12,7 @@ import pytest
 np = pytest.importorskip("numpy")
 nib = pytest.importorskip("nibabel")
 
+from research_platform.neuro.nifti import load_nifti_image
 from research_platform.neuro.roi_extraction import (
     build_extraction_result,
     extract_roi_metrics,
@@ -317,3 +318,46 @@ def test_integer_scaling_checks_only_selected_codes(tmp_path: Path) -> None:
     assert result["std"] == 0
     with pytest.raises(ValueError, match="binary64"):
         extract_roi_metrics(image, _image([1, 1]))
+
+
+def test_direct_proxy_offset_cannot_point_into_header(tmp_path):
+    path = tmp_path / "broken.nii"
+    nib.save(_image([2.]), path)
+    with path.open("r+b") as target:
+        target.seek(108)  # NIfTI-1 vox_offset
+        target.write(bytes(4))
+    with pytest.raises(ValueError, match="offset|header"):
+        extract_roi_metrics(nib.load(path), _image([1]))
+
+
+@pytest.mark.parametrize("offset", [352.5, np.inf])
+def test_single_file_needs_whole_byte_data_offset(tmp_path, offset):
+    path = tmp_path / "bad-offset.nii"
+    nib.save(_image([2.]), path)
+    with path.open("r+b") as target:
+        target.seek(108)
+        target.write(np.float32(offset).tobytes())
+    with pytest.raises(ValueError):
+        load_nifti_image(path)
+
+
+@pytest.mark.parametrize("slope", [0., np.nan])
+def test_single_file_preserves_extensions_and_unscaled_convention(tmp_path, slope):
+    path = tmp_path / "extension.nii"
+    image = _image([2.])
+    image.header.extensions.append(nib.nifti1.Nifti1Extension(6, b"comment"))
+    nib.save(image, path)
+    with path.open("r+b") as target:
+        target.seek(112)  # NIfTI-1 scl_slope
+        target.write(np.float32(slope).tobytes())
+    loaded = load_nifti_image(path)
+    assert loaded.dataobj.offset > 352
+    assert extract_roi_metrics(loaded, _image([1]))["mean"] == 2
+
+
+def test_separate_nifti_image_file_can_start_at_zero(tmp_path):
+    path = tmp_path / "pair.hdr"
+    nib.save(_image([2.]), path)
+    loaded = load_nifti_image(path)
+    assert loaded.dataobj.offset == 0
+    assert extract_roi_metrics(loaded, _image([1]))["mean"] == 2

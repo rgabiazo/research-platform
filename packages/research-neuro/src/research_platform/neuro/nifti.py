@@ -28,10 +28,32 @@ class GeometryMismatchError(ValueError):
     """Raised when NIfTI images do not share compatible geometry."""
 
 
+def _single_file_nifti(image: Any) -> bool:
+    return nib is not None and isinstance(image, (nib.Nifti1Image, nib.Nifti2Image))
+
+
 def load_nifti_image(path: str | Path) -> Any:
     """Load a NIfTI image from disk using nibabel."""
 
-    return _require_nibabel().load(str(path))
+    backend = _require_nibabel()
+    try:
+        image = backend.load(str(path))
+    except OverflowError as exc:
+        raise ValueError(f"Out-of-range image header value in {path}.") from exc
+    if _single_file_nifti(image):
+        # NiBabel normalizes these fields on the loaded image. Inspect only
+        # the fixed header bytes, leaving extensions and voxel data alone.
+        cls = image.header_class
+        with image.file_map["image"].get_prepare_fileobj(mode="rb") as source:
+            header = cls(source.read(cls.sizeof_hdr), check=False)
+        if header["magic"] != cls.single_magic:
+            raise ValueError(f"Expected single-file NIfTI magic for {path}.")
+        if math.isinf(float(header["scl_slope"])):
+            raise ValueError(f"Infinite NIfTI scaling slope in {path}.")
+        offset = float(header["vox_offset"])
+        if not offset.is_integer() or offset < cls.single_vox_offset:
+            raise ValueError(f"Invalid single-file NIfTI voxel offset in {path}.")
+    return image
 
 
 def save_nifti_image(image: Any, path: str | Path) -> Path:
@@ -281,6 +303,9 @@ def _image_values(image: Any, *, label: str, mask: np.ndarray | None = None) -> 
     # Select before scaling to avoid caching a full float64 volume.
     slope, offset = 1.0, 0.0
     if hasattr(proxy, "get_unscaled"):
+        # A caller may also supply an image loaded outside load_nifti_image.
+        if _single_file_nifti(image) and proxy.offset < image.header_class.single_vox_offset:
+            raise ValueError(f"{label} voxel offset overlaps the NIfTI header.")
         slope, offset = float(proxy.slope), float(proxy.inter)
     scaled = slope != 1 or offset != 0
     try:
