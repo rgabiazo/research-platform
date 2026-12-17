@@ -575,8 +575,13 @@ The default two-sided 95% interval uses the normal approximation with
 sample SD divided by the square root of N. Check the approximation for
 small or skewed samples. With `ci_method="bootstrap"`, each draw samples N
 participants with replacement from ascending text IDs. For B sorted means
-(default 2,000, minimum two), use zero-based indices
-`floor((1-level)/2 × (B-1))` and `ceil((1+level)/2 × (B-1))`.
+(default 2,000, minimum two), the zero-based lower rank is
+`k = floor((1-level) × (B-1) / 2)` and the upper rank is `B-1-k`.
+Ranks use the shortest decimal representation of the confidence level.
+For example, 90% with 1,001 draws selects ranks 50 and 950. Rerun earlier
+intervals at rank boundaries because rounding could change an endpoint
+even with the same seed.
+
 MVPA bootstrap percentiles use linear interpolation. Constant samples
 retain the sign-flip test but have no interval, t or standardized
 effect. Coincident bootstrap bounds and unrepresentable statistics are

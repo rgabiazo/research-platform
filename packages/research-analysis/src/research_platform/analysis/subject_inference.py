@@ -7,6 +7,7 @@ from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from decimal import Context, Decimal, InvalidOperation, localcontext
+from fractions import Fraction
 import json
 import math
 from numbers import Integral, Real
@@ -1161,9 +1162,10 @@ def _bootstrap_mean_ci(
     rng = random.Random(seed)
     n = len(weights)
     totals = sorted(sum(weights[rng.randrange(n)] for _ in range(n)) for _ in range(iterations))
-    tail = (1 - confidence_level) / 2
-    lower = math.floor(tail * (iterations - 1))
-    upper = math.ceil((1 - tail) * (iterations - 1))
+    # Use the supplied level's shortest decimal so integral ranks stay exact.
+    level = Fraction(str(confidence_level))
+    lower = int((1 - level) * (iterations - 1) / 2)
+    upper = iterations - 1 - lower
     return _ratio(totals[lower], n * denominator), _ratio(totals[upper], n * denominator)
 
 

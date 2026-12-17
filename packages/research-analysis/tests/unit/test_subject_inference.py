@@ -40,13 +40,12 @@ def _provenance(result) -> dict[str, object]:
     return {row.key: row.value for row in result.provenance_rows}
 
 
-def _bootstrap_expected(values: list[float], *, iterations: int, seed: int, confidence_level: float) -> tuple[float, float]:
+def _bootstrap_expected(values, *, iterations: int, seed: int, ranks: tuple[int, int]) -> tuple[float, float]:
     rng = random.Random(seed)
-    means = sorted(sum(values[rng.randrange(len(values))] for _ in values) / len(values) for _ in range(iterations))
-    alpha = 1.0 - confidence_level
-    lower_index = math.floor((alpha / 2.0) * (iterations - 1))
-    upper_index = math.ceil((1.0 - alpha / 2.0) * (iterations - 1))
-    return means[lower_index], means[upper_index]
+    values = list(map(Fraction, values))
+    means = sorted(sum(rng.choice(values) for _ in values) / len(values) for _ in range(iterations))
+    lower, upper = ranks
+    return float(means[lower]), float(means[upper])
 
 
 def _summarize(rows, **options):
@@ -180,12 +179,42 @@ def test_bootstrap_ci_is_deterministic_for_the_mean() -> None:
         bootstrap_iterations=250,
         seed=22,
     )
-    expected_low, expected_high = _bootstrap_expected([1.0, 2.0, 5.0, 9.0], iterations=250, seed=22, confidence_level=0.95)
+    expected_low, expected_high = _bootstrap_expected([1.0, 2.0, 5.0, 9.0], iterations=250, seed=22, ranks=(6, 243))
 
     assert first.summary_rows[0].ci_method == "bootstrap"
     assert first.summary_rows[0].ci_low == expected_low
     assert first.summary_rows[0].ci_high == expected_high
     assert first.to_dict() == second.to_dict()
+
+
+@pytest.mark.parametrize("draws,expected", [
+    (21, (12776.375, 375251.5)),
+    (1001, (1515.25, 376253.75)),
+])
+def test_bootstrap_uses_decimal_ranks_at_ninety_percent(draws, expected):
+    values = [0, 1, 10, 100, 1000, 10000, 100000, 1000000]
+    row = _values(values, ci_method="bootstrap", bootstrap_iterations=draws,
+                  confidence_level=0.9, seed=73).summary_rows[0]
+    assert (row.ci_low, row.ci_high) == expected
+
+
+@pytest.mark.parametrize("level,ranks", [
+    (math.nextafter(0.9, 0), (1, 19)),
+    (0.9, (1, 19)),
+    (math.nextafter(0.9, 1), (0, 20)),
+])
+def test_bootstrap_mirrors_bounds_with_ties_and_unequal_repeats(level, ranks):
+    repeats = [[0], [0, 0], [1, 0, 0], [10], [100], [1000], [10000], [100000]]
+    means = [Fraction(sum(group), len(group)) for group in repeats]
+    expected = _bootstrap_expected(means, iterations=21, seed=73, ranks=ranks)
+    rows = [_row(str(i), x) for i, group in enumerate(repeats) for x in group]
+    options = dict(ci_method="bootstrap", bootstrap_iterations=21, confidence_level=level,
+                   seed=73, duplicate_subject_policy="mean")
+    row = _summarize(rows, **options).summary_rows[0]
+    assert (row.ci_low, row.ci_high) == expected
+    negated = [dict(r, value=-r["value"]) for r in reversed(rows)]
+    mirror = _summarize(negated, **options).summary_rows[0]
+    assert (mirror.ci_low, mirror.ci_high) == (-row.ci_high, -row.ci_low)
 
 
 def test_monte_carlo_sign_flip_is_seeded_and_uses_plus_one_correction() -> None:
@@ -655,7 +684,7 @@ def test_bootstrap_uses_equally_weighted_subject_means_in_identifier_order():
     summary = result.summary_rows[0]
     assert summary.mean == 11 / 3
     assert (summary.ci_low, summary.ci_high) == _bootstrap_expected(
-        [1, 2, 8], iterations=26, seed=123, confidence_level=0.8,
+        [1, 2, 8], iterations=26, seed=123, ranks=(2, 23),
     )
     assert result.qc_rows[0].context["row_count"] == 3
 
