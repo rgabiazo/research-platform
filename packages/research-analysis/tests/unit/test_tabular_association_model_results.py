@@ -636,7 +636,20 @@ def test_model_results_source_and_import_have_no_forbidden_dependencies_or_speci
     assert completed.returncode == 0, completed.stderr
 
 
-def test_external_result_requires_covariates_in_declared_order():
+def test_external_result_leaves_omitted_adjustment_evidence_unknown():
+    row = _model_result_row()
+    del row["covariate_ids"], row["covariate_columns"]
+    result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=[row])
+
+    assert result.valid
+    corrected, = result.result_rows
+    assert corrected["covariate_ids"] == []
+    assert corrected["covariate_columns"] is corrected["covariate_source_ids"] is None
+    assert corrected["q_value"] == 0.02
+    assert "supplied_family_only" in str(corrected["warnings"])
+
+
+def test_external_result_checks_supplied_covariates_in_declared_order():
     doc = _workflow_doc()
     doc["sources"][0]["schema"]["columns"].append("adjustment-beta")
     doc["covariates"].append({

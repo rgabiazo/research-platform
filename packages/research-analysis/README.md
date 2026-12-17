@@ -1150,8 +1150,10 @@ variable lists. Do not remove unfavorable tests after seeing their results.
 Where no pair plan is available, such as externally defined model terms,
 supply at least one result identifying each method declared for the family.
 Several terms from one method still count as evidence for that one method.
-Supply any declared covariate IDs in their original order, with columns and
-sources in the same order. With every declared method represented,
+External rows may omit covariate evidence. Omission leaves the adjustment
+unknown. Verify it against the fitted model before using the results.
+If supplied, covariate IDs must match the full declared sequence. Keep
+columns and sources in that order too. With every declared method represented,
 `supplied_family_only` warns that the complete hypothesis list still needs
 independent verification. Keep these families separate from planned pairs.
 The usual Benjamini–Hochberg guarantee needs valid p-values and independence
