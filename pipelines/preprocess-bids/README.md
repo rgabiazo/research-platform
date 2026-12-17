@@ -16,6 +16,10 @@ It does not own tool-specific scientific or command semantics:
 - `research-hpc` owns generic remote transfer and scheduler mechanics; and
 - this directory owns workflow definitions, profiles, and thin runners.
 
+The runners can skip container preparation when a preparation marker
+exists. Check the image, expected derivatives and reports separately.
+Process exit checks cannot establish whether an earlier marker is current.
+
 Execution requires user BIDS data, Snakemake, the selected tool or container
 runtime, any tool-specific assets such as a FreeSurfer license, and site
 configuration for remote use. fMRIPost-AROMA also requires matching input

@@ -336,6 +336,12 @@ fMRIPost-AROMA images, scheduler access, and real imaging inputs are not
 bundled. Their presence in adapters or tests does not establish live execution,
 scientific validity, or support on an arbitrary workstation or cluster.
 
+Calling `execute_runtime_plan` directly for FEAT or fMRIPost-AROMA runs
+the declared container preparation before the workflow commands, even if
+a preparation marker already exists. The preparation command can reuse
+an existing image. A zero status confirms process exits only. Check the
+expected outputs and reports separately.
+
 Advanced ROI surfaces include LOSO/group-map planning and execution, FSL
 Featquery, FSL/ANTs transforms, publication helpers, and real FEAT/BOLD inputs.
 They remain experimental or external-runtime despite unit tests around

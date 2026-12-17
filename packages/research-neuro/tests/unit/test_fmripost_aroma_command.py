@@ -53,6 +53,36 @@ class AcquisitionTests(unittest.TestCase):
     def plan(self, **kwargs):
         return build_batch_runtime_plan(**(self.options | kwargs))
 
+    def test_direct_execution_keeps_steps_and_environments_checked_before_prep(self):
+        import subprocess
+        from research_platform.neuro.fmripost_aroma.command import execute_runtime_plan
+
+        step = {"command": ["compute"], "env": {"VALUE": ""}}
+        prep = {"command": ["prep"], "marker_path": str(self.raw.parent), "env": {"VALUE": " prepared "}}
+        plan = {"container_prep": prep, "steps": [step, {"command": ["later"]}]}
+
+        def run(args, **kwargs):
+            if args == ["prep"]:
+                step["command"].clear()
+                step["env"].clear()
+            return subprocess.CompletedProcess(args, -9 if args == ["compute"] else 0)
+
+        with patch("subprocess.run", side_effect=run) as process, patch("subprocess.Popen"):
+            self.assertEqual(execute_runtime_plan(plan, cwd=self.raw.parent), -9)
+        self.assertEqual([call.args[0] for call in process.call_args_list], [["prep"], ["compute"]])
+        self.assertEqual([call.kwargs["env"]["VALUE"] for call in process.call_args_list], [" prepared ", ""])
+
+    def test_direct_preparation_cannot_split_a_string_or_run_before_an_invalid_step(self):
+        from research_platform.neuro.fmripost_aroma.command import execute_runtime_plan
+
+        good = {"command": ["first"]}
+        with patch("subprocess.run") as run, patch("subprocess.Popen"):
+            run.return_value.returncode = 0
+            for prep, later in (({"command": "prep"}, good), (good, {"command": ["later"], "env": {"K": None}})):
+                with self.subTest(prep=prep), self.assertRaises(ValueError):
+                    execute_runtime_plan({"container_prep": prep, "steps": [good, later]}, cwd=".")
+            run.assert_not_called()
+
     def test_declared_mount_modes_survive_container_rendering(self):
         self.add("task-A")
         cache = self.raw.parent / "Template # $trial 'a' \"b\""

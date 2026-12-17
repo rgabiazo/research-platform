@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from typing import Any, Mapping, Sequence
 
 
@@ -67,30 +68,96 @@ def find_runtime_plan_unit(plan: Mapping[str, Any], unit_id: str) -> dict[str, A
     return units[unit_id]
 
 
-def execute_runtime_plan_steps(steps: Sequence[Mapping[str, Any]], *, cwd: str | Path) -> int:
+def _process_text(value: object) -> bool:
+    if not isinstance(value, str) or "\0" in value:
+        return False
+    try:
+        os.fsencode(value)
+    except UnicodeError:
+        return False
+    return True
+
+
+def _checked_step(step: object, field: str) -> tuple[str, tuple[str, ...], dict[str, str] | None]:
+    if not isinstance(step, Mapping):
+        raise ValueError(f"Runtime plan {field} must be an object.")
+    raw = step.get("command")
+    command = tuple(raw) if _is_sequence(raw) else ()
+    if not command or not all(map(_process_text, command)) or not command[0].strip():
+        raise ValueError(
+            f"Runtime plan {field}.command needs system-encodable strings without null bytes, "
+            "starting with a nonblank executable."
+        )
+    if "env" not in step:
+        return field, command, None
+    environment = step["env"]
+    if not isinstance(environment, Mapping):
+        raise ValueError(f"Runtime plan {field}.env must map environment names to strings.")
+    overrides = dict(environment)
+    for key, value in overrides.items():
+        if not _process_text(key) or not key or "=" in key:
+            raise ValueError(f"Runtime plan {field}.env needs encodable, nonempty names without '=' or null bytes.")
+        if not _process_text(value):
+            raise ValueError(f"Runtime plan {field}.env values must be encodable strings without null bytes.")
+    return field, command, overrides
+
+
+def _matches_text(actual: object, expected: str) -> bool:
+    return type(actual) is type(expected) and actual == expected
+
+
+def _matches_command(actual: object, expected: tuple[str, ...]) -> bool:
+    return (
+        isinstance(actual, (list, tuple))
+        and len(actual) == len(expected)
+        and all(map(_matches_text, actual, expected))
+    )
+
+
+def execute_runtime_plan_steps(
+    steps: Sequence[Mapping[str, Any]], *, cwd: str | Path, container_prep: Mapping[str, Any] | None = None,
+) -> int:
     if not _is_sequence(steps):
         raise ValueError("Runtime plan steps must be a sequence of objects.")
-    for index, step in enumerate(steps):
-        command = step.get("command") if isinstance(step, Mapping) else None
-        if (
-            not _is_sequence(command)
-            or not command
-            or any(not isinstance(arg, str) or "\0" in arg for arg in command)
-            or not command[0].strip()
-        ):
-            raise ValueError(
-                f"Runtime plan steps[{index}].command must be a sequence of strings "
-                "without null bytes, starting with a nonblank executable."
-            )
-        if "env" in step:
-            _validate_step_environment(step["env"], index)
+    if not steps:
+        return 1
 
-    for step in steps:
-        env = {**os.environ, **step["env"]} if "env" in step else None
-        completed = subprocess.run(step["command"], cwd=Path(cwd), check=False, env=env)
-        if completed.returncode != 0:
-            return completed.returncode
-    return 0 if steps else 1
+    # Snapshot only explicit overrides. Inherit the process environment at each launch.
+    checked = []
+    if container_prep is not None:
+        checked.append(_checked_step(container_prep, "container_prep"))
+    for index, step in enumerate(steps):
+        checked.append(_checked_step(step, f"steps[{index}]"))
+
+    directory = Path(cwd)
+    for field, command, overrides in checked:
+        env = {**os.environ, **overrides} if overrides is not None else None
+        issued = list(command)
+        try:
+            completed = subprocess.run(issued, cwd=directory, check=False, env=env)
+        except (OSError, ValueError, OverflowError) as exc:
+            print(
+                f"Runtime plan {field} failed to launch ({type(exc).__name__}). "
+                "Check the executable, working directory and permissions.", file=sys.stderr,
+            )
+            return 1
+        args = getattr(completed, "args", None)
+        code = getattr(completed, "returncode", None)
+        if not _matches_command(issued, command) or (args is not issued and not _matches_command(args, command)):
+            print(f"Runtime plan {field} has missing or mismatched process arguments.", file=sys.stderr)
+            return 1
+        if overrides and any(not _matches_text(env.get(key), value) for key, value in overrides.items()):
+            print(f"Runtime plan {field} has missing or mismatched environment overrides.", file=sys.stderr)
+            return 1
+        if type(code) is not int:
+            print(f"Runtime plan {field} has no integer process status.", file=sys.stderr)
+            return 1
+        if not -255 <= code <= 255:
+            print(f"Runtime plan {field} returned status {code} outside the shell exit range.", file=sys.stderr)
+            return 1
+        if code:
+            return code
+    return 0
 
 
 def execute_runtime_plan_unit(plan: Mapping[str, Any], unit_id: str, *, cwd: str | Path) -> int:
@@ -118,12 +185,18 @@ def write_runtime_plan_marker(
     return marker_path
 
 
-def _validate_step_environment(environment: object, index: int) -> None:
-    field = f"Runtime plan steps[{index}].env"
-    if not isinstance(environment, Mapping):
-        raise ValueError(f"{field} must be a mapping of environment names to strings.")
-    for key, value in environment.items():
-        if not isinstance(key, str) or not key or "=" in key or "\0" in key:
-            raise ValueError(f"{field} names must be nonempty strings without '=' or null bytes.")
-        if not isinstance(value, str) or "\0" in value:
-            raise ValueError(f"{field} values must be strings without null bytes.")
+def _prepare_runtime_container(plan: Mapping[str, Any], *, cwd: Path) -> int:
+    """Keep the pipeline runners' prep-marker convention separate from direct execution."""
+    prep = plan.get("container_prep")
+    if prep is None:
+        return 0
+    if not isinstance(prep, Mapping):
+        raise ValueError("Runtime plan container_prep must be an object.")
+    path = prep.get("marker_path")
+    marker = str(path).strip() if path is not None else ""
+    if marker and Path(marker).exists():
+        return 0
+    code = execute_runtime_plan_steps([prep], cwd=cwd)
+    if code == 0 and marker:
+        write_runtime_plan_marker(marker, step_count=1)
+    return code

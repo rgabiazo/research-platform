@@ -29,7 +29,7 @@ from research_platform.core.runtime_plan import (
 class RuntimePlanTests(unittest.TestCase):
     def setUp(self) -> None:
         self.run_mock = self.enterContext(mock.patch.object(subprocess, "run"))
-        self.run_mock.return_value = subprocess.CompletedProcess([], 0)
+        self.run_mock.side_effect = lambda args, **kwargs: subprocess.CompletedProcess(args, 0)
         self.popen_mock = self.enterContext(mock.patch.object(subprocess, "Popen"))
 
     def test_execute_runtime_plan_unit_runs_only_selected_unit_steps(self) -> None:
@@ -43,8 +43,127 @@ class RuntimePlanTests(unittest.TestCase):
         self.run_mock.assert_called_once_with(["second", ""], cwd=Path("workspace"), check=False, env=None)
         self.popen_mock.assert_not_called()
 
+    def test_dispatch_uses_only_validated_commands_and_overrides(self):
+        for unit in (False, True):
+            later = {"command": ["second", "λ", ""], "env": {"INNER": " original ", "EMPTY": ""}}
+            steps = [{"command": ("first",)}, later]
+
+            def run(args, **kwargs):
+                if args[0] == "first":
+                    later["command"][:] = ["changed"]
+                    later["env"].clear()
+                    steps[1:] = [{"command": ["replacement"]}, {"command": ["added"]}]
+                return subprocess.CompletedProcess(tuple(args), 0)
+
+            self.run_mock.reset_mock()
+            self.run_mock.side_effect = run
+            with self.subTest(unit=unit), mock.patch.dict(os.environ, {"PARENT": "p"}, clear=True):
+                if unit:
+                    plan = {"units": [{"unit_id": "A", "steps": steps}]}
+                    code = execute_runtime_plan_unit(plan, "A", cwd=".")
+                else:
+                    code = execute_runtime_plan_steps(steps, cwd=".")
+                self.assertEqual(code, 0)
+                self.assertEqual([call.args[0] for call in self.run_mock.call_args_list], [["first"], ["second", "λ", ""]])
+                self.assertEqual(self.run_mock.call_args.kwargs["env"], {"PARENT": "p", "INNER": " original ", "EMPTY": ""})
+
+    def test_rejects_missing_malformed_or_unrelated_process_evidence(self):
+        from enum import IntEnum
+
+        class Status(IntEnum):
+            OK = 0
+
+        command = ["a", "private-arg"]
+        steps = [{"command": command, "env": {"KEY": "private-value"}}, {"command": ["later"]}]
+        replies = [
+            None, object(), mock.Mock(spec=["returncode"], returncode=0), mock.Mock(spec=["args"], args=command),
+            *(subprocess.CompletedProcess(args, 0) for args in (
+                None, [], "a", reversed(command), iter(command), list(reversed(command)), ["other"],
+            )),
+            *(subprocess.CompletedProcess(command, code) for code in (
+                None, 0.0, False, True, Status.OK, "0", 256, -256, 4096, -512,
+            )),
+            OSError("private-value"), ValueError("private-value"), OverflowError("private-value"),
+        ]
+        for reply in replies:
+            self.run_mock.reset_mock()
+            self.run_mock.side_effect = [reply, subprocess.CompletedProcess(["later"], 0)]
+            with self.subTest(reply=reply), mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
+                code = execute_runtime_plan_steps(steps, cwd=".")
+                self.assertIs(type(code), int)
+                self.assertIn(code, range(1, 256))
+                self.run_mock.assert_called_once()
+                self.assertIn("steps[0]", errors.getvalue())
+                self.assertNotIn("private", errors.getvalue())
+                raw = getattr(reply, "returncode", None)
+                if type(raw) is int and abs(raw) > 255:
+                    self.assertIn(str(raw), errors.getvalue())
+
+    def test_dispatched_argv_cannot_rewrite_expected_evidence(self):
+        command = ["original", "two"]
+
+        def run(args, **kwargs):
+            args.reverse()
+            return subprocess.CompletedProcess(args, 0)
+
+        self.run_mock.side_effect = run
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertNotEqual(execute_runtime_plan_steps([{"command": command}], cwd="."), 0)
+        self.assertEqual(command, ["original", "two"])
+
+    @mock.patch.dict(os.environ, {"PARENT": "inherited"}, clear=True)
+    def test_changed_dispatch_or_reply_stops_before_next_step(self):
+        prep = {"command": ["prep", ""], "env": {"SLOT": "private", "EMPTY": ""}}
+        for change in ("issued", "reported", "replace", "delete", "wildcard", "inherited"):
+            def run(args, *, env, **kwargs):
+                if args == ["later"]:
+                    return subprocess.CompletedProcess(args, 0)
+                reported = args.copy()
+                if change == "issued":
+                    args[1] = mock.ANY
+                elif change == "reported":
+                    reported[1] = mock.ANY
+                elif change == "replace":
+                    env["SLOT"] = "different"
+                elif change == "delete":
+                    del env["EMPTY"]
+                elif change == "wildcard":
+                    env["SLOT"] = mock.ANY
+                else:
+                    del env["PARENT"]
+                return subprocess.CompletedProcess(reported, 0)
+
+            self.run_mock.reset_mock()
+            self.run_mock.side_effect = run
+            with self.subTest(change=change), mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
+                code = execute_runtime_plan_steps([{"command": ["later"]}], cwd=".", container_prep=prep)
+                if change == "inherited":
+                    self.assertEqual(code, 0)
+                    self.assertEqual(self.run_mock.call_count, 2)
+                    continue
+                self.assertNotEqual(code, 0)
+                self.run_mock.assert_called_once()
+                self.assertIn("container_prep", errors.getvalue())
+                self.assertNotIn("private", errors.getvalue())
+                self.assertNotIn("SLOT", errors.getvalue())
+
+    def test_unencodable_later_arguments_and_overrides_block_all_commands(self):
+        for bad_step in (
+            {"command": ["second", "\ud800"]}, {"command": ["second"], "env": {"\ud800": "x"}},
+            {"command": ["second"], "env": {"KEY": "\ud800"}},
+        ):
+            with self.subTest(step=bad_step), self.assertRaisesRegex(ValueError, r"steps\[1\]"):
+                execute_runtime_plan_steps([{"command": ["first"]}, bad_step], cwd=".")
+        self.run_mock.assert_not_called()
+
+    def test_dispatch_propagates_interrupts(self):
+        self.run_mock.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            execute_runtime_plan_steps([{"command": ["first"]}, {"command": ["second"]}], cwd=".")
+        self.run_mock.assert_called_once()
+
     def test_first_failure_or_signal_stops_remaining_steps(self) -> None:
-        for code in (17, -9):
+        for code in (1, 7, 17, 255, -9):
             with self.subTest(code=code):
                 steps = [{"command": [name]} for name in ("first", "second", "third")]
                 if code < 0:
@@ -174,6 +293,60 @@ class RuntimePlanTests(unittest.TestCase):
             marker_text = marker_path.read_text(encoding="utf-8")
 
         self.assertEqual(marker_text, "unit_id=sub-001\nsteps=3\n")
+
+    def _runners(self):
+        for script in (
+            "analysis-bids/scripts/run_bids_analysis.py",
+            "preprocess-bids/scripts/run_bids_preprocess.py",
+            "preprocess-bids/scripts/run_fmripost_aroma.py",
+        ):
+            spec = importlib.util.spec_from_file_location("test_runner", WORKSPACE_ROOT / "pipelines" / script)
+            runner = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(runner)
+            yield script, runner
+
+    def test_all_runners_require_confirmed_preparation_before_writing_marker(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        prep = {"command": ["prep"], "env": {"CHECK": "  kept  "}, "marker_path": str(root / "ready")}
+        for script, runner in self._runners():
+            for args, status in ((["other"], 0), (["prep"], False), (["prep"], 256), (["prep"], None)):
+                self.run_mock.reset_mock()
+                self.run_mock.side_effect = [subprocess.CompletedProcess(args, status)]
+                with self.subTest(script=script, args=args, status=status), mock.patch("sys.stderr", new_callable=io.StringIO):
+                    code = runner._prepare_runtime_container({"container_prep": prep}, cwd=root)
+                    self.assertIn(code, range(1, 256))
+                    self.assertFalse((root / "ready").exists())
+                    self.run_mock.assert_called_once()
+                    self.assertEqual(self.run_mock.call_args.kwargs["env"]["CHECK"], "  kept  ")
+
+    def test_whole_plan_runners_prepare_once_then_run_in_order(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        batch = root / "batch.tsv"
+        batch.write_text("subject_id\tsession_id\ttask_id\trun_id\nsub-001\t\t\t\n", encoding="utf-8")
+        manifest = {
+            "batch": {"path": str(batch)},
+            "execution": {"mode": "local", "dry_run": False, "output_dir": str(root), "work_dir": str(root)},
+            "outputs": {"runtime_plan": str(root / "plan.json"), "command_script": str(root / "commands.sh")},
+        }
+        steps = [{"command": [name]} for name in ("first", "second")]
+        plan = {
+            "container_prep": {"command": ["prep"]},
+            "steps": steps,
+            "units": [{"unit_id": step["command"][0], "steps": [step]} for step in steps],
+        }
+        for script, runner in self._runners():
+            marker = root / (Path(script).stem + ".txt")
+            self.run_mock.reset_mock()
+            with (
+                self.subTest(script=script),
+                mock.patch.object(runner, "load_yaml", side_effect=lambda path: (
+                    manifest if path.name == "manifest.yaml" else {"tool": {}}
+                )),
+                mock.patch.object(runner, "_load_or_build_plan", return_value=plan),
+            ):
+                self.assertEqual(runner.main(["--run-manifest", str(root / "manifest.yaml"), "--marker", str(marker)]), 0)
+                self.assertEqual([call.args[0] for call in self.run_mock.call_args_list], [["prep"], ["first"], ["second"]])
+                self.assertTrue(marker.is_file())
 
     def test_standalone_aroma_batch_evidence_and_literal_metadata(self):
         module_path = WORKSPACE_ROOT / "pipelines/preprocess-bids/scripts/run_fmripost_aroma.py"
@@ -423,10 +596,7 @@ class RuntimePlanTests(unittest.TestCase):
             )
             unit_marker_path = tmp_root / "sub-002.marker"
 
-            with (
-                mock.patch.object(runner_module, "execute_runtime_plan_unit", return_value=0) as execute_mock,
-                mock.patch.object(runner_module.subprocess, "run", return_value=mock.Mock(returncode=0)) as run_mock,
-            ):
+            with mock.patch.object(runner_module, "execute_runtime_plan_unit", return_value=0) as execute_mock:
                 exit_code = runner_module.main(
                     [
                         "--run-manifest",
@@ -442,7 +612,9 @@ class RuntimePlanTests(unittest.TestCase):
             prep_marker_text = prep_marker_path.read_text(encoding="utf-8")
 
         self.assertEqual(exit_code, 0)
-        run_mock.assert_called_once_with(["bash", "-lc", "echo prep"], cwd=runner_module.WORKSPACE_ROOT, check=False)
+        self.run_mock.assert_called_once_with(
+            ["bash", "-lc", "echo prep"], cwd=runner_module.WORKSPACE_ROOT, check=False, env=None,
+        )
         execute_mock.assert_called_once()
         self.assertEqual(prep_marker_text, "steps=1\n")
 
@@ -497,22 +669,21 @@ class RuntimePlanTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with mock.patch.object(runner_module.subprocess, "run", return_value=mock.Mock(returncode=0)) as run_mock:
-                exit_code = runner_module.main(
-                    [
-                        "--run-manifest",
-                        str(manifest_path),
-                        "--plan-path",
-                        str(plan_path),
-                        "--prepare-container-only",
-                        "--marker",
-                        str(marker_path),
-                    ]
-                )
+            exit_code = runner_module.main(
+                [
+                    "--run-manifest",
+                    str(manifest_path),
+                    "--plan-path",
+                    str(plan_path),
+                    "--prepare-container-only",
+                    "--marker",
+                    str(marker_path),
+                ]
+            )
             prep_marker_text = marker_path.read_text(encoding="utf-8")
 
         self.assertEqual(exit_code, 0)
-        run_mock.assert_called_once()
+        self.run_mock.assert_called_once()
         self.assertEqual(prep_marker_text, "steps=1\n")
 
     def test_run_bids_analysis_script_prepares_container_before_selected_unit(self) -> None:
@@ -576,10 +747,7 @@ class RuntimePlanTests(unittest.TestCase):
             )
             unit_marker_path = tmp_root / "sub-002.marker"
 
-            with (
-                mock.patch.object(runner_module, "execute_runtime_plan_unit", return_value=0) as execute_mock,
-                mock.patch.object(runner_module.subprocess, "run", return_value=mock.Mock(returncode=0)) as run_mock,
-            ):
+            with mock.patch.object(runner_module, "execute_runtime_plan_unit", return_value=0) as execute_mock:
                 exit_code = runner_module.main(
                     [
                         "--run-manifest",
@@ -595,7 +763,9 @@ class RuntimePlanTests(unittest.TestCase):
             prep_marker_text = prep_marker_path.read_text(encoding="utf-8")
 
         self.assertEqual(exit_code, 0)
-        run_mock.assert_called_once_with(["bash", "-lc", "echo prep"], cwd=runner_module.WORKSPACE_ROOT, check=False)
+        self.run_mock.assert_called_once_with(
+            ["bash", "-lc", "echo prep"], cwd=runner_module.WORKSPACE_ROOT, check=False, env=None,
+        )
         execute_mock.assert_called_once()
         self.assertEqual(prep_marker_text, "steps=1\n")
 
@@ -649,22 +819,21 @@ class RuntimePlanTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with mock.patch.object(runner_module.subprocess, "run", return_value=mock.Mock(returncode=0)) as run_mock:
-                exit_code = runner_module.main(
-                    [
-                        "--run-manifest",
-                        str(manifest_path),
-                        "--plan-path",
-                        str(plan_path),
-                        "--prepare-container-only",
-                        "--marker",
-                        str(marker_path),
-                    ]
-                )
+            exit_code = runner_module.main(
+                [
+                    "--run-manifest",
+                    str(manifest_path),
+                    "--plan-path",
+                    str(plan_path),
+                    "--prepare-container-only",
+                    "--marker",
+                    str(marker_path),
+                ]
+            )
             prep_marker_text = marker_path.read_text(encoding="utf-8")
 
         self.assertEqual(exit_code, 0)
-        run_mock.assert_called_once()
+        self.run_mock.assert_called_once()
         self.assertEqual(prep_marker_text, "steps=1\n")
 
     def test_run_fmripost_aroma_script_does_not_mark_a_late_report_failure_complete(self) -> None:
@@ -753,7 +922,7 @@ class RuntimePlanTests(unittest.TestCase):
             process = self.popen_mock.return_value
             process.stdout = io.StringIO(log)
             process.wait.side_effect = [subprocess.TimeoutExpired("apptainer", 10), 17]
-            self.run_mock.return_value = subprocess.CompletedProcess(["apptainer"], 17, stderr=log)
+            self.run_mock.side_effect = lambda args, **kwargs: subprocess.CompletedProcess(args, 17, stderr=log)
             exit_code = runner_module.main(
                 [
                     "--run-manifest",

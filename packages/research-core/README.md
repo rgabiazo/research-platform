@@ -133,6 +133,15 @@ not overwritten or resumed. Generated run material remains noncanonical under
 `artifacts/`; canonical publication requires a separate workflow-specific
 policy.
 
+## Runtime plan commands
+
+Core checks the full sequence of commands and explicit environment overrides
+for each call to `execute_runtime_plan_steps` before starting a process.
+Each command inherits the process environment at launch. Execution stops
+on launch failure, missing or mismatched process arguments, or any status
+other than integer zero. A success message in the log cannot override a
+later failure. Check the expected products and reports separately.
+
 ## Evidence
 
 The bounded contracts are exercised by:

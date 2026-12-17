@@ -9,13 +9,12 @@ from pathlib import Path
 import re
 import shlex
 import stat
-import subprocess
 import sys
 import tempfile
 from typing import Any, Mapping, Sequence
 
 from research_platform.core import container_runtime as cache
-from research_platform.core.runtime_plan import runtime_plan_unit_ids
+from research_platform.core.runtime_plan import execute_runtime_plan_steps, runtime_plan_unit_ids
 
 from .._container import apptainer_options, docker_command, mount_arguments
 from .selection import (
@@ -360,21 +359,9 @@ def write_command_script(plan: Mapping[str, Any], command_script_path: str | Pat
 
 
 def execute_runtime_plan(plan: Mapping[str, Any], *, cwd: str | Path) -> int:
-    container_prep = plan.get("container_prep")
-    if isinstance(container_prep, Mapping):
-        prep_command = container_prep.get("command")
-        prep_marker_path = _optional_value(container_prep.get("marker_path"))
-        prep_marker_exists = prep_marker_path is not None and Path(prep_marker_path).exists()
-        if isinstance(prep_command, Sequence) and not prep_marker_exists:
-            completed = subprocess.run(list(prep_command), cwd=Path(cwd), check=False)
-            if completed.returncode != 0:
-                return completed.returncode
-    for step in plan.get("steps", []):
-        completed = subprocess.run(step["command"], cwd=Path(cwd), check=False)
-        if completed.returncode != 0:
-            return completed.returncode
-    return 0 if plan.get("steps") else 1
-
+    if not isinstance(plan, Mapping):
+        raise ValueError("Runtime plan must be an object.")
+    return execute_runtime_plan_steps(plan.get("steps", []), cwd=cwd, container_prep=plan.get("container_prep"))
 
 def _resolve_templateflow_home(plan_path: Path, override: str | Path | None) -> Path:
     if override is not None and str(override).strip():

@@ -355,17 +355,9 @@ def write_command_script(plan: Mapping[str, Any], command_script_path: str | Pat
 
 
 def execute_runtime_plan(plan: Mapping[str, Any], *, cwd: str | Path) -> int:
-    container_prep = plan.get("container_prep")
-    if isinstance(container_prep, Mapping):
-        prep_marker_path = _optional_text(container_prep.get("marker_path"))
-        prep_command = container_prep.get("command")
-        prep_marker_exists = prep_marker_path is not None and Path(prep_marker_path).exists()
-        if isinstance(prep_command, list) and not prep_marker_exists:
-            exit_code = execute_runtime_plan_steps([{"command": prep_command}], cwd=cwd)
-            if exit_code != 0:
-                return exit_code
-    return execute_runtime_plan_steps(plan.get("steps", []), cwd=cwd)
-
+    if not isinstance(plan, Mapping):
+        raise ValueError("Runtime plan must be an object.")
+    return execute_runtime_plan_steps(plan.get("steps", []), cwd=cwd, container_prep=plan.get("container_prep"))
 
 def _resolve_manifest_path(workspace_root: str | Path, value: Any) -> Path:
     candidate = Path(str(value))

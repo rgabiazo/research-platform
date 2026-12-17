@@ -28,6 +28,37 @@ class FeatRuntimeBackendTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch("shutil.which", return_value=None))
 
+    def test_direct_execution_validates_prep_and_all_steps_before_dispatch(self):
+        from research_platform.neuro.fsl.feat.runtime import execute_runtime_plan
+
+        good = {"command": ["synthetic"]}
+        with mock.patch("subprocess.run") as run, mock.patch("subprocess.Popen") as popen:
+            run.return_value.returncode = 0
+            for prep, steps in (({}, [good]), (False, [good]), ({"command": "bad"}, [good]),
+                                (good, [good, {"command": []}]), (good, [good, {"command": ["bad"], "env": None}])):
+                with self.subTest(prep=prep, steps=steps), self.assertRaises(ValueError):
+                    execute_runtime_plan({"container_prep": prep, "steps": steps}, cwd=".")
+            self.assertNotEqual(execute_runtime_plan({"container_prep": good, "steps": []}, cwd="."), 0)
+            run.assert_not_called()
+            popen.assert_not_called()
+
+    def test_direct_preparation_ignores_old_markers_and_stops_on_failure(self):
+        import subprocess
+        from research_platform.neuro.fsl.feat.runtime import execute_runtime_plan
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        marker = root / "old"
+        marker.touch()
+        for path in (marker, root):
+            prep = {"marker_path": str(path), "command": ("prep",), "env": {"ITEM": " retained "}}
+            plan = {"container_prep": prep, "steps": [{"command": ["compute"]}]}
+            with self.subTest(path=path), mock.patch("subprocess.run") as run, mock.patch("subprocess.Popen"):
+                run.return_value = subprocess.CompletedProcess(["prep"], 17)
+                self.assertEqual(execute_runtime_plan(plan, cwd=root), 17)
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0], ["prep"])
+                self.assertEqual(run.call_args.kwargs["env"]["ITEM"], " retained ")
+
     def timing_batch(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "workspace"
         manifest, plan, script = _build_manifest(workspace_root=root, mode="local", runtime_profile={})

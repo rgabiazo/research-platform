@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-import subprocess
 import sys
 from typing import Any, Mapping
 
@@ -19,6 +18,7 @@ for package_src in (CORE_SRC, NEURO_SRC, UTILS_SRC):
 
 from research_platform.core.config import load_yaml  # noqa: E402
 from research_platform.core.runtime_plan import (  # noqa: E402
+    _prepare_runtime_container,
     execute_runtime_plan_unit,
     load_runtime_plan,
     runtime_plan_unit_ids,
@@ -121,27 +121,6 @@ def _load_or_build_plan(
     )
 
 
-def _prepare_runtime_container(plan: dict[str, Any], *, cwd: Path) -> int:
-    raw_prep = plan.get("container_prep")
-    if not isinstance(raw_prep, dict):
-        return 0
-
-    prep_marker_path = _optional_value(raw_prep.get("marker_path"))
-    if prep_marker_path is not None and Path(prep_marker_path).exists():
-        return 0
-
-    command = raw_prep.get("command")
-    if not isinstance(command, list) or not command:
-        return 0
-
-    completed = subprocess.run(command, cwd=cwd, check=False)
-    if completed.returncode != 0:
-        return int(completed.returncode)
-    if prep_marker_path is not None:
-        write_runtime_plan_marker(Path(prep_marker_path), step_count=1)
-    return 0
-
-
 def _execute_runtime_plan_steps(plan: Mapping[str, Any], *, cwd: Path) -> int:
     for unit_id in runtime_plan_unit_ids(plan):
         exit_code = execute_runtime_plan_unit(plan, unit_id, cwd=cwd)
@@ -193,13 +172,6 @@ def _is_within_workspace(path: Path) -> bool:
     except ValueError:
         return False
     return True
-
-
-def _optional_value(value: object) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text or None
 
 
 if __name__ == "__main__":

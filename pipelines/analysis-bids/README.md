@@ -10,6 +10,10 @@ implemented path is first-level FSL FEAT: the pipeline loads a reviewed run
 manifest, asks the configured adapter to build a runtime plan, fans out plan
 units, and aggregates completion markers.
 
+The runner can skip container preparation when a preparation marker
+exists. Check the actual image and expected FEAT outputs separately.
+Process exit checks cannot establish whether an earlier marker is current.
+
 Ownership remains separated:
 
 - `research-core` owns the generic `analysis` action, manifests, and CLI;

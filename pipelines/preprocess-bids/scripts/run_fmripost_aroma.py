@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
-import subprocess
 import sys
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
@@ -20,6 +19,8 @@ for package_src in (CORE_SRC, NEURO_SRC, UTILS_SRC):
 from research_platform.core.bids_batches import read_runtime_table  # noqa: E402
 from research_platform.core.config import load_yaml  # noqa: E402
 from research_platform.core.runtime_plan import (  # noqa: E402
+    _prepare_runtime_container,
+    execute_runtime_plan_steps,
     execute_runtime_plan_unit,
     load_runtime_plan,
     runtime_plan_unit_ids,
@@ -34,7 +35,6 @@ from research_platform.neuro.fmripost_aroma import (  # noqa: E402
     DEFAULT_LOCAL_BACKEND,
     FmripostAromaAdapter,
     build_batch_runtime_plan,
-    execute_runtime_plan,
     write_command_script,
     write_runtime_plan,
 )
@@ -140,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
     prep_exit_code = _prepare_runtime_container(plan, cwd=WORKSPACE_ROOT)
     if prep_exit_code != 0:
         return prep_exit_code
-    exit_code = execute_runtime_plan(plan, cwd=WORKSPACE_ROOT)
+    exit_code = execute_runtime_plan_steps(plan["steps"], cwd=WORKSPACE_ROOT)
     if exit_code == 0:
         write_runtime_plan_marker(marker_path, step_count=len(plan["steps"]), unit_count=len(runtime_plan_unit_ids(plan)))
     return exit_code
@@ -197,27 +197,6 @@ def _optional_value(value: object) -> str | None:
         return None
     text = str(value).strip()
     return text or None
-
-
-def _prepare_runtime_container(plan: dict[str, object], *, cwd: Path) -> int:
-    raw_prep = plan.get("container_prep")
-    if not isinstance(raw_prep, dict):
-        return 0
-
-    prep_marker_path = _optional_value(raw_prep.get("marker_path"))
-    if prep_marker_path is not None and Path(prep_marker_path).exists():
-        return 0
-
-    command = raw_prep.get("command")
-    if not isinstance(command, list) or not command:
-        return 0
-
-    completed = subprocess.run(command, cwd=cwd, check=False)
-    if completed.returncode != 0:
-        return int(completed.returncode)
-    if prep_marker_path is not None:
-        write_runtime_plan_marker(Path(prep_marker_path), step_count=1)
-    return 0
 
 
 def _validate_local_plan_only_manifest(
