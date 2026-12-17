@@ -119,6 +119,17 @@ def test_reversed_pairs_keep_original_bh_adjustments(publish) -> None:
     ]
 
 
+def test_bh_publication_preserves_probabilities_just_above_threshold() -> None:
+    p = math.nextafter(0.05, 1.0)
+    rows = [dict(_pairs()[0], pair_id=f"pair-{i}", p_value=p) for i in range(23)]
+    result = run_tabular_association_multiplicity(_workflow(), result_rows=rows)
+    assert result.valid, result.errors
+    publication = build_tabular_association_publication_tables(rows[::-1], multiplicity_rows=result.result_rows)
+    assert publication.valid, publication.errors
+    for table in (result.result_rows, publication.association_table_rows):
+        assert [(row["p_value"], row["q_value"]) for row in table] == [(p, p)] * 23
+
+
 def test_publication_handoff_from_correlation_rows_and_manifest_is_json_tsv_safe(tmp_path: Path) -> None:
     association_rows = [
         SyntheticAssociationRow(

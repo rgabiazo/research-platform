@@ -1,4 +1,4 @@
-"""Integer scaling for exact comparisons, differences and correlations."""
+"""Integer scaling for comparisons, differences, correlations and FDR."""
 
 from collections.abc import Sequence
 from fractions import Fraction
@@ -11,6 +11,21 @@ def integer_weights(values: Sequence[float | Fraction]) -> tuple[list[int], int]
     ratios = [(value if isinstance(value, Fraction) else float(value)).as_integer_ratio() for value in values]
     denominator = lcm(*{d for _, d in ratios})
     return [n * (denominator // d) for n, d in ratios], denominator
+
+
+def benjamini_hochberg(p_values: Sequence[float]) -> list[float]:
+    """Adjust one family of validated probabilities, returning input order."""
+    size = len(p_values)
+    order = sorted(range(size), key=p_values.__getitem__)
+    adjusted = [1.0] * size
+    running_min = 1.0
+    for rank in range(size, 0, -1):
+        index = order[rank - 1]
+        # Rounding p * size before division can move q across a threshold.
+        numerator, denominator = p_values[index].as_integer_ratio()
+        running_min = min(running_min, (numerator * size) / (denominator * rank))
+        adjusted[index] = running_min
+    return adjusted
 
 
 def pearson(x_values: Sequence[float], y_values: Sequence[float]) -> float:

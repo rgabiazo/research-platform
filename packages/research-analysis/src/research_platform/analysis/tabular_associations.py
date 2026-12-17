@@ -28,6 +28,7 @@ from research_platform.utils.text import (
 )
 
 from ._identity import validate_header
+from ._numeric import benjamini_hochberg
 from ._tabular import _rows_from_bytes, _unique_object, finite_float, read_input_bytes
 from .publication_tables import (
     NumericFormatSpec,
@@ -8905,28 +8906,15 @@ def _benjamini_hochberg_q_values_by_index(
     q_values: dict[int, float] = {}
     executable_family_ids = {row.family_id for row in family_plan_rows if row.executable and row.correction_method == "benjamini_hochberg"}
     for family_id in executable_family_ids:
-        family_p_values: list[tuple[int, float]] = []
+        indices: list[int] = []
+        family_p_values: list[float] = []
         for info in row_infos:
             if info["family_id"] != family_id or info["family_code"] is not None or info["method_deferred"]:
                 continue
             if info["p_value_status"] == "valid" and info["p_value"] is not None:
-                family_p_values.append((int(info["input_row_index"]), float(info["p_value"])))
-        q_values.update(_benjamini_hochberg_q_values(family_p_values))
-    return q_values
-
-
-def _benjamini_hochberg_q_values(indexed_p_values: Sequence[tuple[int, float]]) -> dict[int, float]:
-    if not indexed_p_values:
-        return {}
-    sorted_values = sorted(indexed_p_values, key=lambda item: (item[1], item[0]))
-    total = len(sorted_values)
-    q_values: dict[int, float] = {}
-    running_min = 1.0
-    for rank_from_one, (input_row_index, p_value) in reversed(tuple(enumerate(sorted_values, start=1))):
-        adjusted = p_value * total / rank_from_one
-        if adjusted < running_min:
-            running_min = adjusted
-        q_values[input_row_index] = min(1.0, max(0.0, running_min))
+                indices.append(int(info["input_row_index"]))
+                family_p_values.append(float(info["p_value"]))
+        q_values.update(zip(indices, benjamini_hochberg(family_p_values), strict=True))
     return q_values
 
 

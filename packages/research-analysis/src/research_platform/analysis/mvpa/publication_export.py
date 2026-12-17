@@ -17,7 +17,7 @@ from typing import Any
 
 from research_platform.utils.text import optional_text as _optional_text
 
-from .._numeric import integer_weights
+from .._numeric import benjamini_hochberg, integer_weights
 from .._signflip import sign_flip
 from ._export_files import ExportError, publish_outputs
 from ._inference import (
@@ -1074,22 +1074,11 @@ def _apply_fdr(rows: list[dict[str, Any]], family_columns: Sequence[str]) -> Non
         probabilities = [row["p_signflip"] for row in group_rows]
         if not all(0 < value <= 1 for value in probabilities):
             raise ValueError("FDR requires a valid sign-flip probability for every cell.")
-        for row, q in zip(group_rows, _bh_fdr(probabilities), strict=True):
+        for row, q in zip(group_rows, benjamini_hochberg(probabilities), strict=True):
             row["q_FDR"] = q
             row["fdr_by"] = json.dumps(list(family_columns))
             row["fdr_family"] = json.dumps(key)
             row["fdr_family_size"] = len(group_rows)
-
-
-def _bh_fdr(p_values: Sequence[float]) -> list[float]:
-    m = len(p_values)
-    ordered = sorted(enumerate(p_values), key=lambda item: item[1])
-    q = [1.0] * m
-    running = 1.0
-    for rank, (original_index, p_value) in reversed(list(enumerate(ordered, start=1))):
-        running = min(running, p_value * m / rank)
-        q[original_index] = running
-    return q
 
 
 def _manuscript_phase_rois(

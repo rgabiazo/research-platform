@@ -15,7 +15,7 @@ import random
 from statistics import NormalDist
 from typing import Any
 
-from ._numeric import integer_weights
+from ._numeric import benjamini_hochberg, integer_weights
 from ._signflip import sign_flip_weights
 
 DEFAULT_CONFIDENCE_LEVEL = 0.95
@@ -1112,7 +1112,7 @@ def _apply_bh_fdr(
             entries,
             key=lambda item: (item[1].p_value if item[1].p_value is not None else math.inf, _summary_sort_token(item[1]), item[0]),
         )
-        q_values_by_index = _benjamini_hochberg([row.p_value for _, row in sorted_entries if row.p_value is not None])
+        q_values_by_index = benjamini_hochberg([row.p_value for _, row in sorted_entries if row.p_value is not None])
         family_size = len(sorted_entries)
         family_key = family_keys[family_token]
         family_id = "all" if not family_key else _stable_token(family_key)
@@ -1136,19 +1136,6 @@ def _apply_bh_fdr(
                 )
             )
     return adjusted_rows, multiplicity_rows
-
-
-def _benjamini_hochberg(p_values: Sequence[float]) -> list[float]:
-    m = len(p_values)
-    if m == 0:
-        return []
-    raw = [min(max(p_value * m / rank, 0.0), 1.0) for rank, p_value in enumerate(p_values, start=1)]
-    adjusted = raw[:]
-    running_min = 1.0
-    for index in range(m - 1, -1, -1):
-        running_min = min(running_min, adjusted[index])
-        adjusted[index] = running_min
-    return adjusted
 
 
 def _bootstrap_mean_ci(

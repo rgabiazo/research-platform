@@ -840,6 +840,15 @@ checks always run before estimation, even with successful prior QC.
 
 ## Publishing adjusted association rows
 
+Tabular associations, subject inference and MVPA publication exports
+use the same Benjamini–Hochberg calculation. For each stored binary
+p-value, the calculation rounds `p × family size / rank` once, then
+takes the running minimum from the highest rank down, capped at 1.
+Earlier calculations could round an intermediate product and move a
+q-value across a decision threshold. Rerun correction on the original
+complete families and rebuild affected tables before comparing
+full-precision q-values with a threshold.
+
 With `multiplicity_rows=None`, a failed association can appear as a
 diagnostic row with blank statistic, p-value and q-value. Supplying
 statistics on a failed row makes the handoff invalid. For a corrected

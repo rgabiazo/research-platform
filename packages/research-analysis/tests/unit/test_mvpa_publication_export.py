@@ -142,6 +142,12 @@ def test_monte_carlo_signflip_has_stable_exact_comparison() -> None:
         assert row["signflip_seed"] == 29
 
 
+def test_bh_preserves_equal_positive_sign_flip_probabilities() -> None:
+    rows = [{"phase_id": "encoding", "p_signflip": 0.7} for _ in range(3)]
+    _apply_fdr(rows, ["phase_id"])
+    assert [row["q_FDR"] for row in rows] == [0.7] * 3
+
+
 def test_positive_probabilities_survive_compact_tables() -> None:
     exact = _group_stats([1.0] * 28, {})
     sampled = _group_stats([1.0] * 29, {})

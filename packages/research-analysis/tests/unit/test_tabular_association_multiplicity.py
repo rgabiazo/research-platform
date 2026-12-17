@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from fractions import Fraction
 import json
 import math
 import re
@@ -108,6 +109,28 @@ def _provenance(payload: dict[str, object]) -> dict[str, object]:
 
 def _q_values(payload: dict[str, object]) -> list[object]:
     return [row["q_value"] for row in payload["result_rows"]]  # type: ignore[index]
+
+
+@pytest.mark.parametrize("probabilities", [
+    [math.ulp(0.0)],
+    [0.7] * 3,
+    [0.2, 0.0, 0.7, math.ulp(0.0), 1.0, 0.2, 0.7],
+])
+def test_bh_matches_exact_minimum_in_input_order(probabilities: list[float]) -> None:
+    # A tied value contributes its smallest ratio at the last rank of the tie.
+    ratios = {
+        p: Fraction(p) * len(probabilities) / sum(x <= p for x in probabilities)
+        for p in probabilities
+    }
+    for values in (probabilities, probabilities[::-1]):
+        rows = [
+            {"result_row_id": f"r{i}", "family_id": "family-alpha", "method_id": "method-alpha", "p_value": p}
+            for i, p in enumerate(values)
+        ]
+        result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=rows)
+        assert result.valid, result.errors
+        expected = [float(min(ratio for x, ratio in ratios.items() if x >= p)) for p in values]
+        assert [row["q_value"] for row in result.result_rows] == expected
 
 
 def test_benjamini_hochberg_q_values_and_metadata_propagation_without_mutating_rows() -> None:

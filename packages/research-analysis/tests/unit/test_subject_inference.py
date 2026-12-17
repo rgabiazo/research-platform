@@ -283,6 +283,23 @@ def test_benjamini_hochberg_fdr_applies_within_configured_families() -> None:
     assert _provenance(result)["fdr_family_columns"] == ["family"]
 
 
+def test_bh_scales_tied_sign_flip_probabilities_once() -> None:
+    rows = [
+        _row(str(i), 1.0 if cell < 3 else 0.0, cell=cell)
+        for cell in range(11) for i in range(32)
+    ]
+    result = _summarize(
+        rows, group_columns=["cell"], fdr_family_columns=(),
+        exact_max_n=0, sign_flip_iterations=22, seed=73,
+    )
+    ranked = result.multiplicity_rows
+    assert [row.rank for row in ranked] == list(range(1, 12))
+    assert [row.p_value for row in ranked] == [1 / 23] * 3 + [1.0] * 8
+    adjusted = float(Fraction(1 / 23) * 11 / 3)
+    assert [row.q_value for row in ranked] == [adjusted] * 3 + [1.0] * 8
+    assert sorted(row.q_value for row in result.summary_rows) == [row.q_value for row in ranked]
+
+
 def test_minimum_n_failure_returns_status_and_qc_without_inference_values() -> None:
     result = summarize_subject_level_inference(
         [_row("participant-a", 1.0)],
