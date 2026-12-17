@@ -140,8 +140,12 @@ directory, including other files beside the report. Review past PSC commands tha
 passed `.nii` or `.nii.gz` to `featquery -p` because FSL may have returned
 a raw mean. The current command passes the extensionless COPE for PSC.
 Managed raw and PSC preflight requires a nonempty binary source mask
-and checks optional sidecar counts and participant declarations. Review
-the source and FSL report counts separately in the QC table.
+and checks optional sidecar counts and participant declarations.
+[Managed PSC](../../docs/roi-workflows.md#managed-psc-checks) also requires
+the existing baseline, design heights and an independently checked
+returned mask. Review the selected local index, heights and distinct
+mask and report counts in QC. Verify the installed tool's conversion
+independently.
 
 For a [standalone FEAT smoke check](../../docs/mvpa-crossnobis.md#standalone-feat-smoke-check),
 use the local command or `compute_manual_crossnobis_smoke` from

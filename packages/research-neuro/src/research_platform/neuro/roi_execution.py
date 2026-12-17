@@ -106,6 +106,19 @@ VALUES_TABLE_EXCLUDED_COLUMNS = frozenset(
         "stats_image",
         "source_mask_voxel_count",
         "reported_voxel_count",
+        "sidecar_voxel_count",
+        "nonzero_cope_voxel_count",
+        "returned_mask",
+        "returned_mask_sha256",
+        "support_sha256",
+        "report_sha256",
+        "level",
+        "level_source",
+        "psc_height",
+        "psc_mean_run_height",
+        "design_evidence",
+        "psc_baseline",
+        "include_percent_signal_change",
         "roi_voxel_count_source",
     }
 )
@@ -677,7 +690,7 @@ def _prepare_roi_extraction(
         checks,
         required=bool(plan.actions),
     )
-    support = _append_extraction_input_checks(checks, plan)
+    actions = _append_extraction_input_checks(checks, plan)
     _append_extraction_tool_checks(checks, plan, command_finder=command_finder or shutil.which)
     preflight = _preflight_result(
         checks,
@@ -686,11 +699,6 @@ def _prepare_roi_extraction(
     )
     if not preflight.ready_for_execution:
         return preflight, None
-    actions = tuple(
-        replace(action, metadata={**action.metadata, "source_mask_voxel_count": support[action.mask_path]})
-        if action.backend == "fsl_featquery" else action
-        for action in plan.actions
-    )
     return preflight, replace(plan, actions=actions)
 
 
@@ -1210,11 +1218,15 @@ def _append_build_input_checks(checks: list[RoiExecutionCheck], plan: RoiBuildPl
         _append_generic_build_geometry_checks(checks, action, loaded, _roi_by_label(roi_set, action.roi_label))
 
 
-def _append_extraction_input_checks(checks: list[RoiExecutionCheck], plan: RoiExtractionPlan) -> dict[Path, int]:
+def _append_extraction_input_checks(
+    checks: list[RoiExecutionCheck], plan: RoiExtractionPlan,
+) -> tuple[RoiExtractionAction, ...]:
     image_cache: dict[Path, Any] = {}
     support: dict[Path, int] = {}
-    for action in plan.actions:
+    prepared = list(plan.actions)
+    for index, action in enumerate(plan.actions):
         if action.backend == "fsl_featquery":
+            psc = action.metadata["include_percent_signal_change"]
             feat_dir = action.metadata.get("feat_dir")
             if feat_dir is not None:
                 _append_input_path_check(
@@ -1237,7 +1249,7 @@ def _append_extraction_input_checks(checks: list[RoiExecutionCheck], plan: RoiEx
                 expect_directory=False,
             )
             value_image = (
-                _load_preflight_image(checks, value_path, category="value_image", cache=image_cache)
+                _load_preflight_image(checks, value_path, category="value_image", cache=image_cache, defer_data=psc)
                 if value_exists
                 else None
             )
@@ -1248,9 +1260,28 @@ def _append_extraction_input_checks(checks: list[RoiExecutionCheck], plan: RoiEx
             )
             if value_image is not None:
                 _append_3d_image_check(checks, value_image, path=value_path, category="value_image")
-            if mask_image is not None:
-                _check_featquery_mask(checks, action, mask_image, support)
-            if value_image is not None and mask_image is not None:
+            if mask_image is None or value_image is None:
+                continue
+            selected = _check_featquery_mask(checks, action, mask_image, support)
+            metadata = {**action.metadata, "source_mask_voxel_count": support.get(action.mask_path)}
+            if psc and selected is not None:
+                from research_platform.neuro.fsl import _featquery_psc
+
+                try:
+                    metadata["psc"], metadata["psc_checks"] = _featquery_psc.prepare(
+                        metadata, action.mask_path, value_image, mask_image, selected,
+                    )
+                except Exception as exc:
+                    checks.append(_execution_check(
+                        "image_geometry_compatible", "error", f"Cannot request Featquery PSC in {feat_dir}: {exc}",
+                        path=value_path, category="featquery_psc",
+                    ))
+                else:
+                    checks.append(_execution_check(
+                        "image_geometry_compatible", "ok", "Checked PSC design, grids and selected intensities.",
+                        path=value_path, category="featquery_psc",
+                    ))
+            elif not psc:
                 _append_geometry_check(
                     checks,
                     value_image,
@@ -1259,6 +1290,7 @@ def _append_extraction_input_checks(checks: list[RoiExecutionCheck], plan: RoiEx
                     category="value_image_to_roi_mask",
                     check_units=False,
                 )
+            prepared[index] = replace(action, metadata=metadata)
             continue
 
         value_exists = _append_input_path_check(
@@ -1302,18 +1334,19 @@ def _append_extraction_input_checks(checks: list[RoiExecutionCheck], plan: RoiEx
                 "image_geometry_compatible", "ok", "Value image and binary mask have compatible grids.",
                 path=action.mask_path, category="value_image_to_roi_mask",
             ))
-    return support
+    return tuple(prepared)
 
 
 def _check_featquery_mask(
     checks: list[RoiExecutionCheck], action: RoiExtractionAction, image: Any, support: dict[Path, int],
-) -> None:
+) -> Any | None:
     from research_platform.neuro.nifti import _image_values
     from research_platform.neuro.roi_masks import validate_binary_mask
 
     path = action.mask_path
     sidecar = action.metadata["roi_sidecar"]
-    if path not in support:
+    mask = None
+    if path not in support or action.metadata["include_percent_signal_change"]:
         try:
             data = _image_values(image, label="ROI source mask")
             mask = validate_binary_mask(data, allow_empty=True, label="ROI source mask")
@@ -1332,7 +1365,7 @@ def _check_featquery_mask(
     elif not count:
         issue = "The source mask has zero support. Choose a nonempty ROI mask"
     else:
-        return
+        return mask
     checks.append(_execution_check(
         "image_geometry_compatible", "error", f"{issue}: {path}.", path=path, category="roi_mask",
     ))
@@ -1743,6 +1776,16 @@ def _validate_staged_featquery_outputs(
             raise RoiRuntimeOutputError(
                 f"Changed or unreadable staged featquery report for {action.target_name}/{action.roi_label}."
             ) from exc
+        if "psc" in action.metadata:
+            from research_platform.neuro.fsl._featquery_psc import returned_mask
+
+            try:
+                mask = returned_mask(staged_output_dir)
+                expected = action.result or {}
+                if mask.name != expected.get("returned_mask") or file_sha256(mask) != expected.get("returned_mask_sha256"):
+                    raise ValueError("Mask file changed.")
+            except (OSError, ValueError) as exc:
+                raise RoiRuntimeOutputError(f"Changed or unreadable staged Featquery mask: {exc}") from exc
 
 
 def _validate_runtime_json_sidecar(path: Path, *, label: str, portable: bool) -> None:
@@ -2226,6 +2269,7 @@ def _execute_fsl_featquery_action(
     warnings = list(metadata.get("warnings", []))
     missing_inputs = list(metadata.get("missing_inputs", []))
     report = None
+    sample = {}
     if not missing_inputs:
         command_plan = featquery.build_featquery_command_plan(
             feat_dir=str(metadata["feat_dir"]),
@@ -2239,7 +2283,16 @@ def _execute_fsl_featquery_action(
         report = featquery._run_featquery_report(
             command_plan,
             required_metrics=_featquery_report_required_metrics(action.metrics, metadata),
+            zero_cope=metadata.get("psc", {}).get("nonzero_cope_voxel_count") == 0,
         )
+        if command_plan.include_percent_signal_change:
+            from research_platform.neuro.fsl import _featquery_psc
+
+            try:
+                sample = _featquery_psc.check_sample(command_plan.output_dir, action.mask_path, metadata)
+            except Exception as exc:
+                raise RoiRuntimeOutputError(f"Invalid returned Featquery mask for {action.roi_label}: {exc}") from exc
+            report = _featquery_psc.check_report(report, metadata)
         if staged_output_name is not None:
             report = replace(report, report_path=Path(str(metadata["report_path"])))
         warnings.extend(report.warnings)
@@ -2247,6 +2300,8 @@ def _execute_fsl_featquery_action(
             raise ValueError("; ".join(report.warnings) or f"Missing featquery report values: {command_plan.report_path}")
 
     row = _fsl_featquery_row(action, report=report, warnings=warnings, missing_inputs=missing_inputs)
+    if sample:
+        row.update(sample, report_sha256=report.report_sha256)
     result = {
         key: value
         for key, value in {
@@ -2261,6 +2316,7 @@ def _execute_fsl_featquery_action(
             "warnings": row.get("warnings"),
             "report_path": row.get("report_path"),
             "report_sha256": report.report_sha256 if report is not None else None,
+            **sample,
         }.items()
         if value not in (None, "")
     }
@@ -2594,6 +2650,11 @@ def _fsl_featquery_row(
     peak = peak_coordinate if isinstance(peak_coordinate, Sequence) and not isinstance(peak_coordinate, (str, bytes)) else ()
     sidecar_voxel_count = sidecar.get("voxel_count")
     report_voxel_count = report_values.get("roi_voxel_count")
+    count, source = (sidecar_voxel_count, "sidecar") if sidecar_voxel_count is not None else (report_voxel_count, "report")
+    sampling = {}
+    if "psc" in metadata:
+        count, source = metadata["source_mask_voxel_count"], "returned_mask"
+        sampling = {**metadata["psc"], "sidecar_voxel_count": sidecar_voxel_count, "include_percent_signal_change": True}
     usable = (
         not missing_inputs
         and report is not None
@@ -2623,12 +2684,11 @@ def _fsl_featquery_row(
         "report_path": metadata.get("report_path"),
         "mean_psc": report_values.get("mean_psc"),
         "mean_cope": report_values.get("mean_cope"),
-        "roi_voxel_count": sidecar_voxel_count if sidecar_voxel_count is not None else report_voxel_count,
+        **sampling,
+        "roi_voxel_count": count,
         "source_mask_voxel_count": metadata["source_mask_voxel_count"],
         "reported_voxel_count": report_voxel_count,
-        "roi_voxel_count_source": (
-            "sidecar" if sidecar_voxel_count is not None else "report" if report_voxel_count is not None else None
-        ),
+        "roi_voxel_count_source": source if count is not None else None,
         "usable": usable,
         "thresholded_peak": fallback_status == "thresholded" if fallback_status else None,
         "below_threshold_fallback": fallback_status == "below_threshold_fallback" if fallback_status else None,
@@ -2644,6 +2704,8 @@ def _fsl_featquery_row(
 
 
 def _featquery_report_required_metrics(metrics: Sequence[str], metadata: Mapping[str, Any]) -> tuple[str, ...]:
+    if "percent_signal_change" in metrics:
+        return ("percent_signal_change", "roi_voxel_count")
     sidecar = metadata.get("roi_sidecar") if isinstance(metadata.get("roi_sidecar"), Mapping) else {}
     if "voxel_count" not in sidecar:
         return tuple(metrics)

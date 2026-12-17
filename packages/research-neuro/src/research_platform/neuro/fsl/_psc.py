@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .featquery import _nifti_input, _number
+from .featquery import _cope_image, _nifti_input, _number
 
 _COPE_FOLDER = re.compile(r"cope([1-9][0-9]*)\.feat")
 
@@ -24,13 +24,27 @@ def _image(stem: Path) -> str:
         raise ValueError(f"Check the image and remove links for {stem}.") from exc
 
 
-def _metadata(path: Path) -> str:
+def _metadata(path: Path, *, external: bool) -> str:
     if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
         raise ValueError(f"Expected a separate regular file without links for {path}.")
-    return path.read_text(encoding="utf-8")
+    if not external:
+        return path.read_text(encoding="utf-8")
+    # Featquery searches for PPheights by substring and splits shell fields.
+    text = path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    if any(not c.isprintable() and c not in "\n\t" for c in text):
+        raise ValueError(f"Use ordinary spaces, tabs and line endings in {path}.")
+    if path.name == "design.con" and text.casefold().count("ppheights") != 1:
+        raise ValueError("Require one unambiguous /PPheights line in design.con, including title text.")
+    return text
 
 
-def _design(text: str, local_cope: int | None) -> tuple[int, float, str | None, str]:
+def _height(token: str, *, external: bool) -> float:
+    if external and re.fullmatch(r"[+-]?0[0-9]+", token):
+        raise ValueError("Use unpadded decimal heights for Featquery.")
+    return float(_number(token))
+
+
+def _design(text: str, local_cope: int | None, *, external: bool = False) -> tuple[int, float, str | None, str]:
     """Select a recorded height and check any corroborating VEST evidence."""
     heights = []
     titles = {}
@@ -54,7 +68,7 @@ def _design(text: str, local_cope: int | None) -> tuple[int, float, str | None, 
         elif key == "/Matrix" and len(fields) == 1:
             matrix = True
         elif key == "/PPheights" and not heights and len(fields) > 1:
-            heights = [float(_number(token)) for token in fields[1:]]
+            heights = [_height(token, external=external) for token in fields[1:]]
         elif key in ("/NumContrasts", "/NumWaves") and key not in counts and len(fields) == 2:
             if not re.fullmatch("[1-9][0-9]*", fields[1]):
                 raise ValueError(f"Invalid {key} in design.con.")
@@ -84,11 +98,28 @@ def _design(text: str, local_cope: int | None) -> tuple[int, float, str | None, 
     return index, heights[index - 1], titles.get(index), evidence
 
 
+def _higher_layout(folder: Path, level: str | None, source: str) -> bool:
+    parent = _COPE_FOLDER.fullmatch(folder.name)
+    in_gfeat = folder.parent.name.endswith(".gfeat")
+    if (in_gfeat or level == "fixed_effects") and not parent and re.fullmatch(
+        r"cope[\d+._\s-]+(?:[eE][+-]?\d+)?\.feat", folder.name,
+    ):
+        raise ValueError(f"Use a canonical positive COPE folder number without leading zeros in {folder.name}.")
+    standard = parent is not None and in_gfeat
+    if standard and level == "run":
+        raise ValueError("A .gfeat/copeN.feat path conflicts with level run. Check the FEAT directory.")
+    if (standard or level == "fixed_effects") and parent and parent[1] != source:
+        raise ValueError(f"Source cope {source} disagrees with {folder.name}. Check the FEAT directory.")
+    return standard
+
+
 def _feat_inputs(
     folder: Path, *, level: str, cope: int | None, local_cope: int | None,
+    external_image: str | None = None,
 ) -> dict[str, Any]:
     """Resolve the source association separately from the local design row."""
     cope = _index(cope, "cope")
+    external = external_image is not None
     if local_cope is not None:
         _index(local_cope, "local_cope")
     if not folder.is_dir() or folder.is_symlink() or (folder / "stats").is_symlink():
@@ -98,14 +129,14 @@ def _feat_inputs(
     ):
         raise ValueError("Select the actual .gfeat directory without links.")
     folder = folder.resolve(strict=True)
-    layout = folder.parent.name.endswith(".gfeat") and _COPE_FOLDER.fullmatch(folder.name)
-    if layout and (level != "fixed_effects" or int(layout[1]) != cope):
-        raise ValueError("A .gfeat/copeN.feat directory requires fixed_effects and matching source cope=N.")
+    layout = _higher_layout(folder, level, str(cope))
 
     design = folder / "design.con"
     lower = folder / "design.lcon"
     mean_height = None
     if level == "run":
+        if any(part.endswith(".gfeat") for part in folder.parts):
+            raise ValueError("Cannot use a .gfeat directory or its contents as a run. Check the model level.")
         for marker in (lower, folder / "design.lev"):
             if marker.is_symlink() or marker.exists():
                 raise ValueError(f"Unexpected {marker.name} for a run. Check the model level.")
@@ -117,23 +148,25 @@ def _feat_inputs(
         if local_cope is None and not layout:
             raise ValueError("Specify local_cope explicitly for this fixed-effects directory.")
         association = "layout" if layout else "declared"
-        text = _metadata(lower)
+        text = _metadata(lower, external=external)
         try:
-            mean_height = float(_number(text.strip()))
+            mean_height = _height(text.strip(), external=external)
         except ValueError as exc:
             raise ValueError("Invalid height in design.lcon.") from exc
         if mean_height <= 0:
             raise ValueError("Provide one positive mean contributing-run height in design.lcon.")
 
     try:
-        local_cope, height, title, evidence = _design(_metadata(design), local_cope)
+        local_cope, height, title, evidence = _design(_metadata(design, external=external), local_cope, external=external)
     except ValueError as exc:
         raise ValueError(f"Check {design}: {exc}") from exc
+    if external_image is not None and _cope_image(external_image)["index"] != str(local_cope):
+        raise ValueError("The Featquery image must match the selected local contrast.")
     return {
         "feat_dir": str(folder), "cope": cope, "cope_association": association,
         "local_cope": local_cope, "local_contrast_name": title, "design_evidence": evidence,
         "design_con": str(design), "design_lcon": str(lower) if mean_height is not None else None,
-        "estimate": _image(folder / "stats" / f"cope{local_cope}"),
+        "estimate": _image(folder / (external_image or f"stats/cope{local_cope}")),
         "baseline": _image(folder / "mean_func"),
         "height": height, "mean_run_height": mean_height,
     }

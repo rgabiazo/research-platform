@@ -1618,8 +1618,13 @@ The local index selects `stats/cope1` and its positive `design.con`
 `design.lcon`. For fixed effects, omitting `local_cope` requires a matching
 `.gfeat/copeN.feat` folder with one contrast confirmed by
 `/NumContrasts 1` or a one-row `/Matrix`. A renamed fixed-effects
-directory requires both indices.
+directory requires both indices. If its name still has the form
+`copeN.feat`, N must match the source index. Use ordinary positive
+decimal digits without padding, or a distinct descriptive folder name.
 For a run, set `level="run"` and supply its FEAT directory and `cope`.
+Select a run directory outside any `.gfeat` tree. This layout check
+applies to FEAT directory selection. With explicit estimate and baseline
+files, verify the model level and scaling yourself.
 The local index matches `cope`, and `design.lcon` and `design.lev` must
 be absent. Each directory needs a unique `mean_func` baseline and one
 image for the selected COPE.
@@ -1780,7 +1785,9 @@ When ROI masks come from an ROI set, `roi_set_ref` points at
 `config/analysis/roi_sets/<roi-set>.yaml`. New generated featquery configs use
 published masks from the referenced ROI set's `publication.root/masks/`; old
 configs without `roi_mask_source` continue to use runtime masks from
-`outputs.root/rois/<roi_set>/`. For an explicit mask, remove `roi_set_ref`
+`outputs.root/rois/<roi_set>/`. Keep the original LOSO inputs accessible
+for planning and validation even when the masks have been published.
+If you have only the derived masks, use explicit masks. Remove `roi_set_ref`
 and `roi_mask_source` and replace the target's `roi_labels` with the following
 block at the same indentation as `inputs`. Supply the file under
 `config/analysis/masks/`.
@@ -1801,8 +1808,10 @@ directories, report paths, and command argument vectors such as:
 featquery 1 <feat_dir> 1 stats/cope1 fq_SeedA_CondA_cope1 <roi_mask>
 ```
 
-The command is stored as an argument list in the JSON plan so paths with spaces
-remain shell-safe.
+The JSON plan preserves each argument, including spaces in paths.
+Check that the installed external script can handle those paths and
+its working directory. The platform cannot control how a script
+passes arguments to other programs or what extra files it creates.
 
 ### Percent Signal Change with FSL featquery
 
@@ -1848,15 +1857,70 @@ flag. Keep only one consistent value per scope, including any `featquery`,
 `fsl`, `backend_settings` or `fsl_featquery` blocks. The effective flag must
 agree with the requested metrics.
 
+#### Managed PSC checks
+
+Planning displays the intended arguments. Supply the COPE, `mean_func`,
+ROI mask and applicable design files before execution. Featquery must
+produce a new mask and report during the run. Raw `mean_cope` does not
+require a baseline or height files.
+
+- The COPE, `mean_func`, supplied mask and returned mask must each be
+  one regular single-file NIfTI (`.nii` or `.nii.gz`) without links, with
+  real values of at most 64 bits per voxel and a coded sform or qform.
+  All four must share the 3D grid and spatial units. Both masks must be
+  binary and select the same voxels. Selected COPE values must be
+  finite and selected baseline values finite and positive. Values outside
+  the mask do not enter those checks.
+- Supply one unambiguous `/PPheights` row in `design.con` with a positive
+  finite height for the selected local contrast. Use ordinary spaces or
+  tabs and decimal numbers without integer padding. Scientific notation
+  is supported. Keep the token `PPheights` out of titles. Check any
+  declared dimensions and matrix against the local design.
+- For higher-level PSC, including `.gfeat/copeN.feat`, provide the
+  single positive lower-level height in `design.lcon`. A run cannot
+  carry `design.lev` or `design.lcon` or use a `.gfeat` directory or its contents.
+  The height product in the order
+  `100 × local height × lower height` must remain positive and finite.
+  These requirements rule out some fallback behavior of external scripts.
+- Without a regular `design.lev` file, Featquery can infer mask space
+  from dimensions even in a higher-level directory. Managed PSC refuses
+  a `reg/standard` or `reg/highres` image matching the supplied mask
+  dimensions when that marker is absent. In this case the platform
+  rejects a linked `reg` directory and checks that each available
+  reference has a single unambiguous NIfTI file. It does not validate
+  the full registration directory. Any `design.lev` must be a regular
+  file without symbolic links.
+
+Keep inputs stable. The installed script may also need `example_func`
+or other registration inputs. Check its requirements and alignment
+independently. For ambiguous mask space, consider the native Python
+method on a verified grid.
+
+For example, three COPE values `[2, -1, 6]` with run height `1.5`
+and baseline `[200, 100, 300]` correspond to `[1.5, -1.5, 3]` percent.
+The voxelwise mean is **1%**. Managed extraction records FSL's reported
+mean, which can reflect tool-specific precision and rounding. The checks
+establish eligibility and a conversion request. Verify model history,
+the installed script and scaling independently, especially for extreme
+values. See [FSL's Featquery guide](https://fsl.fmrib.ox.ac.uk/fsl/docs/task_fmri/feat/featquery.html).
+
 For direct Python execution, choose a fresh output name. Avoid the COPE
 and mask stems or their FSL filename variants in the same directory.
 Injected runners must return an integer status or an explicit integer
 `returncode`. Success requires zero and a new, regular, nonempty
-`report.txt`. Managed extraction
-checks the parsed report's SHA-256 again before promotion. Review the QC
-table when `missing.report_values` is `warn`. Use `fail` to stop on missing
-or ambiguous values. The parser retains a zero count as evidence and
+`report.txt`. Standalone parsing retains a zero count as evidence and
 marks that report unusable.
+
+Managed PSC also requires a fresh `mask.nii` or `mask.nii.gz` from
+Featquery with the same binary support and grid as the original mask.
+Any mismatch stops runtime replacement. Managed extraction checks the
+staged report's SHA-256 and, for PSC, the returned mask's SHA-256 again
+before promoting the runtime outputs. Use `missing.report_values: fail`
+to stop on missing or conflicting statistics. With `warn` and explicit
+runtime replacement, a QC exclusion can replace a previous valid result.
+Canonical publication follows runtime promotion with its own replacement
+policy. A publication failure can leave new runtime files alongside
+older published tables. Check publication status before using them.
 
 Managed raw and PSC extraction require a nonempty binary source mask.
 The adjacent JSON sidecar is optional. If present, use a regular file
@@ -1889,13 +1953,28 @@ must match that job, even if the sidecar omits the held-out ID.
 Independent explicit masks can have a different label and defining
 contrast from the measurement. These checks cannot establish independence.
 
-In the QC table, `source_mask_voxel_count` counts selected source voxels.
-`reported_voxel_count` records the count from FSL. The values table uses
-the verified sidecar count for `roi_voxel_count` when supplied, falling
-back to the report. QC identifies that choice in `roi_voxel_count_source`
-as `sidecar` or `report`, blank when neither supplies a count. FSL's `-V`
-can count only nonzero values and transformations can change support.
-Neither count verifies the mask actually sampled after transformation.
+QC records `source_mask_voxel_count` and `reported_voxel_count` separately.
+For raw COPE, `roi_voxel_count` retains the verified sidecar count when
+available and otherwise the report count. Neither verifies the sampled
+mask. Check `roi_voxel_count_source` for `sidecar` or `report`.
+
+For managed PSC, `roi_voxel_count` counts the verified returned mask
+(`returned_mask`). QC also retains `sidecar_voxel_count` if supplied.
+FSL's reported count is required even when requesting only PSC. It can
+equal the mask size or the number of nonzero COPE values within it.
+For example, `[0, -1, 6]` permits a report count of 2 or 3 on three
+voxels. The count alone does not determine the mean's denominator.
+For an all-zero COPE in a nonempty mask, every reported intensity
+statistic must be zero. Only a matching positional row with all-zero
+statistics can support a count of zero in that case. Cancellation of
+nonzero values can produce a zero mean but cannot justify a zero count.
+
+If all selected COPE values are nonnegative or all are nonpositive,
+managed PSC rejects the opposite sign in positional intensity summaries
+or in a labelled PSC mean or median. Standard deviation is excluded from
+this sign check. Rounded zeros are allowed. A reported maximum voxel
+coordinate must lie within the COPE grid. This check establishes grid
+bounds only. Millimetre coordinates can be negative.
 
 When checked against a single-image command, a positional FSL report
 row must identify FEAT index 1 and the selected COPE. It includes

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from pathlib import Path
@@ -84,6 +84,7 @@ class FeatqueryReport:
     qc_flags: tuple[str, ...] = ()
     all_intensities_zero: bool | None = None
     report_sha256: str | None = None
+    _psc_range: tuple[float, float] | None = field(default=None, kw_only=True, repr=False, compare=False)
 
     @property
     def usable(self) -> bool:
@@ -236,6 +237,7 @@ def _report_bytes(path: Path) -> bytes:
 def _run_featquery_report(
     plan: FeatqueryCommandPlan, *, runner: CommandRunner | None = None,
     required_metrics: Sequence[str] | None = None,
+    zero_cope: bool = False,
 ) -> FeatqueryReport:
     """Run one checked invocation. Managed callers apply their own report QC policy."""
     expected = build_featquery_command_plan(
@@ -260,6 +262,7 @@ def _run_featquery_report(
         data.decode("utf-8"), report_path=plan.report_path,
         required_metrics=plan.metrics if required_metrics is None else required_metrics,
         expected_image=str(image.relative_to(plan.feat_dir)),
+        zero_cope=zero_cope,
     )
     return replace(report, report_sha256=sha256(data).hexdigest())
 
@@ -292,7 +295,7 @@ def parse_featquery_report_text(
 
 def _parse_report(
     text: str, *, report_path: str | Path | None, required_metrics: Sequence[str],
-    expected_image: str | None = None,
+    expected_image: str | None = None, zero_cope: bool = False,
 ) -> FeatqueryReport:
     requested = _normalize_metrics(required_metrics) if required_metrics else ()
     psc = "percent_signal_change" in requested and "mean_cope" not in requested
@@ -325,7 +328,8 @@ def _parse_report(
         flags.add("ambiguous_report_values")
         state.clear()
 
-    if state.get("roi_voxel_count") == 0:
+    # Only managed PSC also checks the returned mask against independent support.
+    if state.get("roi_voxel_count") == 0 and not (psc and zero_cope and state.get("all_intensities_zero")):
         warnings.append("The report has zero voxels. Check mask coverage and image support before using estimates.")
         flags.add("ambiguous_report_values")
         for field in ("mean_psc", "median_psc", "mean_cope", "median_cope", "max_cope"):
@@ -460,7 +464,9 @@ def _result_row(line: str, psc: bool, expected_image: str | None) -> dict[str, A
         "median_psc" if psc else "median_cope": float(median),
         "all_intensities_zero": not any(intensity),
     }
-    if not psc:
+    if psc and expected_image is not None:
+        state["_psc_range"] = (float(low), float(high))
+    elif not psc:
         state["max_cope"] = float(high)
     if len(values) >= 10:
         if not all(re.fullmatch(r"\+?[0-9]+(?:\.0+)?", token) for token in values[7:10]):

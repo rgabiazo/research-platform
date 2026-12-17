@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any, NamedTuple
 
-from .fsl._psc import _COPE_FOLDER
+from .fsl._psc import _higher_layout
 from .fsl.featquery import _cope_image, _optional_bool
 
 
@@ -141,19 +141,9 @@ def bind_cope(
     folder: Path, image: str | None, source: str, *, level: str | None, local: str | None,
 ) -> dict[str, str]:
     """Bind the rendered operand without assuming that a layout proves a model."""
-    parent = _COPE_FOLDER.fullmatch(folder.name)
-    in_gfeat = folder.parent.name.endswith(".gfeat")
-    if (in_gfeat or level == "fixed_effects") and not parent and re.fullmatch(
-        r"cope[\d+._\s-]+(?:[eE][+-]?\d+)?\.feat", folder.name,
-    ):
-        raise ValueError(f"Use a canonical positive COPE folder number without leading zeros in {folder.name}.")
-    standard = parent is not None and in_gfeat
-    if standard and level == "run":
-        raise ValueError("A .gfeat/copeN.feat path conflicts with level run. Check the FEAT directory.")
+    standard = _higher_layout(folder, level, source)
     higher = standard or level == "fixed_effects"
     if higher:
-        if parent and parent[1] != source:
-            raise ValueError(f"Source cope {source} disagrees with {folder.name}. Check the FEAT directory.")
         if not standard and local is None:
             raise ValueError("Specify local_cope for fixed effects outside the .gfeat/copeN.feat layout.")
         if image is None and local is None:

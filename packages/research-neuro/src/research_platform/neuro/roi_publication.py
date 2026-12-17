@@ -851,7 +851,7 @@ def _column_description(column: str) -> dict[str, Any]:
         "subject_id": "Participant identifier without the `sub-` prefix.",
         "session_id": "Session identifier without the `ses-` prefix.",
         "task_id": "Task identifier.",
-        "model": "Model identifier used for the source fixed-effects analysis.",
+        "model": "Configured identifier for the sampled analysis model.",
         "roi_set": "ROI set identifier.",
         "roi_label": "ROI label.",
         "roi_desc": "ROI description.",
@@ -861,11 +861,25 @@ def _column_description(column: str) -> dict[str, Any]:
         "local_cope": "COPE image index within the selected FEAT directory.",
         "feat_index": "Zero-based position in the target's FEAT directory list before skipping missing inputs.",
         "mean_cope": "Raw mean COPE value reported by featquery without percent-signal-change conversion.",
-        "mean_psc": "Mean percent signal change reported by featquery with FSL's -p conversion.",
-        "roi_voxel_count": "Verified mask sidecar count when supplied, otherwise the featquery report count.",
+        "mean_psc": "Mean percent signal change reported by Featquery after requesting conversion with -p.",
+        "roi_voxel_count": "Verified returned mask support for managed PSC. For raw COPE use the sidecar or report count.",
         "source_mask_voxel_count": "Number of selected voxels on the original binary mask grid.",
+        "sidecar_voxel_count": "Optional count declared by the source mask sidecar.",
+        "nonzero_cope_voxel_count": "Nonzero COPE values within the selected mask before conversion.",
         "reported_voxel_count": "Count reported by featquery, which can differ from the original mask count.",
-        "roi_voxel_count_source": "Source of roi_voxel_count (sidecar or report), blank when unavailable.",
+        "roi_voxel_count_source": "Source of roi_voxel_count (returned_mask, sidecar or report).",
+        "value_image": "Selected COPE filename relative to the FEAT directory.",
+        "psc_baseline": "Selected mean_func filename relative to the FEAT directory.",
+        "psc_height": "Selected local PPheights entry from design.con.",
+        "psc_mean_run_height": "Lower-level height from design.lcon when required.",
+        "design_evidence": "Evidence for the local contrast count in design.con.",
+        "level": "Declared model level or interpretation of the directory layout.",
+        "level_source": "Basis for level (declared, layout or assumed).",
+        "include_percent_signal_change": "Whether the Featquery command requested conversion with -p.",
+        "returned_mask": "Verified mask filename within the Featquery output directory.",
+        "returned_mask_sha256": "SHA-256 of the staged mask file.",
+        "support_sha256": "SHA-256 of the matching binary support in C order, one byte per voxel.",
+        "report_sha256": "SHA-256 of the parsed Featquery report file.",
         "thresholded_peak": "Whether the ROI peak met the configured z threshold.",
         "below_threshold_fallback": "Whether the ROI used the below-threshold fallback peak.",
         "peak_x_mm": "Selected peak x coordinate in millimeters.",
@@ -893,7 +907,10 @@ def _column_description(column: str) -> dict[str, Any]:
         payload["Units"] = "millimeters"
     if column == "z_at_peak":
         payload["Units"] = "z statistic"
-    if column in {"cope", "local_cope", "feat_index", "roi_voxel_count", "source_mask_voxel_count", "reported_voxel_count"}:
+    if column in {
+        "cope", "local_cope", "feat_index", "roi_voxel_count", "source_mask_voxel_count",
+        "reported_voxel_count", "nonzero_cope_voxel_count", "sidecar_voxel_count",
+    }:
         payload["Format"] = "integer"
     return payload
 

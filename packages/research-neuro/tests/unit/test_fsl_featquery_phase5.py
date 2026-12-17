@@ -61,6 +61,8 @@ def fake_featquery(report: str, *, fail: bool = False):
         folder = Path(argv[2]) / argv[5]
         assert folder.name.startswith(".roi-runtime-")
         folder.mkdir()
+        if "-p" in argv:
+            (folder / "mask.nii.gz").write_bytes(Path(argv[-1]).read_bytes())
         (folder / "report.txt").write_text(report, encoding="utf-8")
         if fail:
             raise RuntimeError("injected featquery failure")
@@ -645,7 +647,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
         ):
             with self.subTest(text=text), tempfile.TemporaryDirectory() as tmpdir:
                 root, _, context = self._workspace_context(tmpdir)
-                self._write_feat_dir(root)
+                self._write_feat_dir(root, psc_count=19)
                 self._write_explicit_mask(root)
                 document = self._explicit_extraction_document(metrics=["percent_signal_change"])
                 target = document["extraction_set"]["targets"][0]
@@ -671,11 +673,11 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
     def test_percent_signal_change_execution_writes_mean_psc_not_mean_cope(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root, _project_root, context = self._workspace_context(tmpdir)
-            self._write_feat_dir(root)
+            self._write_feat_dir(root, psc_count=117)
             self._write_explicit_mask(root)
             document = self._explicit_extraction_document(metrics=["percent_signal_change", "roi_voxel_count"], include_psc=True)
 
-            fake_execute = fake_featquery("1 stats/cope1 117 -18.97 0 1.25 1.10 2.5 3.0 0.9 44 34 69 -2.0 -58.0 66.0\n")
+            fake_execute = fake_featquery("1 stats/cope1 117 0 0 1.25 1.10 2.5 3.0 0.9 2 3 4 -2.0 -58.0 66.0\n")
 
             with (
                 mock.patch(
@@ -807,7 +809,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
         for case in ("unrelated", "other_table", "duplicate", "pair", "psc_mask"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmpdir:
                 root, _, context = self._workspace_context(tmpdir)
-                self._write_feat_dir(root)
+                self._write_feat_dir(root, psc_count=19 if case == "psc_mask" else None)
                 self._write_explicit_mask(root)
                 document = self._explicit_extraction_document()
                 fields = document["extraction_set"]
@@ -1396,7 +1398,8 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
     def test_invalid_mask_sidecar_refuses_dispatch_and_output_writes(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root, _, context = self._workspace_context(tmpdir)
-            feat = self._write_feat_dir(root)
+            feat = self._write_feat_dir(root, psc_count=125)
+            original = set(feat.iterdir())
             sidecar = build_roi_sidecar_path(self._write_explicit_mask(root))
             raw = self._explicit_extraction_document()
             psc = self._explicit_extraction_document(metrics=["percent_signal_change", "roi_voxel_count"], include_psc=True)
@@ -1433,14 +1436,14 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                 for doc in (raw, psc):
                     with self.subTest(evidence=evidence, metrics=doc["extraction_set"]["targets"][0]["metrics"]):
                         self._refused_before_dispatch(doc, context)
-            self.assertEqual(list(feat.iterdir()), [feat / "stats"])
+            self.assertEqual(set(feat.iterdir()), original)
             self.assertFalse(context.artifacts_root.exists())
 
     def test_mask_counts_are_distinct_from_report_counts_and_failed_qc_is_excluded(self):
         for psc, flags in ((False, ["pass"]), (True, ["pass"]), (False, ["FAIL_min_voxels"])):
             with self.subTest(psc=psc, flags=flags), tempfile.TemporaryDirectory() as tmpdir:
                 root, _, context = self._workspace_context(tmpdir)
-                self._write_feat_dir(root)
+                self._write_feat_dir(root, psc_count=19 if psc else None)
                 mask = self._write_explicit_mask(root)
                 build_roi_sidecar_path(mask).write_text(json.dumps({
                     "HeldOutSubject": "001", "Subject": "sub-001", "TrainingSubjects": ["sub-002", "003"],
@@ -1464,7 +1467,9 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                 self.assertEqual(qc[0]["roi_voxel_count"], "125")
                 self.assertEqual(qc[0]["source_mask_voxel_count"], "125")
                 self.assertEqual(qc[0]["reported_voxel_count"], "19")
-                self.assertEqual(qc[0]["roi_voxel_count_source"], "sidecar")
+                self.assertEqual(qc[0]["roi_voxel_count_source"], "returned_mask" if psc else "sidecar")
+                if psc:
+                    self.assertEqual(qc[0]["sidecar_voxel_count"], "125")
                 self.assertNotIn("source_mask_voxel_count", header)
 
     def test_source_sidecars_must_be_regular_unlinked_files(self):
@@ -1576,7 +1581,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
     def test_missing_psc_still_fails_when_report_values_policy_is_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root, _project_root, context = self._workspace_context(tmpdir)
-            self._write_feat_dir(root)
+            self._write_feat_dir(root, psc_count=117)
             self._write_explicit_mask(root)
             document = self._explicit_extraction_document()
             target = document["extraction_set"]["targets"][0]  # type: ignore[index]
@@ -2331,11 +2336,14 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
             ),
         )
 
-    def _write_feat_dir(self, root: Path) -> Path:
+    def _write_feat_dir(self, root: Path, *, psc_count: int | None = None) -> Path:
         feat_dir = root / "datasets" / "first-level" / "sub-001" / "ses-01" / "func" / "sub-001_ses-01_task-memory_model-ModelA.feat"
         stats = feat_dir / "stats"
         stats.mkdir(parents=True, exist_ok=True)
-        _write_test_nifti(stats / "cope1.nii.gz", binary=False)
+        _write_test_nifti(stats / "cope1.nii.gz", binary=False, support=psc_count)
+        if psc_count is not None:
+            _write_test_nifti(feat_dir / "mean_func.nii.gz", binary=False)
+            (feat_dir / "design.con").write_text("/PPheights 1\n")
         return feat_dir
 
     def _write_loso_fixed_effects_inputs(self, root: Path, *, models: tuple[str, ...] = ("ModelA",)) -> None:

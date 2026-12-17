@@ -111,6 +111,30 @@ def test_fixed_source_and_local_contrasts(tmp_path):
             compute_psc_from_files(**{**args, "local_cope": 1, **wrong})
 
 
+@pytest.mark.parametrize("name", ["cope1 .feat", "cope-2.feat", "cope3.feat"])
+def test_fixed_folder_does_not_hide_a_contradictory_source(tmp_path, name):
+    args = _feat(tmp_path, fixed=True)
+    parent = tmp_path if name == "cope3.feat" else args["feat_dir"].parent
+    args["feat_dir"] = args["feat_dir"].rename(parent / name)
+    with pytest.raises(ValueError, match="cope|COPE"):
+        compute_psc_from_files(**args, local_cope=1)
+
+
+@pytest.mark.parametrize("path", ["example.gfeat", "example.gfeat/inner/run.feat"])
+def test_run_cannot_use_higher_level_folder(tmp_path, path):
+    args = _feat(tmp_path)
+    folder = tmp_path / path
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    args["feat_dir"] = args["feat_dir"].rename(folder)
+    with pytest.raises(ValueError, match="gfeat"):
+        compute_psc_from_files(**args, plan_only=True)
+    explicit = compute_psc_from_files(
+        estimate=folder / "stats/cope2.nii.gz", baseline=folder / "mean_func.nii", mask=args["mask"],
+        level="run", contrast_id="Example", scaling="height", height=.75, plan_only=True,
+    )
+    assert explicit["source"] == "explicit"
+
+
 def test_run_matches_explicit_and_array(tmp_path):
     args = _feat(tmp_path)
     result = compute_psc_from_files(**args, contrast_id="test label")
