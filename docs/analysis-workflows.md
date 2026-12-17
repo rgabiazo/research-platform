@@ -1527,6 +1527,7 @@ FEAT workflow order for SLURM-backed runs:
 - `bids_analysis_plan`
 - `bids_analysis_container_prep`
 - `bids_analysis_unit` fan-out
+- `bids_analysis` verification of the complete set of unit receipts and minimum products
 
 FEAT unit jobs do not materialize `docker://...` images inline. The one-time prep step
 builds or reuses the shared `.sif`, writes `_container-ready.txt`, and only then allows per-run FEAT

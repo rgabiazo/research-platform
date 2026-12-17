@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 import json
 import os
@@ -11,11 +12,12 @@ import stat
 import sys
 from typing import Mapping
 
+from research_platform.hpc import attempts
 from research_platform.hpc.remote import resolve_remote_run_root
 from research_platform.hpc.slurm import verify_slurm_time
 
 from . import bids_batches, bids_run, tool_adapters
-from .config import parse_yaml
+from .config import dump_yaml, parse_yaml
 from .run_lifecycle import path_entry_exists, validate_run_id, verify_plan_identity
 from .runtime_plan import _comparison_path, _parse_runtime_plan, _plan_path, _runtime_plan_bytes
 
@@ -135,6 +137,7 @@ class Run:
     preview: Path
     completion: Path
     inputs: dict[Path, str]
+    local_state: str | None
 
     @property
     def markers(self) -> Path:
@@ -153,6 +156,9 @@ class Run:
         return expected
 
     def verify_inputs(self) -> None:
+        if self.local_state is not None:
+            attempts.require_unused(self.root)
+            require_absent(self.root.with_name(f".{self.root.name}.claim"))
         for path, digest in self.inputs.items():
             _same(sha256(_read(path)).hexdigest(), digest, str(path))
         _check_directory(self.batch.parent)
@@ -193,15 +199,8 @@ def _execution_paths(workspace: Path, root: Path, manifest: dict, *, explicit_pl
         verify_plan_identity(manifest, execute_script=None, slurm_script=script_bytes)
         verify_slurm_time(script_bytes.decode(), manifest["slurm"]["jobspec"]["time"])
         inputs[script] = sha256(script_bytes).hexdigest()
-    else:
-        if {"hpc", "slurm", "plan_identity"} & manifest.keys():
-            raise ValueError("Unexpected SLURM settings on a local run.")
-        status_path = root / "status.yaml"
-        if path_entry_exists(status_path):
-            status_bytes = _read(status_path)
-            status = parse_yaml(status_bytes.decode(), resolve_env=False)
-            _same((status["run_id"], status["mode"]), (run_id, mode), "local run status")
-            inputs[status_path] = sha256(status_bytes).hexdigest()
+    elif {"hpc", "slurm", "plan_identity", "submission_identity"} & manifest.keys():
+        raise ValueError("Unexpected SLURM settings on a local run.")
     for field, leaf in (("output_dir", "outputs"), ("work_dir", "work"), ("log_dir", "logs"), ("status_path", "status.yaml")):
         _same(_path(execution[field], workspace), root / leaf, field)
         if field != "status_path":
@@ -231,6 +230,19 @@ def inspect_run(
     _same(execution["cwd"], ".", "working directory")
     remote = mode == "slurm"
     inputs = _execution_paths(workspace, root, manifest, explicit_plan_required=plan_only and not plan_arg)
+    local_state = None
+    if not remote:
+        status_path = root / "status.yaml"
+        data = _read(status_path)
+        status = parse_yaml(data.decode(), resolve_env=False)
+        local_state = status["state"]
+        allowed = ("planned",) if dry else ("planned", "running", "succeeded")
+        if local_state not in allowed or datetime.fromisoformat(status["last_updated"]).tzinfo is None:
+            raise ValueError("Expected an active local status or a completed run for verification.")
+        expected = {"run_id": run_id, "state": local_state, "last_updated": status["last_updated"],
+                    "job_id": "", "mode": mode}
+        _same(data, dump_yaml(expected).encode(), "local run status")
+        inputs[status_path] = sha256(data).hexdigest()
     inputs[path] = sha256(raw).hexdigest()
     pipeline = manifest["pipeline"]
     _same(pipeline["name"], f"{action}-bids", "pipeline")
@@ -276,7 +288,7 @@ def inspect_run(
         _same(_path(plan_arg, Path.cwd()), paths[0], "--plan-path")
     _check_command(manifest, path, workspace)
     batch = _batch_path(workspace, root, manifest, remote)
-    return Run(workspace, root, manifest, adapter, builder_options, batch, *paths, inputs)
+    return Run(workspace, root, manifest, adapter, builder_options, batch, *paths, inputs, local_state)
 
 
 @dataclass(frozen=True)
@@ -305,11 +317,15 @@ class Review:
 
     def record(self) -> bytes:
         path = self.run.root / "run-manifest.yaml"
-        return (json.dumps({
+        record = {
             "schema": "bids-runtime-review-v2",
             "workspace": str(self.run.workspace), "manifest_sha256": self.run.inputs[path],
             "plan_sha256": self.plan_sha256,
-        }, sort_keys=True) + "\n").encode()
+        }
+        state = self.run.local_state
+        if state is not None:
+            record["active_state"] = "running" if state == "succeeded" else state
+        return (json.dumps(record, sort_keys=True) + "\n").encode()
 
     def check(self, upcoming: Mapping | None = None, *, first: bool = False) -> None:
         run = self.run
@@ -395,9 +411,32 @@ def _check_selection(run: Run) -> None:
     _same(manifest.get("selection", {}), selection, "batch selection")
 
 
+def load_plan_for_review(run: Run, unit_id: str | None = None, *, generated: dict | None = None) -> Review:
+    """Read controls without building or publishing. Review.check verifies their binding."""
+    raw = _read(run.plan)
+    if generated is None:
+        plan = _parse_runtime_plan(raw)
+    else:
+        _same(raw, _runtime_plan_bytes(generated), "newly written plan")
+        plan = generated
+    _same(plan["tool"], run.manifest["tool"]["name"], "planned tool")
+    _same(plan["output_root"], str(run.root / "outputs"), "planned output root")
+    _same(plan["plan_path"], str(run.plan), "plan path")
+    _same(plan["command_script"], str(run.preview), "command preview path")
+    if not plan["steps"]:
+        raise ValueError("No runtime units selected.")
+    unit = None
+    if unit_id is not None:
+        unit = next((item for item in plan["units"] if item["unit_id"] == unit_id), None)
+    return Review(run, plan, sha256(raw).hexdigest(), unit)
+
+
 def review_plan(run: Run, unit_id: str | None) -> Review:
-    fresh = not path_entry_exists(run.review)
-    if fresh:
+    if path_entry_exists(run.review):
+        review = load_plan_for_review(run, unit_id)
+    else:
+        if run.local_state == "succeeded":
+            raise ValueError("Missing runtime review. Existing evidence cannot be reconstructed.")
         output = run.root / "outputs"
         # A managed builder accepting staged prerequisites must check the
         # entire initial output boundary against its own selected units.
@@ -410,23 +449,9 @@ def review_plan(run: Run, unit_id: str | None) -> Review:
             manifest=run.manifest, workspace_root=str(run.workspace), plan_path=str(run.plan),
             command_script_path=str(run.preview), **run.builder_options,
         )
-        raw = _read(run.plan)
-        _same(raw, _runtime_plan_bytes(plan), "newly written plan")
-    else:
-        raw = _read(run.plan)
-        plan = _parse_runtime_plan(raw)
-    _same(plan["tool"], run.manifest["tool"]["name"], "planned tool")
-    _same(plan["output_root"], str(run.root / "outputs"), "planned output root")
-    _same(plan["plan_path"], str(run.plan), "plan path")
-    _same(plan["command_script"], str(run.preview), "command preview path")
-    if not plan["steps"]:
-        raise ValueError("No runtime units selected.")
-    unit = None
-    if unit_id is not None:
-        unit = next((item for item in plan["units"] if item["unit_id"] == unit_id), None)
-    review = Review(run, plan, sha256(raw).hexdigest(), unit)
-    del raw
-    if fresh:
+        if not isinstance(plan, dict):
+            raise ValueError("Expected a generated runtime plan object.")
+        review = load_plan_for_review(run, unit_id, generated=plan)
         _check_targets(review)
         review.check(first=True)
         with run.review.open("xb") as stream:

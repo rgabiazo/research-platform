@@ -65,7 +65,7 @@ class RuntimeRunnerTests(unittest.TestCase):
         runner.WORKSPACE_ROOT = self.workspace
         return runner
 
-    def generate(self, name="example", *, dry=False, mode="local", selectors=None, tool="fmripost_aroma"):
+    def generate(self, name="example", *, dry=False, mode="local", selectors=None, tool="fmripost_aroma", execute=False):
         context = {
             "workspace_root": self.workspace, "paths": {"artifacts_root": self.workspace / "results"},
             "pipeline_root": self.pipeline, "pipeline_defaults": self.defaults,
@@ -87,8 +87,13 @@ class RuntimeRunnerTests(unittest.TestCase):
                 tool_options={"bold_only": True, "bold_task_type": "rest"},
                 output={"unit_dir_template": "{task_id}-{subject_id}"},
             )
-        cli._plan_bids_run(Namespace(run_id=name, dry_run=dry), context=context, mode=mode,
-                           connection=None, execute=False, quiet=True, selectors=selectors or {})
+        code = cli._plan_bids_run(Namespace(run_id=name, dry_run=dry), context=context, mode=mode,
+                                  connection=None, execute=execute, quiet=True, selectors=selectors or {})
+        if not execute:
+            self.select(name, tool)
+        return code
+
+    def select(self, name, tool="fmripost_aroma"):
         self.root = self.workspace / "results/runs" / name
         self.manifest = self.root / "run-manifest.yaml"
         self.saved = load_yaml(self.manifest, resolve_env=False)
@@ -132,6 +137,155 @@ class RuntimeRunnerTests(unittest.TestCase):
             self.invoke(*args)
         self.assertNotEqual(exc.exception.code, 0)
         self.run.assert_not_called()
+
+    def test_local_engine_requires_verified_completion_and_exact_exit(self):
+        cases = ("ok", "missing", "lost-review", "product", "status", "manifest", "wrong-command",
+                 "mutated", "false", "overflow", "unavailable", "error", "timeout", "interrupt", "signal", "failed")
+        for case in cases:
+            self.root = self.workspace / "results/runs" / case
+
+            def engine(argv, **kwargs):
+                self.select(case)
+                self.assertEqual(argv, self.saved["execution"]["command"])
+                if case == "error":
+                    raise OSError("engine error")
+                if case == "timeout":
+                    raise subprocess.TimeoutExpired(argv, 10)
+                if case == "interrupt":
+                    raise KeyboardInterrupt
+                if case not in ("missing", "signal", "failed"):
+                    with mock.patch("subprocess.run", side_effect=self.succeed):
+                        self.assertEqual(self.invoke("--marker", str(self.complete)), 0)
+                    if case == "product":
+                        self.products(json.loads(self.plan.read_bytes())["steps"][0])[0].unlink()
+                    elif case == "lost-review":
+                        (self.root / "runtime-review.json").unlink()
+                    elif case == "status":
+                        (self.root / "status.yaml").write_text("job_id: '803'\n")
+                    elif case == "manifest":
+                        self.manifest.write_bytes(b"changed")
+                    elif case == "wrong-command":
+                        argv = ["other"]
+                    elif case == "mutated":
+                        argv.append("other")
+                code = {"false": False, "overflow": 256, "signal": -9, "failed": 7}.get(case, 0)
+                return subprocess.CompletedProcess(argv, code)
+
+            with self.subTest(case=case), mock.patch("shutil.which", return_value=None if case == "unavailable" else "engine"):
+                self.run.side_effect = engine
+                self.run.reset_mock()
+                try:
+                    code = self.generate(case, execute=True)
+                except KeyboardInterrupt:
+                    self.fail("uncaught engine interrupt")
+                self.assertEqual(self.run.call_count, int(case != "unavailable"))
+                self.assertEqual(code, {"ok": 0, "interrupt": 130, "signal": -9, "failed": 7}.get(case, 1))
+                status = load_yaml(self.root / "status.yaml")
+                if case == "status":
+                    self.assertEqual(status["job_id"], "803")
+                elif case == "manifest":
+                    self.assertEqual(self.manifest.read_bytes(), b"changed")
+                else:
+                    self.assertEqual(status["state"], "succeeded" if case == "ok" else "failed")
+                if case == "missing":
+                    self.assertFalse(self.plan.exists())
+                if case == "lost-review":
+                    self.assertFalse((self.root / "runtime-review.json").exists())
+
+    def test_runner_binds_active_local_status_and_never_relaunches_after_success(self):
+        for case in ("missing", "switched", "job", "claim", "attempt", "failed", "succeeded"):
+            self.generate(case)
+            self.assertEqual(self.invoke("--plan-only"), 0)
+            path = self.root / "status.yaml"
+            status = load_yaml(path)
+            if case == "missing":
+                path.unlink()
+            elif case in ("claim", "attempt"):
+                self.root.with_name(f".{case}." + ("claim" if case == "claim" else "job")).mkdir()
+            else:
+                if case == "job":
+                    status["job_id"] = "803"
+                else:
+                    status["state"] = "running" if case == "switched" else case
+                write_yaml(path, status)
+            with self.subTest(case=case):
+                self.run.reset_mock()
+                self.refuse(*self.unit)
+
+    def test_completed_local_run_can_only_recover_the_aggregate(self):
+        def engine(argv, **kwargs):
+            self.select("finished")
+            with mock.patch("subprocess.run", side_effect=self.succeed):
+                self.assertEqual(self.invoke("--marker", str(self.complete)), 0)
+            return subprocess.CompletedProcess(tuple(argv), 0)
+
+        self.run.side_effect = engine
+        with mock.patch("shutil.which", return_value="engine"):
+            self.assertEqual(self.generate("finished", execute=True), 0)
+        self.run.reset_mock()
+        self.complete.unlink()
+        self.assertEqual(self.invoke("--aggregate-only", "--marker", str(self.complete)), 0)
+        self.run.assert_not_called()
+        self.complete.unlink()
+        self.marker.unlink()
+        self.marker.with_suffix(".attempt.json").unlink()
+        for product in self.products(json.loads(self.plan.read_bytes())["steps"][0]):
+            product.unlink()
+        self.refuse(*self.unit)
+
+    def test_local_engine_rechecks_ownership_and_evidence_through_terminal_sync(self):
+        sync = os.fsync
+        for case in ("before", "claim", "job", "status", "staged", "product", "directory", "interrupt"):
+            root = self.workspace / "results/runs" / case
+            status = root / "status.yaml"
+            fired = []
+
+            def locate(_):
+                if case == "before":
+                    fired.append(case)
+                    root.with_name(".before.job").mkdir()
+                return "engine"
+
+            def engine(argv, **kwargs):
+                self.select(case)
+                with mock.patch("subprocess.run", side_effect=self.succeed):
+                    self.assertEqual(self.invoke("--marker", str(self.complete)), 0)
+                return subprocess.CompletedProcess(argv, 0)
+
+            def change(fd):
+                sync(fd)
+                if fired or not status.exists():
+                    return
+                if case == "directory":
+                    if os.path.samestat(os.fstat(fd), root.stat()) and load_yaml(status)["state"] == "succeeded":
+                        fired.append(case)
+                        status.write_text("job_id: '803'\n")
+                    return
+                temporary = next(root.glob(".status.*.tmp"), None)
+                if not temporary:
+                    return
+                fired.append(case)
+                if case in ("claim", "job"):
+                    root.with_name(f".{case}.{case}").mkdir()
+                elif case == "status":
+                    status.write_text("job_id: '803'\n")
+                elif case == "staged":
+                    temporary.write_text("job_id: '803'\n")
+                elif case == "product":
+                    self.products(json.loads(self.plan.read_bytes())["steps"][0])[0].unlink()
+                else:
+                    raise KeyboardInterrupt
+
+            with self.subTest(case=case), mock.patch("shutil.which", locate), mock.patch("os.fsync", change):
+                self.run.reset_mock()
+                self.run.side_effect = engine
+                self.assertEqual(self.generate(case, execute=True), 130 if case == "interrupt" else 1)
+                self.assertEqual(self.run.call_count, int(case != "before"))
+                self.assertEqual(fired, [case])
+                if case in ("status", "directory"):
+                    self.assertEqual(load_yaml(status)["job_id"], "803")
+                else:
+                    self.assertNotEqual(load_yaml(status)["state"], "succeeded")
 
     def test_exact_plan_repeat_and_selected_unit(self):
         self.assertEqual(self.invoke("--plan-only"), 0)

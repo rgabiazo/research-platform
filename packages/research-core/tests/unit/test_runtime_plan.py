@@ -43,6 +43,21 @@ def _runner_plan(root, tool, commands, *, prepare=False):
 
 
 class RuntimePlanTests(unittest.TestCase):
+    def test_workflow_paths_require_exact_siblings_of_the_work_directory(self):
+        from research_platform.core.runtime_plan import managed_workflow_paths
+
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = base / "a study #trial/runs/example"
+        expected = root / "run-manifest.yaml", root / "outputs"
+        with mock.patch.object(Path, "cwd", return_value=root / "work"):
+            for absolute in (False, True):
+                paths = [str(p if absolute else p.relative_to(base)) for p in expected]
+                config = dict(zip(("run_manifest", "run_output_root"), paths))
+                self.assertEqual(managed_workflow_paths(base, config), expected)
+                for key in config:
+                    with self.assertRaises(ValueError):
+                        managed_workflow_paths(base, config | {key: config[key].split(" #")[0]})
+
     def setUp(self) -> None:
         self.run_mock = self.enterContext(mock.patch.object(subprocess, "run"))
         self.run_mock.side_effect = lambda args, **kwargs: subprocess.CompletedProcess(args, 0)

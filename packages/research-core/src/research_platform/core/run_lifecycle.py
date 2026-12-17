@@ -211,18 +211,18 @@ class RunReservation:
         validate_run_id(root.name)
         try:
             root.parent.mkdir(parents=True, exist_ok=True)
-            self._check()
+            self.verify()
             children = ("work", "outputs", "logs") if outputs else ("work", "logs")
             for directory in (root, *(root / name for name in children)):
                 directory.mkdir()
                 self.directories[directory] = directory.lstat()
-                self._check()
+                self.verify()
         except FileExistsError as exc:
             raise RunLifecycleError.for_reuse(root.name, "the run root already exists") from exc
         except OSError as exc:
             raise RunLifecycleError.for_reuse(root.name, f"could not reserve the run directories. {exc}") from exc
 
-    def _check(self) -> None:
+    def verify(self) -> None:
         try:
             attempts.require_unused(self.root)
         except ValueError as exc:
@@ -248,7 +248,7 @@ class RunReservation:
         written = {}
 
         def verify() -> None:
-            self._check()
+            self.verify()
             for name, data in controls.items():
                 path = self.root / name
                 if name not in written:

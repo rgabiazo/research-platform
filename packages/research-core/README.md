@@ -124,7 +124,8 @@ These checks assume a cooperative workspace. They cannot prevent concurrent
 writes or changes after the checks finish.
 
 Local evaluation requires a successful local training transaction for the
-same project and batch, with the original input table. The training status
+same project and batch. Keep the original input table and the exact bytes
+of the training batch manifest. The training status
 records the SHA-256 digest of `outputs/transaction-manifest.json`, the receipt
 for the published outputs. Preserve older runs missing this digest or runs
 with conflicting records, including any claim or scheduler attempt. Check
@@ -180,6 +181,30 @@ commands and writes no success marker.
 
 Subsequent invocations check the manifest, batch digest, plan, executable
 preview and selected unit controls. Planning and aggregation check all units.
+
+### Local BIDS completion
+
+For `rp run local` with `--execute`, wait for the CLI to finish. A successful
+run requires Snakemake to exit zero for the reviewed command and Core to
+verify the aggregate, unit receipts and minimum products through the final
+status update. These checks use simulated processes in the test suite.
+Inspect tool logs, reports and the scientific results separately.
+
+Keep the generated `status.yaml` with the local run. The runner binds the
+active state at first review, either `running` during local execution or
+`planned` for direct use of a non-dry local plan. Direct scripts do not
+publish CLI success. A missing or failed status, scheduler attempt, job ID
+or conflicting execution claim blocks local work. A `succeeded` run can
+only verify evidence or recover a missing aggregate. If interrupted or
+unsure about status persistence, preserve the run, check processes and
+logs, and use a fresh run ID after reconciliation.
+
+Use the generated work directory and paths together. Both workflow targets
+recheck the aggregate even when its file exists. Avoid rerunning Snakemake
+directly against prior work. It can remove earlier declared outputs before
+the runner can check them. If configuration parsing changes a path (for
+example at a space followed by `#`), choose an unambiguous location and
+plan a fresh run.
 
 ### Managed BIDS receipts
 

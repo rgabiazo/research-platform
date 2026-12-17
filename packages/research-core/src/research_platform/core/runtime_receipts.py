@@ -192,7 +192,7 @@ def verify_completion(review: Review, *, publish: bool = False) -> None:
 
 def execute(review: Review, *, prepare_only: bool, aggregate_only: bool) -> int:
     run = review.run
-    if aggregate_only or path_entry_exists(run.completion):
+    if aggregate_only or run.local_state == "succeeded" or path_entry_exists(run.completion):
         verify_completion(review, publish=aggregate_only)
         return 0
 

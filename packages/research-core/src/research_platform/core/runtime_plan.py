@@ -13,6 +13,17 @@ from typing import Any, Callable, Mapping, Sequence
 import unicodedata
 
 
+def managed_workflow_paths(workspace: Path, config: Mapping[str, Any]) -> tuple[Path, Path]:
+    """Check Snakemake's parsed config against its independent --directory argument."""
+    work = Path.cwd()
+    manifest, output = work.parent / "run-manifest.yaml", work.parent / "outputs"
+    for name, expected in (("run_manifest", manifest), ("run_output_root", output)):
+        value = config.get(name)
+        if work.name != "work" or not isinstance(value, str) or (workspace / value).resolve() != expected:
+            raise ValueError(f"Check {name} and --directory. Use the paths from the same managed run.")
+    return manifest, output
+
+
 def load_runtime_plan(path: str | Path) -> dict[str, Any]:
     return _parse_runtime_plan(Path(path).read_bytes())
 

@@ -891,9 +891,13 @@ def test_local_status_handoff(tmp_path, monkeypatch, previous, point, change):
 
 
 @pytest.mark.parametrize("previous", [False, True])
-@pytest.mark.parametrize("state", ["running", "failed", "succeeded"])
+@pytest.mark.parametrize("state", ["running", "failed", "succeeded", "interrupted"])
 @pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
 def test_unverified_status_temporary_is_closed_and_preserved(tmp_path, monkeypatch, previous, state, failure):
+    monkeypatch.setattr(core_cli, "_load_default_hpc_settings", lambda: None)
+    monkeypatch.setattr(core_cli, "apply_hpc_target_defaults", lambda **kwargs: None)
+    monkeypatch.setattr("research_platform.core.config.apply_hpc_target_defaults", lambda **kwargs: None)
+    monkeypatch.setattr(subprocess, "Popen", mock.Mock(side_effect=AssertionError))
     _write_workspace(tmp_path)
     options = dict(workspace_root=tmp_path, artifact_root=tmp_path / "artifacts")
     root = tmp_path / "artifacts/runs/check"
@@ -912,6 +916,8 @@ def test_unverified_status_temporary_is_closed_and_preserved(tmp_path, monkeypat
         return info
 
     def launch(command, **kwargs):
+        if state == "interrupted":
+            raise KeyboardInterrupt
         if state == "failed":
             return subprocess.CompletedProcess(command, 7)
         return _mocked_success(command, **kwargs)
@@ -928,11 +934,11 @@ def test_unverified_status_temporary_is_closed_and_preserved(tmp_path, monkeypat
     else:
         os.close(fd)
         pytest.fail("The status temporary descriptor was left open")
-    assert code == (130 if failure is KeyboardInterrupt else 1), output
+    assert code == (130 if failure is KeyboardInterrupt or state == "interrupted" else 1), output
     assert process.call_count == int(state != "running")
     recovery = json.loads(output)
     assert path.read_bytes() == b""
-    if state == "succeeded":
+    if state in ("succeeded", "interrupted"):
         assert str(path) in recovery["recovery_paths"]
     else:
         assert str(path) == recovery["recovery_path"]

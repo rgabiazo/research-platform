@@ -12,6 +12,7 @@ from typing import Any
 from research_platform.hpc import attempts
 
 from .config import dump_yaml, parse_yaml
+from .local_status import check_file, stable_regular_file_bytes
 from .run_lifecycle import ExecutionClaim, RunLifecycleError
 from .tabular_output_transaction import OwnedStaging
 
@@ -56,62 +57,6 @@ def checked_status(
     ):
         raise RunLifecycleError.for_reuse(run_id, "the run status or scheduler metadata conflicts with the reviewed plan")
     return status
-
-
-def file_revision(info: os.stat_result) -> tuple[int, ...]:
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
-def stable_regular_file_bytes(path: Path, *, label: str, limit: int | None = None) -> bytes:
-    """Read one regular nonsymlink file while detecting in-read replacement."""
-
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise RunLifecycleError(f"{label} could not be opened safely: {path}") from exc
-    try:
-        before = os.fstat(descriptor)
-
-        if not stat.S_ISREG(before.st_mode):
-            raise RunLifecycleError(f"{label} is not a regular file: {path}")
-        chunks: list[bytes] = []
-        if limit is not None and before.st_size > limit:
-            raise RunLifecycleError(f"{label} exceeds the expected file size: {path}")
-        size = 0
-        while True:
-            chunk = os.read(descriptor, 1024 * 1024)
-            if not chunk:
-                break
-            size += len(chunk)
-            if limit is not None and size > limit:
-                raise RunLifecycleError(f"{label} grew beyond the expected file size: {path}")
-            chunks.append(chunk)
-        after = os.fstat(descriptor)
-        if file_revision(before) != file_revision(after):
-            raise RunLifecycleError(f"{label} changed while it was hashed: {path}")
-        current = os.lstat(path)
-        if file_revision(current) != file_revision(after):
-            raise RunLifecycleError(f"{label} changed filesystem identity while it was hashed: {path}")
-        return b"".join(chunks)
-    finally:
-        os.close(descriptor)
-
-
-def check_file(path: Path, original: os.stat_result, data: bytes) -> None:
-    info = path.lstat()
-    if (
-        not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not os.path.samestat(info, original)
-        or info.st_size != len(data)
-        or stable_regular_file_bytes(path, label=path.name, limit=len(data)) != data
-        or file_revision(info) != file_revision(path.lstat())
-    ):
-        raise RunLifecycleError(f"Reviewed control file changed: {path}")
 
 
 @dataclass

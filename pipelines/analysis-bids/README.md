@@ -31,6 +31,10 @@ review without running FEAT or writing a success marker. Each successful
 unit must create the declared products as fresh, nonempty regular files.
 `--aggregate-only` rechecks all unit and preparation receipts and the
 recorded product metadata before marking the run complete.
+The default `bids_analysis` target repeats this check even if the final
+marker exists. Keep the generated work directory and run paths together.
+Use a fresh ID after failure. Rerunning Snakemake on an existing run can
+remove earlier outputs before the runner checks them.
 These local workflow receipts cannot establish a terminal scheduler
 state or scientific validity. Check the job status and results separately.
 

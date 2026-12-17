@@ -3430,7 +3430,7 @@ class CoreCliTests(unittest.TestCase):
         self.assertIn("cpus_per_task=CONTAINER_PREP_CPUS_PER_TASK", snakefile_text)
         self.assertIn("container_prep=CONTAINER_PREP_MARKER", snakefile_text)
         self.assertIn("unit_markers=_runtime_unit_markers", snakefile_text)
-        self.assertIn("--aggregate-only --marker {output}", snakefile_text)
+        self.assertIn("--aggregate-only --marker {params.marker:q}", snakefile_text)
 
     def test_analysis_bids_snakefile_exposes_container_prep_and_unit_fanout_contract(self) -> None:
         snakefile_path = WORKSPACE_ROOT / "pipelines" / "analysis-bids" / "workflow" / "Snakefile"
@@ -3447,7 +3447,28 @@ class CoreCliTests(unittest.TestCase):
         self.assertIn("cpus_per_task=CONTAINER_PREP_CPUS_PER_TASK", snakefile_text)
         self.assertIn("container_prep=CONTAINER_PREP_MARKER", snakefile_text)
         self.assertIn("unit_markers=_runtime_unit_markers", snakefile_text)
-        self.assertIn("--aggregate-only --marker {output}", snakefile_text)
+        self.assertIn("--aggregate-only --marker {params.marker:q}", snakefile_text)
+
+    def test_bids_snakefiles_quote_arguments_and_always_check_the_aggregate(self):
+        for action in ("analysis", "preprocess"):
+            text = (WORKSPACE_ROOT / f"pipelines/{action}-bids/workflow/Snakefile").read_text()
+            self.assertIn("MANIFEST, RUN_OUTPUT_ROOT = managed_workflow_paths(WORKSPACE_ROOT, config)", text)
+            target = text.split(f"rule bids_{action}:", 1)[1].split("\n\n", 1)[0]
+            self.assertIn("default_target: True", target)
+            self.assertNotIn("output:", target)
+            self.assertIn("--aggregate-only", target)
+            commands = [line.strip().strip('"') for line in text.splitlines() if line.strip().startswith('"python3 ')]
+            self.assertEqual(len(commands), 4)
+            path = "/example/a study's spaced & (quoted) path"
+            for command in commands:
+                expected = []
+                for token in command.split():
+                    if token.startswith("{"):
+                        self.assertTrue(token.endswith(":q}"))
+                        command = command.replace(token, shlex.quote(path))
+                        token = path
+                    expected.append(token)
+                self.assertEqual(shlex.split(command), expected)
 
     def test_run_plan_targets_execution_rule_resources_but_keeps_final_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

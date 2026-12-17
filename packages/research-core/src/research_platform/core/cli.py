@@ -151,13 +151,16 @@ from .run_lifecycle import (
     verify_plan_identity,
 )
 from .runtime_plan import _matches_command
+from .local_status import (
+    StatusPersistenceError as _TabularStatusPersistenceError,
+    file_revision as _tabular_file_revision,
+    stable_regular_file_bytes as _stable_regular_file_bytes,
+    write_status_atomic,
+)
 from .tabular_status import (
     LocalControls,
     checked_status as _checked_tabular_status,
-    check_file as _check_tabular_control,
     control_document as _tabular_control,
-    file_revision as _tabular_file_revision,
-    stable_regular_file_bytes as _stable_regular_file_bytes,
 )
 from .tabular_output_transaction import (
     FINAL_OUTPUT_DIRECTORY as TABULAR_FINAL_OUTPUT_DIRECTORY,
@@ -13715,108 +13718,15 @@ def _publish_initial_run(
         raise RunLifecycleError.for_reuse(reservation.root.name, "initial publication was interrupted") from exc
 
 
-class _TabularStatusPersistenceError(RuntimeError):
-    """An atomic status replacement failed before or after the rename point."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        replacement_committed: bool,
-        recovery_path: Path | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.replacement_committed = replacement_committed
-        self.recovery_path = recovery_path
-
-
 def _write_tabular_status_atomic(
     *, controls: LocalControls, claim: ExecutionClaim, status: dict[str, Any],
     output: TabularOwnedStaging | None, check_evidence: Callable[[], None] | None,
 ) -> None:
-    """Durably replace status.yaml without exposing truncated YAML."""
-
-    run_root_path = controls.root
-    status_path = run_root_path / "status.yaml"
-    controls.verify(claim, output)
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=run_root_path,
-        prefix=".status.",
-        suffix=".tmp",
+    write_status_atomic(
+        run_root_path=controls.root, root_identity=controls.directories[controls.root], files=controls.files,
+        status=status, verify=lambda temporary: controls.verify(claim, output, temporary),
+        check_evidence=check_evidence,
     )
-    temporary_path = Path(temporary_name)
-    temporary_identity = None
-    replacement_committed = False
-    replacing = False
-    try:
-        try:
-            temporary_identity = os.fstat(descriptor)
-            payload = dump_yaml(status).encode("utf-8")
-            view = memoryview(payload)
-            while view:
-                written = os.write(descriptor, view)
-                if written <= 0:
-                    raise OSError("Short status write")
-                view = view[written:]
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-        if check_evidence:
-            check_evidence()
-        controls.verify(claim, output, temporary_path)
-        _check_tabular_control(temporary_path, temporary_identity, payload)
-        replacing = True
-        os.replace(temporary_path, status_path)
-        replacement_committed = True
-        controls.files["status.yaml"] = temporary_identity, payload
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        directory_descriptor = os.open(run_root_path, flags)
-        try:
-            if not os.path.samestat(os.fstat(directory_descriptor), controls.directories[run_root_path]):
-                raise RunLifecycleError("Run root changed during status replacement.")
-            os.fsync(directory_descriptor)
-        finally:
-            os.close(directory_descriptor)
-    except BaseException as exc:
-        if temporary_identity is None:
-            raise _TabularStatusPersistenceError(
-                f"Cannot verify the temporary status file. Preserve {temporary_path} for recovery.",
-                replacement_committed=False, recovery_path=temporary_path,
-            ) from exc
-        try:
-            current = os.lstat(temporary_path)
-        except FileNotFoundError:
-            # A rename can commit before os.replace returns to Python.
-            replacement_committed = replacing
-        except OSError as cleanup_error:
-            raise _TabularStatusPersistenceError(
-                "Atomic tabular status persistence failed and temporary cleanup state is "
-                f"uncertain at {temporary_path}.",
-                replacement_committed=replacement_committed,
-                recovery_path=temporary_path,
-            ) from cleanup_error
-        else:
-            if not os.path.samestat(current, temporary_identity):
-                raise _TabularStatusPersistenceError(
-                    f"Temporary status was replaced. Preserve {temporary_path} for recovery.",
-                    replacement_committed=replacing, recovery_path=temporary_path,
-                ) from exc
-            if not replacement_committed:
-                try:
-                    temporary_path.unlink()
-                except OSError as cleanup_error:
-                    raise _TabularStatusPersistenceError(
-                        "Atomic tabular status persistence failed and owned temporary cleanup "
-                        f"requires recovery at {temporary_path}.",
-                        replacement_committed=replacement_committed,
-                        recovery_path=temporary_path,
-                    ) from cleanup_error
-        state = status.get("state")
-        raise _TabularStatusPersistenceError(
-            f"Atomic persistence of tabular status {state!r} failed. {exc}"
-            + (" Replacement or durability is uncertain." if replacement_committed else ""),
-            replacement_committed=replacement_committed,
-        ) from exc
 
 
 def _write_tabular_terminal_status(
@@ -14445,6 +14355,8 @@ def _finalize_tabular_run(
                 controls.verify(claim, staging)
         except BaseException as write_error:
             status_error = str(write_error)
+            if isinstance(write_error, _TabularStatusPersistenceError) and write_error.recovery_path is not None:
+                remaining.append(write_error.recovery_path)
         print(
             json.dumps(
                 {
@@ -14651,23 +14563,15 @@ def _finalize_run(
         review_result.update(manifest)
 
     if mode == "local" and execute:
-        if shutil.which(command[0]) is None:
-            print(json.dumps({"error": f"{command[0]} not found on PATH", "command": command}, indent=2))
-            return 1
-        completed = subprocess.run(command, cwd=context["workspace_root"], check=False)
-        write_status(
-            run_root_path,
-            {
-                "run_id": manifest["run_id"],
-                "state": "succeeded" if completed.returncode == 0 else "failed",
-                "last_updated": _timestamp(),
-                "job_id": "",
-                "mode": mode,
-            },
-        )
-        if not quiet:
-            print(json.dumps({"run_id": manifest["run_id"], "manifest": str(manifest_path), "return_code": completed.returncode}, indent=2))
-        return completed.returncode
+        from .runtime_local import execute as execute_local_bids
+
+        code, error = execute_local_bids(reservation, context["workspace_root"], manifest["workflow"]["action"], command)
+        if error or not quiet:
+            report = {"run_id": manifest["run_id"], "manifest": str(manifest_path), "return_code": code}
+            if error:
+                report["error"] = error
+            print(json.dumps(report, indent=2))
+        return code
 
     if not quiet:
         print(json.dumps({"run_id": manifest["run_id"], "manifest": str(manifest_path), "command": command}, indent=2))

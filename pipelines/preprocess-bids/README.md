@@ -38,6 +38,10 @@ a dry run, this action can write the plan, preview, filters and review
 without running preprocessing or writing a success marker.
 `--aggregate-only` checks the preparation and all unit receipts and
 rechecks the recorded product metadata before marking the run complete.
+The default `bids_preprocess` target repeats this check even if the final
+marker exists. Keep the generated work directory and run paths together.
+Use a fresh ID after failure. Rerunning Snakemake on an existing run can
+remove earlier outputs before the runner checks them.
 These local workflow receipts cannot establish a terminal scheduler
 state or scientific validity. Check the job status and results separately.
 

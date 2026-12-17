@@ -13,10 +13,9 @@ if str(UTILS_SRC) not in sys.path:
     sys.path.insert(0, str(UTILS_SRC))
 
 from research_platform.core.config import load_yaml
-from research_platform.core.runtime_plan import load_runtime_plan, runtime_plan_units
+from research_platform.core.runtime_plan import load_runtime_plan, managed_workflow_paths, runtime_plan_units
 
-RUN_OUTPUT_ROOT = (WORKSPACE_ROOT / config.get("run_output_root", "results")).resolve()
-MANIFEST = (WORKSPACE_ROOT / config.get("run_manifest", "")).resolve()
+MANIFEST, RUN_OUTPUT_ROOT = managed_workflow_paths(WORKSPACE_ROOT, config)
 RUNNER = (WORKSPACE_ROOT / "pipelines" / "preprocess-bids" / "scripts" / "run_bids_preprocess.py").resolve()
 MANIFEST_DOC = load_yaml(MANIFEST) if MANIFEST.is_file() else {}
 TOOL = str(config.get("tool") or MANIFEST_DOC.get("tool", {}).get("name", "bids_preprocess"))
@@ -44,10 +43,6 @@ def _runtime_units(_wildcards):
 def _runtime_unit_markers(wildcards):
     return [unit["marker_path"] for unit in _runtime_units(wildcards)]
 
-rule all:
-    input:
-        MARKER
-
 checkpoint bids_preprocess_plan:
     output:
         plan=PLAN_PATH,
@@ -56,7 +51,7 @@ checkpoint bids_preprocess_plan:
         manifest=MANIFEST,
         runner=RUNNER
     shell:
-        "python3 {params.runner} --run-manifest {params.manifest} --plan-only --plan-path {output.plan}"
+        "python3 {params.runner:q} --run-manifest {params.manifest:q} --plan-only --plan-path {output.plan:q}"
 
 rule bids_preprocess_container_prep:
     input:
@@ -71,7 +66,7 @@ rule bids_preprocess_container_prep:
         manifest=MANIFEST,
         runner=RUNNER
     shell:
-        "python3 {params.runner} --run-manifest {params.manifest} --plan-path {input.plan} --prepare-container-only --marker {output}"
+        "python3 {params.runner:q} --run-manifest {params.manifest:q} --plan-path {input.plan:q} --prepare-container-only --marker {output:q}"
 
 rule bids_preprocess_unit:
     input:
@@ -84,15 +79,16 @@ rule bids_preprocess_unit:
         runner=RUNNER,
         unit_id="{unit_id}"
     shell:
-        "python3 {params.runner} --run-manifest {params.manifest} --plan-path {input.plan} --unit-id {params.unit_id} --marker {output}"
+        "python3 {params.runner:q} --run-manifest {params.manifest:q} --plan-path {input.plan:q} --unit-id {params.unit_id:q} --marker {output:q}"
 
 rule bids_preprocess:
-    output:
-        MARKER
-    params:
-        manifest=MANIFEST, runner=RUNNER
+    default_target: True
     input:
         plan=_runtime_plan_path,
         unit_markers=_runtime_unit_markers
+    params:
+        manifest=MANIFEST,
+        runner=RUNNER,
+        marker=MARKER
     shell:
-        "python3 {params.runner} --run-manifest {params.manifest} --plan-path {input.plan} --aggregate-only --marker {output}"
+        "python3 {params.runner:q} --run-manifest {params.manifest:q} --plan-path {input.plan:q} --aggregate-only --marker {params.marker:q}"
