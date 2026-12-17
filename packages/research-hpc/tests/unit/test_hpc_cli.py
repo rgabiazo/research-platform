@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -657,6 +658,32 @@ class HpcCliTests(unittest.TestCase):
             self.assertIn("warning", cli("status")[1])
             process.assert_not_called()
 
+    def test_acknowledged_historical_run_can_still_render_cancellation(self):
+        run, stage = self._stage_destination_fixture()
+
+        def cli(action, *options):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = main([action, "--run-root", str(run), *options])
+            return code, json.loads(output.getvalue())
+
+        def historical(root, workspace=None):
+            return f"cd {root} && sbatch --parsable submit.sbatch"
+
+        def execute(argv, **kwargs):
+            return SimpleNamespace(args=argv, returncode=0, stdout="517;lab\n", stderr="")
+
+        with (
+            mock.patch("research_platform.hpc.remote.render_submit_command", side_effect=historical),
+            mock.patch("subprocess.run", side_effect=execute),
+        ):
+            self.assertEqual(stage("--execute")[0], 0)
+            self.assertEqual(cli("submit", "--execute")[0], 0)
+
+        code, cancellation = cli("cancel")
+        self.assertEqual(code, 0)
+        self.assertEqual(cancellation["cancel_command"][-1], "scancel -M lab 517")
+
     def test_stage_destination_checks_runtime_paths_before_ssh(self):
         run, cli = self._stage_destination_fixture()
         manifest = load_yaml(run / "run-manifest.yaml")
@@ -705,7 +732,7 @@ class HpcCliTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["submit", "--run-root", str(run), "--execute"]), 0)
             child.assert_called_once()
-            self.assertEqual(child.call_args.args[0][-1], f"cd {remote} && sbatch --parsable submit.sbatch")
+            self.assertEqual(child.call_args.args[0][-1], f"cd {remote} && mkdir .submission-attempt && sbatch --parsable submit.sbatch")
 
     def test_stage_destination_failures_stop_and_identify_remote_directory(self):
         for outcome in (OSError("no reply"), 1, 255, False, None, b"0"):
@@ -861,7 +888,9 @@ class HpcCliTests(unittest.TestCase):
         self.assertEqual(
             prepare_command[-1],
             "mkdir -p /remote && mkdir /remote/run && mkdir -p /remote/workspace "
-            "/remote/run/logs /remote/run/work /remote/run/outputs /remote/workspace/packages/research-core",
+            "&& mkdir /remote/workspace/.rp-workspace-in-use "
+            f"&& mkdir /remote/workspace/.rp-workspace-in-use/run-{hashlib.sha256(b'/remote/run').hexdigest()} "
+            "&& mkdir -p /remote/run/logs /remote/run/work /remote/run/outputs /remote/workspace/packages/research-core",
         )
 
     def test_submit_default_only_renders_plan(self) -> None:
@@ -891,7 +920,7 @@ class HpcCliTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
         self.enterContext(mock.patch("subprocess.run", side_effect=AssertionError))
         self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
-        command = ["ssh", "example-hpc", "cd /remote/runs/demo && sbatch --parsable submit.sbatch"]
+        command = ["ssh", "example-hpc", "cd /remote/runs/demo && mkdir .submission-attempt && sbatch --parsable submit.sbatch"]
         valid = {"command": command, "job_id": "517", "cluster": "site", "ok": True,
                  "stdout": "517;site", "stderr": "", "returncode": 0}
         for reply in (valid, None, [], OSError("lost reply"), valid | {"stdout": b"517;site"},
@@ -921,7 +950,7 @@ class HpcCliTests(unittest.TestCase):
 
     def test_submit_execute_runs_manifest_command_once_and_extracts_job_id(self) -> None:
         run_root, cli = self._stage_destination_fixture()
-        command = ["ssh", "example-hpc", "cd /remote/runs/demo && sbatch --parsable submit.sbatch"]
+        command = ["ssh", "example-hpc", "cd /remote/runs/demo && mkdir .submission-attempt && sbatch --parsable submit.sbatch"]
         manifest = load_yaml(run_root / "run-manifest.yaml")
         manifest["hpc"]["submit_command"] = command
         write_run_manifest(run_root, manifest)
@@ -1083,10 +1112,17 @@ class HpcCliTests(unittest.TestCase):
                     exit_code = main(argv)
 
             execute_stdout = io.StringIO()
-            completed = mock.Mock(returncode=0)
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed) as execute_run_mock:
+
+            def transfer(argv, **kwargs):
+                (Path(argv[-1]) / "result").write_text("complete")
+                return _completed_stage(argv, **kwargs)
+
+            with mock.patch("research_platform.hpc.remote.subprocess.run", side_effect=transfer) as execute_run_mock:
                 with contextlib.redirect_stdout(execute_stdout):
                     execute_exit_code = main([*argv, "--execute"])
+            self.assertEqual((destination / "result").read_text(), "complete")
+            self.assertEqual(load_yaml(run_root / "status.yaml")["state"], "planned")
+            self.assertFalse((run_root / "hpc" / "pull-plan.yaml").exists())
 
         report = json.loads(stdout.getvalue())
         execute_report = json.loads(execute_stdout.getvalue())
@@ -1098,7 +1134,7 @@ class HpcCliTests(unittest.TestCase):
         self.assertEqual(report["destination"], str(destination.resolve()))
         self.assertTrue(report["progress"])
         self.assertIn("--progress", report["pull_command"])
-        self.assertEqual(report["local_files_written"], [str(run_root.resolve() / "hpc" / "pull-plan.yaml")])
+        self.assertEqual(report["local_files_written"], [])
         self.assertEqual(execute_exit_code, 0)
         self.assertTrue(execute_report["execution"]["ok"])
         execute_run_mock.assert_called_once()

@@ -3,6 +3,7 @@
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -18,7 +19,7 @@ class SubmissionTests(unittest.TestCase):
     def setUp(self):
         self.child = self.enterContext(mock.patch("subprocess.run"))
         self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
-        self.command = ["ssh", "host", "cd /run && sbatch --parsable submit.sbatch"]
+        self.command = ["ssh", "host", "cd /run && mkdir .submission-attempt && sbatch --parsable submit.sbatch"]
 
     def submit(self, stdout, stderr="", code=0, command=None):
         self.child.reset_mock()
@@ -133,3 +134,31 @@ class SubmissionTests(unittest.TestCase):
                 self.assertEqual(result["job_id"], "")
                 self.assertIn("Unsupported", result["error"])
         self.child.assert_not_called()
+
+    def test_generated_remote_plan_cannot_submit_twice_after_lost_reply(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        plan = build_submit_plan(
+            manifest={"run_id": "run", "hpc": {"ssh_host": "host", "remote_run_root": str(root)}},
+            status={},
+        )
+        launches = []
+
+        def ssh(argv, **kwargs):
+            parts = argv[-1].split(" && ")
+            self.assertEqual(parts[0], f"cd {root}")
+            self.assertEqual(parts[-1], "sbatch --parsable submit.sbatch")
+            if len(parts) == 3:
+                self.assertEqual(parts[1], "mkdir .submission-attempt")
+                try:
+                    (root / ".submission-attempt").mkdir()
+                except FileExistsError:
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="already attempted")
+            else:
+                self.assertEqual(len(parts), 2)
+            launches.append(argv)
+            raise OSError("lost reply")
+
+        self.child.side_effect = ssh
+        self.assert_uncertain(execute_submit_plan(plan))
+        self.assert_uncertain(execute_submit_plan(plan))
+        self.assertEqual(len(launches), 1)

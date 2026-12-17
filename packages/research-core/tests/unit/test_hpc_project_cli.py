@@ -2122,10 +2122,12 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertIn(str(extra_exclude_file), output)
         self.assertGreaterEqual(run_mock.call_count, 3)
-        self.assertEqual(len(executed_commands), 2)
-        mkdir_command, rsync_command = executed_commands
+        self.assertEqual(len(executed_commands), 3)
+        mkdir_command, rsync_command, release = executed_commands
+        self.assertIn("mkdir remote/workspace/.rp-workspace-in-use", mkdir_command[-1])
+        self.assertIn("rmdir remote/workspace/.rp-workspace-in-use/sync-", release[-1])
         self.assertEqual(mkdir_command[0], "ssh")
-        self.assertEqual(mkdir_command[-1], "mkdir -p remote/workspace")
+        self.assertTrue(mkdir_command[-1].endswith("mkdir -p remote/workspace"))
         self.assertEqual(rsync_command[0], "rsync")
         self.assertIn(
             str((temp_root / "ops" / "sync" / "rsync" / "exclude.workspace.txt").resolve()),
@@ -3131,8 +3133,9 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         self.assertIn("packages/research-hpc -> remote/workspace/packages/research-hpc", output)
         executed_commands = [call.args[0] for call in run_mock.call_args_list]
         executed_programs = [command[0] for command in executed_commands]
-        self.assertEqual(len(executed_commands) % 2, 0)
-        self.assertEqual(len(executed_commands), 10)
+        self.assertEqual(len(executed_commands), 11)
+        self.assertIn(".rp-workspace-in-use", executed_commands[0][-1])
+        self.assertIn("rmdir", executed_commands[-1][-1])
         expected_targets = [
             "remote/workspace",
             "remote/workspace/project/project-demo-notebook",
@@ -3140,7 +3143,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
             "remote/workspace/packages/research-core",
             "remote/workspace/packages/research-hpc",
         ]
-        self.assertEqual(executed_programs, ["ssh", "rsync"] * len(expected_targets))
+        self.assertEqual(executed_programs, ["ssh", "rsync"] * len(expected_targets) + ["ssh"])
         for index, target in enumerate(expected_targets):
             mkdir_call = run_mock.call_args_list[index * 2]
             rsync_call = run_mock.call_args_list[index * 2 + 1]
@@ -3158,10 +3161,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
             ssh_config = self._write_ssh_config(workspace_root)
             with mock.patch(
                 "research_platform.core.cli.subprocess.run",
-                side_effect=[
-                    subprocess.CompletedProcess(args=["ssh"], returncode=0),
-                    subprocess.CompletedProcess(args=["rsync"], returncode=0),
-                ],
+                side_effect=lambda command, **kwargs: subprocess.CompletedProcess(command, 0),
             ) as run_mock:
                 exit_code, output = self._run_cli(
                     [
@@ -3181,7 +3181,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 0)
         self.assertIn("mkdir:", output)
-        self.assertEqual([call.args[0][0] for call in run_mock.call_args_list], ["ssh", "rsync"])
+        self.assertEqual([call.args[0][0] for call in run_mock.call_args_list], ["ssh", "rsync", "ssh"])
         self.assertIn("datasets/ds-private-example -> remote/workspace/datasets/ds-private-example", output)
 
     def test_hpc_sync_data_execute_runs_distinct_nested_bids_mkdir_and_rsync_commands(self) -> None:
@@ -3204,12 +3204,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
             ssh_config = self._write_ssh_config(workspace_root)
             with mock.patch(
                 "research_platform.core.cli.subprocess.run",
-                side_effect=[
-                    subprocess.CompletedProcess(args=["ssh"], returncode=0),
-                    subprocess.CompletedProcess(args=["rsync"], returncode=0),
-                    subprocess.CompletedProcess(args=["ssh"], returncode=0),
-                    subprocess.CompletedProcess(args=["rsync"], returncode=0),
-                ],
+                side_effect=lambda command, **kwargs: subprocess.CompletedProcess(command, 0),
             ) as run_mock:
                 exit_code, output = self._run_cli(
                     [
@@ -3228,7 +3223,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 )
 
         self.assertEqual(exit_code, 0)
-        self.assertEqual([call.args[0][0] for call in run_mock.call_args_list], ["ssh", "rsync", "ssh", "rsync"])
+        self.assertEqual([call.args[0][0] for call in run_mock.call_args_list], ["ssh", "rsync", "ssh", "rsync", "ssh"])
         self.assertIn("mkdir -p /remote/studies/project-external-bids", run_mock.call_args_list[0].args[0][-1])
         self.assertEqual(run_mock.call_args_list[1].args[0][0], "rsync")
         self.assertIn(
@@ -3283,9 +3278,8 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                     "--include-untracked",
                     "--include-ignored",
                 ]
-                completed = subprocess.CompletedProcess(args=[], returncode=0)
                 with self.subTest(argv=argv):
-                    with mock.patch("research_platform.core.cli.subprocess.run", return_value=completed) as run_mock:
+                    with mock.patch("research_platform.core.cli.subprocess.run", side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0)) as run_mock:
                         exit_code, _ = self._run_cli(
                             argv,
                             workspace_root=workspace_root,
@@ -3293,7 +3287,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                         )
 
                     self.assertEqual(exit_code, 0)
-                    self.assertEqual([call.args[0][0] for call in run_mock.call_args_list], ["ssh", "rsync"])
+                    self.assertEqual([call.args[0][0] for call in run_mock.call_args_list], ["ssh", "rsync", "ssh"])
 
     def test_hpc_sync_parser_accepts_execute_and_keeps_legacy_spellings(self) -> None:
         parser = _build_parser()
@@ -6062,17 +6056,17 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         self.assertIn("/remote data/sub-001/anat/sub-001_T1w.nii.gz", str(selected["omissions"]))
 
     def test_selected_data_sync_plan_checks_source_when_rendering_and_before_transfer(self):
-        from research_platform.core.cli import _build_sync_plan_actions, _execute_sync_actions
+        from research_platform.core.cli import _build_sync_plan_actions, _transfer_sync_entries
 
         data, _, plan = self._selected_fixture()
         selected = plan()
         src = data / "participants.tsv"
         target = data / "other"
         target.touch()
-        def replace():
+        def replace(command, **kwargs):
             src.unlink()
             src.symlink_to(target)
-            return subprocess.CompletedProcess([], 0)
+            return subprocess.CompletedProcess(command, 0)
 
         with mock.patch("research_platform.core.cli.build_ssh_command", return_value=["mkdir"]), mock.patch(
             "research_platform.core.cli._build_profile_push_command", return_value=["push"]
@@ -6084,27 +6078,28 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 )
 
             actions = render()
-            with mock.patch("subprocess.run", side_effect=lambda *a, **kw: replace()) as child:
+            with mock.patch("subprocess.run", side_effect=replace) as child:
                 with redirect_stdout(io.StringIO()):
-                    self.assertNotEqual(_execute_sync_actions(actions), 0)
+                    self.assertNotEqual(_transfer_sync_entries(actions), 0)
                 self.assertEqual(child.call_count, 1)
             with self.assertRaisesRegex(SystemExit, "changed"):
                 render()
 
     def test_selected_data_sync_plan_reports_partial_child_failures(self):
-        from research_platform.core.cli import _execute_sync_actions
+        from research_platform.core.cli import _transfer_sync_entries
 
         actions = [
             {"mkdir_command": ["mkdir", name], "rsync_command": ["push", name], "destination_path": name}
             for name in ("first", "second", "last")
         ]
-        success = subprocess.CompletedProcess([], 0)
+        successes = [subprocess.CompletedProcess([op, name], 0) for name in ("first", "second") for op in ("mkdir", "push")]
         for operation, offset in (("mkdir", 2), ("rsync", 3)):
-            for failure in (subprocess.CompletedProcess([], 23), OSError(), None, subprocess.CompletedProcess([], False)):
+            for failure in (subprocess.CompletedProcess(successes[offset].args, 23), OSError(), None,
+                            subprocess.CompletedProcess(successes[offset].args, False), subprocess.CompletedProcess([], 0)):
                 with self.subTest(operation=operation, failure=failure), mock.patch(
-                    "subprocess.run", side_effect=[success] * offset + [failure],
+                    "subprocess.run", side_effect=successes[:offset] + [failure],
                 ) as child, redirect_stdout(io.StringIO()) as output:
-                    code = _execute_sync_actions(actions)
+                    code = _transfer_sync_entries(actions)
                     self.assertEqual(code, 23 if getattr(failure, "returncode", None) == 23 else 1)
                     self.assertEqual(child.call_count, offset + 1)
                     self.assertIn(operation, output.getvalue())

@@ -5368,6 +5368,8 @@ class CoreCliTests(unittest.TestCase):
                 workspace_root=workspace_root,
                 artifact_root=artifact_root,
             )
+            self.assertEqual(load_yaml(run_root / "status.yaml")["state"], "planned")
+            self.assertFalse((run_root / "hpc" / "pull-plan.yaml").exists())
 
         payload = json.loads(output)
         self.assertEqual(exit_code, 0)
@@ -5730,7 +5732,7 @@ class CoreCliTests(unittest.TestCase):
         self.assertEqual(json.loads(cancel_output)["cancel_command"], [])
         self.assertIn(status_path, stage_payload["local_files_written"])
         self.assertIn(status_path, bootstrap_payload["local_files_written"])
-        self.assertIn(status_path, pull_payload["local_files_written"])
+        self.assertEqual(pull_payload["local_files_written"], [])
         self.assertEqual(cancel_payload["local_files_written"], [status_path])
         self.assertEqual(status_payload["state"], "cancel-requested")
 

@@ -95,6 +95,18 @@ directories. Transfers start only after this command succeeds. A
 separate `research-hpc submit` after successful staging uses the
 existing directory. Confirm the staged run and scheduler state first.
 
+If the stage has a configured remote workspace, it claims that workspace's
+`.rp-workspace-in-use/run-<sha256>` before shared transfers. The suffix
+is the SHA-256 of the absolute remote run path. Generated submission checks
+the matching reservation. The `rp hpc sync workspace`, `rp hpc sync project`
+and `rp hpc sync data` execute forms reserve that same parent directory
+for the duration of a successful sync. Keep the run reservation until all
+scheduler and transfer activity is resolved, the outputs are checked and
+all readers finish. Once no further submission is planned,
+[release the reservation](../../docs/how-to/hpc-troubleshooting.md#remote-workspace-reservation).
+Use disjoint workspaces for parallel runs and coordinate changes to shared
+external roots, notebook jobs and other clients separately.
+
 Declare each shared transfer with `kind: file` or `kind: directory`.
 Planning can render commands before the source exists. Before SSH and
 again before each shared push, staging checks that the resolved source
@@ -125,6 +137,11 @@ replacement commands. Regenerate stale plans from trusted inputs.
 ## SLURM acknowledgement
 
 Generated submission plans use `sbatch --parsable submit.sbatch`.
+The command for a staged run first reserves `.submission-attempt` inside its
+remote run directory. Keep the marker if dispatch or the reply is uncertain.
+A repeated generated command stops before calling `sbatch`. Use fresh plans
+after reconciling any earlier execution. Callers supplying explicit raw
+scheduler arguments manage their own replay protection.
 A successful reply requires exit code zero and one job ID on stdout,
 optionally followed by `;cluster`. A second acknowledgement on stderr
 invalidates the reply even if it repeats the same ID. The helper rejects
@@ -446,16 +463,20 @@ rp hpc pull \
   --execute
 ```
 
-The current pull is merge-oriented `rsync -az`. It does not prove that the
-scheduler job succeeded, verify a complete remote result, or reconcile
-terminal scheduler state. It does not atomically publish a complete retrieved
-tree, attest an end-to-end digest, protect existing destination content from
-merging or replacement, guarantee interrupted-transfer recovery, or issue a
-complete lifecycle receipt.
+Without `--execute`, both `rp hpc pull` and `research-hpc pull` print an
+advisory plan and leave the run record untouched. Execute through the CLI
+to use merge-oriented `rsync -az` only in private staging. On success it
+checks the downloaded tree and publishes to a fresh local destination.
+The default `hpc/pulled` tree is single-use, including a retrieval to a
+subpath. For another pull, specify a fresh `--destination` outside the run
+and prior pull trees.
 
-Retrieval does not automatically promote files into canonical datasets or
-derivatives. Preserve failure evidence, inspect retrieved bytes, and use a new
-run identity when the established collision policy requires it.
+A successful pull does not prove that the scheduler job succeeded or attest
+an end-to-end digest. Verify terminal state separately, use a stable remote
+source, and inspect the retrieved files before publication into a canonical
+dataset or derivative. Preserve transfer evidence and see
+[pull recovery](../../docs/how-to/hpc-troubleshooting.md#pull-outputs)
+if an interruption leaves private staging or a destination claim.
 
 ## Current lifecycle limitations
 
@@ -470,7 +491,7 @@ surface does not provide all of the following as one accepted transaction:
 - verified staging and immutable remote input identity;
 - scheduler submission with terminal accounting reconciliation;
 - confirmed remote cancellation;
-- verified complete retrieval and atomic local promotion;
+- verified end-to-end retrieval of the complete remote result;
 - complete, digest-bound receipts and recovery evidence.
 
 The safety helpers described by

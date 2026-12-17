@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 import hashlib
+import json
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -12,10 +13,12 @@ import shlex
 import shutil
 import stat
 import subprocess
+import tempfile
 from typing import Any, Callable
 
 from ._yaml import write_yaml
-from .manifest import verify_stage_files
+from .workspace import acquire, reservation, run_owner
+from .manifest import _directory, _run_claim, verify_stage_files
 from .connection import ResolvedHpcConnection, build_manifest_hpc_connection_hint, resolve_hpc_connection
 from .ssh import build_ssh_command
 from .submission import checked_submission, render_submit_command, valid_allocation
@@ -37,6 +40,11 @@ def resolve_remote_run_root(*, run_id: str, remote_workspace_root: str | None, r
     if remote_workspace_root:
         return str(PurePosixPath(remote_workspace_root) / "artifacts" / "runs" / run_id)
     return ""
+
+
+def submission_command(manifest: dict) -> str:
+    workspace = manifest.get("provision", {}).get("remote_workspace_root") or manifest["hpc"].get("remote_workspace_root")
+    return render_submit_command(_require_remote_run_root(manifest), workspace)
 
 
 def _stage_roots(manifest: dict) -> dict:
@@ -75,12 +83,16 @@ def _check_destinations(roots: dict, entries: list[dict]) -> None:
         if not directory.is_relative_to(run):
             raise ValueError(f"Set {field} to use the remote run directory {run} or one of its subdirectories.")
     workspace = roots.get("provision_workspace_root") or roots.get("remote_workspace_root", "")
+    if workspace and run.is_relative_to(reservation(workspace)):
+        raise ValueError("Choose a remote run outside the workspace reservation.")
     for entry in entries:
         destination = entry.get("destination")
         if not isinstance(destination, str) or not destination.strip() or destination == ".":
             raise ValueError("A shared transfer needs a nonempty remote destination. Check the provision plan.")
         effective = _resolve_remote_destination_path(remote_workspace_root=workspace, destination=destination)
         target = _absolute_destination(effective, "transfer destination")
+        if workspace and (target.is_relative_to(reservation(workspace)) or reservation(workspace).is_relative_to(target)):
+            raise ValueError("A transfer would overwrite the workspace reservation. Choose separate roots.")
         if target.is_relative_to(run) or run.is_relative_to(target):
             raise ValueError(f"Shared transfer {target} overlaps remote run {run}. Choose separate roots and replan.")
 
@@ -121,10 +133,9 @@ def render_stage_commands(
     remote_run_root = _require_remote_run_root(manifest)
     push_commands: list[dict[str, Any]] = []
     roots = _stage_roots(manifest)
-    prepare = _prepare_run_command(
-        manifest=manifest, remote_workspace_root=remote_workspace_root, remote_run_root=remote_run_root,
-        runtime_directories=roots["runtime_directories"],
-    )
+    prepare = _prepare_run_command(roots, [
+        entry for scope in provision.get("scopes", []) for entry in scope.get("entries", [])
+    ])
     policies = []
     run_command = _build_push_command(
         connection=connection, source=stage_dir, destination=remote_run_root, exclude_file=exclude_file,
@@ -164,7 +175,7 @@ def render_stage_commands(
                     review_exclusions=run_files is not None,
                 )
             )
-    submit_command = _build_remote_command(connection, render_submit_command(remote_run_root))
+    submit_command = _build_remote_command(connection, submission_command(manifest))
     return {
         "connection": _render_connection_report(connection),
         "remote_roots": roots,
@@ -234,8 +245,7 @@ def build_pull_plan(
     role: str | None = None,
     config_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    _ = workspace_root
-    run_root_path = Path(run_root)
+    run_root_path = Path(run_root).resolve()
     pull_root = run_root_path / "hpc" / "pulled"
     normalized_subpath = _normalize_pull_subpath(subpath)
     remote_source = _resolve_pull_remote_source(manifest=manifest, subpath=normalized_subpath)
@@ -259,7 +269,6 @@ def build_pull_plan(
         exclude_file=exclude_file,
         progress=True,
     )
-    plan_path = run_root_path / "hpc" / "pull-plan.yaml"
     plan = {
         "run_id": manifest["run_id"],
         "connection": _render_connection_report(connection),
@@ -267,14 +276,14 @@ def build_pull_plan(
         "subpath": normalized_subpath,
         "remote_source": remote_source,
         "destination": str(pull_dir),
+        "publication_root": str(pull_root if pull_dir.is_relative_to(pull_root) else pull_dir),
         "progress": True,
         "pull_dir": str(pull_dir),
         "pull_command": pull_command,
-        "local_files_written": [str(plan_path)],
+        "local_files_written": [],
     }
-    write_yaml(plan_path, plan)
-    next_status = dict(status) | {"state": "pull-prepared", "last_updated": _timestamp()}
-    return {"report": plan, "status": next_status}
+    plan["pull_identity"] = _pull_identity(plan)
+    return {"report": plan, "status": dict(status)}
 
 
 def recorded_job(manifest: dict, status: dict, *, for_action: bool = False) -> tuple[str, str]:
@@ -388,7 +397,8 @@ def stage_recovery(plan: dict) -> str:
     root = (roots.get("remote_run_root") if isinstance(roots, dict) else None) or "the remote run directory"
     return (
         f"Inspect {root}, local status and scheduler jobs. A remote directory may already exist even if SSH lost its reply. "
-        "Do not remove, reuse or retry it. Reconcile the run before choosing a fresh ID."
+        "Do not remove, reuse or retry it. Inspect .rp-workspace-in-use in the remote workspace. "
+        "Reconcile the run before choosing a fresh ID."
     )
 
 
@@ -441,6 +451,8 @@ def execute_stage_plan(plan: dict[str, Any]) -> dict[str, Any]:
                 or pushes[0].get("destination") != roots["remote_run_root"]
             ):
                 return failure("Incomplete remote run preparation. Replan with a fresh ID.")
+            if steps[0]["command"][-1] != _prepare_run_command(roots, pushes[1:]):
+                return failure("The remote reservation changed. Review a fresh plan.")
             run_step = len(plan["prepare_commands"])
             for entry in steps[run_step + 1:]:
                 _check_shared_push(entry)
@@ -466,15 +478,120 @@ def execute_stage_plan(plan: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "returncode": 0, "commands": executed}
 
 
+def _pull_identity(plan: dict) -> str:
+    review = {key: plan[key] for key in (
+        "run_id", "connection", "pull_scope", "subpath", "remote_source",
+        "destination", "pull_dir", "pull_command", "publication_root",
+    )}
+    return hashlib.sha256(json.dumps(review, sort_keys=True).encode()).hexdigest()
+
+
+def _check_pulled_files(path: Path) -> None:
+    _directory(path)
+
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    has_content = False
+    for root, directories, files in os.walk(path, onerror=fail):
+        for name in directories:
+            _directory(Path(root) / name)
+        for name in files:
+            item = Path(root) / name
+            info = item.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError(f"Unexpected linked or special entry in the transfer: {item.relative_to(path)}.")
+            has_content |= info.st_size > 0
+    if not has_content:
+        raise ValueError("The transfer returned no nonempty regular files. Check the remote source and exclusions.")
+
+
+def _publish_pull(source: Path, destination: Path, identity: tuple[int, int]) -> None:
+    """Require the same native no-replace operation as other HPC publications."""
+    import ctypes
+    from .safety.publication import PublicationCapabilityError, _load_native_backend
+
+    try:
+        backend = _load_native_backend()
+    except PublicationCapabilityError as exc:
+        raise ValueError("Pull requires native no-replace rename support.") from exc
+    parent = destination.parent
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) != identity:
+            raise ValueError("Pull destination parent changed.")
+        if backend.function(fd, os.fsencode(source.relative_to(parent)), fd, os.fsencode(destination.name), backend.flag):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), destination)
+    finally:
+        os.close(fd)
+
+
 def execute_pull_plan(plan: dict[str, Any]) -> dict[str, Any]:
-    destination = str(plan.get("destination") or plan.get("pull_dir") or "").strip()
-    if destination:
-        Path(destination).mkdir(parents=True, exist_ok=True)
-    result = _run_command(plan.get("pull_command", []), scope=plan.get("pull_scope"), label="pull")
+    """Publish a fresh directory after one complete transfer in a cooperative workspace."""
+    executed = []
+
+    def failure(message: str, code: int = 1) -> dict:
+        return {"ok": False, "returncode": code, "error": message, "commands": executed}
+
+    try:
+        destination = Path(plan["destination"])
+        root = Path(plan["publication_root"])
+        command = plan["pull_command"]
+        endpoint = f"{plan['connection']['target']}:{plan['remote_source'].rstrip('/')}/"
+        if (
+            plan.get("pull_identity") != _pull_identity(plan)
+            or not destination.is_absolute() or not destination.name or ".." in destination.parts
+            or not root.name or not destination.is_relative_to(root)
+            or str(destination) != plan["pull_dir"]
+            or not isinstance(command, list) or command[:2] != ["rsync", "-az"]
+            or command[-2:] != [endpoint, f"{destination}/"]
+        ):
+            return failure("The pull plan changed. Generate a fresh plan before executing.")
+
+        existed = f"Pull destination already exists: {root}. Choose a fresh --destination."
+        if os.path.lexists(root):
+            return failure(existed)
+        parent = root.parent
+        if parent.resolve() != parent:
+            return failure(f"Pull destination parent is redirected: {parent}. Choose a real directory.")
+        parent.mkdir(parents=True, exist_ok=True)
+        identity = _directory(parent)
+        with _run_claim(root) as check_claim:
+            if os.path.lexists(root):
+                return failure(existed)
+            with tempfile.TemporaryDirectory(prefix=".rp-pull-", dir=parent) as scratch:
+                tree = Path(scratch) / "contents"
+                incoming = tree / destination.relative_to(root)
+                incoming.mkdir(mode=0o700, parents=True)
+                target = _directory(incoming)
+                issued = [*command[:-1], f"{incoming}/"]
+                result = _run_command(issued, scope=plan["pull_scope"], label="pull", verify_args=True)
+                executed.append(result)
+                code = result["returncode"]
+                if result["command"] != issued or type(code) is not int or not 0 <= code <= 255:
+                    return failure("Could not verify the rsync result. Check the transfer output before retrying.")
+                if code != 0:
+                    return failure("Pull transfer failed. Inspect the rsync output and remote source before retrying.", code)
+                if _directory(incoming) != target:
+                    return failure("The temporary pull directory changed before publication.")
+                _check_pulled_files(incoming)
+                if parent.resolve(strict=True) != parent or _directory(parent) != identity:
+                    return failure("The pull destination parent changed before publication.")
+                check_claim()
+                if os.path.lexists(root):
+                    return failure(existed)
+                _publish_pull(tree, root, identity)
+    except FileExistsError:
+        return failure("Pull destination or its claim already exists. Check for an active or interrupted pull.")
+    except KeyboardInterrupt:
+        return failure("Pull interrupted. Check the destination before retrying.", 130)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+        return failure(f"Could not complete pull. Check the destination before retrying. {exc}")
     return {
-        "ok": result["returncode"] == 0,
-        "returncode": result["returncode"],
-        "commands": [result],
+        "ok": True, "returncode": 0, "commands": executed, "published": str(destination),
+        "remote_completeness": "unverified",
     }
 
 
@@ -499,7 +616,7 @@ def build_submit_plan(
                 config_path=config_path,
                 workspace_root=workspace_root,
             ),
-            render_submit_command(_require_remote_run_root(manifest)),
+            submission_command(manifest),
         )
     return {
         "run_id": manifest["run_id"],
@@ -1017,8 +1134,13 @@ def _resolve_pull_destination(
         if not subpath:
             return pull_root
         return pull_root / Path(*PurePosixPath(subpath).parts)
-    _ = run_root
-    return Path(destination).expanduser().resolve()
+    requested = Path(destination).expanduser().absolute()
+    if not requested.name or requested.name == "..":
+        raise ValueError("Choose a fresh pull destination below an existing directory.")
+    candidate = requested.parent.resolve() / requested.name
+    if candidate.is_relative_to(run_root) and not candidate.is_relative_to(pull_root):
+        raise ValueError("Use hpc/pulled or a destination outside this run directory.")
+    return candidate
 
 
 def _render_connection_report(connection: ResolvedHpcConnection) -> dict[str, str]:
@@ -1074,30 +1196,18 @@ def _parse_remote_path_status_output(stdout: str) -> list[dict[str, Any]]:
     return rows
 
 
-def _prepare_run_command(
-    *,
-    manifest: dict[str, Any],
-    remote_workspace_root: str,
-    remote_run_root: str,
-    runtime_directories: dict[str, str],
-) -> str:
-    required: list[str] = []
-    if remote_workspace_root:
-        required.append(str(PurePosixPath(remote_workspace_root)))
-    required.extend(path for path in runtime_directories.values() if path != ".")
-    for scope in manifest.get("provision", {}).get("scopes", []):
-        for entry in scope.get("entries", []):
-            destination_path = _resolve_remote_destination_path(
-                remote_workspace_root=remote_workspace_root,
-                destination=str(entry["destination"]),
-            )
-            if not destination_path:
-                continue
-            destination = PurePosixPath(destination_path)
-            required.append(str(destination if _shared_kind(entry) == "directory" else destination.parent))
+def _prepare_run_command(roots: dict, entries: list[dict]) -> str:
+    remote_run_root = roots["remote_run_root"]
+    remote_workspace_root = roots.get("provision_workspace_root") or roots.get("remote_workspace_root", "")
+    required = [path for path in roots["runtime_directories"].values() if path != "."]
+    for entry in entries:
+        destination = PurePosixPath(remote_workspace_root) / entry["destination"]
+        required.append(str(destination if _shared_kind(entry) == "directory" else destination.parent))
     # A plain mkdir claims the final name. Losing contenders must stop before any transfer.
     run = PurePosixPath(remote_run_root)
     command = f"mkdir -p {shlex.quote(str(run.parent))} && mkdir {shlex.quote(remote_run_root)}"
+    if remote_workspace_root:
+        command += " && " + acquire(run_owner(remote_workspace_root, remote_run_root))
     remaining = dict.fromkeys(path for path in required if PurePosixPath(path) != run)
     if remaining:
         command += " && mkdir -p " + shlex.join(remaining)
@@ -1154,6 +1264,7 @@ def _run_command(
     label: str | None = None,
     capture_output: bool = False,
     stage: bool = False,
+    verify_args: bool = False,
 ) -> dict[str, Any]:
     if not command:
         return {
@@ -1164,7 +1275,7 @@ def _run_command(
             "stdout": "",
             "stderr": "Missing command.",
         }
-    check_args = stage or capture_output
+    check_args = stage or capture_output or verify_args
     issued = command.copy() if check_args else command
     completed = subprocess.run(issued, check=False, text=True, capture_output=capture_output)
     if check_args:

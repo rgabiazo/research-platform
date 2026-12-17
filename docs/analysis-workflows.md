@@ -240,8 +240,11 @@ Configure [absolute remote paths](how-to/hpc-setup.md) before planning.
 A preview leaves the remote path unreserved. Staging must create a fresh
 remote run directory before transferring files. If that directory already
 exists or the connection fails, inspect remote files and scheduler jobs
-before choosing another ID. Remote staging and submission have yet to
-be validated on a live cluster.
+before choosing another ID. The configured remote workspace remains
+[reserved](how-to/hpc-troubleshooting.md#remote-workspace-reservation)
+through staging and scheduler execution. Keep it reserved until all readers
+finish, then reconcile the outputs before releasing it. Remote staging
+and submission have yet to be validated on a live cluster.
 
 The CLI checks the local input table against its reviewed SHA-256 digest
 and checks for file changes through staging. The staged analysis command
@@ -260,7 +263,8 @@ root in `running`, `failed`, `succeeded`, `completed`, `staged`, `submitted`,
 `stage-failed`, `submit-failed`, `submit-uncertain`, cancellation-related, or
 unknown state is never reused. A submitted job still needs a separate
 completion check. Supply `--run-id` with `rp run submit ... --execute`
-and preserve the hidden `.<run-id>.job` directory beside the local run.
+and preserve the hidden `.<run-id>.job` directory beside the local run and
+`.submission-attempt` inside the remote run directory.
 For an uncertain submission, [reconcile scheduler
 records](how-to/hpc-troubleshooting.md#uncertain-slurm-submission) before
 planning any further work.
@@ -273,6 +277,10 @@ rechecks the plan and root after claiming it. A concurrent request or stale or
 foreign claim is preserved and rejected; do not delete such a claim casually,
 because it is recovery evidence. The platform removes only a claim it created
 and can still identify as the same filesystem object.
+
+Local tabular commands have no built-in time limit. SLURM time limits
+apply to scheduled jobs only. After interrupting a local command, check
+for surviving processes and preserve the run before planning a fresh ID.
 
 Inspect a preserved run with:
 
@@ -287,19 +295,21 @@ subprocess. It does not prove a scheduler job's current or terminal state.
 run `sacct` or reconcile terminal accounting. An empty reply gives the
 ambiguous `not-found-or-completed`. `rp hpc cancel` has no
 `--execute` option, records local `cancel-requested`, and may render a proposed
-`scancel` command without running it. Non-execute stage and pull forms can
-write local plan/status material, while their execute forms remain
-external-runtime behavior. `rp hpc pull --execute` uses merge-oriented
-`rsync -az` and provides no terminal-state, atomic-publication, digest, or
-interrupted-transfer recovery guarantee.
+`scancel` command without running it. A stage preview can write local plan
+and status material. A pull preview prints its plan and leaves run records
+untouched. `rp hpc pull --execute` retrieves into private staging and
+publishes a fresh local destination after transfer and file checks. Check
+terminal scheduler state and the remote result separately. For another pull,
+choose a fresh destination outside the run and any prior pull tree.
 
 Also inspect `run-manifest.yaml`, `status.yaml`, `execute.sh`, and `logs/` before
 choosing a new run ID. Admission failures leave the existing tree unchanged.
 The atomic claim and one-shot state machine protect the control plane and prevent
 duplicate launch. For the supported local tabular workflows, the output
 transaction below additionally prevents ordinary pre-promotion failures from
-exposing a partial final scientific output tree. SLURM and remote execution do
-not receive that guarantee in this alpha.
+exposing a partial final scientific output tree. The SLURM workflow's
+remote output directory can still contain partial scientific output if
+the job fails.
 
 ### Local output transactions
 

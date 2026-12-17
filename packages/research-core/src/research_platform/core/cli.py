@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 
-from research_platform.hpc import attempts, jobs
+from research_platform.hpc import attempts, jobs, workspace as hpc_workspace
 from research_platform.hpc.bootstrap import build_bootstrap_execution_plan, execute_bootstrap_plan
 from research_platform.hpc.connection import build_manifest_hpc_connection_hint, resolve_hpc_connection
 from research_platform.hpc.manifest import read_status, read_run_manifest, write_run_manifest, write_status
@@ -1049,10 +1049,10 @@ def _build_parser() -> argparse.ArgumentParser:
         (
             "pull",
             _handle_hpc_pull,
-            "Plan retrieval, or use --execute for merge-oriented remote rsync.",
-            "Prepare a local retrieval plan. With --execute, run merge-oriented rsync -az against the configured "
-            "remote host; this does not prove scheduler success, atomically publish a complete result, attest "
-            "digests, or guarantee interrupted-transfer recovery.",
+            "Plan retrieval or publish to a fresh destination with --execute.",
+            "Print a retrieval plan. With --execute, use merge-oriented rsync -az in a fresh private directory "
+            "and publish the checked transfer to an unused local destination. This does not prove scheduler success, "
+            "atomically publish a complete result from a changing source, attest digests, or guarantee interrupted-transfer recovery.",
         ),
         (
             "cancel",
@@ -1082,8 +1082,7 @@ def _build_parser() -> argparse.ArgumentParser:
             command.add_argument("--execute", action="store_true", help="Explicitly execute the bootstrap plan after writing it.")
         if name in {"stage", "pull"}:
             execute_help = (
-                "Run merge-oriented remote rsync retrieval without scheduler-success, atomicity, digest, or "
-                "recovery proof."
+                "Transfer from the remote source and publish to a fresh destination."
                 if name == "pull"
                 else "Explicitly execute the rendered sync command(s)."
             )
@@ -4724,19 +4723,13 @@ def _handle_hpc_pull(args: argparse.Namespace) -> int:
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
-    next_status = dict(plan["status"])
     report = dict(plan["report"])
     if getattr(args, "execute", False):
         execution = execute_pull_plan(report)
         report["execution"] = execution
-        next_status["last_updated"] = _timestamp()
-        next_status["state"] = "pulled" if execution.get("ok") else "pull-failed"
-    write_status(run_root_path, next_status)
-    _record_local_files_written(
-        report,
-        run_root_path / "hpc" / "pull-plan.yaml",
-        run_root_path / "status.yaml",
-    )
+        if execution["ok"]:
+            report["local_files_written"] = [execution["published"]]
+
     print(json.dumps(report, indent=2))
     return int(report.get("execution", {}).get("returncode", 0))
 
@@ -5628,11 +5621,10 @@ def _handle_hpc_sync_workspace(args: argparse.Namespace) -> int:
         if not getattr(args, "execute", False):
             return 0
 
-        mkdir_result = subprocess.run(mkdir_command, check=False, text=True)
-        if mkdir_result.returncode != 0:
-            return mkdir_result.returncode
-        rsync_result = subprocess.run(rsync_command, check=False, text=True)
-        return rsync_result.returncode
+        return _execute_sync_actions([{
+            "mkdir_command": mkdir_command, "rsync_command": rsync_command,
+            "destination_path": remote_workspace_root,
+        }], remote_workspace_root)
     finally:
         git_safety.cleanup()
 
@@ -5661,7 +5653,7 @@ def _handle_hpc_sync_project(args: argparse.Namespace) -> int:
     print("\n".join(lines))
     if not getattr(args, "execute", False):
         return 0
-    return _execute_sync_actions(actions)
+    return _execute_sync_actions(actions, remote_workspace_root)
 
 
 def _hpc_batch_context(project_name: str, args: argparse.Namespace) -> dict[str, Any]:
@@ -5714,7 +5706,7 @@ def _handle_hpc_sync_data(args: argparse.Namespace) -> int:
     print("\n".join(lines))
     if not getattr(args, "execute", False):
         return 0
-    return _execute_sync_actions(actions)
+    return _execute_sync_actions(actions, remote_workspace_root)
 
 
 def _check_selected_source(item: dict[str, Any]) -> None:
@@ -9680,6 +9672,7 @@ def _render_sync_plan_report(
     if not actions:
         lines.append("No syncable entries were inferred for this project.")
         return lines
+    lines.append("Execution reserves .rp-workspace-in-use until sync succeeds.")
     lines.append("Entries")
     for action in actions:
         lines.append(
@@ -9774,6 +9767,7 @@ def _render_workspace_sync_plan_report(
 ) -> list[str]:
     lines = [
         "Workspace sync plan",
+        "Execution reserves .rp-workspace-in-use until sync succeeds.",
         "",
         f"SSH profile: {profile.name} ({profile.role})",
         f"SSH config: {config_path}",
@@ -10014,7 +10008,11 @@ def _build_sync_plan_actions(
     return actions
 
 
-def _execute_sync_actions(actions: list[dict[str, Any]]) -> int:
+def _execute_sync_actions(actions: list[dict[str, Any]], workspace: str) -> int:
+    return hpc_workspace.run_sync(workspace, actions, _transfer_sync_entries)
+
+
+def _transfer_sync_entries(actions: list[dict[str, Any]]) -> int:
     created_targets: set[tuple[str, ...]] = set()
     for index, action in enumerate(actions):
         for operation in ("mkdir", "rsync"):
@@ -10024,10 +10022,10 @@ def _execute_sync_actions(actions: list[dict[str, Any]]) -> int:
             try:
                 if operation == "rsync":
                     _check_selected_source(action)
-                result = subprocess.run(command, check=False, text=True)
+                result = subprocess.run(command.copy(), check=False, text=True)
                 code = getattr(result, "returncode", None)
-                if type(code) is not int:
-                    raise ValueError("missing or invalid child exit status")
+                if getattr(result, "args", None) != command or type(code) is not int or not 0 <= code <= 255:
+                    raise ValueError("incorrect child command or invalid exit status")
                 if not code:
                     if operation == "mkdir":
                         created_targets.add(tuple(command))
@@ -13973,8 +13971,6 @@ def _launch_tabular_command(executable: str, *, script: bytes, cwd: Path, stagin
         completed = subprocess.run(
             issued, cwd=cwd, env=env, input=script, stdout=subprocess.DEVNULL, check=False,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise TabularOutputTransactionError("Tabular command timed out. Check the process before retrying.") from exc
     except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
         raise TabularOutputTransactionError(f"Run launch failed: {exc}") from exc
     code = getattr(completed, "returncode", None)

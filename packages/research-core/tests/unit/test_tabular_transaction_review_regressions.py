@@ -2535,3 +2535,9 @@ def test_publication_reproduces_evaluation_from_reviewed_bytes(
         assert load_yaml(run / "status.yaml")["state"] == "failed"
     assert not tuple(run.glob(".outputs.*.staging"))
     assert not (run.parent / f".{run.name}.claim").exists()
+
+
+def test_local_tabular_execution_has_no_implicit_deadline(tmp_path):
+    with mock.patch.object(core_cli.subprocess, "run", wraps=subprocess.run) as child:
+        core_cli._launch_tabular_command("/bin/bash", script=b"exit 0\n", cwd=tmp_path, staging=tmp_path)
+    assert child.call_args.kwargs.get("timeout") is None

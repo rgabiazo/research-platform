@@ -177,6 +177,33 @@ any new attempt. If a shared transfer overlaps the run, move the
 configured artifacts root outside that transfer's destination and
 review a new plan before execution.
 
+## Remote workspace reservation
+
+A generated stage with a configured workspace claims
+`<remote-workspace>/.rp-workspace-in-use` before shared transfers. A
+`run-<sha256>` child identifies the run by the SHA-256 of its absolute remote
+run path. Submission checks that reservation. Workspace, project and data
+sync use a unique `sync-<id>` child and remove their reservation on success.
+A lost reply or interrupted command can leave a reservation even if transfer
+never started. The parent can remain empty if the command stopped between
+directory operations.
+
+When a reservation blocks a command, identify its owner against the reviewed
+remote paths and transfer or scheduler records. Check for active transfers
+and readers, including queued jobs and child jobs. Keep a run's reservation
+until you have resolved scheduler state, inspected the transfer and outputs,
+confirmed all readers have finished and ruled out further submission for that
+run. For an interrupted sync, verify that its writer is gone and reconcile any
+partial transfer. Ask the site operator if you cannot establish ownership.
+
+After those checks, remove the exact empty owner directory with `rmdir`,
+then remove the empty reservation parent with `rmdir`. If either removal
+fails or the entry differs from the reviewed record, stop and inspect it
+again. Leave run directories, local claims and submission records intact.
+Review a fresh run ID if another run is needed. Dedicated workspaces allow
+parallel runs. Coordinate shared external datasets, notebooks and access
+through other clients with their operators.
+
 ## Uncertain SLURM submission
 
 Stop and reconcile the run if submission exits nonzero, even if it prints
@@ -188,7 +215,12 @@ can still show `staged`. Keep the plan, status, terminal output and remote
 directory. Do not repeat the
 submission or reset the status.
 
-Preserve the hidden `.<run-id>.job` directory beside the local run.
+Preserve the hidden `.<run-id>.job` directory beside the local run and
+`.submission-attempt` inside its remote run directory. A generated stage
+submission creates the remote marker before calling `sbatch`. Its presence
+records an attempted handoff, and another generated submission to that
+directory stops before dispatch. Leave the [workspace
+reservation](#remote-workspace-reservation) in place during reconciliation.
 For a notebook, look under `notebook-runs/<project>/` in the local
 artifacts root and keep the script, status and `notebook-plan.json`.
 If the script, local notebook, profile or settings changed, check the
@@ -309,12 +341,22 @@ Pulled files land under:
 artifacts/runs/<run-id>/hpc/pulled/
 ```
 
-`rp hpc pull --execute` performs merge-oriented `rsync -az`. It does not prove
-that the scheduler job succeeded, query terminal scheduler accounting, or
-publish a result atomically. The retrieved tree is not atomically promoted or
-published. It does not produce
-an end-to-end digest receipt, protect prior destination content from merging
-or replacement, or guarantee interrupted-transfer recovery. Retrieve into an
-appropriate private destination, preserve failed transfer evidence, and
-inspect the resulting files before any separate publication step. Retrieval
-does not automatically promote files into canonical data or derivatives.
+Use the plan printed without `--execute` to review the remote source and
+final destination. The CLI uses merge-oriented `rsync -az` only in private
+staging. After rsync exits successfully, the CLI checks for at least one
+nonempty regular file and publishes the tree with a local no-replace rename.
+This requires native support on macOS or Linux and the destination filesystem. Symlinks and special files cause the pull to fail. The pull
+does not prove that the scheduler job succeeded or give a digest receipt.
+Treat a remote tree that is still changing as unsuitable for retrieval.
+Review the resulting files before publishing any canonical data or
+derivatives.
+
+The default `hpc/pulled` tree can be used once, including for a focused pull
+to a nested subpath. Use `--destination` for later pulls. Choose a fresh path
+outside the run and all earlier pull trees. If a pull is interrupted, inspect
+the destination parent for a sibling `.<destination-name>.claim` and
+temporary `.rp-pull-*` directories. Preserve the incomplete material and
+verify that no transfer is active before recovering it. Choose a fresh
+destination after resolving the remote source, and start a new pull instead
+of treating the partial staging tree as an interrupted-transfer recovery
+mechanism.

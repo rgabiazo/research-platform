@@ -8,6 +8,8 @@ import subprocess
 from pathlib import PurePosixPath
 from typing import Callable
 
+from .workspace import run_owner
+
 
 _PARSABLE = "sbatch --parsable submit.sbatch"
 _LEGACY = "sbatch submit.sbatch"
@@ -35,8 +37,9 @@ _UNCERTAIN = (
 )
 
 
-def render_submit_command(remote_root: str) -> str:
-    return f"cd {shlex.quote(remote_root)} && {_PARSABLE}"
+def render_submit_command(remote_root: str, workspace: str | None = None) -> str:
+    guard = f"test -d {shlex.quote(str(run_owner(workspace, remote_root)))} && " if workspace else ""
+    return f"cd {shlex.quote(remote_root)} && {guard}mkdir .submission-attempt && {_PARSABLE}"
 
 
 def render_stream_command(remote_root: str, size: int) -> str:
@@ -75,6 +78,11 @@ def _invocation(command: tuple[str, ...], stream_root: str | None, stdin: bytes 
         return None
     if len(parts) < 5 or parts[0] != "cd" or not parts[1]:
         return None
+    workspace = None
+    if parts[3:5] == ["test", "-d"] and len(parts) > 5:
+        workspace = str(PurePosixPath(parts[5]).parent.parent)
+    if remote == render_submit_command(parts[1], workspace):
+        return _PARSABLE
     for invocation in _REPLIES:
         if remote == f"cd {shlex.quote(parts[1])} && {invocation}":
             return invocation

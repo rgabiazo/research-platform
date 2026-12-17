@@ -59,9 +59,9 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("--execute", nargs=0, action=_StageOption, help="Authorize this remote operation.")
         elif name == "pull":
             command.add_argument("--workspace-root", required=True)
-            command.add_argument("--execute", action="store_true")
-            command.add_argument("--subpath", default=None)
-            command.add_argument("--destination", default=None)
+            command.add_argument("--execute", action="store_true", help="Transfer and publish to a fresh local destination.")
+            command.add_argument("--subpath", default=None, help="Relative directory under the remote run root.")
+            command.add_argument("--destination", default=None, help="Unused local directory for the result.")
             _add_optional_profile_args(command)
 
     bootstrap = subparsers.add_parser("bootstrap")
@@ -193,6 +193,8 @@ def _handle_run_manifest_command(args: argparse.Namespace) -> dict[str, Any]:
             if args.execute:
                 report["execution"] = execute_pull_plan(report)
                 report["returncode"] = report["execution"]["returncode"]
+                if report["execution"]["ok"]:
+                    report["local_files_written"] = [report["execution"]["published"]]
             return report
         if args.command == "bootstrap":
             report = build_bootstrap_execution_plan(

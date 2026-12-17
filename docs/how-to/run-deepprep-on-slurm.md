@@ -461,10 +461,15 @@ For a focused retrieval, add a relative `--subpath` under the run output directo
 under `artifacts/runs/$RUN_ID/hpc/pulled/`; publishing into a canonical derivative remains a separate,
 explicit step.
 
-The executed pull uses merge-oriented `rsync -az`. It does not establish
-scheduler success, atomically promote a complete result, create an end-to-end
-digest receipt, prevent prior destination content from being merged or
-replaced, or guarantee interrupted-transfer recovery. Retrieve into an
-appropriate private destination, preserve failed local and remote evidence,
-and inspect the files. Use a new run ID when the established collision policy
-requires one; do not delete claims or recovery material to force a rerun.
+Omit `--execute` to print an advisory plan before authorizing retrieval. Execution uses
+private staging and publishes to a fresh destination after transfer and
+local file checks. The default `hpc/pulled` tree is single-use even for a
+focused pull. For another retrieval, choose a fresh private
+`--destination` outside the run and any earlier pull tree. Confirm the
+remote outputs independently and inspect the retrieved files before
+publishing derivatives. See [pull recovery](hpc-troubleshooting.md#pull-outputs)
+for interruptions and destination conflicts.
+
+Keep the [workspace reservation](hpc-troubleshooting.md#remote-workspace-reservation)
+until scheduler state and outputs are resolved, all readers have finished
+and you have ruled out further submission for this run.

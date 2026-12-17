@@ -7,13 +7,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 
 from . import attempts, remote
 from ._yaml import parse_yaml
 from .connection import resolve_hpc_connection
 from .manifest import _directory, _read, _regular, _run_claim, write_status
-from .submission import render_submit_command
 
 _STATES = frozenset("""
     BOOT_FAIL CANCELLED COMPLETED DEADLINE FAILED NODE_FAIL OUT_OF_MEMORY PENDING PREEMPTED
@@ -107,9 +107,11 @@ def _connection(manifest, stage, workspace, options):
     if connection.profile is None and (options.get("role") or options.get("config_path")):
         raise ValueError("--role and --config require a named SSH profile.")
     if stage:
-        command = remote._build_remote_command(connection, render_submit_command(manifest["hpc"]["remote_run_root"]))
+        root = manifest["hpc"]["remote_run_root"]
+        command = remote._build_remote_command(connection, remote.submission_command(manifest))
+        historical = remote._build_remote_command(connection, f"cd {shlex.quote(root)} && sbatch --parsable submit.sbatch")
         if (
-            command != stage["submit_command"] or connection.ssh_target != saved["target"]
+            stage["submit_command"] not in (command, historical) or connection.ssh_target != saved["target"]
             or connection.profile_name != saved.get("profile") or connection.role != saved.get("role")
         ):
             raise ValueError("The effective SSH target changed since submission.")

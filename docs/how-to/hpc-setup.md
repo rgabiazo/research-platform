@@ -90,9 +90,9 @@ rp --help
 - `rp hpc cancel` has no `--execute` form. It records a local cancellation
   request and may render `scancel`; it does not run the command or confirm
   cancellation.
-- `rp hpc pull --execute` uses merge-oriented `rsync -az` without scheduler
-  terminal-state proof, atomic publication, digest attestation, or guaranteed
-  interrupted-transfer recovery.
+- `rp hpc pull` prints an advisory plan. With `--execute`, it transfers into
+  private staging and publishes to a fresh local destination after checking
+  the transfer. Confirm scheduler success and remote output completeness separately.
 
 Operational notes:
 
@@ -133,7 +133,7 @@ Operational notes:
 - After `rp hpc setup`, the common pull path is `rp hpc pull --run-id <run_id> --execute`.
 - If `rp hpc pull` omits both `--subpath` and `--destination`, it pulls the full remote run root into `artifacts/runs/<run_id>/hpc/pulled`.
 - If `rp hpc pull` supplies `--subpath` but omits `--destination`, it pulls into `artifacts/runs/<run_id>/hpc/pulled/<subpath>`.
-- `rp hpc pull --execute` performs merge-oriented `rsync -az`. It does not first prove scheduler success, atomically promote a complete result, provide an end-to-end digest receipt, prevent merging with prior destination content, or guarantee interrupted-transfer recovery.
+- The default `hpc/pulled` tree is single-use, including a pull with `--subpath`. For later pulls, choose a fresh private `--destination` outside the run and any earlier pull tree.
 - `rp hpc sync data` can sync project-declared external local BIDS roots only when the project config also declares explicit remote destinations.
 - `rp hpc sync data` preserves overlapping configured data roots as distinct sync targets when a nested root also declares its own remote destination.
 - Workspace-aware `rp` commands walk upward to find `WORKSPACE.yaml`, so you can invoke them from the repo root or any repository subdirectory.
@@ -488,7 +488,8 @@ For a first run on a fresh remote, the beginner-facing sequence is:
 5. Render the stage and submission plan with `rp run submit ...`.
 6. Review it, then use the same `--run-id` with `--execute` to authorize remote staging and scheduler submission.
 7. Inspect recorded local state with `rp hpc status`; use the SSH-active `--live` query only when you intend to contact the cluster.
-8. Establish terminal state separately, then retrieve into a reviewed private destination with `rp hpc pull --execute` and inspect the returned files.
+8. Establish terminal state separately, then retrieve into a fresh private destination with `rp hpc pull --execute` and inspect the returned files.
+9. When no further submission is planned and every process has finished using the remote workspace, [release its reservation](hpc-troubleshooting.md#remote-workspace-reservation).
 
 Use `rp run submit --help` for the available workflows. Submission supports
 `preprocess bids`, `analysis bids` and `analysis tabular`. Use `rp run slurm`
@@ -646,8 +647,24 @@ remote run directory. Use canonical absolute paths for each directory.
 
 After a staging failure, [inspect the remote directory and scheduler
 records](hpc-troubleshooting.md#remote-run-directory-or-transfer-failure)
-before attempting another run. Regenerate older plans that used
-`mkdir -p` for the final directory with a fresh ID.
+before attempting another run. Review a fresh plan with a new ID after reconciliation if the saved
+commands lack the current run, workspace and submission protections.
+
+For a stage with a configured remote workspace, the command also reserves
+`.rp-workspace-in-use` there before shared transfers. Its
+`run-<sha256>` child identifies the absolute remote run path. The generated
+submission checks that the reservation belongs to that run. Keep it through
+terminal scheduler state and until all processes using the workspace finish,
+including any child jobs. Release it only after checking transfer, scheduler
+and output evidence and deciding against any further submission for that run.
+[Release or reconcile a workspace reservation](hpc-troubleshooting.md#remote-workspace-reservation).
+
+The execute forms of `rp hpc sync workspace`, `rp hpc sync project` and
+`rp hpc sync data` use the same reservation with a unique `sync-<id>` child
+and release it after a successful sync. Use dedicated, disjoint workspaces
+for parallel runs. Coordinate any external roots shared by those workspaces
+separately. Manual commands, notebooks and other clients can still change
+shared files. Keep the inputs stable until every reader has finished.
 
 The run transfer lists the reviewed manifest and SLURM script, plus
 `execute.sh` for tabular workflows or the filtered TSV for a
@@ -680,6 +697,13 @@ blocks another stage or submission at that local run path, even after a
 status reset. The ID can exist in other run directories. This protection
 assumes all clients use the same persistent local
 run storage and preserve its records.
+
+For staged runs, the generated command creates `.submission-attempt` in the
+remote run directory immediately before calling SLURM. If the entry already
+exists, the command stops before a second scheduler call. Keep it if dispatch
+or the reply is uncertain. Notebook submission instead reserves a fresh
+remote run directory before streaming its script. Use the current generated
+commands and preserve both local and remote evidence.
 
 The `submitted` status records the acknowledged job ID and, when supplied,
 the cluster. For runs with a manifest, live status and the proposed
@@ -782,12 +806,12 @@ env PATH="/tmp/research-platform-venv/bin:$PATH" \
     rp hpc pull --run-id demo-submit --execute
 ```
 
-That command uses merge-oriented `rsync -az` to pull the full remote run
-directory into `artifacts/runs/demo-submit/hpc/pulled`. It does not establish
-terminal scheduler success or transactionally promote and attest a complete
-result. If you
-provide `--subpath` but omit `--destination`, the default local destination becomes
-`artifacts/runs/demo-submit/hpc/pulled/<subpath>`.
+The full pull publishes to `artifacts/runs/demo-submit/hpc/pulled`.
+With `--subpath` and no `--destination`, the files appear at that subpath
+inside a fresh `hpc/pulled` tree. The command uses merge-oriented `rsync -az`
+only in private staging. After a successful transfer and local file checks,
+it publishes the new tree. Plan output leaves run records untouched. Use
+the CLI to execute so the transfer goes through private staging.
 
 Clearly labeled fMRIPost-AROMA example:
 
@@ -829,10 +853,11 @@ env PATH="/tmp/research-platform-venv/bin:$PATH" \
       --execute
 ```
 
-The high-level pull command still requires `--execute` before any transfer
-happens. Preserve failed remote and local evidence, choose a reviewed private
-destination, and inspect the retrieved inventory; retrying `rsync` is not a
-transactional recovery guarantee.
+Inspect the retrieved inventory and check that it matches the intended
+scheduler output. A successful pull has not atomically captured a changing
+remote tree, and the CLI provides no end-to-end digest receipt. For
+interrupted-transfer recovery and destination conflicts, see
+[Pull Outputs](hpc-troubleshooting.md#pull-outputs).
 
 Clearly labeled DeepPrep example:
 
@@ -887,9 +912,8 @@ rp run submit preprocess bids \
   --execute
 ```
 
-After separately establishing terminal scheduler state, retrieve into a
-reviewed private destination. Retrieval is a merge-oriented transfer, not
-transactional publication:
+After independently establishing terminal scheduler success, retrieve the
+focused result into a fresh private destination:
 
 ```bash
 rp hpc pull \

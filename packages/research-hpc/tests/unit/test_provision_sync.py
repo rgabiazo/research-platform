@@ -57,7 +57,7 @@ class ProvisionSyncTests(unittest.TestCase):
         )
         submit = build_submit_plan(manifest=manifest, status={})
         self.assertEqual(submit["submit_command"], reviewed["submit_command"])
-        self.assertEqual(submit["submit_command"][-1], "cd '/cluster/root with spaces' && sbatch --parsable submit.sbatch")
+        self.assertEqual(submit["submit_command"][-1], "cd '/cluster/root with spaces' && mkdir .submission-attempt && sbatch --parsable submit.sbatch")
         self.assertEqual(reviewed["prepare_commands"][0][-1], "mkdir -p /cluster && mkdir '/cluster/root with spaces'")
 
     def test_stage_connection_requires_one_ssh_and_rsync_host(self):
@@ -549,7 +549,7 @@ class ProvisionSyncTests(unittest.TestCase):
         self.assertTrue(plan["progress"])
         self.assertEqual(plan["pull_command"][0], "rsync")
         self.assertIn("--progress", plan["pull_command"])
-        self.assertEqual(plan["local_files_written"], [str(run_root / "hpc" / "pull-plan.yaml")])
+        self.assertEqual(plan["local_files_written"], [])
         self.assertTrue(local_files_exist)
 
     def test_pull_plan_with_subpath_defaults_destination_under_pulled_tree(self) -> None:
