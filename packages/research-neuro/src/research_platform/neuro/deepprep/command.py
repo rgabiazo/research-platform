@@ -272,21 +272,54 @@ def resolve_container_profile(profile_block: Mapping[str, Any], *, mode: str) ->
     return profile
 
 
-def _resolve_profile(profile_block: Mapping[str, Any], *, mode: str) -> tuple[dict[str, Any], dict[str, str]]:
+def _profile_backend(profile_block: Mapping[str, Any], *, mode: str) -> str:
     if not isinstance(profile_block, Mapping):
         raise ValueError("DeepPrep runtime profile must be a mapping.")
     container_block = profile_block.get("container", {})
     if not isinstance(container_block, Mapping):
         raise ValueError("DeepPrep container must be a mapping.")
+    if container_block.get("enabled", True) is not True:
+        raise ValueError("DeepPrep requires a container. Omit container.enabled or set it to unquoted true.")
     backend = _optional_value(profile_block.get("execution_backend"))
+    if "execution_backend" in profile_block and not backend:
+        raise ValueError("Set DeepPrep execution_backend to a runtime name or omit it for the default.")
     declared = _optional_value(container_block.get("backend"))
+    if "backend" in container_block and not declared:
+        raise ValueError("Set DeepPrep container.backend to a runtime name or omit it.")
     if backend and declared and declared != backend:
         raise ValueError("DeepPrep container.backend and execution_backend must agree.")
     backend = backend or declared or (DEFAULT_HPC_BACKEND if mode == "slurm" else DEFAULT_LOCAL_BACKEND)
     if backend not in _SUPPORTED_BACKENDS:
         supported = ", ".join(sorted(_SUPPORTED_BACKENDS))
         raise ValueError(f"Unsupported DeepPrep execution backend {backend!r}. Expected one of: {supported}.")
+    return backend
 
+
+def validate_runtime_profile(profile_block: Mapping[str, Any], *, mode: str) -> None:
+    backend = _profile_backend(profile_block, mode=mode)
+    environment = profile_environment(profile_block.get("environment", {}), tool="DeepPrep")
+    nextflow = _resolve_nextflow_config(profile_block.get("nextflow", {}), backend=backend)
+    if backend != "docker":
+        _check_nextflow_environment(nextflow, environment, defer_expansion=True)
+
+
+def _check_nextflow_environment(
+    nextflow: Mapping[str, str], environment: Mapping[str, str], *, defer_expansion: bool = False,
+) -> None:
+    home = nextflow["container_home"]
+    check_apptainer_environment({"NXF_HOME": home, **environment})
+    override = environment.get("NXF_HOME", home).strip()
+    if defer_expansion and "${" in override:
+        override = home  # Recheck after resolution on the execution host.
+    if nextflow["enabled"] == "true" and (home != DEFAULT_NEXTFLOW_CONTAINER_HOME or override != home):
+        raise ValueError(
+            f"Nextflow staging requires NXF_HOME and nextflow.container_home to use {DEFAULT_NEXTFLOW_CONTAINER_HOME}."
+        )
+
+
+def _resolve_profile(profile_block: Mapping[str, Any], *, mode: str) -> tuple[dict[str, Any], dict[str, str]]:
+    backend = _profile_backend(profile_block, mode=mode)
+    container_block = profile_block.get("container", {})
     image_setting = _resolve_config_text if backend == "docker" else cache.cache_setting
     image = image_setting(container_block.get("image")) or image_setting(profile_block.get("image")) or DEFAULT_IMAGE
     source = cache.cache_setting(container_block.get("source_image"))
@@ -295,17 +328,10 @@ def _resolve_profile(profile_block: Mapping[str, Any], *, mode: str) -> tuple[di
     name = cache.image_name(container_block.get("image_name"))
     if name is None:
         name = DEFAULT_APPTAINER_IMAGE_NAME if image == DEFAULT_IMAGE else _derive_container_image_name(image)
-    nextflow = _resolve_nextflow_config(profile_block.get("nextflow"), backend=backend)
+    nextflow = _resolve_nextflow_config(profile_block.get("nextflow", {}), backend=backend)
     environment = _resolve_environment(profile_block.get("environment", {}))
     if backend != "docker":
-        home = nextflow["container_home"]
-        check_apptainer_environment({"NXF_HOME": home, **environment})
-        if nextflow["enabled"] == "true" and (
-            home != DEFAULT_NEXTFLOW_CONTAINER_HOME or environment.get("NXF_HOME", home) != home
-        ):
-            raise ValueError(
-                f"Nextflow staging requires NXF_HOME and nextflow.container_home to use {DEFAULT_NEXTFLOW_CONTAINER_HOME}."
-            )
+        _check_nextflow_environment(nextflow, environment)
     return {
         "backend": backend,
         "image": image,
@@ -317,10 +343,9 @@ def _resolve_profile(profile_block: Mapping[str, Any], *, mode: str) -> tuple[di
     }, environment
 
 
-def _resolve_nextflow_config(value: Any, *, backend: str) -> dict[str, str]:
-    if value is not None and not isinstance(value, Mapping):
+def _resolve_nextflow_config(payload: Any, *, backend: str) -> dict[str, str]:
+    if not isinstance(payload, Mapping):
         raise ValueError("DeepPrep nextflow must be a mapping.")
-    payload = value or {}
     setting = payload.get("enabled")
     if setting is not None and str(setting).strip().lower() not in {"true", "1", "on", "yes", "false", "0", "off", "no"}:
         raise ValueError("Set nextflow.enabled to true or false.")

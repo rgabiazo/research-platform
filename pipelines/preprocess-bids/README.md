@@ -62,6 +62,10 @@ project supplies a complete executable imaging dataset, and no live-cluster
 validation has been accepted. Adapter presence, a rendered plan, or mocked
 execution evidence does not change that support boundary.
 
+DeepPrep uses the selected profile's `environment` inside its container.
+fMRIPost-AROMA does not support profile environment overrides. Move job
+variables to `compute.slurm.environment` and [regenerate your plan](../../docs/how-to/hpc-setup.md#bids-tool-environments).
+
 DeepPrep and fMRIPost-AROMA request read-only mounts for raw inputs,
 input derivatives, filters and license files where applicable. Output,
 work and TemplateFlow mounts remain writable. Choose host and container

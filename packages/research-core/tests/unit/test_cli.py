@@ -1084,6 +1084,144 @@ class CoreCliTests(unittest.TestCase):
 
         return workspace / "artifacts/runs", batch, cli
 
+    def _bids_profile_fixture(self, *, deep=True, target_default=None):
+        self.enterContext(mock.patch.object(core_cli, "_load_default_hpc_settings", return_value=None))
+        for module in ("cli", "config"):
+            target = f"research_platform.core.{module}.apply_hpc_target_defaults"
+            self.enterContext(mock.patch(target, return_value=target_default))
+        runs, batch, cli = self._bids_submission_fixture()
+        config = batch.parents[2] / "config"
+        prep = load_yaml(config / "preprocessing.yaml")
+        if deep:
+            dataset = load_yaml(config / "dataset.yaml", resolve_env=False)
+            del dataset["dataset"]["input_derivative"]
+            write_yaml(config / "dataset.yaml", dataset)
+            prep["preprocessing"].update(
+                tool="deepprep", tool_adapter="research_platform.neuro.deepprep.adapter:DeepPrepAdapter",
+                inputs={"fs_license_file": "example"}, tool_options={}, runtime_profile="custom",
+            )
+            batch.write_text("subject_id\ttask_id\nsub-001\ttask-rest\n")
+            write_yaml(config / "preprocessing.yaml", prep)
+        compute = load_yaml(config / "compute.yaml", resolve_env=False)["compute"]
+        compute["slurm"]["environment"] = {"TMPDIR": "/host/tmp", "LAB_CACHE": "/host/cache"}
+        return runs, config / "compute.yaml", compute, cli
+
+    def test_bids_profile_preserves_job_settings_in_slurm_and_preparation(self):
+        runs, path, compute, cli = self._bids_profile_fixture()
+        block = {
+            "execution_backend": "apptainer", "environment": {"TMPDIR": "/tool/tmp", "LABEL": "inside"},
+            "modules": "apptainer", "pre_activate_commands": "export SITE=ready",
+            "prepare_directories": ["/host/prepare"],
+        }
+        compute["tool_profiles"] = {"custom": {"slurm": block}}
+        write_yaml(path, {"compute": compute})
+        self.assertEqual(cli("slurm", "profile")[0], 0)
+        plan = load_yaml(runs / "profile/run-manifest.yaml")
+        self.assertEqual(plan["tool"]["runtime_profile"], {"name": "custom", "config": {"slurm": block}})
+        scripts = [(runs / "profile/submit.sbatch").read_text()]
+        profile = mock.Mock(role="login")
+        profile.name = "site"
+        with (
+            mock.patch.object(core_cli, "_load_hpc_profile", return_value=(profile, Path("example.yaml"), "login")),
+            mock.patch.object(core_cli, "build_ssh_command", return_value=["ssh", "site"]) as ssh,
+        ):
+            for command in (["container", "prepare"], ["prepare-container"]):
+                self.assertEqual(self._run_cli_for_workspace(
+                    ["hpc", *command, "--project", "test-bids"], workspace_root=runs.parents[1],
+                    artifact_root=runs.parent, extra_env=SLURM_ROOTS,
+                )[0], 0)
+                scripts.append(ssh.call_args.kwargs["remote_command"])
+        for index, script in enumerate(scripts):
+            with self.subTest(index=index):
+                for fragment in ("/host/tmp", "/host/cache", "module load apptainer", "export SITE=ready", "/host/prepare"):
+                    self.assertIn(fragment, script)
+                self.assertNotIn("/tool/tmp", script)
+                self.assertNotIn("LABEL=", script)
+
+    def test_bids_profile_invalid_declarations_fail_before_render(self):
+        runs, path, compute, cli = self._bids_profile_fixture()
+        invalid = [
+            [], {"other": {}}, {"custom": []}, {"custom": {"slurm": []}}, {"custom": {"local": None}},
+            {"custom": {"slurm": {"container": {"enabled": False}}}},
+            {"custom": {"slurm": {"execution_backend": None}}},
+            {"custom": {"slurm": {"execution_backend": " "}}},
+            {"custom": {"slurm": {"environment": {"NXF_HOME": "/other"}}}},
+            {"custom": {"slurm": {"nextflow": None}}},
+            {"custom": {"slurm": {"nextflow": {"container_home": "/other"}}}},
+            {"custom": {"slurm": {"nextflow": {"enabled": "maybe"}}}},
+        ]
+        invalid.extend({"custom": {"slurm": {"environment": env}}} for env in (
+            [], {"": "val"}, {"K": ""}, {"K": "a", " K": "b"}, {" K ": "x"}, {"K": []}, {"A B": "x"}, {"K": "x,y"},
+        ))
+        invalid.extend({"custom": {"slurm": {key: value}}} for key, value in (
+            ("modules", [""]), ("modules", {"site": True}), ("modules", [42]),
+            ("pre_activate_commands", False), ("pre_activate_commands", ["cmd", None]),
+            ("prepare_directories", "/scratch"), ("prepare_directories", [False]),
+        ))
+        for index, profiles in enumerate(invalid):
+            # JSON preserves padded keys verbatim for the configuration reader.
+            path.write_text(json.dumps({"compute": compute | {"tool_profiles": profiles}}))
+            with self.subTest(profiles=profiles):
+                with self.assertRaisesRegex(SystemExit, "tool_profiles|environment") as error:
+                    cli("slurm", f"invalid-{index}")
+                self.assertNotIn("input_derivative", str(error.exception))
+        self.assertFalse(runs.exists())
+        write_yaml(path, {"compute": compute | {"tool_profiles": {"custom": {"local": {}}}}})
+        self.assertEqual(cli("plan", "local")[0], 0)
+        block = {"nextflow": {"enabled": False}, "environment": {"NXF_HOME": "/other"}}
+        write_yaml(path, {"compute": compute | {"tool_profiles": {"custom": {"slurm": block}}}})
+        self.assertEqual(cli("slurm", "disabled")[0], 0)
+
+    def test_bids_profile_host_names_cannot_alias(self):
+        _, path, compute, cli = self._bids_profile_fixture()
+        for index, settings in enumerate(({" TMPDIR ": "x"}, {"TMPDIR": "a", " TMPDIR ": "b"})):
+            compute["slurm"]["environment"] = settings
+            path.write_text(json.dumps({"compute": compute}))
+            with self.subTest(settings=settings), self.assertRaisesRegex(SystemExit, "environment"):
+                cli("slurm", f"bad-{index}")
+
+    def test_bids_profile_target_preserves_invalid_overrides_for_validation(self):
+        target = {"name": "example", "slurm": {"environment": {"TMPDIR": "/site", "SITE": "ready"}}}
+        runs, path, compute, cli = self._bids_profile_fixture(target_default=target)
+        invalid = ({"TMPDIR": "/first", " TMPDIR ": "/second"}, {"TMPDIR": ""}, {"TMPDIR": []})
+        for index, settings in enumerate(invalid):
+            compute["slurm"]["environment"] = settings
+            path.write_text(json.dumps({"compute": compute}))
+            with self.subTest(settings=settings), self.assertRaisesRegex(SystemExit, "environment"):
+                cli("slurm", f"bad-{index}")
+        compute["slurm"]["environment"] = {"TMPDIR": "/project"}
+        write_yaml(path, {"compute": compute})
+        self.assertEqual(cli("slurm", "override")[0], 0)
+        script = (runs / "override/submit.sbatch").read_text()
+        self.assertIn('export TMPDIR="/project"', script)
+        self.assertIn('export SITE="ready"', script)
+
+    def test_bids_profile_aroma_requires_host_settings_in_compute(self):
+        runs, path, compute, cli = self._bids_profile_fixture(deep=False)
+        compute["tool_profiles"] = {"other": {"slurm": {"environment": {"NOTE": "unrelated"}}}}
+        write_yaml(path, {"compute": compute})
+        self.assertEqual(cli("slurm", "unrelated")[0], 0)
+        self.assertNotIn("NOTE=", (runs / "unrelated/submit.sbatch").read_text())
+        setup = {"modules": ["apptainer"], "pre_activate_commands": ["export SITE=ready"]}
+        compute["tool_profiles"]["fmripost_aroma"] = {"slurm": setup}
+        write_yaml(path, {"compute": compute})
+        self.assertEqual(cli("slurm", "setup")[0], 0)
+        script = (runs / "setup/submit.sbatch").read_text()
+        self.assertIn("module load apptainer", script)
+        self.assertIn("export SITE=ready", script)
+        compute["tool_profiles"]["fmripost_aroma"] = {"slurm": {"environment": {"LABEL": "inside"}}}
+        write_yaml(path, {"compute": compute})
+        with self.assertRaisesRegex(SystemExit, "compute.slurm.environment"):
+            cli("slurm", "unsupported")
+        for key, value in (
+            ("execution_backend", "singularity"), ("image", "demo.sif"),
+            ("container", {"enabled": False}), ("nextflow", {"enabled": True}),
+        ):
+            compute["tool_profiles"]["fmripost_aroma"] = {"slurm": {key: value}}
+            write_yaml(path, {"compute": compute})
+            with self.subTest(key=key), self.assertRaisesRegex(SystemExit, "RP_FMRIPOST_AROMA"):
+                cli("slurm", f"unsupported-{key}")
+
     def test_bids_requires_a_profile_before_planning_or_discovery(self):
         runs, batch, cli = self._bids_submission_fixture()
         for mode, extra in (

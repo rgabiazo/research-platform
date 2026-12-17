@@ -44,6 +44,20 @@ class FmripostAromaAdapter:
     def compact_batch_columns(tool_options: dict[str, Any]) -> tuple[str, ...]:
         return ("subject_id", "session_id")
 
+    @staticmethod
+    def validate_runtime_profile(profile: dict[str, Any], *, mode: str) -> None:
+        if profile.get("environment"):
+            raise ValueError(
+                "fMRIPost-AROMA does not support tool profile environment overrides. "
+                "Move SLURM job variables to compute.slurm.environment."
+            )
+        for key in ("execution_backend", "container", "image", "nextflow"):
+            if key in profile and profile[key] != {}:
+                raise ValueError(
+                    f"fMRIPost-AROMA does not use profile {key}. Set RP_FMRIPOST_AROMA_{mode.upper()}_BACKEND "
+                    "and image variables in the execution host environment."
+                )
+
     def tool_name(self) -> str:
         return "fmripost_aroma"
 

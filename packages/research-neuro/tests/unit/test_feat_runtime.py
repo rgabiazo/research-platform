@@ -345,11 +345,12 @@ class FeatRuntimeBackendTests(unittest.TestCase):
             args, _, _ = self.timing_batch()
             profile = {
                 "execution_backend": backend, "environment": {"SCRATCH": "/configured"},
-                "container": {
+            }
+            if backend != "native":
+                profile["container"] = {
                     "enabled": True, "image": "docker://example/fsl:1",
                     "image_root": "$SCRATCH/images", "pull_mode": "if_missing",
-                },
-            }
+                }
             args["manifest"]["tool"]["runtime_profile"]["config"]["local"] = profile
             with (
                 self.subTest(backend=backend),

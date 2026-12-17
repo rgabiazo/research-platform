@@ -1566,8 +1566,10 @@ inside the selected container. Use distinct shell variable names with
 nonempty values. `FSLOUTPUTTYPE` defaults to `NIFTI_GZ` (`.nii.gz`) and
 also supports `NIFTI` (`.nii`). For Apptainer or Singularity, set
 `container.enabled` to the YAML boolean `true` without quotes and avoid
-commas in values because they separate assignments. Set variables for
-host image paths in the launch environment.
+commas in values because they separate assignments. For native FEAT
+(the default if `execution_backend` is absent), omit `container.enabled`
+or set it to unquoted `false`. Put SLURM job variables such as host cache
+paths in `compute.slurm.environment` and regenerate existing plans.
 
 These are planning checks. Review the actual outputs, logs and diagnostics.
 A file, report or successful process exit alone cannot establish valid completion
@@ -1612,13 +1614,15 @@ command -v apptainer >/dev/null || {
   echo "Make Apptainer available using this site's documented method." >&2
   exit 1
 }
-apptainer pull fsl_6.0.7.4.sif docker://vnmd/fsl_6.0.7.4:latest
+apptainer pull fsl_6.0.7.4.sif docker://vnmd/fsl_6.0.7.4:latest || exit 1
 apptainer exec "$RP_REMOTE_CONTAINER_ROOT/fsl_6.0.7.4.sif" fslversion
 ```
 
-The manual pull writes directly to the destination. The normal
-`bids_analysis_container_prep` step can reuse that file, saving the time
-of the first image build during the FEAT run.
+The manual pull writes directly to the destination. If it fails, treat
+any remaining file as untrusted. Preserve it for diagnosis and choose
+a fresh destination in your profile before retrying. The normal
+`bids_analysis_container_prep` step can reuse a nonempty file even
+if the download stopped early.
 
 Automatic identity binds:
 

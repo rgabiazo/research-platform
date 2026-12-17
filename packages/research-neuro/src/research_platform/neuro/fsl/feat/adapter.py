@@ -25,7 +25,7 @@ from .selection import (
     portable_analysis_inputs,
     validate_input_patterns,
 )
-from ..common import resolve_reference_path
+from ..common import resolve_fsl_runtime_settings, resolve_reference_path
 
 _AUTO_TEMPLATE = "auto"
 _GENERIC_TEMPLATE = "generic"
@@ -43,6 +43,13 @@ _SUPPORTED_SCAFFOLD_TEMPLATES = frozenset(
 
 class FeatAnalysisAdapter:
     configure_first_level_inputs = staticmethod(configure_first_level_inputs)
+
+    @staticmethod
+    def validate_runtime_profile(profile: Mapping[str, Any], *, mode: str) -> None:
+        _, environment = resolve_fsl_runtime_settings(profile, mode=mode)
+        output = environment.get("FSLOUTPUTTYPE", "NIFTI_GZ")
+        if "${" not in output and output not in ("NIFTI", "NIFTI_GZ"):
+            raise ValueError("Set FSLOUTPUTTYPE to NIFTI or NIFTI_GZ.")
 
     def validate_analysis_stage(self, *, stage: Mapping[str, Any], inputs: Mapping[str, Any]) -> None:
         design_settings(stage.get("settings", {}))

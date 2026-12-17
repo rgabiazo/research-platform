@@ -3418,6 +3418,15 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                     with self.subTest(route=route, args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                         parser.parse_args(route + args)
 
+    def test_bids_profile_preparation_refuses_malformed_wrappers(self):
+        aroma = {"slice": "bids", "preprocessing": {"tool": "fmripost_aroma"}}
+        with self.assertRaisesRegex((ValueError, SystemExit), "AROMA"):
+            _resolve_project_container_prepare_spec(context=aroma, backend_override="apptainer", image_override="demo.sif")
+        base = {"slice": "bids", "preprocessing": {"tool": "deepprep"}, "runtime_profile_name": "custom"}
+        for profile in (None, [], {"slurm": []}, {"slurm": None}, {"slurm": {"container": []}}):
+            with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, "profile|container"):
+                _resolve_project_container_prepare_spec(context=base | {"runtime_profile": profile})
+
     def test_hpc_container_prepare_invalid_plan_stops_before_ssh(self):
         context = {"slice": "bids", "runtime_profile": {"slurm": {"execution_backend": "apptainer",
                    "container": {"image": "docker://example", "image_name": "../unsafe"}}}}

@@ -282,6 +282,15 @@ class DeepPrepScopeTests(unittest.TestCase):
                 self.plan()
         self.assertFalse((self.root / "out").exists())
 
+    def test_nextflow_requires_a_mapping_when_supplied(self):
+        from research_platform.neuro.deepprep.command import resolve_container_profile
+
+        with self.assertRaisesRegex(ValueError, "nextflow"):
+            resolve_container_profile({"nextflow": None}, mode="slurm")
+        self.assertEqual(resolve_container_profile({}, mode="slurm")["nextflow"]["enabled"], "true")
+        disabled = resolve_container_profile({"nextflow": {"enabled": False}}, mode="slurm")
+        self.assertEqual(disabled["nextflow"]["enabled"], "false")
+
     def test_invalid_runtime_profiles_never_fall_back_to_a_different_backend(self):
         for mode in ("local", "slurm", "plan", "slrum"):
             self.manifest["execution"]["mode"] = mode
@@ -295,15 +304,19 @@ class DeepPrepScopeTests(unittest.TestCase):
 
     def test_preparation_validates_resolved_environment_without_returning_it(self):
         from unittest.mock import patch
-        from research_platform.neuro.deepprep.command import resolve_container_profile
+        from research_platform.neuro.deepprep.command import resolve_container_profile, validate_runtime_profile
 
         with patch("research_platform.core.config.os") as config_os:
-            config_os.environ = {"HOME_IN_IMAGE": "/output/WorkDir/nextflow", "EXTRA": "x,NXF_HOME=/other"}
+            settings = {"environment": {"NXF_HOME": "${HOME_IN_IMAGE}", "LABEL": "inside"}}
+            config_os.environ = {"HOME_IN_IMAGE": "/other", "EXTRA": "x,NXF_HOME=/other"}
+            validate_runtime_profile(settings, mode="slurm")
+            with self.assertRaisesRegex(ValueError, "NXF_HOME"):
+                resolve_container_profile(settings, mode="slurm")
             for env in ([], None, {"A": "1", " A ": "2"}, {"BAD KEY": "x"},
                         {"K": "${EXTRA}"}, {"K": "one,two"}, {"NXF_HOME": "/other"}):
                 with self.subTest(env=env), self.assertRaises(ValueError):
                     resolve_container_profile({"environment": env}, mode="slurm")
-            settings = {"environment": {"NXF_HOME": "${HOME_IN_IMAGE}", "LABEL": "inside"}}
+            config_os.environ["HOME_IN_IMAGE"] = "/output/WorkDir/nextflow"
             profile = resolve_container_profile(settings, mode="slurm")
             self.assertNotIn("environment", profile)
             self.assertNotIn("inside", str(profile))
@@ -317,6 +330,19 @@ class DeepPrepScopeTests(unittest.TestCase):
             resolve_container_profile({"nextflow": {"enabled": False, "container_home": "/tmp,OTHER=x"}}, mode="slurm")
         docker = resolve_container_profile({"environment": {"NXF_HOME": "one,two"}}, mode="plan")
         self.assertEqual(docker["backend"], "docker")
+
+    def test_deepprep_profile_switch_cannot_disable_its_container(self):
+        from research_platform.neuro.deepprep.command import resolve_container_profile
+
+        for backend in ("docker", "apptainer", "singularity"):
+            for empty in ("", " ", None):
+                block = {"execution_backend": backend, "container": {"backend": empty}}
+                with self.subTest(backend=backend, empty=empty), self.assertRaisesRegex(ValueError, "container.backend"):
+                    resolve_container_profile(block, mode="local")
+            for value in (False, None, "true", "off", 1, 0, []):
+                block = {"execution_backend": backend, "container": {"enabled": value}}
+                with self.subTest(backend=backend, value=value), self.assertRaisesRegex(ValueError, "enabled"):
+                    resolve_container_profile(block, mode="local")
 
     def test_managed_container_settings_leave_launcher_environment_alone(self):
         from subprocess import CompletedProcess

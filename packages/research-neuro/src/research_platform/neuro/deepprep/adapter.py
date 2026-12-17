@@ -7,7 +7,7 @@ from typing import Any, Mapping
 
 from research_platform.utils.text import optional_text as _optional_text
 
-from .command import build_runtime_plan, compact_batch_columns, output_data_name
+from .command import build_runtime_plan, compact_batch_columns, output_data_name, validate_runtime_profile
 from .scope import resolve_scope, runtime_units, validate_tool_options
 from .selection import discover_batch_rows, expected_remote_input_files, expected_remote_input_pairs
 
@@ -19,6 +19,7 @@ class DeepPrepAdapter:
         "including any additional files on the execution host."
     )
     compact_batch_columns = staticmethod(compact_batch_columns)
+    validate_runtime_profile = staticmethod(validate_runtime_profile)
 
     def tool_name(self) -> str:
         return "deepprep"

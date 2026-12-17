@@ -10851,19 +10851,24 @@ def _resolve_project_container_prepare_spec(
 ) -> dict[str, str]:
     if context.get("slice") != "bids":
         raise SystemExit("HPC container preparation currently supports BIDS projects.")
-    runtime_profile = context.get("runtime_profile")
+    runtime_profile = context.get("runtime_profile", {})
     if not isinstance(runtime_profile, dict):
-        runtime_profile = {}
+        raise ValueError("Set the runtime profile to a mapping.")
     slurm_profile = runtime_profile.get("slurm", {})
     if not isinstance(slurm_profile, dict):
-        slurm_profile = {}
+        raise ValueError("Set the runtime profile's slurm section to a mapping.")
     container = slurm_profile.get("container", {})
     if not isinstance(container, dict):
-        container = {}
+        raise ValueError("Set the runtime profile's slurm.container to a mapping.")
     nextflow = slurm_profile.get("nextflow", {})
     if not isinstance(nextflow, dict):
-        nextflow = {}
+        raise ValueError("Set the runtime profile's slurm.nextflow to a mapping.")
     tool = context.get("preprocessing", {}).get("tool") or context.get("runtime_profile_name")
+    if tool == "fmripost_aroma":
+        raise ValueError(
+            "Use the fMRIPost-AROMA workflow for image preparation. "
+            "Set RP_FMRIPOST_AROMA_SLURM_BACKEND in the job environment."
+        )
     if tool == "deepprep":
         try:
             from research_platform.neuro.deepprep.command import resolve_container_profile
@@ -11098,7 +11103,7 @@ def _build_context(
             context["batch"]["source_sha256"] = table.source_sha256
         context["tool_adapter"] = adapter
         requires_input_derivative = adapter.requires_input_derivative()
-        runtime_profile_name = str(preprocessing.get("runtime_profile") or preprocessing.get("tool") or "").strip()
+        runtime_profile_name = preprocessing.get("runtime_profile", preprocessing["tool"])
         runtime_profile = _resolve_analysis_runtime_profile(compute, runtime_profile_name)
         context["runtime_profile_name"] = runtime_profile_name
         context["runtime_profile"] = runtime_profile
@@ -11395,28 +11400,17 @@ def _default_context_batch_name(context: dict[str, Any]) -> str | None:
 
 
 def _resolve_analysis_runtime_profile(compute: dict[str, Any], runtime_profile_name: str) -> dict[str, Any]:
-    tool_profiles = compute.get("tool_profiles", {})
-    if not isinstance(tool_profiles, dict):
-        return {}
-    profile = tool_profiles.get(runtime_profile_name, {})
-    return dict(profile) if isinstance(profile, dict) else {}
+    return dict(compute.get("tool_profiles", {}).get(runtime_profile_name, {}))
 
 
 def _merge_analysis_runtime_profile_compute(compute: dict[str, Any], runtime_profile: dict[str, Any]) -> dict[str, Any]:
     merged_compute = dict(compute)
     merged_slurm = dict(compute.get("slurm", {})) if isinstance(compute.get("slurm"), dict) else {}
-    profile_slurm = runtime_profile.get("slurm", {}) if isinstance(runtime_profile.get("slurm"), dict) else {}
-
-    if profile_slurm.get("modules") is not None:
-        merged_slurm["modules"] = list(profile_slurm.get("modules", []))
-    if profile_slurm.get("pre_activate_commands") is not None:
-        merged_slurm["pre_activate_commands"] = list(profile_slurm.get("pre_activate_commands", []))
-    if isinstance(profile_slurm.get("environment"), dict):
-        environment = dict(merged_slurm.get("environment", {})) if isinstance(merged_slurm.get("environment"), dict) else {}
-        environment.update(profile_slurm["environment"])
-        merged_slurm["environment"] = environment
-    if profile_slurm.get("prepare_directories") is not None:
-        merged_slurm["prepare_directories"] = list(profile_slurm.get("prepare_directories", []))
+    profile_slurm = runtime_profile.get("slurm", {})
+    # The tool launcher consumes profile environment assignments from the manifest.
+    for key in ("modules", "pre_activate_commands", "prepare_directories"):
+        if profile_slurm.get(key) is not None:
+            merged_slurm[key] = profile_slurm[key]
     merged_compute["slurm"] = merged_slurm
     return merged_compute
 

@@ -429,7 +429,7 @@ def apply_hpc_target_defaults_to_compute_document(
     if target_default is None or not isinstance(compute_document, dict):
         return compute_document
     compute_config = compute_document.get("compute")
-    if compute_config is not None and not isinstance(compute_config, dict):
+    if not _can_merge_compute_runtime_defaults(compute_config):
         return compute_document
 
     merged_document = dict(compute_document)
@@ -1153,13 +1153,49 @@ def _analysis_defaults(analysis: dict[str, Any]) -> tuple[str, str, str]:
     return stage, tool, model
 
 
-def _analysis_profile(tool: str, entry: dict[str, Any], compute: dict[str, Any]) -> str:
+def _validate_bids_runtime_profile(
+    compute: dict[str, Any], name: object, adapter: Any, *, explicit: bool = True,
+) -> None:
+    if not isinstance(name, str) or not name or name != name.strip() or not name.isprintable():
+        raise ConfigurationParseError("Set runtime_profile to a nonempty name without outer whitespace.")
+    profiles = compute.get("tool_profiles", {})
+    if not isinstance(profiles, dict):
+        raise ConfigurationParseError("Set compute.tool_profiles to a mapping in config/compute.yaml.")
+    profile = profiles.get(name, None if explicit and "tool_profiles" in compute else {})
+    if not isinstance(profile, dict):
+        raise ConfigurationParseError(f"Define compute.tool_profiles.{name} as a mapping in config/compute.yaml.")
+    if adapter is None:
+        return  # Only the selected tool needs its mode settings validated.
+    validate = getattr(adapter, "validate_runtime_profile", None)
+    for mode in ("local", "slurm"):
+        if mode not in profile:
+            continue
+        block = profile[mode]
+        label = f"compute.tool_profiles.{name}.{mode}"
+        if not isinstance(block, dict):
+            raise ConfigurationParseError(f"Set {label} to a mapping.")
+        environment = block.get("environment", {})
+        if not isinstance(environment, dict):
+            raise ConfigurationParseError(f"Set {label}.environment to a mapping.")
+        if any(not isinstance(key, str) or not _ENVIRONMENT_NAME_PATTERN.fullmatch(key) for key in environment):
+            raise ConfigurationParseError(f"Use distinct variable names without whitespace in {label}.environment.")
+        if mode == "slurm":
+            for key in ("modules", "pre_activate_commands", "prepare_directories"):
+                values = block.get(key, [])
+                if isinstance(values, str) and key != "prepare_directories":
+                    values = [values]
+                if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
+                    raise ConfigurationParseError(f"Set {label}.{key} to a list of nonempty strings.")
+        if callable(validate):
+            try:
+                validate(block, mode=mode)
+            except ValueError as exc:
+                raise ConfigurationParseError(f"Check {label}. {exc}") from exc
+
+
+def _analysis_profile(tool: str, entry: dict[str, Any], compute: dict[str, Any], adapter: Any = None) -> str:
     name = _analysis_name(entry.get("runtime_profile"), f"tools.{tool}.runtime_profile")
-    profiles = compute.get("tool_profiles")
-    if "tool_profiles" in compute and (not isinstance(profiles, dict) or not isinstance(profiles.get(name), dict)):
-        raise ConfigurationParseError(
-            f"config/compute.yaml compute.tool_profiles must define {name!r} for analysis.tools.{tool}."
-        )
+    _validate_bids_runtime_profile(compute, name, adapter)
     return name
 
 
@@ -1251,7 +1287,7 @@ def resolve_analysis_setup(
         "analysis_model_ref": model,
         "analysis_model": _selected_analysis_model(models, model, adapter),
         "tool_adapter": adapter,
-        "runtime_profile_name": _analysis_profile(tool, entry, compute) if compute is not None else None,
+        "runtime_profile_name": _analysis_profile(tool, entry, compute, adapter) if compute is not None else None,
     }
 
 
@@ -1316,10 +1352,13 @@ def validate_project_bundle(
         if preprocessing and preprocessing.get("tool_adapter") is not None:
             try:
                 preprocessing_adapter = load_bids_tool_adapter(preprocessing)
+                bids_requires_input_derivative = preprocessing_adapter.requires_input_derivative()
+                _validate_bids_runtime_profile(
+                    compute, preprocessing.get("runtime_profile", preprocessing.get("tool")),
+                    preprocessing_adapter, explicit="runtime_profile" in preprocessing,
+                )
             except ValueError as exc:
                 errors.append(str(exc))
-            else:
-                bids_requires_input_derivative = preprocessing_adapter.requires_input_derivative()
         if analysis:
             bids_requires_input_derivative = True
         if bids_requires_input_derivative:
@@ -1535,17 +1574,12 @@ def validate_project_bundle(
                 remote_root=resolve_bids_remote_dataset_root(bundle),
             )
         )
-        if bids_requires_input_derivative:
-            merge_derivative_root = required_paths.get("input derivative root")
-            if merge_derivative_root is None and dataset.get("input_derivative") is not None:
-                merge_derivative_root = resolve_bids_input_derivative_root(bundle, root=resolved_root)
+        if "input derivative root" in required_paths:
             merge_validation_roots.append(
                 build_data_root_spec(
                     "input-derivative-root",
-                    merge_derivative_root,
-                    remote_root=resolve_bids_remote_input_derivative_root(bundle)
-                    if dataset.get("input_derivative") is not None
-                    else None,
+                    required_paths["input derivative root"],
+                    remote_root=resolve_bids_remote_input_derivative_root(bundle),
                 )
             )
     elif slice_name == "tabular":
@@ -2034,10 +2068,9 @@ def _normalize_raw_string_mapping(value: Any, *, label: str) -> dict[str, str]:
         raise ValueError(f"WORKSPACE.yaml {label} must contain a mapping of strings when declared.")
 
     normalized: dict[str, str] = {}
-    for raw_name, raw_value in value.items():
-        name = str(raw_name).strip()
-        if not _ENVIRONMENT_NAME_PATTERN.fullmatch(name):
-            raise ValueError(f"WORKSPACE.yaml {label} contains an invalid environment variable name: {raw_name}")
+    for name, raw_value in value.items():
+        if not isinstance(name, str) or not _ENVIRONMENT_NAME_PATTERN.fullmatch(name):
+            raise ValueError(f"WORKSPACE.yaml {label} contains an invalid environment variable name: {name!r}")
         if not isinstance(raw_value, str):
             raise ValueError(f"WORKSPACE.yaml {label}.{name} must contain a non-empty string.")
         normalized_value = raw_value.strip()

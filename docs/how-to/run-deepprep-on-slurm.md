@@ -125,11 +125,13 @@ staging by default. Prepare the jar before launching jobs. Setting
 `nextflow.enabled: false` skips both the preparation download and the
 per-unit copy. Check that your runtime can supply Nextflow in that case.
 
-The DeepPrep profile's `environment` mapping sets variables inside the
+DeepPrep always uses a container. Omit `container.enabled` or set it to
+unquoted `true`. The DeepPrep profile's `environment` mapping sets variables inside the
 container. Use distinct shell variable names and values that remain
 nonempty after expansion. Apptainer and Singularity treat commas as
 assignment separators, so omit commas from values. Docker accepts
-commas. Set host cache variables in the job environment.
+commas. Move host cache variables to `compute.slurm.environment` for
+both preparation and the job, then regenerate your plan.
 
 Use a separate `nextflow.host_home` and give `nextflow.version` and
 `nextflow.jar_name` one literal path component each. Leave

@@ -107,7 +107,7 @@ Operational notes:
 - `rp run slurm ...` writes the run manifest and renders `submit.sbatch` but does not submit.
 - `rp run submit preprocess bids` reuses the same manifest contract and renders local stage and submission plans without remote calls; `--execute` explicitly stages and submits them.
 - The `--execute` form of `rp run submit preprocess bids` stages the bootstrap payload needed for repo bootstrap on a fresh remote, including `ops/` and `packages/research-hpc`, so it no longer requires a separate `rp hpc sync workspace` just to make bootstrap assets available.
-- `compute.slurm.modules` and `compute.slurm.pre_activate_commands` remain the only runtime mechanism for remote environment setup in this workflow.
+- Use `compute.slurm.environment` for SLURM job exports, including host cache paths. The selected BIDS tool profile can override the job's `modules`, `pre_activate_commands` and `prepare_directories` lists.
 - Planned SLURM manifests can record generic `hpc.connection` metadata for a named SSH profile; stage/pull/submit resolve that profile inside `research-hpc` instead of depending on `hpc.ssh_host` alone.
 - `rp hpc bootstrap --run-id <run_id>` writes an opt-in remote bootstrap plan when the SLURM compute config declares `compute.slurm.bootstrap.enabled: true`.
 - `rp hpc bootstrap --run-id <run_id> --execute` explicitly runs that bootstrap plan over SSH; it is never run automatically.
@@ -141,6 +141,42 @@ Operational notes:
 - Apptainer-backed preprocessing runs materialize shared container images through a one-time workflow-managed prep step before subject-level fan-out.
 - Publish-back remains planning-only in this pass.
 
+### BIDS tool environments
+
+If you declare `compute.tool_profiles`, include a mapping for each
+explicit `runtime_profile` name. Preprocessing defaults to the tool name.
+You can omit the `slurm` block for local use. Planning checks both
+`local` and `slurm` mappings when present. In the `slurm` block, use
+lists of nonempty strings for setup. A single string also works for
+`modules` or `pre_activate_commands`. Use a list for `prepare_directories`.
+Use shell variable names such as `MY_CACHE`. Start with a letter or
+underscore and use only ASCII letters, digits and underscores.
+
+For DeepPrep and FEAT, omit `execution_backend` and `container.backend`
+to use the tool's defaults. When selecting a container, use the same
+runtime name for both fields if you specify both.
+
+Set `compute.tool_profiles.<name>.slurm.environment` for the DeepPrep
+container or the FEAT process (native or containerized). The launcher
+reads these assignments from the run manifest. They do not become job
+exports or host settings for `rp hpc container prepare`. For local runs,
+use the profile's `local.environment`.
+
+The fMRIPost-AROMA adapter reads backend and image variables on the
+execution host when it builds the runtime plan. Set
+`RP_FMRIPOST_AROMA_LOCAL_BACKEND` locally or
+`RP_FMRIPOST_AROMA_SLURM_BACKEND` in `compute.slurm.environment`.
+Use `RP_FMRIPOST_AROMA_IMAGE_REPOSITORY` and `RP_FMRIPOST_AROMA_IMAGE_TAG`
+in the same environment for a custom image. Leave backend, image,
+container, Nextflow and environment settings out of its tool profile.
+Use the workflow's preparation step for SLURM images. If you change
+these variables after planning, regenerate the runtime plan. The runner
+loads the saved JSON and keeps the choices recorded there.
+
+If you used a tool profile to set job variables, move those entries to
+`compute.slurm.environment`. Regenerate the plan with a fresh run ID
+and check the exports in `submit.sbatch` before submitting.
+
 ### Container cache requirements
 
 For DeepPrep, fMRIPost-AROMA and FEAT image preparation, use a trusted,
@@ -149,13 +185,13 @@ Bash, `mktemp -d`, Python 3 (`python3`) and a filesystem that supports hard
 links within each destination directory. The same requirements apply to
 Nextflow jar staging, including the copy into the DeepPrep work directory.
 
-Set `container.image_root` to a directory and `container.image_name` to one
+For DeepPrep and FEAT, set `container.image_root` to a directory and `container.image_name` to one
 literal filename. Put subdirectories and site variables such as `$CACHE_ROOT`
 or `${ROOT:-$CACHE_ROOT/site}` in the root. Avoid `..` components. Choose
 site variable names distinct from `RUNTIME_IMAGE`, `CONFIGURED_IMAGE`,
 `NEXTFLOW_JAR` and `IMAGE_SOURCE`, including in defaults. To use an
 existing image directly, specify its path in `container.image` with
-`pull_mode: never`. For login-node preparation, supply each override
+`pull_mode: never`. For DeepPrep login-node preparation, supply each override
 (`--backend`, `--image`, `--source-image`) at most once. Use a file path
 for `--image` and a registry URI for `--source-image`. Even with an existing
 DeepPrep image, retain `container.source_image` or supply `--source-image`

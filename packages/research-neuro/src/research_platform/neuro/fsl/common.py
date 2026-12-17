@@ -121,30 +121,29 @@ def infer_nvols_and_tr(
     return timing.nvols, timing.tr_seconds
 
 
-def resolve_fsl_runtime_backend(profile_config: Mapping[str, Any], *, mode: str) -> FslRuntimeBackendSpec:
-    profile_block = selected_profile(profile_config, mode)
-
-    execution_backend = _optional_text(profile_block.get("execution_backend")) or "native"
+def resolve_fsl_runtime_settings(profile_block: Mapping[str, Any], *, mode: str) -> tuple[str, dict[str, str]]:
+    execution_backend = _optional_text(profile_block.get("execution_backend", "native"))
     if execution_backend not in _SUPPORTED_FSL_EXECUTION_BACKENDS:
         supported = ", ".join(sorted(_SUPPORTED_FSL_EXECUTION_BACKENDS))
         raise ValueError(f"Unsupported FSL execution_backend {execution_backend!r}. Expected one of: {supported}.")
 
     environment = _normalize_environment(profile_block.get("environment", {}))
-    if execution_backend == "native":
-        return FslRuntimeBackendSpec(execution_backend=execution_backend, environment=environment)
-
-    check_apptainer_environment(environment)
     container_block = profile_block.get("container", {})
     if not isinstance(container_block, Mapping):
         raise ValueError(f"FSL {mode} runtime backend {execution_backend!r} requires a container mapping.")
 
-    enabled = container_block.get("enabled")
-    if enabled is not True:
+    if execution_backend == "native":
+        if container_block.get("enabled", False) is not False:
+            raise ValueError("For native FSL, omit container.enabled or set it to unquoted false.")
+        return execution_backend, environment
+
+    check_apptainer_environment(environment)
+    if container_block.get("enabled") is not True:
         raise ValueError(
             f"FSL {mode} runtime backend {execution_backend!r} requires container.enabled=true as an unquoted boolean."
         )
 
-    container_backend = _optional_text(container_block.get("backend")) or execution_backend
+    container_backend = _optional_text(container_block.get("backend", execution_backend))
     if container_backend not in _SUPPORTED_FSL_EXECUTION_BACKENDS - {"native"}:
         raise ValueError(
             f"FSL {mode} container.backend {container_backend!r} must be 'apptainer' or 'singularity'."
@@ -153,10 +152,20 @@ def resolve_fsl_runtime_backend(profile_config: Mapping[str, Any], *, mode: str)
         raise ValueError(
             f"FSL {mode} execution_backend {execution_backend!r} must match container.backend {container_backend!r}."
         )
-
-    image = _optional_text(container_block.get("image"))
-    if image is None:
+    image = container_block.get("image")
+    if not isinstance(image, str) or not image.strip():
         raise ValueError(f"FSL {mode} runtime backend {execution_backend!r} requires container.image.")
+    return execution_backend, environment
+
+
+def resolve_fsl_runtime_backend(profile_config: Mapping[str, Any], *, mode: str) -> FslRuntimeBackendSpec:
+    profile_block = selected_profile(profile_config, mode)
+    execution_backend, environment = resolve_fsl_runtime_settings(profile_block, mode=mode)
+    if execution_backend == "native":
+        return FslRuntimeBackendSpec(execution_backend=execution_backend, environment=environment)
+
+    container_block = profile_block["container"]
+    image = container_block["image"].strip()
 
     pull_mode = _optional_text(container_block.get("pull_mode")) or "never"
     if pull_mode not in _SUPPORTED_FSL_PULL_MODES:
@@ -175,8 +184,8 @@ def resolve_fsl_runtime_backend(profile_config: Mapping[str, Any], *, mode: str)
         )
 
     container = FslContainerSpec(
-        enabled=enabled,
-        backend=container_backend,
+        enabled=True,
+        backend=execution_backend,
         image=image,
         pull_mode=pull_mode,
         image_name=image_name,

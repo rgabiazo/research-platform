@@ -86,8 +86,22 @@ class FslCommonTests(unittest.TestCase):
         shell = build_fsl_container_prepare_and_exec_shell(**kwargs, container=container, env={"K": "a b=c"})
         self.assertIn("K=a b=c", shell)
 
+    def test_native_profile_switch_cannot_enable_a_container(self):
+        for backend in ({}, {"execution_backend": "native"}):
+            for value in (True, "false", None, 0, 1, []):
+                block = backend | {"container": {"enabled": value}}
+                with self.subTest(backend=backend, value=value), self.assertRaisesRegex(ValueError, "enabled"):
+                    resolve_fsl_runtime_backend({"local": block}, mode="local")
+            block = backend | {"container": {"enabled": False}}
+            self.assertIsNone(resolve_fsl_runtime_backend({"local": block}, mode="local").container)
+
     def test_container_enabled_requires_boolean_true(self):
         for backend in ("apptainer", "singularity"):
+            for empty in ("", " ", None):
+                block = {"enabled": True, "backend": empty, "image": "demo.sif"}
+                profile = {"execution_backend": backend, "container": block}
+                with self.subTest(backend=backend, empty=empty), self.assertRaisesRegex(ValueError, "container.backend"):
+                    resolve_fsl_runtime_backend({"local": profile}, mode="local")
             for enabled in ("false", "true", "off", 1, 1.0, [True], {"value": True}):
                 profile = {"execution_backend": backend, "container": {"enabled": enabled, "image": "demo.sif"}}
                 with self.subTest(backend=backend, enabled=enabled), self.assertRaisesRegex(ValueError, "enabled"):

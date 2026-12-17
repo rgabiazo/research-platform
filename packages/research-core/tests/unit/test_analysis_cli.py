@@ -1970,6 +1970,46 @@ class AnalysisCliTests(unittest.TestCase):
                 self._assert_invalid_analysis(cli, error, check_verify=tool != "feat")
         verify.assert_not_called()
 
+    def test_bids_profile_analysis_keeps_host_and_tool_environments_separate(self):
+        for target in ("cli._load_default_hpc_settings", "cli.apply_hpc_target_defaults", "config.apply_hpc_target_defaults"):
+            self.enterContext(mock.patch("research_platform.core." + target, return_value=None))
+        root, cli, _, _, config = self._scope_fixture()
+        analysis = load_yaml(config)
+        analysis["analysis"]["tools"]["feat"]["runtime_profile"] = "custom"
+        write_yaml(config, analysis)
+        path = config.with_name("compute.yaml")
+        compute = load_yaml(path, resolve_env=False)["compute"]
+        compute["slurm"]["environment"] = {"LAB_CACHE": "/host/cache"}
+        profile = compute["tool_profiles"]["fsl"]["slurm"]
+        for backend in ("native", "apptainer"):
+            block = {"execution_backend": backend, "environment": {"LAB_CACHE": "/tool/cache", "NOTE": "inside"}}
+            if backend == "apptainer":
+                block["container"] = profile["container"]
+            compute["tool_profiles"] = {"custom": {"slurm": block}}
+            write_yaml(path, {"compute": compute})
+            with self.subTest(backend=backend):
+                self.assertEqual(cli("run", "slurm", "analysis", "bids", "--run-id", backend)[0], 0)
+                run = root / "artifacts/runs" / backend
+                saved = load_yaml(run / "run-manifest.yaml")["tool"]["runtime_profile"]
+                self.assertEqual(saved["config"]["slurm"]["environment"], block["environment"])
+                script = (run / "submit.sbatch").read_text()
+                self.assertIn("/host/cache", script)
+                self.assertNotIn("/tool/cache", script)
+                self.assertNotIn("NOTE=", script)
+        for key, value in (("environment", []), ("container", {"enabled": True}), ("execution_backend", None)):
+            compute["tool_profiles"] = {"custom": {"local": {key: value}}}
+            write_yaml(path, {"compute": compute})
+            with self.subTest(key=key), self.assertRaisesRegex(SystemExit, key):
+                cli("run", "plan", "analysis", "bids", "--run-id", f"bad-{key}")
+        for field, block in (
+            ("FSLOUTPUTTYPE", {"environment": {"FSLOUTPUTTYPE": "ANALYZE"}}),
+            ("image", {"execution_backend": "apptainer", "container": {"enabled": True}}),
+        ):
+            compute["tool_profiles"] = {"custom": {"slurm": block}}
+            write_yaml(path, {"compute": compute})
+            with self.subTest(field=field), self.assertRaisesRegex(SystemExit, field):
+                cli("run", "slurm", "analysis", "bids", "--run-id", f"bad-{field}")
+
     def test_analysis_selected_tool_without_profile_table_keeps_existing_defaults(self):
         root, cli, _, _, config = self._scope_fixture()
         compute = config.with_name("compute.yaml")
