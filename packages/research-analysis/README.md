@@ -715,6 +715,26 @@ are missing. Text `01`, `1` and `1.0` remain distinct. Numeric `1` and
 For every observation, supply the participant ID and all columns selected
 in `duplicate_subject_policy.key_columns`. Missing components produce
 `missing_observation_key` errors even for nullable or undeclared columns.
+Use unpadded names and keep aliases consistent across source and schema
+declarations. A single text value in `key_columns`, `unit_columns` or
+`required_roles` selects one name. A single allowed categorical value
+denotes one exact level, including any surrounding spaces.
+
+For correlations and adjusted analyses, declare the participant column
+in the schema. The participant ID alone identifies an observation by
+default. If participants have several visits, set
+`duplicate_subject_policy.key_columns` to the complete observation key,
+for example `["participant", "visit"]`. The supplied tuple defines
+uniqueness exactly. A globally unique trial ID can serve as that key,
+but every row still needs a participant ID.
+
+Duplicate keys fail by default. Resolve duplicates before analysis if
+you need the first, last or an aggregate observation. The strategies
+`first`, `last` and `aggregate_deferred` cannot perform that selection.
+Explicit `allow` keeps repeated observations with a warning. Each row
+has equal weight, so a participant with three usable observations has
+three times the weight of a participant with one. These descriptive
+associations do not account for dependence within a participant.
 
 For `repeated_measures` and `mixed_model`, use
 `run_tabular_association_repeated_measures_design_qc` to inspect the
@@ -743,7 +763,49 @@ The latter sets `imbalance_indicator` to `not_assessable`. These marginal
 counts cannot establish complete factor combinations, coverage of
 unobserved levels or model estimability. The checker fits no model.
 
+### Checking association results
+
+Correlations use complete finite rows for each outcome and predictor
+pair. Partial correlations and regressions also require the covariates
+in that model. Listwise exclusion applies within the model. Different
+pairs or models can use different observations.
+
+Missing values in required columns with roles in
+`missing_data_policy.required_roles` (outcome and predictor by default)
+block affected estimates under `pairwise`, `listwise` and `drop_rows`.
+Correct the values or declare a measurement `required=False` when
+missing values are expected. The `allow` strategy permits exclusion
+with a warning. The `error` strategy blocks any missing measurement
+used by the pair or model. These options never fill in missing values.
+Strict numeric checks apply to selected measurements and to active keys
+declared numeric. Strict categorical checks apply to active keys and
+selected measurements with specified allowed levels. Key violations
+block the entire source.
+Measurement violations and nonfinite values under the `error` policy
+block the affected estimates.
+
+Check each result's `status`, `errors` and `computation_qc_rows`.
+`n_total` counts source observations. `n_used` counts complete finite
+observations available to the pair or model, even when another check
+prevents estimation. An error row has no statistic. A different pair
+can still be usable if its measurements pass. Keep failed rows for
+diagnostics. Resolve failures before correcting the planned family
+and never attach p-values or q-values to a failed result.
+
+If you supply `qc_result`, use a successful result from
+`run_tabular_association_qc` for the same workflow. Failed checks and
+plans stop execution before pair rows are built. Inspect the top-level
+`errors`, fix the problem and rerun QC. Omit `qc_result` to check only
+the current inputs for this analysis. The current key and measurement
+checks always run before estimation, even with successful prior QC.
+
 ## Publishing adjusted association rows
+
+With `multiplicity_rows=None`, a failed association can appear as a
+diagnostic row with blank statistic, p-value and q-value. Supplying
+statistics on a failed row makes the handoff invalid. For a corrected
+table, every displayed association must be eligible and match a
+successful correction.
 
 Give each hypothesis a stable text identifier before running
 `run_tabular_association_multiplicity`. Keep the same field on both sides of

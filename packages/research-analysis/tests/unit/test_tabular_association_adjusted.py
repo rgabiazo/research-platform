@@ -184,6 +184,52 @@ def _provenance(payload: dict[str, object]) -> dict[str, object]:
     return {str(row["key"]): row["value"] for row in payload["provenance_rows"]}  # type: ignore[index]
 
 
+@pytest.mark.parametrize("failure", ["duplicate", "missing", "invalid", "nonfinite", "supplied"])
+def test_adjusted_errors_withhold_both_statistics(failure):
+    doc = _workflow_doc(missing_strategy="error", numeric_policy="strict", nonfinite_strategy="error")
+    rows = _partial_rows()
+    qc = None
+    if failure == "duplicate":
+        rows[1]["participant-id"] = rows[0]["participant-id"]
+    elif failure == "supplied":
+        qc = {"valid": False, "status": "error"}
+    else:
+        rows[0]["covariate-alpha"] = {"missing": None, "invalid": "bad", "nonfinite": "inf"}[failure]
+    result = run_tabular_association_adjusted(doc, source_rows_by_id={"source-alpha": rows}, qc_result=qc)
+    assert not result.valid and result.errors
+    if failure != "supplied":
+        assert len(result.result_rows) == 2
+    for row in (*result.result_rows, *result.adjusted_result_rows, *result.regression_result_rows):
+        assert row["status"] == "error" and row["statistic_value"] is None
+        assert row["n_used"] == (5 if failure == "duplicate" else 4)
+
+
+@pytest.mark.parametrize("strategy", ["listwise", "pairwise", "drop_rows"])
+def test_required_measurements_block_only_the_models_using_them(strategy):
+    doc = _workflow_doc(missing_strategy=strategy)
+    doc["methods"][0]["outcome_ids"] = ["outcome-beta"]
+    rows = _regression_rows()
+    for index, row in enumerate(rows):
+        row["outcome-beta"] = index if index else None
+    result = run_tabular_association_adjusted(doc, source_rows_by_id={"source-alpha": rows})
+    failed, valid = result.result_rows
+    assert not result.valid and failed["statistic_value"] is None
+    assert failed["n_used"] == len(rows) - 1
+    assert result.computation_qc_rows[0]["code"] == "required_missing_values"
+    assert valid["status"] == "ok" and valid["n_used"] == len(rows)
+    assert valid["statistic_value"] == pytest.approx(2.0)
+
+
+def test_strict_numeric_key_bounds_prevent_adjusted_estimates():
+    doc = _workflow_doc(numeric_policy="strict")
+    schema = doc["sources"][0]["schema"]
+    schema["columns"][0].update(value_type="numeric", metadata={"min_value": 1})
+    rows = [dict(row, **{"participant-id": i}) for i, row in enumerate(_partial_rows())]
+    result = run_tabular_association_adjusted(doc, source_rows_by_id={"source-alpha": rows})
+    assert not result.valid and result.input_qc_summary_rows[0]["numeric_error_count"] == 1
+    assert all(row["statistic_value"] is None for row in result.result_rows)
+
+
 def test_valid_partial_association_from_in_memory_rows_has_known_value_and_propagation() -> None:
     methods = [_methods()[0]]
     before_modules = set(sys.modules)
@@ -291,8 +337,13 @@ def test_listwise_missing_value_counts_and_policy_status(
         {"participant-id": "participant-f", "outcome-alpha": "29", "predictor-alpha": "5", "covariate-alpha": "5"},
     ]
 
+    doc = _workflow_doc(methods=methods, missing_strategy=missing_strategy)
+    if missing_strategy == "listwise":
+        for column in doc["sources"][0]["schema"]["columns"]:
+            if column["role"] in ("outcome", "predictor", "covariate"):
+                column["required"] = False
     payload = run_tabular_association_adjusted(
-        _workflow_doc(methods=methods, missing_strategy=missing_strategy),
+        doc,
         source_rows_by_id={"source-alpha": rows},
     ).to_dict()
     row = _result_row(payload)
@@ -305,6 +356,7 @@ def test_listwise_missing_value_counts_and_policy_status(
     assert row["n_missing_covariates"] == 1
     assert row["n_missing_listwise"] == 3
     assert row["status"] == expected_status
+    assert (row["statistic_value"] is None) == (expected_status == "error")
     assert expected_fragment in messages
 
 

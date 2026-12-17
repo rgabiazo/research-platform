@@ -15,7 +15,9 @@ from research_platform.analysis.tabular_associations import (
     CorrelationAssociationResultRow,
     TabularSourceInventorySpec,
     plan_tabular_association_correlations,
+    plan_tabular_association_qc,
     run_tabular_association_correlations,
+    run_tabular_association_qc,
 )
 
 
@@ -115,7 +117,9 @@ def _workflow_doc(
                 "family_id": "family-alpha",
             }
         ],
-        "families": [{"family_id": "family-alpha", "method_ids": ["pearson-alpha", "spearman-alpha"]}],
+        "families": [{"family_id": "family-alpha", "method_ids": [
+            method["method_id"] for method in methods
+        ] if methods is not None else ["pearson-alpha"]}],
     }
 
 
@@ -126,6 +130,7 @@ def test_inline_qc_requires_selected_key_components_outside_schema():
     summary = result.input_qc_summary_rows[0]
     assert summary["status"] == "error" and summary["missingness_error_count"] == 1
     assert any("trial" in error for error in summary["errors"])
+    assert result.result_rows[0]["statistic_value"] is None
 
 
 def test_inline_qc_checks_exact_numeric_participant_keys():
@@ -134,6 +139,216 @@ def test_inline_qc_checks_exact_numeric_participant_keys():
         row["participant-id"] = 1.0 if i == 0 else i
     result = run_tabular_association_correlations(_workflow_doc(), source_rows_by_id={"source-alpha": rows})
     assert result.input_qc_summary_rows[0]["duplicate_error_count"] >= 1
+    assert result.result_rows[0]["status"] == "error" and result.result_rows[0]["statistic_value"] is None
+
+
+@pytest.mark.parametrize("strategy", ["error", "first", "last", "aggregate_deferred", "allow"])
+def test_duplicate_policy_applies_only_to_active_observations(strategy):
+    doc = _workflow_doc()
+    doc["duplicate_subject_policy"] = {"strategy": strategy, "key_columns": ["participant-id", "trial"]}
+    rows = [dict(row, trial=i) for i, row in enumerate(_clean_rows())]
+    for name in ("participant-id", "session-label", "timepoint-label"):
+        rows[1][name] = rows[0][name]
+    for ordered in (rows, rows[::-1]):
+        control = run_tabular_association_correlations(doc, source_rows_by_id={"source-alpha": ordered})
+        assert control.valid and control.result_rows[0]["statistic_value"] == pytest.approx(1)
+    rows[1]["trial"] = rows[0]["trial"]
+    result = run_tabular_association_correlations(doc, source_rows_by_id={"source-alpha": rows})
+    row = result.result_rows[0]
+    assert row["n_used"] == row["n_total"] == 4
+    if strategy == "allow":
+        assert result.valid and row["statistic_value"] == pytest.approx(1)
+        assert "observation" in " ".join(row["warnings"])
+    else:
+        assert not result.valid and row["status"] == "error" and row["statistic_value"] is None
+        assert strategy in " ".join(row["errors"])
+
+
+@pytest.mark.parametrize("problem", ["missing", "drop_rows", "listwise", "pairwise", "strict", "nonfinite", "key"])
+def test_only_hard_failures_on_relevant_columns_prevent_estimates(problem):
+    strategy = problem if problem in {"drop_rows", "listwise", "pairwise"} else "error"
+    doc = _workflow_doc(missing_strategy=strategy)
+    doc["methods"][0]["outcome_ids"] = ["outcome-alpha", "outcome-beta"]
+    rows = _clean_rows()
+    if problem == "strict":
+        doc["sources"][0]["schema"]["numeric_validation"] = {"policy": "strict"}
+        doc["sources"][0]["schema"]["columns"][3]["metadata"] = {"min_value": 2}
+    elif problem == "nonfinite":
+        doc["nonfinite_policy"]["strategy"] = "error"
+        rows[0]["outcome-alpha"] = "inf"
+    else:
+        rows[0]["participant-id" if problem == "key" else "outcome-alpha"] = None
+    result = run_tabular_association_correlations(doc, source_rows_by_id={"source-alpha": rows})
+    failed, other = result.result_rows
+    assert not result.valid and failed["status"] == "error" and failed["statistic_value"] is None
+    assert failed["n_used"] == (4 if problem in {"strict", "key"} else 3)
+    assert result.computation_qc_rows[0]["code"] != "correlation_computed"
+    if problem == "key":
+        assert other["statistic_value"] is None
+    else:
+        assert other["statistic_value"] == pytest.approx(-1)
+
+
+@pytest.mark.parametrize("problem", ["method", "family", "repeated_variable", "subject", "ambiguous_family"])
+def test_invalid_workflows_do_not_emit_successful_correlations(problem):
+    doc = _workflow_doc()
+    if problem == "method":
+        doc["methods"] *= 2
+    elif problem == "family":
+        doc["families"][0]["method_ids"].append("missing")
+    elif problem == "subject":
+        doc["sources"][0]["schema"]["columns"].pop(0)
+    elif problem == "ambiguous_family":
+        doc["methods"][0].pop("family_id")
+        doc["families"].append({"family_id": "extra", "method_ids": ["pearson-alpha"]})
+    else:
+        doc["methods"][0]["outcome_ids"] *= 2
+    result = run_tabular_association_correlations(doc, source_rows_by_id={"source-alpha": _clean_rows()})
+    assert not result.valid and result.errors
+    assert all(row["status"] == "error" and row["statistic_value"] is None for row in result.result_rows)
+
+
+@pytest.mark.parametrize("evidence", ["plan", "foreign_workflow"])
+def test_supplied_qc_provenance_must_support_completed_checks_for_this_workflow(evidence):
+    doc = _workflow_doc()
+    args = {"source_rows_by_id": {"source-alpha": _clean_rows()}}
+    completed = run_tabular_association_qc(doc, **args).to_dict()
+    if evidence == "plan":
+        rows = plan_tabular_association_qc(doc).to_dict()["provenance_rows"]
+    else:
+        rows = [
+            dict(row, value="other") if row["key"] == "workflow_id" else row
+            for row in completed["provenance_rows"]
+        ]
+    for supplied in ({"status": "ok"}, completed):
+        result = run_tabular_association_correlations(doc, qc_result=dict(supplied, provenance_rows=rows), **args)
+        assert not result.valid and result.errors and not result.result_rows
+
+
+def test_qc_is_advisory_only_and_requires_success():
+    doc = _workflow_doc()
+    rows = _clean_rows()
+    args = {"source_rows_by_id": {"source-alpha": rows}}
+    qc = run_tabular_association_qc(doc, **args)
+    assert qc.valid and not qc.executed
+    for value in (qc, qc.to_dict(), {"status": "ok"}, {"status": "warning", "valid": True}):
+        assert run_tabular_association_correlations(doc, qc_result=value, **args).valid
+    for value in (
+        {}, "ok", {"status": "unknown"}, {"valid": 1}, {"status": "ok", "valid": False},
+        {"status": "ok", "workflow_id": "other"}, {"status": "ok", "plan_only": "false"},
+        {"status": "ok", "errors": ["failed"]}, {"status": "ok", "executed": 0},
+        {"status": "ok", "numeric_qc_rows": [{"status": "error"}]},
+        {"status": "ok", "source_load_rows": [{"load_status": "error"}]},
+        plan_tabular_association_qc(doc), plan_tabular_association_qc(doc).to_dict(),
+    ):
+        result = run_tabular_association_correlations(doc, qc_result=value, **args)
+        assert not result.valid and result.errors and all(row["statistic_value"] is None for row in result.result_rows)
+    rows[0]["participant-id"] = None
+    result = run_tabular_association_correlations(doc, qc_result=qc, **args)
+    assert not result.valid and result.result_rows[0]["statistic_value"] is None
+
+
+@pytest.mark.parametrize("change", [
+    {"column": "outcome-beta"}, {"column_name": " outcome-alpha"},
+    {"source": "another-source"}, {"id": "another-outcome"},
+])
+def test_ambiguous_variable_does_not_select_one_of_two_opposite_estimates(change):
+    doc = _workflow_doc()
+    doc["outcomes"][0].update(change)
+    result = run_tabular_association_correlations(doc, source_rows_by_id={"source-alpha": _clean_rows()})
+    assert not result.valid and result.errors and not result.result_rows
+
+
+@pytest.mark.parametrize("policy", ["duplicate", "missing"])
+def test_scalar_policy_selections_are_not_split_into_characters(policy):
+    doc = _workflow_doc()
+    rows = [dict(row, id=1, i=index, d=index) for index, row in enumerate(_clean_rows())]
+    if policy == "duplicate":
+        doc["duplicate_subject_policy"] = {"key_columns": "id"}
+    else:
+        doc["missing_data_policy"]["required_roles"] = "outcome"
+        rows[0]["outcome-alpha"] = None
+    result = run_tabular_association_correlations(doc, source_rows_by_id={"source-alpha": rows})
+    assert not result.valid and result.result_rows[0]["statistic_value"] is None
+
+
+@pytest.mark.parametrize("name", ["participant-id", "outcome-alpha", "group-alpha"])
+def test_strict_categories_apply_to_keys_and_relevant_measurements(name):
+    doc = _workflow_doc()
+    doc["methods"][0]["outcome_ids"] = ["outcome-alpha", "outcome-beta"]
+    schema = doc["sources"][0]["schema"]
+    schema["categorical_validation"] = {"policy": "strict", "allowed_values": {name: ["absent"]}}
+    args = {"source_rows_by_id": {"source-alpha": _clean_rows()}}
+    assert not run_tabular_association_qc(doc, **args).valid
+    result = run_tabular_association_correlations(doc, **args)
+    first, second = result.result_rows
+    assert result.valid is (name == "group-alpha")
+    assert (first["statistic_value"] is None) == (name != "group-alpha")
+    assert (second["statistic_value"] is None) == (name == "participant-id")
+
+
+def test_explicit_levels_also_apply_to_selected_keys_outside_the_column_inventory():
+    doc = _workflow_doc()
+    doc["duplicate_subject_policy"] = {"key_columns": ["participant-id", "visit"]}
+    doc["sources"][0]["schema"]["categorical_validation"] = {"policy": "strict", "allowed_values": {"visit": ["A"]}}
+    args = {"source_rows_by_id": {"source-alpha": [dict(row, visit="B") for row in _clean_rows()]}}
+    assert not run_tabular_association_qc(doc, **args).valid
+    result = run_tabular_association_correlations(doc, **args)
+    assert not result.valid and result.result_rows[0]["statistic_value"] is None
+
+
+@pytest.mark.parametrize("failure", [
+    {"level": "error"}, {"error_count": 1}, {"missingness_error_count": 1},
+    {"plan_only": True}, {"load_status": "planned"}, {"required": True, "load_status": "missing"},
+    {"required": 0, "load_status": "error"},
+])
+def test_supplied_success_cannot_hide_failed_checks(failure):
+    for qc in ({"status": "ok", **failure}, {"status": "ok", "source_load_rows": [failure]}):
+        result = run_tabular_association_correlations(
+            _workflow_doc(), source_rows_by_id={"source-alpha": _clean_rows()}, qc_result=qc
+        )
+        assert not result.valid and result.errors and not result.result_rows
+
+
+def test_optional_missing_source_warning_in_supplied_qc_is_advisory():
+    qc = {"status": "warning", "executed": False, "source_load_rows": [
+        {"source_id": "optional", "required": False, "load_status": "missing", "error_count": 0}
+    ]}
+    qc["source_inventory_rows"] = [{"source_id": "optional", "load_status": "missing", "warnings": ["absent"]}]
+    result = run_tabular_association_correlations(
+        _workflow_doc(), source_rows_by_id={"source-alpha": _clean_rows()}, qc_result=qc
+    )
+    assert result.valid and result.result_rows[0]["statistic_value"] == pytest.approx(1)
+
+
+def test_requested_measurements_are_checked_even_without_a_numeric_type():
+    doc = _workflow_doc(numeric_policy="strict")
+    doc["sources"][0]["schema"]["columns"][3].update(value_type="unspecified", metadata={"max_value": 3})
+    rows = _clean_rows()
+    rows[0]["session-label"] = {"unused": True}
+    result = run_tabular_association_correlations(doc, source_rows_by_id={"source-alpha": rows})
+    assert result.source_load_rows[0]["load_status"] == "loaded"
+    assert result.input_qc_summary_rows[0]["numeric_error_count"] == 1
+    assert not result.valid and result.result_rows[0]["statistic_value"] is None
+
+
+def test_custom_key_does_not_replace_the_required_legacy_subject_column():
+    doc = _workflow_doc(missing_strategy="allow")
+    schema = doc["sources"][0]["schema"]
+    schema["subject_column"] = schema.pop("subject_id_column")
+    doc["duplicate_subject_policy"] = {"strategy": "error", "key_columns": ["trial"]}
+    rows = [dict(row, trial=index) for index, row in enumerate(_clean_rows())]
+    rows[0]["participant-id"] = "01"
+    rows[1]["participant-id"] = "1"
+    args = {"source_rows_by_id": {"source-alpha": rows}}
+    assert run_tabular_association_correlations(doc, **args).valid
+    rows[1]["trial"] = 0
+    assert run_tabular_association_correlations(doc, **args).result_rows[0]["statistic_value"] is None
+    rows[1]["trial"] = 1
+    rows[1]["participant-id"] = " "
+    result = run_tabular_association_correlations(doc, **args)
+    assert result.computation_qc_rows[0]["code"] == "missing_observation_key"
+    assert result.result_rows[0]["statistic_value"] is None
 
 
 def _clean_rows() -> list[dict[str, object]]:
@@ -328,8 +543,13 @@ def test_pairwise_missing_value_counts_and_policy_status(
         {"participant-id": "participant-d", "outcome-alpha": "4", "predictor-alpha": "8"},
     ]
 
+    doc = _workflow_doc(missing_strategy=missing_strategy)
+    # Complete-pair exclusion requires nullable measurements.
+    for column in doc["sources"][0]["schema"]["columns"]:
+        if column["role"] in ("outcome", "predictor"):
+            column["required"] = False
     payload = run_tabular_association_correlations(
-        _workflow_doc(missing_strategy=missing_strategy),
+        doc,
         source_rows_by_id={"source-alpha": rows},
     ).to_dict()
     row = _result_row(payload)
@@ -341,6 +561,8 @@ def test_pairwise_missing_value_counts_and_policy_status(
     assert row["n_missing_predictor"] == 1
     assert row["n_missing_pairwise"] == 2
     assert row["status"] == expected_status
+    assert (row["statistic_value"] is None) == (expected_status == "error")
+    assert payload["input_qc_summary_rows"][0]["missingness_error_count"] == (2 if missing_strategy == "error" else 0)
     assert expected_fragment in messages
 
 
@@ -520,7 +742,7 @@ def test_padded_file_names_never_select_a_sibling(tmp_path: Path, inventory: boo
     path = tmp_path / "source data.json"
     padded = tmp_path / "source data.json "
     for target, sign in ((path, 1), (padded, -1)):
-        rows = [{"outcome-alpha": n, "predictor-alpha": sign * n} for n in range(6)]
+        rows = [{"participant-id": n, "outcome-alpha": n, "predictor-alpha": sign * n} for n in range(6)]
         target.write_text(json.dumps(rows), encoding="utf-8")
     workflow = _workflow_doc(source_path=str(path), source_format="json")
     baseline = run_tabular_association_correlations(workflow).to_dict()
@@ -560,7 +782,7 @@ def test_unknown_runtime_ids_fail_before_loading(tmp_path: Path, monkeypatch: py
 
 def test_json_selection_is_unambiguous_and_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "source.json"
-    asc = [{"outcome-alpha": n, "predictor-alpha": n} for n in range(6)]
+    asc = [{"participant-id": n, "outcome-alpha": n, "predictor-alpha": n} for n in range(6)]
     desc = [dict(row, **{"predictor-alpha": -row["predictor-alpha"]}) for row in asc]
     data = json.dumps({"asc": asc, " asc ": desc, "desc": desc}).encode()
     path.write_bytes(data)
@@ -630,8 +852,10 @@ def test_source_hash_and_correlation_use_the_same_read(
 def test_json_decimal_measurements_require_finite_float_range(tmp_path: Path, number: str) -> None:
     path = tmp_path / "source.data"
     path.write_text(
-        '[{"outcome-alpha":1,"predictor-alpha":1.0},{"outcome-alpha":2,"predictor-alpha":2.0},'
-        '{"outcome-alpha":3,"predictor-alpha":3.0},{"outcome-alpha":1.5,"predictor-alpha":' + number + "}]",
+        '[{"participant-id":1,"outcome-alpha":1,"predictor-alpha":1.0},'
+        '{"participant-id":2,"outcome-alpha":2,"predictor-alpha":2.0},'
+        '{"participant-id":3,"outcome-alpha":3,"predictor-alpha":3.0},'
+        '{"participant-id":4,"outcome-alpha":1.5,"predictor-alpha":' + number + "}]",
         encoding="utf-8",
     )
     payload = run_tabular_association_correlations(

@@ -167,6 +167,82 @@ def _codes(payload: dict[str, object], row_group: str) -> set[str]:
     return {str(row["code"]) for row in payload[row_group]}  # type: ignore[index]
 
 
+def test_scalar_policy_names_are_single_fields_and_levels_are_exact():
+    assert tabular_associations.DuplicateSubjectPolicy(key_columns="id").key_columns == ("id",)
+    assert tabular_associations.MissingDataPolicy(required_roles="outcome").required_roles == ("outcome",)
+    assert tabular_associations.RepeatedMeasuresSpec("s", "id", unit_columns="id").unit_columns == ("id",)
+    policy = tabular_associations.CategoricalValidationPolicy(allowed_values={"group": " AB "})
+    assert policy.allowed_values["group"] == (" AB ",)
+    doc = _workflow_doc()
+    doc["repeated_measures"]["unit_columns"] = "participant-id"
+    allowed = doc["sources"][0]["schema"]["categorical_validation"]["allowed_values"]
+    allowed["group-alpha"] = "group-alpha"
+    assert run_tabular_association_qc(doc, source_rows_by_id={"source-alpha": _clean_rows()}).valid
+    allowed["group-alpha"] = [" group-alpha "]
+    result = run_tabular_association_qc(doc, source_rows_by_id={"source-alpha": _clean_rows()})
+    assert not result.valid and result.categorical_qc_rows[-1]["allowed_values"] == [" group-alpha "]
+
+
+@pytest.mark.parametrize("bad", [{"id": 1}, b"id", [None], [" id"]])
+def test_malformed_key_selection_cannot_redirect_a_check(bad):
+    doc = _workflow_doc()
+    doc["duplicate_subject_policy"]["key_columns"] = bad
+    assert not plan_tabular_association_qc(doc).valid
+    with pytest.raises((ValueError, TypeError)):
+        tabular_associations.RepeatedMeasuresSpec("s", "id", unit_columns=bad)
+
+
+@pytest.mark.parametrize("place", ["schema", "source", "repeated_measures"])
+@pytest.mark.parametrize("name,alias", [
+    ("subject_id_column", "subject_column"),
+    ("session_column", "session_id_column"),
+    ("timepoint_column", "time_column"),
+])
+def test_observation_aliases_must_agree(place, name, alias):
+    doc = _workflow_doc()
+    source = doc["sources"][0]
+    target = {"source": source, "schema": source["schema"], "repeated_measures": doc["repeated_measures"]}[place]
+    target[alias] = source["schema"][name]
+    assert plan_tabular_association_qc(doc).valid
+    target[alias] = "group-alpha"
+    assert not plan_tabular_association_qc(doc).valid
+    if place == "source":
+        target.pop(alias)
+        target[name] = "group-alpha"
+        assert not plan_tabular_association_qc(doc).valid
+
+
+@pytest.mark.parametrize("change", [
+    {"required": 0}, {"name": "other"}, {"column": "other"}, {"column_name": " outcome-alpha"},
+    {"metadata": {"integer_only": "false"}},
+])
+def test_bad_column_settings_fail_planning(change):
+    doc = _workflow_doc()
+    doc["sources"][0]["schema"]["columns"][3].update(change)
+    assert not plan_tabular_association_qc(doc).valid
+
+
+def test_policy_flags_require_booleans():
+    with pytest.raises((TypeError, ValueError)):
+        tabular_associations.CategoricalValidationPolicy(allow_unlisted="false")
+    with pytest.raises((TypeError, ValueError)):
+        tabular_associations.NumericValidationPolicy(integer_only=1)
+    doc = _workflow_doc()
+    doc["sources"][0]["schema"]["categorical_validation"]["case_sensitive"] = 0
+    assert not plan_tabular_association_qc(doc).valid
+
+
+def test_keyed_column_and_variable_declarations_reject_contradictory_inner_names():
+    doc = _workflow_doc()
+    doc["outcomes"] = {"other": doc["outcomes"][0]}
+    assert not plan_tabular_association_qc(doc).valid
+    doc = _workflow_doc()
+    schema = doc["sources"][0]["schema"]
+    schema["columns"] = {item["column_name"]: item for item in schema["columns"]}
+    schema["columns"]["other"] = schema["columns"].pop("outcome-alpha")
+    assert not plan_tabular_association_qc(doc).valid
+
+
 def test_composite_keys_do_not_merge_pipes_or_trim_text():
     doc = _workflow_doc()
     doc["duplicate_subject_policy"]["key_columns"] = ["participant-id", "session-label"]

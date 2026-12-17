@@ -178,6 +178,29 @@ are counted separately. The check does not establish
 factorial completeness, independence or estimability. See the
 [key and balance guidance](../../packages/research-analysis/README.md#participant-and-repeated-measures-keys).
 
+## Association eligibility
+
+Correlation and adjusted analyses share one load and validation pass
+per source in each call. Workflow errors prevent successful estimates.
+Observation key errors apply to the source. Measurement errors apply
+to the pairs and models that use the affected columns. The separate
+source QC API inspects the whole declared schema. Auxiliary duplicate
+summaries describe coarser groupings without overriding a unique
+observation key. Repeated design QC still assesses its own unit key.
+
+The optional `qc_result` records prior QC for correlations, adjusted
+analyses and repeated design checks. Successful QC can have
+`executed=False` because QC fits no model. A legacy `status` of `ok`
+or `warning`, or a matching workflow with `valid=True`, can provide
+advisory evidence. Conflicting workflow IDs, plan-only results or
+reported failures prevent execution. This evidence cannot establish
+input identity or replace validation of the current observations.
+
+Failed estimates retain counts and diagnostics. Publication can carry
+an error row for inspection but withholds statistics and rejects
+supplied values on unsuccessful results. See the
+[measurement and exclusion rules](../../packages/research-analysis/README.md#checking-association-results).
+
 ## Correction identity
 
 An association and correction must share a unique, same-named identifier

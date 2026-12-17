@@ -220,6 +220,14 @@ def test_design_qc_reports_duplicate_missing_singleton_imbalanced_and_missing_co
     json.dumps(payload, sort_keys=True, allow_nan=False)
 
 
+def test_unrelated_supplied_qc_prevents_design_summaries():
+    result = run_tabular_association_repeated_measures_design_qc(
+        _workflow_doc(), source_rows_by_id={"source-alpha": _balanced_rows()},
+        qc_result={"status": "ok", "workflow_id": "different"},
+    )
+    assert not result.valid and result.errors and not result.design_summary_rows
+
+
 def test_malformed_source_prevents_design_summaries(tmp_path: Path) -> None:
     path = tmp_path / "source.tsv"
     path.write_bytes(b"participant-id\ttimepoint-alpha\np1\ta\np2\n")

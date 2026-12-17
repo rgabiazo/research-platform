@@ -566,6 +566,39 @@ def test_changed_statistic_with_same_raw_p_invalidates_producer_corrections() ->
     _assert_invalid(payload, "conflicting_identity")
 
 
+@pytest.mark.parametrize("publish", PUBLISHERS)
+@pytest.mark.parametrize("flags", [
+    {"valid": False}, {"errors": ["failed"]}, {"plan_only": True}, {"executed": False}, {"status": "deferred"},
+])
+def test_unadjusted_publication_checks_execution_and_status(publish, flags):
+    result = publish([_association_row(**flags)])
+    _assert_invalid(result, "invalid_association_identity")
+    assert result.association_table_rows[0]["statistic_value"] is None
+    assert result.association_table_rows[0]["p_value"] is None
+
+
+@pytest.mark.parametrize("publish", PUBLISHERS)
+def test_failed_analysis_cannot_reenter_publication_with_supplied_statistics(publish):
+    workflow = _workflow()
+    rows = [{"id": 1, "y": i, "x1": i, "x2": i, "x3": i} for i in range(5)]
+    result = tabular_associations.run_tabular_association_correlations(workflow, source_rows_by_id={"s": rows})
+    failed = result.result_rows[0]
+    assert failed["status"] == "error" and failed["statistic_value"] is None
+    diagnostics = publish([failed])
+    assert diagnostics.association_table_rows[0]["status"] == "error"
+    assert diagnostics.association_table_rows[0]["errors"] == failed["errors"]
+    row = dict(failed, p_value=0.01, statistic_value=0.7, coefficient=0.7, q_value=0.03)
+    assert not run_tabular_association_multiplicity(workflow, result_rows=[row]).valid
+    for corrections in (None, [dict(row, status="ok", errors=[])]):
+        publication = publish([row], multiplicity_rows=corrections)
+        assert not publication.valid and publication.errors
+        assert not publication.multiplicity_table_rows
+        for table in (publication.association_table_rows, publication.association_machine_rows):
+            for item in table:
+                assert item["statistic_value"] is item["p_value"] is item["q_value"] is None
+                assert not item.get("extra_fields", {}).get("coefficient")
+
+
 def test_missing_multiplicity_rows_preserve_supplied_p_and_leave_q_missing() -> None:
     payload = build_tabular_association_publication_tables([_association_row(p_value=0.025)]).to_dict()
 
