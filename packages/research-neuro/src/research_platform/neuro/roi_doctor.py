@@ -1,6 +1,6 @@
 """Preflight checks for reusable ROI build and extraction workflows.
 
-Doctor helpers validate configuration and inspect resolvable paths only. They
+Doctor helpers validate configuration and check local extraction inputs. They
 do not execute FLAME1, create ROI masks, run featquery, or write outputs.
 """
 
@@ -12,6 +12,7 @@ from string import Formatter
 from typing import Any
 import shutil
 
+from research_platform.neuro import _roi_native_psc
 from research_platform.neuro.roi import (
     ExtractionSet,
     RoiSet,
@@ -32,6 +33,7 @@ CommandFinder = Callable[[str], str | None]
 
 
 _CHECK_ACTIONS = {
+    "native_psc_support": "Check mask coverage, finite estimates and positive signal baselines for this ROI.",
     "configuration_valid": "Fix the reported configuration issue, then rerun validate and doctor.",
     "roi_family_supported": "Choose a locally supported ROI family or backend before execution.",
     "configured_root_available": "Configure or create the required named root before execution.",
@@ -223,6 +225,7 @@ def doctor_extraction_set(
         except ValueError as exc:
             compatibility_errors.append(str(exc))
 
+    inventory_complete = False
     if extraction_set is not None and not schema_errors and not compatibility_errors:
         try:
             plan = plan_roi_extraction(
@@ -239,9 +242,20 @@ def doctor_extraction_set(
                     command_checks.append(check)
                     compatibility_errors.extend(check["errors"])
                     compatibility_warnings.extend(check["warnings"])
+            inventory_complete = True
         except (ValueError, RuntimeError, FileNotFoundError, ImportError) as exc:
             compatibility_errors.append(str(exc))
+            if isinstance(exc, _roi_native_psc.MissingInput):
+                _record_input_check(
+                    exc.role, exc.path, checked_inputs=checked_inputs, missing_inputs=missing_inputs,
+                    target_name=exc.target, roi_label=exc.label,
+                )
 
+    native = extraction_set and any(
+        (target.backend or extraction_set.backend) == "native_psc" for target in extraction_set.targets
+    )
+    if native and not inventory_complete:
+        compatibility_warnings.append("Input inventory incomplete. Correct the planning error and rerun doctor.")
     if missing_inputs:
         compatibility_warnings.append(f"{len(missing_inputs)} required extraction input path(s) are missing.")
 
@@ -291,6 +305,7 @@ def doctor_extraction_set(
         "expected_actions": expected_actions,
         "checked_inputs": checked_inputs,
         "missing_inputs": missing_inputs,
+        **({"input_inventory_complete": inventory_complete} if native else {}),
         "command_checks": command_checks,
         "checks": checks,
         "warnings": warnings,
@@ -536,6 +551,13 @@ def _check_extraction_action_inputs(
     missing_inputs: list[dict[str, Any]],
 ) -> None:
     metadata = action.metadata if isinstance(action.metadata, Mapping) else {}
+    if action.backend == "native_psc":
+        for role, path in _roi_native_psc.input_paths(action).items():
+            _record_input_check(
+                role, path, checked_inputs=checked_inputs, missing_inputs=missing_inputs,
+                target_name=action.target_name, roi_label=action.roi_label,
+            )
+        return
     if action.backend == "fsl_featquery":
         feat_dir = _optional_path(metadata.get("feat_dir"))
         if feat_dir is not None:

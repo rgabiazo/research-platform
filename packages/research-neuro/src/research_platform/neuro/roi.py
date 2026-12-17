@@ -48,6 +48,7 @@ ROI_BACKENDS = frozenset(
     }
 )
 
+_EXTRACTION_BACKENDS = ROI_BACKENDS | {"native_psc"}
 ROI_FALLBACK_STATUSES = frozenset({"thresholded", "below_threshold_fallback", "not_applicable"})
 MASK_INTERSECTION_POLICIES = frozenset({"none", "intersection", "union", "exclude", "custom"})
 ROI_CLEANUP_AFTER_ROI_BUILD_VALUES = frozenset({"none", "cache_only", "roi_runtime"})
@@ -328,19 +329,22 @@ def validate_extraction_set_document(
     )
     if _optional_text(extraction_set.get("roi_set") or extraction_set.get("roi_set_ref")) is None and not has_explicit_masks:
         errors.append("extraction_set.roi_set or extraction_set.roi_set_ref must reference a ROI set name unless targets define explicit roi_masks.")
-    _validate_backend_value(extraction_set.get("backend"), "extraction_set.backend", errors)
+    _validate_backend_value(extraction_set.get("backend"), "extraction_set.backend", errors, _EXTRACTION_BACKENDS)
     _validate_label_fields(extraction_set, "extraction_set", errors)
 
     provenance = extraction_set.get("provenance")
     if provenance is not None and not isinstance(provenance, Mapping):
         errors.append("extraction_set.provenance must contain a mapping when declared.")
 
+    from ._roi_native_psc import validate_targets
+
     targets = _extraction_targets(extraction_set, errors=errors)
+    validate_targets(extraction_set, targets, errors)
     for index, target in enumerate(targets):
         label = f"extraction_set.targets[{index}]"
         if _optional_text(target.get("name")) is None:
             errors.append(f"{label}.name must be defined.")
-        _validate_backend_value(target.get("backend"), f"{label}.backend", errors)
+        _validate_backend_value(target.get("backend"), f"{label}.backend", errors, _EXTRACTION_BACKENDS)
         _validate_label_fields(target, label, errors)
         _validate_common_numeric_rules(target, label, errors)
         _validate_roi_mask_source(target, label, errors)
@@ -590,12 +594,14 @@ def _extraction_targets(extraction_set: Mapping[str, Any], *, errors: list[str] 
     return targets
 
 
-def _validate_backend_value(value: Any, label: str, errors: list[str]) -> None:
+def _validate_backend_value(
+    value: Any, label: str, errors: list[str], allowed: frozenset[str] = ROI_BACKENDS,
+) -> None:
     backend = _optional_text(value)
     if backend is None:
         return
-    if backend not in ROI_BACKENDS:
-        errors.append(f"{label} must be one of: {', '.join(sorted(ROI_BACKENDS))}.")
+    if backend not in allowed:
+        errors.append(f"{label} must be one of: {', '.join(sorted(allowed))}.")
 
 
 def _validate_roi_runtime_cleanup(payload: Mapping[str, Any], label: str, errors: list[str]) -> None:

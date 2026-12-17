@@ -161,6 +161,10 @@ rp analysis roi extraction run <extraction-set> \
   --execute
 ```
 
+For [native percent signal change](#managed-native-psc), supply an extraction
+set directly and use the same validate, doctor and run commands. For one
+local ROI without project configuration, use [the standalone command](#standalone-command).
+
 Generic ROI construction and `generic_nifti` extraction each plan one configured
 entity. Keep the same singular `subject` identity in the ROI and extraction
 YAML; a session remains optional, while the existing subject, task, and space
@@ -381,9 +385,9 @@ The schema recognizes these ROI families:
 - `loso_group_map`
 - `data_driven_hook`
 
-Recognized backend names include `generic_nifti`, `fsl_featquery`,
-`fsl_flame1`, `nilearn`, `freesurfer`, and `ants`. Local execution covers the
-`generic_nifti`, `fsl_flame1` LOSO build, and `fsl_featquery` extraction paths.
+Local execution covers `generic_nifti`, `fsl_flame1` LOSO builds and the
+`native_psc` and `fsl_featquery` extraction backends. Other recognized
+names include `nilearn`, `freesurfer` and `ants`.
 Plan-only validation does not import or require FSL, Nilearn, FreeSurfer, ANTs,
 or surface/CIFTI tooling.
 
@@ -554,7 +558,7 @@ outputs away from FEAT's own files and directories, including `stats`,
 and use ordinary, unlinked `.tsv` or `.csv` files for replacement tables.
 
 Only `fsl_featquery` supports an explicit `outputs.summary_table`.
-Generic NIfTI computes its table name, so in a mixed extraction set put
+Generic NIfTI and native PSC compute table names. In a mixed extraction set put
 this setting on the Featquery target. A relative string starts at the
 project root. This target uses the named root `project_root`.
 
@@ -1702,6 +1706,94 @@ default. Use `invalid_voxels="omit"`
 to allow partial support. Only `ok` and `partial` have a mean in percent.
 An empty mask gives `no_support`. Precision and range errors still raise.
 
+### Managed native PSC
+
+Use `backend: native_psc` for local tables from supplied fitted contrasts
+and existing masks. It runs the same native calculation as the standalone
+command, with no FSL invocation. For execution by FSL use the separate
+[Featquery backend](#percent-signal-change-with-fsl-featquery).
+
+Save the following as `config/analysis/extraction_sets/signed.yaml` in
+your project. Supply matching images relative to the project root, or
+use a named `root_ref` and one `path` or `pattern` per input. Replace the
+example entities and height with those from your fit.
+
+```yaml
+extraction_set:
+  name: signed
+  subject: sub-01
+  session: ses-02
+  task: memory
+  space: T1w
+  model: taskfit
+  outputs:
+    root_ref: artifacts_root
+    path: roi-tables/signed
+    format: tsv
+  targets:
+    -
+      name: Run01
+      backend: native_psc
+      run: "01"
+      level: run
+      contrast_id: task_minus_rest
+      scaling: height
+      height: 1.5
+      inputs:
+        estimate: maps/effect{run}.nii.gz
+        baseline: maps/mean{run}.nii.gz
+      roi_masks:
+        -
+          label: Seed
+          path: masks/seed.nii.gz
+        -
+          label: Reference
+          path: masks/reference.nii.gz
+```
+
+```bash
+rp analysis roi extraction validate signed --project project-demo-roi
+rp analysis roi extraction doctor signed --project project-demo-roi
+rp analysis roi extraction run signed --project project-demo-roi
+rp analysis roi extraction run signed --project project-demo-roi --execute
+```
+
+Each target declares one measurement with distinct labeled masks. Give
+each estimate its own target and a distinct alphanumeric name or `desc`
+for its table. The filename omits the run, so choose different descriptors
+across runs. Supply singular text entities once, shared or on the target.
+Subject, task and space are required. Session, model and a run-level
+`run` are optional. A combined `fixed_effects` target omits `run`. The
+backend can be shared at extraction-set level. Put `contrast_id`, `level`,
+scaling and voxel policy on the target.
+
+Use alphanumeric subject, session and run labels. An optional `sub-`,
+`ses-` or `run-` prefix is removed once for that entity. Input templates
+and table IDs use the bare labels. Quote numeric labels to preserve
+leading zeros. For example, `run-01` and `"01"` give the same ID, distinct
+from `"1"`. Keep `outputs.path` literal, without template placeholders.
+
+For FEAT, replace the explicit inputs with `inputs.feat_dir` and remove
+all scaling and height fields. Keep the required `contrast_id` and
+`level`. Supply `cope` and the applicable `local_cope` as unquoted
+positive YAML integers on the target. The
+[same model assumptions](#python-and-model-assumptions) apply. The only metric is `mean_psc`. Validation checks declarations.
+Planning checks file headers and design metadata and lists deferred
+voxel checks. Doctor and execution check every mask. A missing input,
+invalid selection, numerical error or empty support blocks the set.
+Only explicit `invalid_voxels: omit` permits a partial measurement.
+If planning stops early, doctor marks the input inventory incomplete.
+Correct the reported error and rerun doctor to check the remaining files.
+
+Execution stages a values and QC table per target together. Both retain
+the measurement identity, backend, operand source, scaling factors,
+status and voxel counts. In both tables, `mean_psc` is in percent.
+The `spatial_units` field describes the NIfTI grid. QC adds local paths,
+grid dimensions, the affine and inclusion details.
+Use `runtime.existing_output` for [replacement policy](#naming). Keep output
+locations separate from inputs, image variants and FEAT directories.
+Native sets do not support LOSO publication or runtime cleanup.
+
 ## Example: FSL Featquery Extraction
 
 This experimental local workflow requires FSL for execution. Use the
@@ -2122,7 +2214,7 @@ qc_flags: [pass]
 - Local FSL-backed LOSO ROI mask builds from existing fixed-effects inputs.
 - JSON sidecars beside generated masks.
 - BIDS-like ROI mask paths using `label-<roi>` and `desc-<methodContrast>`.
-- Local `generic_nifti` extraction tables in TSV or CSV format.
+- Local `generic_nifti` and `native_psc` extraction tables in TSV or CSV format.
 - Local `fsl_featquery` plan-only command reporting and optional execution from
   existing FEAT directories or fixed-effects COPE-style directories.
 - Safe parsing of synthetic or real `featquery` `report.txt` outputs into group

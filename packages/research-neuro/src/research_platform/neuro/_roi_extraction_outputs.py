@@ -9,6 +9,7 @@ from typing import Any, TYPE_CHECKING
 
 from ._roi_runtime_outputs import RoiRuntimeOutput, RoiRuntimeOutputError, _path_key as _key, _reject_symlink_ancestors
 from .fsl import featquery
+from ._roi_native_psc import input_paths as native_inputs
 
 if TYPE_CHECKING:
     from .roi_execution import RoiExtractionPlan
@@ -40,6 +41,8 @@ def extraction_inputs(actions: Sequence[Any], skipped: Sequence[Path] = ()) -> s
 
     paths = set(skipped)
     for action in actions:
+        if getattr(action, "backend", None) == "native_psc":
+            paths.update(native_inputs(action).values())
         mask = getattr(action, "mask_path", None)
         if mask:
             paths.update((Path(mask), build_roi_sidecar_path(Path(mask))))
@@ -66,8 +69,16 @@ def validate_destinations(
     queries = {}
     feat_dirs = set()
     fsl_inputs = set()
+    native_images = set()
+    native_roots = set()
     for action in plan.actions:
         inputs.update((action.value_map_path, action.mask_path))
+        if action.backend == "native_psc":
+            paths = native_inputs(action)
+            inputs.update(paths.values())
+            native_images.update(paths[k] for k in ("estimate", "baseline", "mask"))
+            if "feat_dir" in paths:
+                native_roots.add(_key(paths["feat_dir"]))
         if action.backend == "fsl_featquery":
             fsl_inputs.update((action.value_map_path, action.mask_path))
             queries[Path(action.metadata["featquery_output_dir"])] = action
@@ -77,6 +88,19 @@ def validate_destinations(
         _reject_symlink_ancestors(source)
         if source.is_symlink():
             raise RoiRuntimeOutputError(f"ROI extraction input is a symbolic link: {source}. Use its actual path.")
+
+    if native_images:
+        from .psc_files import _image_candidates
+
+        for image in native_images:
+            for candidate in _image_candidates(image):
+                # Siblings share the canonical image's protected parents.
+                # Only a link can introduce a different set of ancestors.
+                native_roots.add(_key(candidate))
+                if candidate.is_symlink():
+                    resolved = candidate.resolve()
+                    native_roots.add(_key(resolved))
+                    inputs.add(resolved)
 
     # Check location only for skipped rows. Some of their files may be absent.
     for item in plan._featquery_inputs:
@@ -97,6 +121,8 @@ def validate_destinations(
 
     for key, output in destinations.items():
         path = output.destination
+        if key in native_roots or any(parent in native_roots for parent in key.parents):
+            _refuse(path, "reserved native PSC input location")
         if any(parent in destinations for parent in key.parents):
             _refuse(path, "nested extraction outputs")
         if _protected_feat_path(key, feat_dirs):

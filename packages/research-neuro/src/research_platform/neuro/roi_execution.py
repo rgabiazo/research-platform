@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 
+from research_platform.neuro import _roi_native_psc
 from research_platform.neuro._roi_runtime_outputs import (
     RoiRuntimeOutput,
     RoiRuntimeOutputError,
@@ -50,7 +51,7 @@ from research_platform.utils.hashing import file_sha256
 
 SUPPORTED_BUILD_FAMILIES = frozenset({"coordinate_sphere", "manual_mask", "functional_threshold_map", "loso_group_map"})
 DEFERRED_BUILD_FAMILIES = frozenset({"atlas_label", "data_driven_hook"})
-SUPPORTED_EXTRACTION_BACKENDS = frozenset({"generic_nifti", "fsl_featquery"})
+SUPPORTED_EXTRACTION_BACKENDS = frozenset({"generic_nifti", "fsl_featquery", "native_psc"})
 DEFAULT_EXTRACTION_METRICS = (
     "mean",
     "median",
@@ -587,7 +588,7 @@ def plan_roi_extraction(
         actions.extend(_plan_extraction_target(
             extraction_set, target, roi_set, context=context, featquery_inputs=featquery_inputs,
         ))
-    return RoiExtractionPlan(
+    plan = RoiExtractionPlan(
         extraction_set_name=extraction_set.name,
         roi_set_name=roi_set.name if roi_set is not None else (extraction_set.roi_set or "<explicit masks>"),
         actions=tuple(actions),
@@ -595,6 +596,10 @@ def plan_roi_extraction(
         tables=_unique_paths(action.table_path for action in actions),
         _featquery_inputs=frozenset(featquery_inputs),
     )
+    if any(action.backend == "native_psc" for action in actions):
+        _validate_native_targets(actions)
+        validate_destinations(plan, _extraction_runtime_outputs(plan), existing_output="fail")
+    return plan
 
 
 def preflight_roi_extraction(
@@ -731,6 +736,10 @@ def run_roi_extraction(
             if output.kind == "directory"
         }
         for action in plan.actions:
+            if action.backend == "native_psc":
+                rows_by_table.setdefault(action.table_path, []).append(_roi_native_psc.row(action))
+                executed.append(action)
+                continue
             if action.backend == "fsl_featquery":
                 output_dir = Path(str(action.metadata["featquery_output_dir"]))
                 row, result = _execute_fsl_featquery_action(
@@ -1227,9 +1236,27 @@ def _append_extraction_input_checks(
     psc_operands: dict[Path, Any] | None = None
     for index, action in enumerate(plan.actions):
         # Keep a single raw pair only for consecutive masks on the same value map.
-        if not index or action.value_map_path != plan.actions[index - 1].value_map_path:
+        previous = plan.actions[index - 1] if index else None
+        if not previous or (action.backend, action.value_map_path) != (previous.backend, previous.value_map_path):
             following = plan.actions[index + 1] if index + 1 < len(plan.actions) else None
             psc_operands = {} if following and following.value_map_path == action.value_map_path else None
+        if action.backend == "native_psc":
+            from .psc_files import _measure_managed
+
+            label = f"Native PSC {action.target_name}/{action.roi_label}"
+            try:
+                summary = _measure_managed(action.metadata["psc"], {} if psc_operands is None else psc_operands)
+                metadata = {**action.metadata, "psc": _roi_native_psc.input_paths(action)}
+                prepared[index] = replace(action, metadata=metadata, result=summary)
+                status = {"ok": "ok", "partial": "warning"}.get(summary["status"], "error")
+                counts = ", ".join(f"{key}={v}" for key, v in summary.items() if key.endswith("_count"))
+                message = f"{label}: {summary['status']}. {counts}."
+            except (ValueError, OSError, RuntimeError) as exc:
+                status, message = "error", f"{label}: {exc}"
+            checks.append(_execution_check(
+                "native_psc_support", status, message, path=action.mask_path, category="native_psc",
+            ))
+            continue
         if action.backend == "fsl_featquery":
             psc = action.metadata["include_percent_signal_change"]
             feat_dir = action.metadata.get("feat_dir")
@@ -2045,19 +2072,25 @@ def _plan_extraction_target(
     if backend not in SUPPORTED_EXTRACTION_BACKENDS:
         raise UnsupportedRoiRuntimeError(
             f"ROI extraction backend {backend!r} is schema-only/deferred in local ROI execution; "
-            "supported backends: generic_nifti, fsl_featquery."
+            "supported backends: generic_nifti, native_psc, fsl_featquery."
         )
     if backend == "fsl_featquery":
         return _plan_fsl_featquery_target(
             extraction_set, target, roi_set, context=context, featquery_inputs=featquery_inputs,
         )
-    if roi_set is None:
+    if backend == "native_psc":
+        entities = {key: value for key, value in _entities(common, fields).items() if key in (
+            "subject", "subject_id", "subject_dir", "session", "session_id", "session_dir",
+            "task", "task_id", "space", "run", "run_id", "model",
+        )}
+        run = _strip_entity_prefix(_first_text(entities, "run_id", "run"), "run")
+        if run:
+            entities.update(run=run, run_id=run)
+    elif roi_set is not None:
+        entities = _entities(_roi_set_common_fields(roi_set), common, fields)
+    else:
         raise ValueError("generic_nifti extraction requires roi_set or roi_set_ref.")
 
-    entities = _entities(_roi_set_common_fields(roi_set), common, fields)
-    metrics = tuple(_string_list(fields.get("metrics") or common.get("metrics") or DEFAULT_EXTRACTION_METRICS, label="metrics"))
-    _validate_generic_extraction_metrics(metrics)
-    value_specs = _value_map_specs(fields)
     mask_specs = _roi_mask_specs(fields, roi_set, context=context, entities=entities)
     outputs = _extraction_outputs(common, fields, context=context)
     if "summary_table" in outputs:
@@ -2073,6 +2106,11 @@ def _plan_extraction_target(
         extension=outputs["extension"],
     )
 
+    if backend == "native_psc":
+        return _plan_native_target(target, entities, mask_specs, table_path, context=context)
+    metrics = tuple(_string_list(fields.get("metrics") or common.get("metrics") or DEFAULT_EXTRACTION_METRICS, label="metrics"))
+    _validate_generic_extraction_metrics(metrics)
+    value_specs = _value_map_specs(fields)
     actions: list[RoiExtractionAction] = []
     for value_index, value_spec in enumerate(value_specs):
         value_map_path = _extraction_path(
@@ -2102,6 +2140,64 @@ def _plan_extraction_target(
                 )
             )
     return actions
+
+
+def _plan_native_target(
+    target: Any, entities: Mapping[str, Any], masks: Sequence[tuple[str, Path]],
+    table: Path, *, context: RoiExecutionContext,
+) -> list[RoiExtractionAction]:
+    from .psc_files import compute_psc_from_files
+
+    fields = target.fields
+    options = {k: fields[k] for k in (
+        "contrast_id", "level", "scaling", "height", "mean_run_height", "cope", "local_cope", "invalid_voxels",
+    ) if k in fields}
+    inputs = {
+        role: _extraction_path(spec, context=context, entities=entities, label=f"{target.name}.{role}")
+        for role, spec in fields["inputs"].items()
+    }
+    identity = {key: entities.get(key) for key in ("subject_id", "session_id", "task_id", "run_id", "model", "space")}
+    actions = []
+    for label, mask in masks:
+        try:
+            plan = compute_psc_from_files(**options, **inputs, mask=mask, plan_only=True)
+        except (ValueError, OSError, RuntimeError) as exc:
+            # Report only explicit paths. FEAT resolves its own design and image names.
+            for role, path in {**inputs, "mask": mask}.items():
+                try:
+                    path.stat()
+                except FileNotFoundError:
+                    raise _roi_native_psc.MissingInput(role, path, target.name, label) from exc
+                except OSError:
+                    break
+            raise ValueError(f"Native PSC {target.name}/{label}: {exc}") from exc
+        actions.append(RoiExtractionAction(
+            target_name=target.name, backend="native_psc", roi_label=label,
+            value_map_path=Path(plan["estimate"]), mask_path=mask, table_path=table,
+            metrics=("mean_psc",), metadata={**identity, "psc": plan},
+        ))
+    return actions
+
+
+def _validate_native_targets(actions: Sequence[RoiExtractionAction]) -> None:
+    estimates = {}
+    masks = set()
+    measurements = set()
+    for action in actions:
+        if action.backend != "native_psc":
+            continue
+        stat = action.value_map_path.stat()
+        if estimates.setdefault((stat.st_dev, stat.st_ino), action.target_name) != action.target_name:
+            raise ValueError("Specify each native PSC estimate once with all its masks on one target.")
+        stat = action.mask_path.stat()
+        mask = (action.target_name, stat.st_dev, stat.st_ino)
+        meta = action.metadata
+        identity = tuple(meta[k] for k in ("subject_id", "session_id", "task_id", "run_id", "model", "space"))
+        measurement = (*identity, meta["psc"]["level"], meta["psc"]["contrast_id"], action.roi_label)
+        if mask in masks or measurement in measurements:
+            raise ValueError(f"Duplicate native PSC mask or measurement for {action.target_name}/{action.roi_label}.")
+        masks.add(mask)
+        measurements.add(measurement)
 
 
 def _validate_generic_extraction_metrics(metrics: Sequence[str]) -> None:
@@ -3246,7 +3342,7 @@ def _value_map_specs(fields: Mapping[str, Any]) -> tuple[Any, ...]:
 
 def _roi_mask_specs(
     fields: Mapping[str, Any],
-    roi_set: RoiSet,
+    roi_set: RoiSet | None,
     *,
     context: RoiExecutionContext,
     entities: Mapping[str, Any],
@@ -3269,6 +3365,7 @@ def _roi_mask_specs(
             )
         return tuple(resolved)
 
+    assert roi_set is not None
     requested_labels = _optional_string_set(fields.get("roi_labels"))
     masks: list[tuple[str, Path]] = []
     for roi in roi_set.rois:
@@ -3590,6 +3687,8 @@ def _include_analysis_values_column(
     all_rows: Sequence[Mapping[str, Any]],
     values_rows: Sequence[Mapping[str, Any]],
 ) -> bool:
+    if all_rows[0].get("backend") == "native_psc":
+        return column not in _roi_native_psc.QC_ONLY
     if column in VALUES_TABLE_EXCLUDED_COLUMNS:
         return False
     if column in VALUES_TABLE_METRIC_COLUMNS:

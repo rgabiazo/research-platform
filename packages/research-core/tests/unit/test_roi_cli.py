@@ -136,6 +136,36 @@ class RoiCliTests(unittest.TestCase):
             self.assertNotEqual(code, 0)
             self.assertEqual(json.loads(text)["status"], "no_support")
 
+    @unittest.skipIf(nib is None, "requires nibabel")
+    def test_managed_native_psc_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            project = self._write_workspace(root)
+            for name, data in (("mask", [1, 1, 1]), ("effect", [2, -1, 6]), ("base", [200, 100, 300])):
+                nib.save(_mm_image(np.array(data, dtype=float).reshape(3, 1, 1)), project / f"{name}.nii")
+            write_yaml(project / "config/analysis/extraction_sets/signed.yaml", {
+                "extraction_set": {
+                    "name": "signed", "subject": "sub-01", "task": "memory", "space": "T1w",
+                    "targets": [{
+                        "name": "RunA", "backend": "native_psc", "level": "run",
+                        "contrast_id": "signed", "scaling": "height", "height": 1.5,
+                        "inputs": {"estimate": "effect.nii", "baseline": "base.nii"},
+                        "roi_masks": [{"label": "Seed", "path": "mask.nii"}],
+                    }],
+                },
+            })
+            before = self._workspace_tree_snapshot(root)
+            args = ["analysis", "roi", "extraction"]
+            for step in ("validate", "doctor", "run"):
+                code, output = self._run_cli([*args, step, "signed"], workspace_root=root)
+                self.assertEqual(code, 0, output)
+                self.assertEqual(self._workspace_tree_snapshot(root), before)
+            code, output = self._run_cli([*args, "run", "signed", "--execute"], workspace_root=root)
+            self.assertEqual(code, 0, output)
+            payload = json.loads(output)
+            self.assertEqual(payload["actions"][0]["result"]["mean_psc"], 1.0)
+            self.assertEqual(len(payload["tables"]), 2)
+
     def test_roi_transform_literal_path_policy_is_platform_neutral(self) -> None:
         for value in (
             "/srv/research/roi-mask.nii.gz",

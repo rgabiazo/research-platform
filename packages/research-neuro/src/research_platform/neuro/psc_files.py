@@ -12,8 +12,8 @@ import nibabel as nib
 from ._local_files import _require_fresh_output, _require_separate_output, _write_optional_output
 from .fsl._psc import _feat_inputs
 from .fsl.featquery import _FSL_SUFFIXES, _image_stem
-from .nifti import _image_values, _validate_image_grid, _validate_real_image, load_nifti_image
-from .psc import _validate_settings, compute_percent_signal_change
+from .nifti import _image_values, _raw_image, _validate_image_grid, _validate_real_image, load_nifti_image
+from .psc import PercentSignalChangeResult, _validate_settings, compute_percent_signal_change
 from .roi_masks import validate_binary_mask
 
 
@@ -51,6 +51,11 @@ def _open_image(path: Path) -> Any:
     return image
 
 
+def _image_candidates(image: Path) -> tuple[Path, ...]:
+    stem = _image_stem(image)
+    return tuple(Path(f"{stem}{suffix}") for suffix in ("", *_FSL_SUFFIXES))
+
+
 def _check_output(path: str | Path, images: dict[str, Path], feat_dir: str | None) -> Path:
     target = _path(path, "output_path").absolute()
     if target.suffix != ".json" or not str(path).endswith(".json"):
@@ -58,8 +63,7 @@ def _check_output(path: str | Path, images: dict[str, Path], feat_dir: str | Non
     _require_fresh_output(target)
     reserved = [Path(feat_dir)] if feat_dir else []
     for image in images.values():
-        stem = _image_stem(image)
-        reserved.extend(Path(f"{stem}{suffix}") for suffix in ("", *_FSL_SUFFIXES))
+        reserved.extend(_image_candidates(image))
     _require_separate_output(target, reserved)
     return target
 
@@ -137,15 +141,39 @@ def compute_psc_from_files(
             deferred.append("output_creation")
         return {**evidence, **settings, "status": "planned", "deferred_checks": deferred}
 
-    selected = validate_binary_mask(_image_values(roi, label="mask"), allow_empty=True)
-    result = compute_percent_signal_change(
-        _image_values(effect, label="estimate", mask=selected),
-        _image_values(signal, label="baseline", mask=selected),
-        **settings,
-    )
+    result = _measure(effect, signal, roi, settings)
     summary = {**evidence, **result.to_dict()}
     if result.mean_psc is None:
         summary.pop("output", None)
     else:
         _write_optional_output(summary, output)
+    return summary
+
+
+def _measure(
+    effect: Any, signal: Any, roi: Any, settings: dict[str, Any],
+) -> PercentSignalChangeResult:
+    selected = validate_binary_mask(_image_values(roi, label="mask"), allow_empty=True)
+    return compute_percent_signal_change(
+        _image_values(effect, label="estimate", mask=selected),
+        _image_values(signal, label="baseline", mask=selected),
+        **settings,
+    )
+
+
+def _measure_managed(plan: dict[str, Any], operands: dict[Path, Any]) -> dict[str, Any]:
+    """Measure a freshly grid-checked target with one pair of native-width arrays."""
+    for role in ("estimate", "baseline"):
+        path = Path(plan[role])
+        if path not in operands:
+            operands[path] = _raw_image(_open_image(path), label=role)
+    settings = {key: plan[key] for key in (
+        "contrast_id", "level", "scaling", "height", "mean_run_height", "invalid_voxels",
+    )}
+    result = _measure(
+        operands[Path(plan["estimate"])], operands[Path(plan["baseline"])],
+        _open_image(Path(plan["mask"])), settings,
+    )
+    summary = {**plan, **result.to_dict()}
+    del summary["deferred_checks"]
     return summary

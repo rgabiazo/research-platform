@@ -99,7 +99,10 @@ grid and declared inputs or read COPE heights from a selected FEAT directory.
 Pass `plan_only=True` to defer voxel checks and calculation. The standalone
 `rp analysis roi psc` command uses the same service without a project or FSL.
 Use `--output` (`output_path` in Python) to save a usable result to a new
-local JSON file.
+local JSON file. For [managed native PSC](../../docs/roi-workflows.md#managed-native-psc),
+use `backend: native_psc` in an extraction set with a target per fitted
+contrast and one or more explicit ROI masks. Values and local QC tables
+use the existing ROI runtime transaction.
 
 ## Reading FEAT design metadata
 

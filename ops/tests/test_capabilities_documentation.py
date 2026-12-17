@@ -77,6 +77,7 @@ EXPECTED_SURFACES_BY_STATUS = {
             "DeepPrep",
             "fMRIPost-AROMA",
             "First-level FSL FEAT",
+            "Native ROI percent signal change",
             "Advanced and externally backed ROI workflows",
             "Advanced and external MVPA inputs and execution",
             "MVPA RDM, figure, table, derivative, and publication exports",
@@ -194,7 +195,7 @@ class CapabilityDocumentationContractTests(unittest.TestCase):
     def test_matrix_rows_use_allowed_statuses_and_valid_local_guides(self) -> None:
         rows = _matrix_rows()
 
-        self.assertEqual(len(rows), 38)
+        self.assertEqual(len(rows), 39)
         surfaces = [_surface_key(row["Surface"]) for row in rows]
         self.assertEqual(len(surfaces), len(set(surfaces)), "Capability surfaces must be unique")
         for row in rows:

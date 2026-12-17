@@ -64,8 +64,8 @@ Listing an item here does not change a current capability classification.
 - Artifact installation and update workflows.
 - More checked-in synthetic examples.
 - Package-level Python interface documentation and a compatibility policy.
-- ROI percent signal change under a separately reviewed acceptance contract,
-  including independent numerical validation of the Featquery-backed path.
+- Independent numerical comparison of the FSL Featquery percent signal
+  change path against a real external runtime and reference values.
 - Bounded neuroimaging adapters, after the generic remote lifecycle is
   accepted.
 - Provenance, reporting, diagnostics, and recovery guidance.
