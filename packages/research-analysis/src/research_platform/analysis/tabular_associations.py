@@ -6231,7 +6231,9 @@ def _multiplicity_payload(
     family_plan_rows = _multiplicity_family_plan_rows(
         workflow, family_counts, family_membership(
             workflow, row_infos, deferred=DEFERRED_ASSOCIATION_METHODS,
-            partial=METHOD_PARTIAL_CORRELATION, regression=METHOD_REGRESSION,
+            partial=METHOD_PARTIAL_CORRELATION,
+            unsupported={m.method_id for m in workflow.methods
+                         if m.method_name not in DEFERRED_ASSOCIATION_METHODS and _method_deferrals(m)},
         ),
         supplied=supplied, unresolved=unresolved, p_value_policy=p_value_policy,
     )

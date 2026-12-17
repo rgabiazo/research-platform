@@ -440,11 +440,15 @@ def test_no_fallback_by_index_position_or_equal_p_and_no_reuse(publish) -> None:
 
 @pytest.mark.parametrize("publish", PUBLISHERS)
 def test_stale_associations_and_mixed_or_damaged_families_fail_closed(publish) -> None:
-    rows = _pairs()
+    workflow = _workflow()
+    workflow["methods"][0].update(method="partial_correlation", covariate_ids=["z"])
+    workflow["sources"][0]["schema"]["columns"].append("z")
+    workflow["covariates"] = [{"variable_id": "z", "source_id": "s", "column_name": "z"}]
+    rows = [dict(row, covariate_ids=["z"]) for row in _pairs()]
     rows[0].update(outcome_source_id="s", predictor_column="x1", covariate_columns=["z"])
-    corrections = run_tabular_association_multiplicity(_workflow(), result_rows=rows).result_rows
+    corrections = run_tabular_association_multiplicity(workflow, result_rows=rows).result_rows
     other = run_tabular_association_multiplicity(
-        _workflow(), result_rows=[dict(rows[0], p_value=0.07), rows[1]]
+        workflow, result_rows=[dict(rows[0], p_value=0.07), rows[1]]
     ).result_rows
     stripped = [{key: value for key, value in row.items() if key != "family_digest"} for row in corrections]
     for damaged in [

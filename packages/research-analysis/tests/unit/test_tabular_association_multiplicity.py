@@ -255,8 +255,8 @@ def test_benjamini_hochberg_q_values_and_metadata_propagation_without_mutating_r
             "result_row_id": "result-alpha",
             "multiple_testing_family_id": "family-alpha",
             "method_id": "method-alpha",
-            "method_kind": "correlation",
-            "method_name": "pearson",
+            "method_kind": "partial_correlation",
+            "method_name": "partial_correlation",
             "source_id": "source-alpha",
             "outcome_id": "outcome-alpha",
             "predictor_id": "predictor-alpha",
@@ -286,7 +286,7 @@ def test_benjamini_hochberg_q_values_and_metadata_propagation_without_mutating_r
             "source_id": "source-alpha",
             "outcome_id": "outcome-beta",
             "predictor_id": "predictor-alpha",
-            "covariate_ids": ["covariate-beta"],
+            "covariate_ids": ["covariate-alpha"],
             "statistic_name": "r",
             "statistic_value": 0.30,
             "p_value": "0.03",
@@ -298,17 +298,19 @@ def test_benjamini_hochberg_q_values_and_metadata_propagation_without_mutating_r
             "source_id": "source-alpha",
             "outcome_id": "outcome-beta",
             "predictor_id": "predictor-beta",
-            "covariate_ids": ["covariate-beta"],
+            "covariate_ids": ["covariate-alpha"],
             "statistic_name": "r",
             "statistic_value": 0.40,
             "p_value": 0.20,
         },
     ]
+    doc = _workflow_doc(backend="pandas")
+    doc["methods"][0].update(method="partial_correlation", covariate_ids=["covariate-alpha"])
     original_rows = [dict(row) for row in rows]
     before_modules = set(sys.modules)
 
     payload = run_tabular_association_multiplicity(
-        _workflow_doc(backend="pandas"),
+        doc,
         result_rows=rows,
     ).to_dict()
     imported_during_run = set(sys.modules) - before_modules
@@ -328,8 +330,8 @@ def test_benjamini_hochberg_q_values_and_metadata_propagation_without_mutating_r
     assert first_row["result_row_id"] == "result-alpha"
     assert first_row["input_row_index"] == 0
     assert first_row["method_id"] == "method-alpha"
-    assert first_row["method_kind"] == "correlation"
-    assert first_row["method_name"] == "pearson"
+    assert first_row["method_kind"] == "partial_correlation"
+    assert first_row["method_name"] == "partial_correlation"
     assert first_row["source_id"] == "source-alpha"
     assert first_row["outcome_id"] == "outcome-alpha"
     assert first_row["predictor_id"] == "predictor-alpha"
@@ -870,3 +872,15 @@ def test_incomplete_family_cannot_be_relabelled_or_shrunk_by_sparse_evidence():
         assert all(r["q_value"] is None for r in result.result_rows)
     result = run_tabular_association_multiplicity(doc, result_rows=rows)
     assert result.valid and all(r["n_adjusted"] == 4 for r in result.result_rows)
+
+
+@pytest.mark.parametrize("method", ["pearson", "spearman", "regression"])
+@pytest.mark.parametrize("field", ["covariate_ids", "covariate_columns", "covariate_source_ids"])
+def test_unplanned_adjustment_cannot_fill_a_missing_unadjusted_pair(method, field):
+    doc = _workflow_doc()
+    doc["methods"][0]["method"] = method
+    rows = _planned_pairs()
+    rows[0][field] = ["source-alpha" if field == "covariate_source_ids" else "covariate-alpha"]
+    result = run_tabular_association_multiplicity(doc, result_rows=rows)
+    assert result.family_plan_rows[0]["n_matched"] == 3
+    assert all(row["q_value"] is None for row in result.result_rows)

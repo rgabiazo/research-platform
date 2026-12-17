@@ -21,7 +21,7 @@ class Membership:
 
 def family_membership(
     workflow: "TabularAssociationWorkflowSpec", rows: Sequence[Mapping[str, Any]], *,
-    deferred: frozenset[str], partial: str, regression: str,
+    deferred: frozenset[str], partial: str, unsupported: set[str],
 ) -> dict[str, Membership]:
     """Count distinct planned pairs without allocating their Cartesian product."""
     outcomes = frozenset(v.variable_id for v in workflow.outcomes)
@@ -41,11 +41,11 @@ def family_membership(
             continue
         ys = frozenset(method.outcome_ids) or outcomes
         xs = frozenset(method.predictor_ids) or predictors
-        adjustment = None
-        if method.method_name in (partial, regression):
-            adjustment = tuple(method.covariate_ids)
-            if not adjustment and method.method_name == partial:
-                adjustment = covariates
+        if method.method_id in unsupported:
+            external.update(families)
+        adjustment = tuple(method.covariate_ids)
+        if not adjustment and method.method_name == partial:
+            adjustment = covariates
         for family_id in families:
             domains[family_id, method.method_id] = ys, xs, adjustment
             sizes[family_id] += len(ys) * len(xs)
@@ -58,6 +58,12 @@ def family_membership(
             continue
         ys, xs, adjustment = domain
         y, x = row["outcome_id"], row["predictor_id"]
-        if y in ys and x in xs and (adjustment is None or tuple(row["covariate_ids"]) == adjustment):
+        if tuple(row["covariate_ids"]) != adjustment:
+            continue
+        # Populated IDs have already been checked against the declared columns
+        # and sources. A column alone cannot establish an adjustment.
+        if not adjustment and (row["covariate_columns"] or row["covariate_source_ids"]):
+            continue
+        if y in ys and x in xs:
             seen[family].add((method, y, x))
     return {family: Membership(size, len(seen[family]), family in external) for family, size in sizes.items()}
