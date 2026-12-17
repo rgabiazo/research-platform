@@ -780,9 +780,18 @@ for input selection, path aliases and visibility limits.
 Preserve subject labels exactly, including leading zeros. Regenerate paired distance
 and audit tables if an older export padded numeric IDs. Publication requires
 a one-to-one join before selecting rows. Use original unpooled distances.
-Table A retains supplied condition pairs and source labels. The audit
-includes distances and measurement counts. Older tables can verify only
-the fields they contain. Inference uses one
+Table A and the audit retain supplied condition pairs, source labels and
+`cv_unit`. The audit includes distances and measurement counts. Regenerate
+both tables from prepared distances to recover missing fold types.
+Untyped manual estimates use `run` and cannot be paired with a different
+type. Other unknown types remain blank. Publication checks counts and
+contributing labels across both tables. Only the study records can
+establish whether these lists are complete. Keep one type per inference
+cell and RDM. Supply participant membership lists separately from group
+summaries. If the fixed columns cannot retain a `group_key` dimension,
+split the inputs by that dimension, remove it from
+`distance.cross_validation.grouping_columns` or Python `group_by` and
+regenerate the distances for distinct analysis variants. Inference uses one
 finite value per participant in each cell, with at least two participants.
 Pooled inference retains exact averages of the binary64 input values.
 Use `pooled_mean_ratio` to check a participant mean. Regenerate older

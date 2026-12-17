@@ -1281,6 +1281,7 @@ class MvpaCliTests(unittest.TestCase):
             "contrast_id",
             "crossnobis",
             "feature_count",
+            "cv_unit",
             "cv_unit_count",
             "observation_count",
             "condition_id_a",

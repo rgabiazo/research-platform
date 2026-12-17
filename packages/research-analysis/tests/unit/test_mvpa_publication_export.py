@@ -586,6 +586,7 @@ def test_execute_writes_roi_and_phase_pooled_inference_tables(tmp_path: Path) ->
     assert result["valid"] is True
     assert result["executed"] is True
     assert roi_a["N"] == "3"
+    assert {row["cv_unit"] for row in roi_stats + phase_stats + phase_values} == {"run"}
     assert math.isclose(float(roi_a["mean_crossnobis"]), 0.2)
     assert math.isclose(float(roi_a["SD"]), 0.1)
     assert roi_a["p_signflip"] == "0.25"
@@ -1232,7 +1233,9 @@ def test_publication_preserves_neutral_pooled_rdm_and_aliases(tmp_path: Path) ->
     assert json.loads(row["pooled_levels"]) == ["ses-01", "ses-02"]
 
 
-@pytest.mark.parametrize("problem", ["subject_pool", "audit_pool", "both_pooled", "bad_count", "rdm_pool"])
+@pytest.mark.parametrize("problem", [
+    "subject_pool", "audit_pool", "both_pooled", "bad_count", "rdm_pool", "rdm_cv_pool", "rdm_cv_labels",
+])
 def test_publication_rejects_invalid_pool_or_count_evidence(tmp_path: Path, problem: str) -> None:
     config = _config_without_figures()["mvpa_publication_export"]
     _write_sources(tmp_path)
@@ -1247,10 +1250,15 @@ def test_publication_rejects_invalid_pool_or_count_evidence(tmp_path: Path, prob
     if problem in {"audit_pool", "both_pooled"}:
         for row in audit:
             row.update(pooled_across="run_id", pooled_levels='["01","03"]')
-    if problem == "rdm_pool":
+    if problem.startswith("rdm_"):
         path = tmp_path / config["tables"]["rdm_group_summary"]["sources"][0]["path"]
         source = _read_tsv(path)[0]
-        source.update(pooled_across="run_id", pooled_levels='["01","02"]', within_participant_aggregation="none")
+        if problem == "rdm_cv_pool":
+            source.update(pooled_across="cv_unit", pooled_levels='["run","session"]', cv_unit="")
+        elif problem == "rdm_cv_labels":
+            source.update(context='{"cv_unit":"run","cv_labels":["1","run-1"]}')
+        else:
+            source.update(pooled_across="run_id", pooled_levels='["01","02"]', within_participant_aggregation="none")
         _write_tsv(path, [source])
     _write_tsv(subjects, rows)
     _write_tsv(audits, audit)
@@ -1328,14 +1336,114 @@ def test_publication_keeps_consistent_sources_for_each_roi(tmp_path: Path) -> No
     assert json.loads(row["roi_sources"]) == {"RoiA": "RoiASource", "RoiB": "RoiBSource"}
 
 
+@pytest.mark.parametrize("problem", ["audit", "mixed", "unknown", "group_key", "matrix", "matrix_context"])
+def test_publication_rejects_lost_group_or_cv_unit_before_writes(tmp_path: Path, problem: str) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    subjects = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    audits = tmp_path / config["inputs"]["audit_table"]["path"]
+    rows, audit = _read_tsv(subjects), _read_tsv(audits)
+    for row in audit:
+        row.update(engine_name="native_reference", cv_unit="run")
+    if problem == "audit":
+        rows[0]["cv_unit"] = "session"
+    elif problem in ("mixed", "unknown"):
+        audit[0]["cv_unit"] = "session" if problem == "mixed" else ""
+    elif problem == "group_key":
+        for row in rows:
+            row.update(acquisition="short", group_key='{"acquisition":"short"}')
+    else:
+        summary = tmp_path / config["tables"]["rdm_group_summary"]["sources"][0]["path"]
+        reported = _read_tsv(summary)[0]
+        other = dict(reported, condition_a="other", cv_unit="session")
+        if problem == "matrix_context":
+            other.update(cv_unit="run", context='{"cv_unit":"session"}')
+        _write_tsv(summary, [dict(reported, cv_unit="run"), other])
+    _write_tsv(subjects, rows)
+    _write_tsv(audits, audit)
+    for execute in (False, True):
+        result = plan_or_execute_mvpa_publication_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+        )
+        assert not result["valid"] and not result["executed"]
+        assert ("group_key" if problem == "group_key" else "cv_unit") in str(result["errors"])
+        assert not (subjects.parent / "publication").exists()
+
+
+@pytest.mark.parametrize("typed_subject", [False, True])
+def test_publication_rechecks_cv_labels_with_paired_cv_unit(tmp_path: Path, typed_subject: bool) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    subjects = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    audits = tmp_path / config["inputs"]["audit_table"]["path"]
+    rows, audit = _read_tsv(subjects), _read_tsv(audits)
+    for subject, source in zip(rows, audit, strict=True):
+        source["engine_name"] = "native_reference"
+        typed, untyped = (subject, source) if typed_subject else (source, subject)
+        typed["cv_unit"] = "run"
+        untyped["context"] = '{"cv_labels":["1","run-1","2"]}'
+    _write_tsv(subjects, rows)
+    _write_tsv(audits, audit)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and "cv_labels" in str(result["errors"])
+
+
+@pytest.mark.parametrize("subject_context,audit_context,valid", [
+    ({}, {"cv_labels": ["1", "2"]}, False),
+    ({"cv_labels": ["1", "2", "3"]}, {"cv_labels": ["1", "2", "4"]}, False),
+    ({"cv_labels": ["1", "2", "3"]}, {"excluded_cv_labels": ["run-2"]}, False),
+    ({"valid_runs": ["1", "2", "3"]}, {"cv_labels": ["1", "2", "4"]}, False),
+    ({"pattern_ids": list("abcdef")}, {"excluded_pattern_ids": ["d"]}, False),
+    ({"pattern_ids": list("abcdef")}, {"pattern_ids": list("abcdeg")}, False),
+    ({}, {"n_voxels_used": 42}, False),
+    ({}, {"original_feature_count": 40}, False),
+    ({"original_feature_count": 44}, {"dropped_feature_count": 2}, False),
+    ({"cv_labels": ["1", "2", "3"], "excluded_cv_labels": ["4"]}, {"excluded_cv_labels": ["run-2"]}, False),
+    ({"cv_labels": ["1", "2", "3"], "excluded_cv_labels": ["4"]}, {"excluded_cv_labels": ["5"]}, True),
+    ({"cv_labels": ["1", "2", "3"], "pattern_ids": list("abcdef"), "note": "first"},
+     {"cv_labels": ["3", "run-2", "1"], "excluded_cv_labels": ["4"],
+      "pattern_ids": list("fedcba"), "n_voxels_used": 41, "note": "second"}, True),
+])
+def test_publication_checks_joint_support(tmp_path: Path, subject_context, audit_context, valid: bool) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    subjects = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    audits = tmp_path / config["inputs"]["audit_table"]["path"]
+    rows, audit = _read_tsv(subjects), _read_tsv(audits)
+    rows[0].update(cv_unit="run", context=json.dumps(subject_context))
+    audit[0].update(context=json.dumps(audit_context))
+    _write_tsv(subjects, rows)
+    _write_tsv(audits, audit)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"] is valid and result["executed"] is valid, result["errors"]
+    assert (subjects.parent / "publication").exists() is valid
+
+
+def test_publication_rejects_session_against_legacy_manual_run(tmp_path: Path) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    subjects = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    _write_tsv(subjects, [dict(row, cv_unit="session") for row in _read_tsv(subjects)])
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and "cv_unit" in str(result["errors"])
+
+
 def test_legacy_audit_does_not_erase_subject_source_evidence(tmp_path: Path) -> None:
     config = _config_without_figures()["mvpa_publication_export"]
     _write_sources(tmp_path)
     subjects = tmp_path / config["inputs"]["subject_level_table"]["path"]
     rows = _read_tsv(subjects)
     for row in rows:
-        row["model"] = "modelA"
+        row.update(model="modelA", cv_unit="session")
     _write_tsv(subjects, rows)
+    audits = tmp_path / config["inputs"]["audit_table"]["path"]
+    _write_tsv(audits, [dict(row, engine_name="native_reference", cv_unit="") for row in _read_tsv(audits)])
     result = plan_or_execute_mvpa_publication_export(
         config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
     )
@@ -1343,6 +1451,7 @@ def test_legacy_audit_does_not_erase_subject_source_evidence(tmp_path: Path) -> 
     outputs = result["table_families"]["SubjectLevelROIGroupInference"]["outputs"]
     row = _read_tsv(Path(outputs["stats_tsv"]["path"]))[0]
     assert row["model"] == "modelA"
+    assert row["cv_unit"] == "session"
     assert row["direction"] == ""
 
 

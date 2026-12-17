@@ -38,6 +38,7 @@ from ._participants import (
     MEASUREMENT_CONTEXT,
     METHODS,
     SOURCE_COLUMNS,
+    attach_pair_support,
     check_condition_pairs,
     check_entities,
     check_identity,
@@ -919,6 +920,7 @@ def _rdm_group_summary(
     warnings: list[str] = []
     errors: list[str] = []
     pairs: set[tuple[str, str, str]] = set()
+    units_by_rdm: dict[str, str] = {}
     if not _sequence(config.get("sources")):
         errors.append("Provide RDM summary sources or disable the summary.")
     for source in _sequence(config.get("sources")):
@@ -954,6 +956,10 @@ def _rdm_group_summary(
                 errors.append(f"Supply one row per matching RDM and distinct condition pair: {relpath}.")
                 continue
             pairs.add(pair)
+            unit = row.get("cv_unit", "")
+            if units_by_rdm.setdefault(name, unit) != unit:
+                errors.append(f"RDM {name} mixes cv_unit across pairs. Separate the matrices.")
+                continue
             try:
                 interval = _reported_interval(row, source, n)
             except (ValueError, ArithmeticError, RuntimeError) as exc:
@@ -2092,6 +2098,7 @@ def _attach_audit_row(row: dict[str, str], audit: Mapping[str, str], errors: lis
     for column in COUNTS:
         if column in audit and audit[column] != row.get(column):
             errors.append(f"Subject and audit {column} disagree. Regenerate both tables.")
+    attach_pair_support(row, audit, errors)
     if "crossnobis" in audit:
         try:
             matched = Decimal(audit["crossnobis"]) == Decimal(row.get("crossnobis", ""))

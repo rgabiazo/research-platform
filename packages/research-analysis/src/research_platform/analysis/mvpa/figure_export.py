@@ -58,6 +58,7 @@ SUMMARY_COLUMNS = (
     "category_label",
     "n",
     "participant_count",
+    "cv_unit",
     "mean",
     "sd",
     "sem",
@@ -434,6 +435,7 @@ def _prepare_figure(
             "category_label": label_mapping.get(category, category),
             "n": len(values),
             "participant_count": len(participants),
+            "cv_unit": participants[0].get("cv_unit", ""),
             **summary,
         })
     if published_value_contains_local_path_reference(plot_rows):

@@ -653,8 +653,9 @@ can also mask nonfinite inputs.
 
 The manual estimator keeps the condition means and pooled variance exact
 for the supplied binary64 inputs. It increases precision when rounding
-could change a distance. In rare cases cancellation across different
-noise scales can leave the sign or rounding unresolved. Direct computation
+could change a distance. A nonzero dot product or distance that rounds
+to zero fails the estimate. True zeros are valid. In rare cases cancellation
+across different noise scales can leave the sign or rounding unresolved. Direct computation
 raises an error and prepared computation reports failed pair QC. Review the
 contrasts and variance scales before interpreting these pairs.
 
@@ -880,9 +881,23 @@ participant, visit, task, run and ROI labels must agree with it. Retain
 `run_id` for run-specific distances. Use one unordered condition pair per
 contrast within each analysis variant, family and phase. A custom contrast
 label is fine. Reversing the pair leaves the distance unchanged. Table A
-retains supplied condition endpoints. RDM pair mappings must agree with
-those endpoints. Publication checks the combined endpoint evidence from
-both tables before applying filters.
+retains supplied condition endpoints. When `group_key` includes an
+endpoint or `condition_pair_id`, keep the corresponding `contrast_id`
+in the participant tables used for figures and inference. RDM pair
+mappings must agree with the endpoints. Publication checks the combined
+endpoint evidence from both tables before applying filters.
+
+Fixed participant exports reject dimensions in `group_key` that they
+cannot retain, even if a field occurs once or has a single value.
+For example, split short and long acquisitions before preparation.
+Remove the now constant acquisition from
+`distance.cross_validation.grouping_columns` in the managed workflow
+or from `group_by` in Python. Give each source a distinct
+`analysis_variant` and regenerate the distances and tables.
+Keep `mvpa_set` as source metadata outside
+`group_key`. Unrelated flat columns do not declare groups. For repeated
+measurements on an ordinary flat TSV, explicitly select the dimension
+to average in the figure or RDM configuration.
 
 Table A and its audit retain supplied `direction`, `model`,
 `pattern_source_name` and `roi_source_name`. Inspect them before analysis.
@@ -890,8 +905,10 @@ Within an inference cell, keep direction, model and pattern source fixed.
 A missing value cannot be mixed with a known one. Different ROIs in an
 explicit ROI mean may have different sources, provided each ROI has one
 consistent source across participants. Check `roi_sources` in the pooled
-output for the mapping. Older inputs lacking a field leave that evidence
-unknown, even when an output filename includes a label.
+output for the mapping. Remove pooled rows carrying `roi_sources` from
+participant inputs and use their original distances instead. Older inputs
+lacking a source field leave that evidence unknown, even when an output
+filename includes a label.
 
 New audits record the condition endpoints when available, `crossnobis`,
 `feature_count`, `cv_unit_count` and `observation_count`. Publication
@@ -902,14 +919,33 @@ least one feature, two cross-validation units and four total observations.
 The observation count must be at least twice the cross-validation unit
 count.
 
+Publication checks the counts, feature widths and support supplied
+across each matched subject and audit row. Contributor lists must name
+the same members in any order. An exclusion on either side cannot name
+a contributor. If both tables supply `run_pair_details`, use the same
+records in the same order. These checks cannot establish that the lists
+are complete.
+
 Keep the prepared JSON `context` when available. Its `cv_unit` identifies
 the fold type. A matching TSV column, if supplied, must agree. For
 `run`, `session` and `subject`, the optional `run-`, `ses-` and `sub-`
 prefixes do not distinguish units. For example, `01` and `run-01` identify
 one run, distinct from `1`. Reserve `custom` for genuinely custom
 folds whose labels are compared literally.
-Older distances without a declared type use run identity for manual
-estimates and literal labels otherwise. If aliases may have inflated
+
+Table A, its audit, figure data and summaries, RDM participant and long
+rows and publication statistics retain `cv_unit`. An empty TSV field
+leaves the type unspecified. Paired tables may supply it on either side
+and must agree when both types are known. Older distances without a
+declared type use `run` when the row identifies the manual estimator.
+Pairing such a row with a different explicit type fails. For other
+estimators the missing type stays blank and labels are literal.
+Keep a single type throughout
+each inference cell and matrix, including imported RDM summaries.
+Never pool across `cv_unit`. Report the type in a group summary and
+keep membership lists and run details in the participant inputs.
+Separate known and unknown types. Regenerate both tables from prepared
+distances to recover dropped types. If aliases may have inflated
 support, give all observations from the same acquisition one consistent
 source label and recompute the distances. Check independence against
 the study design.

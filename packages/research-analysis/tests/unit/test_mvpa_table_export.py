@@ -201,6 +201,7 @@ def test_execute_writes_table_a_audit_and_manifest_with_relative_source_paths(tm
     assert list(table_rows[0]) == [*TABLE_A_BASE_COLUMNS, "condition_id_a", "condition_id_b"]
     assert "source_distances_relpath" not in table_rows[0]
     assert list(audit_rows[0]) == list(AUDIT_COLUMNS)
+    assert {row["cv_unit"] for row in table_rows + audit_rows} == {"run"}
     assert not audit_rows[0]["source_distances_relpath"].startswith("/")
     assert manifest["row_counts"]["subject_level"] == 4
     assert manifest["absolute_source_paths_excluded"] is True
@@ -338,6 +339,7 @@ def test_two_session_export_includes_session_without_flagging_cross_session_dupl
         "contrast_id",
         "crossnobis",
         "feature_count",
+        "cv_unit",
         "cv_unit_count",
         "observation_count",
         "condition_id_a",
@@ -422,6 +424,7 @@ def test_varying_task_is_retained_in_table_a_when_session_is_invariant(tmp_path:
         "contrast_id",
         "crossnobis",
         "feature_count",
+        "cv_unit",
         "cv_unit_count",
         "observation_count",
         "condition_id_a",
@@ -646,6 +649,11 @@ def test_table_validates_metric_and_exact_counts_and_exports_audit_values(tmp_pa
     {"group_key": '{"participant_id":"sub-1"}'}, {"group_key": '{"session_id":"02"}'},
     {"group_key": '{"task_id":"other"}'}, {"group_key": '{"roi_label":"other"}'},
     {"group_key": '{"run_id":"01"}'}, {"group_key": '{"run_id":"02"}', "run_id": "01"},
+    {"group_key": '{"acquisition":"short"}', "acquisition": "short"},
+    {"group_key": '{"condition_id_a":"item"}'},
+    {"group_key": '{"mvpa_set":"encoding_main"}', "mvpa_set": "encoding_main"},
+    {"group_key": '{"cv_unit":"run"}', "context": '{"cv_unit":"session"}'},
+    {"roi_sources": '{"RoiA":"atlas"}'},
 ])
 def test_conflicting_prepared_evidence_stops_before_writes(tmp_path: Path, conflict: dict[str, str]) -> None:
     config = _config()["mvpa_table_export"]
@@ -727,6 +735,7 @@ def test_table_preserves_prepared_grouping_and_pair_evidence(tmp_path: Path) -> 
     rows = []
     for subject in ("1", "2"):
         group = {"subject_id": subject, "session_id": "ses-01", "task_id": "memory", "direction": "AP",
+                 "condition_pair_id": "pair_minus_item", "condition_id_a": "pair", "condition_id_b": "item",
                  "model": "beta", "pattern_source_name": "signals", "roi_source_name": "atlas", "roi_label": "RoiA"}
         rows.append({**group, "direction": "dir-AP", "group_key": json.dumps(group), "mvpa_set": "encoding_main"})
     _write_source(tmp_path, "encoding_main", rows)
@@ -740,6 +749,22 @@ def test_table_preserves_prepared_grouping_and_pair_evidence(tmp_path: Path) -> 
         assert (row["direction"], row["model"], row["pattern_source_name"], row["roi_source_name"]) == (
             "AP", "beta", "signals", "atlas",
         )
+
+
+def test_table_keeps_cv_unit_without_guessing_native_folds(tmp_path: Path) -> None:
+    for source, unit in (("encoding_main", "session"), ("recognition_main", "")):
+        _write_source(tmp_path, source, [
+            {"subject_id": "1", "engine_name": "native_reference", "cv_unit": unit},
+            {"subject_id": "01", "engine_name": "native_reference",
+             "context": json.dumps({"cv_unit": unit} if unit else {})},
+        ])
+    result = plan_or_execute_mvpa_table_export(
+        _config(), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"], result["errors"]
+    for output in ("subject_level_distances", "subject_level_audit"):
+        rows = _read_tsv(Path(result["outputs"][output]["path"]))
+        assert [row["cv_unit"] for row in rows] == ["session", "session", "", ""]
 
 
 def test_table_refuses_underflowed_distance(tmp_path: Path) -> None:

@@ -769,6 +769,22 @@ def test_rdm_checks_context_between_pairs(tmp_path: Path, column: str) -> None:
     assert not result["valid"] and column in str(result["errors"])
 
 
+@pytest.mark.parametrize("second", ["run", "session", ""])
+def test_rdm_one_cv_unit_across_pairs(tmp_path: Path, second: str) -> None:
+    ids = ["a", "b", "c"]
+    rows = _rows_for_all_pairs(ids)
+    for row in rows:
+        row["cv_unit"] = "run" if row["contrast_id"] == "a_minus_b" else second
+    _write_table(tmp_path, rows, columns=[*rows[0], "analysis_variant"])
+    result = _plan(tmp_path, _n_condition_rdm(ids))
+    if second != "run":
+        assert not result["valid"] and "cv_unit" in str(result["errors"])
+        return
+    assert result["valid"], result["errors"]
+    for key in ("subject_pair_rows", "long_rows"):
+        assert {row["cv_unit"] for row in result["rdms"][0][key]} == {"run"}
+
+
 @pytest.mark.parametrize("column", ["roi_label", "roi_source_name"])
 def test_rdm_checks_complete_roi_pool_between_pairs(tmp_path: Path, column: str) -> None:
     ids = ["a", "b", "c"]

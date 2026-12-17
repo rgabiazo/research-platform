@@ -604,6 +604,50 @@ def test_figure_rejects_mixed_source_context(tmp_path: Path, field: str) -> None
     assert not result["valid"] and result["errors"]
 
 
+@pytest.mark.parametrize("second", ["session", ""])
+def test_figure_rejects_mixed_cv_unit(tmp_path: Path, second: str) -> None:
+    rows = [dict(row, cv_unit="run") for row in _rows_for_strip()[:3]]
+    rows[1]["cv_unit"] = second
+    _write_table(tmp_path, rows, columns=list(rows[0]))
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[_strip_figure(order=["RoiA"], filters={})]),
+        workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and "cv_unit" in str(result["errors"])
+
+
+@pytest.mark.parametrize("key", ["condition_pair_id", "condition_id_a"])
+def test_figure_declared_pair_needs_retained_contrast(tmp_path: Path, key: str) -> None:
+    rows = _rows_for_strip()[:3]
+    for i, row in enumerate(rows):
+        row.update(condition_id_a=f"a{i}", condition_id_b="b", condition_pair_id=f"pair{i}")
+        row["group_key"] = json.dumps({key: row[key]})
+    _write_table(tmp_path, rows, columns=list(rows[0]))
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[_strip_figure(order=["RoiA"], filters={})]),
+        workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and "contrast_id" in str(result["errors"])
+
+
+def test_figure_custom_flat_levels_keep_cv_unit(tmp_path: Path) -> None:
+    rows = [
+        dict(row, acquisition=level, context='{"cv_unit":"session"}')
+        for row in _rows_for_strip()[:3] for level in ("short", "long")
+    ]
+    _write_table(tmp_path, rows, columns=[*rows[0], "phase_id"])
+    figure = _category_figure(filters={}, aggregate={
+        "group_by": ["participant_id"], "value": "crossnobis", "method": "mean", "across": "acquisition",
+    })
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[figure]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert result["valid"], result["errors"]
+    planned = result["figures"][0]
+    assert [row["cv_unit"] for row in planned["plot_data_rows"]] == ["session"] * 3
+    assert planned["summary_rows"][0]["cv_unit"] == "session"
+
+
 def test_figure_annotation_uses_actual_level_and_marks_constant_cells(tmp_path: Path) -> None:
     rows = _rows_for_strip()
     for row in rows:

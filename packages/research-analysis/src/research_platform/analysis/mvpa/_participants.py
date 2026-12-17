@@ -31,7 +31,7 @@ _MANUAL_EXCLUDED = ("excluded_cv_labels", "excluded_runs", "invalid_runs")
 _NESTED_SUPPORT = (*_MANUAL_INCLUDED, *_MANUAL_EXCLUDED, "n_valid_runs",
                    "pattern_ids", "excluded_pattern_ids", "observation_counts")
 METHODS = ("metric", "engine_name", "normalization_method")
-MEASUREMENT_CONTEXT = (*ENTITIES, *METHODS, *SOURCE_COLUMNS, "roi_sources")
+MEASUREMENT_CONTEXT = (*ENTITIES, *METHODS, "cv_unit", *SOURCE_COLUMNS, "roi_sources")
 CONTEXT = (*MEASUREMENT_CONTEXT, "analysis_variant", "family_id", "phase_id", "contrast_id", "roi_label")
 POOL_COLUMNS = ("pooled_across", "pooled_levels", "pooled_row_count", "pooled_roi_count", "pooled_mean_ratio")
 
@@ -140,19 +140,26 @@ def _evidence(row: Mapping[str, str], field: str, label: str, errors: list[str])
     return obj
 
 
-def _check_group_key(row: Mapping[str, str], label: str, errors: list[str]) -> None:
+def _check_group_key(
+    row: Mapping[str, str], label: str, errors: list[str], *, prepared_distances: bool,
+) -> None:
     # Runtime distance tables duplicate the declared group_key as flat columns.
     group = _evidence(row, "group_key", label, errors)
+    if not prepared_distances and not optional_text(row.get("contrast_id")) and any(
+        key in group for key in (*ENDPOINTS, "condition_pair_id")
+    ):
+        errors.append(f"{label} retain contrast_id for the condition pair declared in group_key.")
     aliases = {"session": "session_id", "task": "task_id", "run": "run_id", "dir": "direction"}
     for key, value in group.items():
         column = aliases.get(key, key)
         if column in ("subject_id", "participant_id"):
             expected = participant_id(row.get(column) or row.get("subject_id") or row.get("participant_id"))
             observed = participant_id(value)
-        elif column in (*CONTEXT, "mvpa_set"):
+        elif column != "roi_sources" and column in (*CONTEXT, *ENDPOINTS, "condition_pair_id"):
             expected = entity_value(column, row.get(column, ""))
             observed = entity_value(column, value)
         else:
+            errors.append(f"{label} has unsupported group_key dimension {key!r}. Separate these groups before export.")
             continue
         if not isinstance(value, str) or not observed or observed != expected:
             errors.append(f"{label} group_key disagrees with {key}. Regenerate flattened distance rows.")
@@ -342,11 +349,7 @@ def check_pair_support(
     return unit, original
 
 
-def _check_counts(row: dict[str, str], label: str, errors: list[str], *, reported_summary: bool) -> None:
-    context = {} if reported_summary else _evidence(row, "context", label, errors)
-    for field in _NESTED_SUPPORT:
-        if row.get(field):
-            errors.append(f"{label} put {field} in the JSON context and remove the flat column.")
+def _check_counts(row: dict[str, str], context: dict[str, Any], label: str, errors: list[str]) -> None:
     if row.get("cv_unit") and context.setdefault("cv_unit", row["cv_unit"]) != row["cv_unit"]:
         errors.append(f"{label} cv_unit disagrees with context. Regenerate the distance rows.")
     counts = {}
@@ -366,13 +369,65 @@ def _check_counts(row: dict[str, str], label: str, errors: list[str], *, reporte
             context[column] = number
     try:
         manual = check_manual_method(context, row.get("engine_name"), row.get("metric"), row.get("normalization_method"))
-        check_pair_support(
+        unit, _ = check_pair_support(
             context, units=counts.get("cv_unit_count"), observations=counts.get("observation_count"),
             endpoints=(row.get("condition_id_a", ""), row.get("condition_id_b", "")),
             manual=manual, retained=counts.get("feature_count"),
         )
+        if unit:
+            row["cv_unit"] = unit
     except ValueError as exc:
         errors.append(f"{label} {exc}")
+
+
+def _merge_support(
+    context: dict[str, Any], other: Mapping[str, Any], *, unit: str | None, manual: bool,
+) -> None:
+    """Compare repeated evidence, keeping all supplied exclusions for the joint check."""
+    included = (*_MANUAL_INCLUDED, "pattern_ids") if manual else ("cv_labels", "pattern_ids")
+    excluded = (*_MANUAL_EXCLUDED, "excluded_pattern_ids") if manual else ("excluded_cv_labels", "excluded_pattern_ids")
+    fields = (*COUNTS, "observation_counts", "retained_feature_count", "original_feature_count",
+              "dropped_feature_count", "n_voxels_used", "n_voxels_raw")
+    if manual:
+        fields += ("n_valid_runs", "estimator")
+    for key in (*fields, *included, *excluded):
+        if key not in other:
+            continue
+        if key not in context:
+            context[key] = other[key]
+            continue
+        left, right = context[key], other[key]
+        if key in COUNTS:
+            left, right = count(left), count(right)
+        elif key != "run_pair_details" and (key in included or key in excluded):
+            identity = None if key.endswith("pattern_ids") else unit
+            left = _membership(left, key, unit=identity, allow_empty=key in excluded)
+            right = _membership(right, key, unit=identity, allow_empty=key in excluded)
+            if key in excluded:
+                context[key] = sorted(left | right)
+                continue
+        if left != right:
+            raise ValueError(f"Subject and audit {key} disagree. Regenerate both tables.")
+
+
+def attach_pair_support(row: dict[str, str], audit: Mapping[str, str], errors: list[str]) -> None:
+    """Check both tables' evidence for one distance after matching the row and endpoints."""
+    unit = row.get("cv_unit") or audit.get("cv_unit")
+    if audit.get("cv_unit") and audit["cv_unit"] != unit:
+        errors.append("Subject and audit cv_unit disagree. Regenerate both tables.")
+        return
+    if unit:
+        row["cv_unit"] = unit
+    context = _evidence(row, "context", "Subject", errors)
+    other = _evidence(audit, "context", "Audit", errors)
+    try:
+        if other:
+            manual = row.get("engine_name") == ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1
+            _merge_support(context, other, unit=unit, manual=manual)
+    except ValueError as exc:
+        errors.append(str(exc))
+        return
+    _check_counts(row, context, "Subject and audit", errors)
 
 
 def _check_row(row: dict[str, str], label: str, errors: list[str], *, reported_summary: bool) -> None:
@@ -382,8 +437,15 @@ def _check_row(row: dict[str, str], label: str, errors: list[str], *, reported_s
         for column in METHODS:
             if column in row and not optional_text(row[column]):
                 errors.append(f"{label} {column} must be nonempty.")
-        _check_group_key(row, label, errors)
-    _check_counts(row, label, errors, reported_summary=reported_summary)
+    context = _evidence(row, "context", label, errors)
+    for field in _NESTED_SUPPORT:
+        if row.get(field):
+            errors.append(f"{label} put {field} in the JSON context and remove the flat column.")
+        if reported_summary and field in context:
+            errors.append(f"{label} keep participant support ({field}) out of reported group summaries.")
+    if reported_summary:
+        context = {"cv_unit": context["cv_unit"]} if "cv_unit" in context else {}
+    _check_counts(row, context, label, errors)
     for column in (*SOURCE_COLUMNS, *ENDPOINTS):
         if column in row and row[column] != row[column].strip():
             errors.append(f"{label} requires trimmed {column} labels.")
@@ -405,9 +467,11 @@ def _check_pooling(row: dict[str, str], label: str, errors: list[str], *, report
             "pooled_row_count", "pooled_roi_count", "source_rows_count", "roi_count",
         ))
         if (repeated or across or row.get("pooled_levels") or row.get("pooled_mean_ratio")
-                or row.get("roi_labels") or method not in (None, "none")):
+                or row.get("roi_labels") or row.get("roi_sources") or method not in (None, "none")):
             errors.append(f"{label} is already pooled. Supply original unpooled participant distances.")
         return
+    if across == "cv_unit":
+        errors.append(f"{label} cannot pool different cv_unit types in one matrix.")
     if across and (method == "none" or (method == "mean_across_rois" and across != "roi_label")):
         errors.append(f"{label} pooled_across conflicts with within_participant_aggregation.")
     if row.get("pooled_levels") and not across:
@@ -430,7 +494,9 @@ def _check_pooling(row: dict[str, str], label: str, errors: list[str], *, report
         row["pooled_levels"] = json.dumps(sorted(names))
 
 
-def read_table(path: Path, errors: list[str], *, reported_summary: bool = False) -> tuple[list[dict[str, str]], tuple[str, ...]]:
+def read_table(
+    path: Path, errors: list[str], *, reported_summary: bool = False, prepared_distances: bool = False,
+) -> tuple[list[dict[str, str]], tuple[str, ...]]:
     try:
         with path.open("r", encoding="utf-8", newline="") as handle:
             reader = csv.DictReader(handle, delimiter="\t", strict=True)
@@ -458,7 +524,9 @@ def read_table(path: Path, errors: list[str], *, reported_summary: bool = False)
         if any("\x00" in value for value in row.values()):
             errors.append(f"{path.name} row {number} contains a null character.")
             return [], columns
-        _check_row(row, f"{path.name} row {number}", errors, reported_summary=reported_summary)
+        label = f"{path.name} row {number}"
+        _check_row(row, label, errors, reported_summary=reported_summary)
+        _check_group_key(row, label, errors, prepared_distances=prepared_distances)
     if not reported_summary:
         check_condition_pairs(rows, errors)
     return rows, columns
@@ -552,7 +620,7 @@ def participant_values(
     levels: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Reduce one cell to one value per person, with equal weights for complete levels."""
-    if across in ("participant_id", "subject_id", value, "analysis_variant", "family_id", *METHODS, *SOURCE_COLUMNS):
+    if across in ("participant_id", "subject_id", value, "analysis_variant", "family_id", "cv_unit", *METHODS, *SOURCE_COLUMNS):
         errors.append(f"{label} needs an independent repeated dimension for across.")
         return []
     context: dict[str, str] = {}
@@ -574,7 +642,7 @@ def participant_values(
             return []
         if not rows or column not in rows[0]:
             continue
-        if not optional_text(rows[0][column]) and column not in (*ENTITIES, *SOURCE_COLUMNS):
+        if not optional_text(rows[0][column]) and column not in (*ENTITIES, *SOURCE_COLUMNS, "cv_unit"):
             errors.append(f"{label} requires a nonempty {column}.")
             return []
         context[column] = rows[0][column]

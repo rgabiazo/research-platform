@@ -42,6 +42,7 @@ TABLE_A_BASE_COLUMNS = (
     "contrast_id",
     "crossnobis",
     "feature_count",
+    "cv_unit",
     "cv_unit_count",
     "observation_count",
 )
@@ -60,6 +61,7 @@ AUDIT_COLUMNS = (
     "metric",
     "engine_name",
     "normalization_method",
+    "cv_unit",
     "source_distances_relpath",
     *ENDPOINTS,
     *SOURCE_COLUMNS,
@@ -370,7 +372,7 @@ def _read_source_rows(
     if not source_path.is_file():
         return {"record": record, "rows": rows, "warnings": warnings, "errors": [f"Source distances TSV is missing for {mvpa_set}: {source_relpath}."]}
 
-    source_rows, columns = read_table(source_path, errors)
+    source_rows, columns = read_table(source_path, errors, prepared_distances=True)
     if errors:
         return {"record": record, "rows": rows, "warnings": warnings, "errors": errors}
     missing = sorted(REQUIRED_DISTANCE_COLUMNS.difference(columns))
@@ -438,6 +440,7 @@ def _source_row(
             "metric": str(row.get("metric") or ""),
             "engine_name": str(row.get("engine_name") or ""),
             "normalization_method": str(row.get("normalization_method") or ""),
+            "cv_unit": row.get("cv_unit", ""),
             **{column: row[column] for column in COUNTS},
             "source_distances_relpath": source_relpath,
         },
