@@ -27,6 +27,7 @@ from research_platform.utils.text import (
     non_empty_text as _non_empty_text,
 )
 
+from . import _least_squares
 from ._identity import validate_header
 from ._numeric import average_ranks as _average_ranks, benjamini_hochberg, pearson as _pearson
 from ._tabular import _rows_from_bytes, _unique_object, finite_float, read_input_bytes
@@ -2763,7 +2764,7 @@ class RegressionAssociationResultRow(_TabularQcRowMixin):
     covariate_columns: Sequence[str]
     covariate_count: int
     model_parameter_count: int
-    residual_degrees_of_freedom: int
+    residual_degrees_of_freedom: int | None
     n_total: int
     n_used: int
     n_missing_outcome: int
@@ -2807,7 +2808,6 @@ class RegressionAssociationResultRow(_TabularQcRowMixin):
         for field_name in (
             "covariate_count",
             "model_parameter_count",
-            "residual_degrees_of_freedom",
             "n_total",
             "n_used",
             "n_missing_outcome",
@@ -2819,6 +2819,8 @@ class RegressionAssociationResultRow(_TabularQcRowMixin):
             "n_bool_numeric",
         ):
             object.__setattr__(self, field_name, int(getattr(self, field_name)))
+        if self.residual_degrees_of_freedom is not None:
+            object.__setattr__(self, "residual_degrees_of_freedom", int(self.residual_degrees_of_freedom))
         object.__setattr__(self, "statistic_name", _non_empty_text(self.statistic_name, field_name="statistic_name"))
         if self.statistic_value is not None:
             object.__setattr__(self, "statistic_value", _finite_number(self.statistic_value, field_name="statistic_value"))
@@ -5381,9 +5383,8 @@ def run_tabular_association_correlations(
 ) -> TabularAssociationCorrelationResult:
     """Compute bounded Pearson/Spearman rows from supplied records or small sources.
 
-    The function writes nothing, does not mutate source rows, and keeps runtime
-    execution on the standard-library records backend even when pandas or Polars
-    are declared as future schema backends.
+    Rows stay on the records backend without dataframe imports, writes or
+    mutation.
     """
 
     try:
@@ -5589,9 +5590,8 @@ def run_tabular_association_adjusted(
 ) -> TabularAssociationAdjustedResult:
     """Compute bounded partial/regression rows from supplied records or small sources.
 
-    The function writes nothing, does not mutate source rows, and keeps runtime
-    execution on the standard-library records backend even when pandas or Polars
-    are declared as future schema backends.
+    Rows stay on the records backend without dataframe imports, writes or
+    mutation. Multiple regression and partial correlation load NumPy on demand.
     """
 
     try:
@@ -11257,6 +11257,10 @@ def _pair_deferrals(
         reasons[f"cross_source_{kind}_deferred"] = (
             f"The model for {outcome.variable_id!r} and {predictor.variable_id!r} requires an unsupported join."
         )
+    elif method.method_name in {METHOD_PARTIAL_CORRELATION, METHOD_REGRESSION}:
+        columns = (outcome.column_name, predictor.column_name, *(item.column_name for item in covariates))
+        if len(set(columns)) != len(columns):
+            reasons["duplicate_adjusted_columns"] = "Use distinct columns for the outcome, predictor and each covariate."
     if method.method_name == METHOD_PARTIAL_CORRELATION and not covariates:
         reasons["missing_partial_covariates"] = f"Method {method.method_id!r} requires at least one covariate."
     reasons.update(method_deferrals)
@@ -11530,7 +11534,7 @@ def _empty_adjusted_result_row(
             covariate_columns=pair.covariate_columns,
             covariate_count=pair.covariate_count,
             model_parameter_count=model_parameter_count,
-            residual_degrees_of_freedom=0 - model_parameter_count,
+            residual_degrees_of_freedom=None,
             n_total=0,
             n_used=0,
             n_missing_outcome=0,
@@ -11590,7 +11594,6 @@ def _empty_adjusted_qc_row(
     errors: Sequence[str],
 ) -> AdjustedAssociationComputationQcRow:
     model_parameter_count = 2 + pair.covariate_count if pair.method_name == METHOD_REGRESSION else None
-    residual_degrees_of_freedom = 0 - model_parameter_count if model_parameter_count is not None else None
     return AdjustedAssociationComputationQcRow(
         workflow_id=pair.workflow_id,
         pair_id=pair.pair_id,
@@ -11615,7 +11618,7 @@ def _empty_adjusted_qc_row(
         n_invalid_numeric=0,
         n_bool_numeric=0,
         model_parameter_count=model_parameter_count,
-        residual_degrees_of_freedom=residual_degrees_of_freedom,
+        residual_degrees_of_freedom=None,
         status=status,
         code=code,
         message=message,
@@ -11688,12 +11691,13 @@ def _computed_partial_result_row(
         code = "underdetermined_covariate_design"
         errors.append(f"{code}: more complete rows than intercept-plus-covariate parameters are required.")
     else:
-        design = _design_matrix(covariate_rows, include_predictor=None)
-        outcome_residuals = _ols_residuals(design, outcome_values)
-        predictor_residuals = _ols_residuals(design, predictor_values)
-        if outcome_residuals is None or predictor_residuals is None:
-            code = "singular_covariate_design"
-            errors.append(f"{code}: covariate residualization design matrix is singular or collinear.")
+        try:
+            outcome_residuals, predictor_residuals, sensitive = _least_squares.partial_residuals(
+                covariate_rows, outcome_values, predictor_values
+            )
+        except _least_squares.FitError as exc:
+            code = "singular_covariate_design" if exc.code == "singular_design_matrix" else exc.code
+            errors.append(f"{code}: {exc}")
         else:
             statistic_value, error = _association_pearson(
                 outcome_residuals,
@@ -11704,8 +11708,12 @@ def _computed_partial_result_row(
             if error:
                 code, detail = error
                 errors.append(f"{code}: {detail}")
-    result_row, qc_row = _final_adjusted_rows(pair, counts, code, warnings, errors, statistic_value=statistic_value)
-    return result_row, qc_row
+            else:
+                if sensitive:
+                    warnings.append("Small residuals make this partial correlation sensitive to roundoff.")
+                if counts["n_used"] == parameter_count + 1:
+                    warnings.append("The residual space is one-dimensional. Partial r is ±1 in exact arithmetic.")
+    return _final_adjusted_rows(pair, counts, code, warnings, errors, statistic_value=statistic_value)
 
 
 def _computed_regression_result_row(
@@ -11721,41 +11729,30 @@ def _computed_regression_result_row(
     code = "regression_association_computed"
     statistic_value: float | None = None
     model_parameter_count = 2 + pair.covariate_count
-    residual_degrees_of_freedom = counts["n_used"] - model_parameter_count
     if counts["n_used"] < 2:
         code = "too_few_valid_rows"
         errors.append(f"{code}: at least two complete finite numeric rows are required.")
     elif counts["n_used"] < model_parameter_count:
         code = "underdetermined_design_matrix"
         errors.append(f"{code}: complete rows are fewer than intercept, predictor, and covariate parameters.")
+    elif min(outcome_values) == max(outcome_values):
+        code = "zero_variance_outcome"
+        errors.append(f"{code}: regression association is undefined when the outcome has zero variance.")
+    elif min(predictor_values) == max(predictor_values):
+        code = "zero_variance_predictor"
+        errors.append(f"{code}: regression association is undefined when the predictor has zero variance.")
     else:
-        outcome_variance_code = _zero_variance_code(outcome_values, "zero_variance_outcome")
-        predictor_variance_code = _zero_variance_code(predictor_values, "zero_variance_predictor")
-        if outcome_variance_code is not None:
-            code = outcome_variance_code
-            errors.append(f"{outcome_variance_code}: regression association is undefined when the outcome has zero variance.")
-        elif predictor_variance_code is not None:
-            code = predictor_variance_code
-            errors.append(f"{predictor_variance_code}: regression association is undefined when the predictor has zero variance.")
+        design = [(x, *controls) for x, controls in zip(predictor_values, covariate_rows, strict=True)]
+        try:
+            fit = _least_squares.coefficients(design, outcome_values, primary_only=True)
+            statistic_value = _least_squares.reported_value(fit[1])
+        except _least_squares.FitError as exc:
+            code = exc.code
+            errors.append(f"{code}: {exc}")
         else:
-            design = _design_matrix(covariate_rows, include_predictor=predictor_values)
-            coefficients = _ols_coefficients(design, outcome_values)
-            if coefficients is None:
-                code = "singular_design_matrix"
-                errors.append(f"{code}: regression design matrix is singular or collinear.")
-            else:
-                statistic_value = coefficients[1]
-    result_row, qc_row = _final_adjusted_rows(
-        pair,
-        counts,
-        code,
-        warnings,
-        errors,
-        statistic_value=statistic_value,
-        model_parameter_count=model_parameter_count,
-        residual_degrees_of_freedom=residual_degrees_of_freedom,
-    )
-    return result_row, qc_row
+            if counts["n_used"] == model_parameter_count:
+                warnings.append("No residual degrees of freedom remain. Residual variance cannot be estimated.")
+    return _final_adjusted_rows(pair, counts, code, warnings, errors, statistic_value=statistic_value)
 
 
 def _final_adjusted_rows(
@@ -11766,18 +11763,14 @@ def _final_adjusted_rows(
     errors: Sequence[str],
     *,
     statistic_value: float | None,
-    model_parameter_count: int | None = None,
-    residual_degrees_of_freedom: int | None = None,
 ) -> tuple[AdjustedAssociationResultRow | RegressionAssociationResultRow, AdjustedAssociationComputationQcRow]:
     status = "error" if errors else ("warning" if warnings else "ok")
     message = _adjusted_qc_message(code, status, method_name=pair.method_name)
-    qc_model_parameter_count = model_parameter_count
-    qc_residual_degrees_of_freedom = residual_degrees_of_freedom
+    parameter_count = residual_df = None
     if pair.method_name == METHOD_REGRESSION:
-        parameter_count = model_parameter_count if model_parameter_count is not None else 2 + pair.covariate_count
-        residual_df = residual_degrees_of_freedom if residual_degrees_of_freedom is not None else counts["n_used"] - parameter_count
-        qc_model_parameter_count = parameter_count
-        qc_residual_degrees_of_freedom = residual_df
+        parameter_count = 2 + pair.covariate_count
+        if statistic_value is not None:
+            residual_df = counts["n_used"] - parameter_count
         result_row: AdjustedAssociationResultRow | RegressionAssociationResultRow = RegressionAssociationResultRow(
             workflow_id=pair.workflow_id,
             pair_id=pair.pair_id,
@@ -11868,8 +11861,8 @@ def _final_adjusted_rows(
         n_nonfinite=counts["n_nonfinite"],
         n_invalid_numeric=counts["n_invalid_numeric"],
         n_bool_numeric=counts["n_bool_numeric"],
-        model_parameter_count=qc_model_parameter_count,
-        residual_degrees_of_freedom=qc_residual_degrees_of_freedom,
+        model_parameter_count=parameter_count,
+        residual_degrees_of_freedom=residual_df,
         status=status,
         code=code,
         message=message,
@@ -11942,88 +11935,6 @@ def _adjusted_numeric_counts(
     return counts, tuple(outcome_values), tuple(predictor_values), tuple(covariate_values)
 
 
-def _design_matrix(
-    covariate_rows: Sequence[Sequence[float]],
-    *,
-    include_predictor: Sequence[float] | None,
-) -> tuple[tuple[float, ...], ...]:
-    rows: list[tuple[float, ...]] = []
-    for index, covariates in enumerate(covariate_rows):
-        values: list[float] = [1.0]
-        if include_predictor is not None:
-            values.append(float(include_predictor[index]))
-        values.extend(float(value) for value in covariates)
-        rows.append(tuple(values))
-    return tuple(rows)
-
-
-def _ols_residuals(
-    design: Sequence[Sequence[float]],
-    response: Sequence[float],
-) -> tuple[float, ...] | None:
-    coefficients = _ols_coefficients(design, response)
-    if coefficients is None:
-        return None
-    residuals: list[float] = []
-    for row, value in zip(design, response):
-        fitted = sum(coefficient * predictor for coefficient, predictor in zip(coefficients, row))
-        residuals.append(value - fitted)
-    return tuple(residuals)
-
-
-def _ols_coefficients(
-    design: Sequence[Sequence[float]],
-    response: Sequence[float],
-) -> tuple[float, ...] | None:
-    if not design:
-        return None
-    column_count = len(design[0])
-    if column_count == 0 or any(len(row) != column_count for row in design):
-        return None
-    xtx = [[0.0 for _ in range(column_count)] for _ in range(column_count)]
-    xty = [0.0 for _ in range(column_count)]
-    for row, value in zip(design, response):
-        for column_index in range(column_count):
-            xty[column_index] += row[column_index] * value
-            for other_index in range(column_count):
-                xtx[column_index][other_index] += row[column_index] * row[other_index]
-    return _solve_linear_system(xtx, xty)
-
-
-def _solve_linear_system(matrix: Sequence[Sequence[float]], vector: Sequence[float]) -> tuple[float, ...] | None:
-    size = len(vector)
-    if size == 0 or len(matrix) != size or any(len(row) != size for row in matrix):
-        return None
-    augmented = [list(row) + [float(vector[index])] for index, row in enumerate(matrix)]
-    tolerance = 1e-12
-    for pivot_index in range(size):
-        pivot_row = max(range(pivot_index, size), key=lambda row_index: abs(augmented[row_index][pivot_index]))
-        pivot_value = augmented[pivot_row][pivot_index]
-        if abs(pivot_value) <= tolerance:
-            return None
-        if pivot_row != pivot_index:
-            augmented[pivot_index], augmented[pivot_row] = augmented[pivot_row], augmented[pivot_index]
-        pivot_value = augmented[pivot_index][pivot_index]
-        for column_index in range(pivot_index, size + 1):
-            augmented[pivot_index][column_index] /= pivot_value
-        for row_index in range(size):
-            if row_index == pivot_index:
-                continue
-            factor = augmented[row_index][pivot_index]
-            if factor == 0.0:
-                continue
-            for column_index in range(pivot_index, size + 1):
-                augmented[row_index][column_index] -= factor * augmented[pivot_index][column_index]
-    return tuple(augmented[index][size] for index in range(size))
-
-
-def _zero_variance_code(values: Sequence[float], code: str) -> str | None:
-    if len(values) < 2:
-        return None
-    mean = sum(values) / len(values)
-    return code if sum((value - mean) * (value - mean) for value in values) == 0.0 else None
-
-
 def _adjusted_qc_message(code: str, status: str, *, method_name: str) -> str:
     label = "Regression association" if method_name == METHOD_REGRESSION else "Partial association"
     if status == "ok":
@@ -12036,6 +11947,8 @@ def _adjusted_qc_message(code: str, status: str, *, method_name: str) -> str:
         return f"{label} could not be computed because the design matrix is underdetermined."
     if code in {"singular_covariate_design", "singular_design_matrix"}:
         return f"{label} could not be computed because the design matrix is singular."
+    if code.startswith("zero_residual_variance_"):
+        return "Partial association requires nonzero, numerically resolved residuals for both variables."
     if code.startswith("zero_"):
         return f"{label} could not be computed because a required variable has zero variance."
     if code == "adjusted_association_column_not_observed":

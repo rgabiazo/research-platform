@@ -10,6 +10,7 @@ import math
 from statistics import mean, stdev
 from typing import Any
 
+from . import _least_squares
 from ._identity import _CANONICAL
 from ._numeric import average_ranks as _average_ranks, integer_weights as _integer_weights, pearson as _pearson
 from ._statistics import MIGRATION, REPEATED, ROLES, complete_rows, named_rows, number, positions, settings
@@ -137,12 +138,11 @@ def _report(
         matrix, targets = [], []
         for outcome, *predictors in complete_rows(records, names):
             targets.append(outcome)
-            matrix.append([1.0, *predictors])
+            matrix.append(predictors)
         if len(matrix) < len(names):
             raise ValueError("Linear model requires at least as many complete rows as coefficients.")
-        coefficients = _least_squares(matrix, targets)
-        if not all(map(math.isfinite, coefficients)):
-            raise ValueError("Nonfinite model coefficient. Check the input scale.")
+        fit = _least_squares.coefficients(matrix, targets)
+        coefficients = map(_least_squares.reported_value, fit)
         labels = ["intercept", *config["predictors"]]
         return {**config, "n": len(targets), "coefficients": dict(zip(labels, coefficients, strict=True))}
 
@@ -212,31 +212,3 @@ def _summary(values: list[float]) -> dict[str, float | int | None]:
         if not 0 < sd < math.inf:
             raise ValueError(error)
     return {"n": len(values), "mean": center, "std": sd, "min": low, "max": high}
-
-
-def _least_squares(matrix: list[list[float]], targets: list[float]) -> list[float]:
-    transposed = list(zip(*matrix, strict=True))
-    xtx = [[sum(a * b for a, b in zip(row_a, row_b, strict=True)) for row_b in transposed] for row_a in transposed]
-    xty = [sum(a * y for a, y in zip(row, targets, strict=True)) for row in transposed]
-    return _solve_linear_system(xtx, xty)
-
-
-def _solve_linear_system(matrix: list[list[float]], vector: list[float]) -> list[float]:
-    size = len(vector)
-    augmented = [row[:] + [vector[index]] for index, row in enumerate(matrix)]
-    for pivot_index in range(size):
-        pivot_row = max(range(pivot_index, size), key=lambda row: abs(augmented[row][pivot_index]))
-        if abs(augmented[pivot_row][pivot_index]) < 1e-12:
-            raise ValueError("Linear model design matrix is singular.")
-        augmented[pivot_index], augmented[pivot_row] = augmented[pivot_row], augmented[pivot_index]
-        pivot = augmented[pivot_index][pivot_index]
-        augmented[pivot_index] = [value / pivot for value in augmented[pivot_index]]
-        for row_index in range(size):
-            if row_index == pivot_index:
-                continue
-            factor = augmented[row_index][pivot_index]
-            augmented[row_index] = [
-                value - factor * augmented[pivot_index][column_index]
-                for column_index, value in enumerate(augmented[row_index])
-            ]
-    return [row[-1] for row in augmented]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -512,8 +513,8 @@ def test_nonfinite_invalid_and_bool_numeric_counts_are_reported_without_raw_nonf
 
 @pytest.mark.parametrize("xs, ys, expected", [
     ([1e-300, -1e-300, 0, 0], [-1, 1, 0, 0], -1),
-    ([1, -1, 0, 0], [1e-300, -1e-300, 1e308, -1e308], "correlation_not_representable"),
-    ([1e308, 1e308, 0, 0], [-1, 1, 0, 0], "invalid_residuals"),
+    ([1, -1, 0, 0], [1e-300, -1e-300, 1e308, -1e308], "scaling_precision_loss"),
+    ([1e308, 1e308, 0, 0], [-1, 1, 0, 0], "zero_residual_variance_outcome"),
 ])
 def test_partial_correlation_binary64_limits(xs, ys, expected):
     rows = [{"participant-id": i, "outcome-alpha": x, "predictor-alpha": y, "covariate-alpha": i // 2}
@@ -529,6 +530,186 @@ def test_partial_correlation_binary64_limits(xs, ys, expected):
     else:
         assert result.valid and row["statistic_value"] == expected
     json.dumps(result.to_dict(), allow_nan=False)
+
+
+def _adjusted(rows, methods=None):
+    return run_tabular_association_adjusted(
+        _workflow_doc(methods=methods), source_rows_by_id={"source-alpha": rows},
+    )
+
+
+@pytest.mark.parametrize("t", [2.0**-60, -2.0**-100])
+def test_small_adjusted_contrast_is_resolved_in_input_units(t):
+    rows = [{"participant-id": i, "predictor-alpha": x, "covariate-alpha": z, "outcome-alpha": y}
+            for i, (x, z, y) in enumerate(zip([t, -t, t, -t], [1, -1, -1, 1], [1, 1, t, -t], strict=True))]
+    row = _adjusted(rows, _methods()[1:]).result_rows[0]
+    assert row["statistic_value"] == .5
+    assert row["residual_degrees_of_freedom"] == 1
+
+
+@pytest.mark.parametrize("slope", [0, 2**-42, 2])
+def test_zero_primary_slope_with_correlated_controls(slope):
+    errors = [1, -2, 0, 2, -1]
+    rows = [{"participant-id": i, "predictor-alpha": i%2, "covariate-alpha": i,
+             "covariate-beta": i*i, "outcome-alpha": 1 + 3*i + slope*i*i + e}
+            for i, e in enumerate(errors)]
+    method = _methods()[1]
+    method["covariate_ids"].append("covariate-beta")
+    result = _adjusted(rows, [method])
+    assert result.result_rows[0]["statistic_value"] == 0
+    assert result.computation_qc_rows[0]["residual_degrees_of_freedom"] == 1
+
+
+@pytest.mark.parametrize("extreme_primary", [True, False])
+def test_only_the_requested_slope_must_fit_in_binary64(extreme_primary):
+    rows = []
+    for index in range(8):
+        i, j, k = (1 if index & mask else -1 for mask in (4, 2, 1))
+        x, z = i * 2.0**-512, j
+        rows.append({"participant-id": index, "predictor-alpha": x if extreme_primary else z,
+                     "covariate-alpha": z if extreme_primary else x, "covariate-beta": k,
+                     "outcome-alpha": (i+j+k) * 2.0**512})
+    method = _methods()[1]
+    method["covariate_ids"].append("covariate-beta")
+    result = _adjusted(rows, [method])
+    row = result.result_rows[0]
+    if extreme_primary:
+        assert row["statistic_value"] is None and row["residual_degrees_of_freedom"] is None
+        assert "rescale" in " ".join(row["errors"])
+    else:
+        assert row["statistic_value"] == pytest.approx(2.0**512)
+        assert row["residual_degrees_of_freedom"] == 4
+
+
+def test_only_reported_primary_coefficient_must_resolve(monkeypatch):
+    np = pytest.importorskip("numpy")
+    monkeypatch.setattr(np.linalg, "solve", lambda r, rhs: np.zeros_like(rhs))
+    t = 2.0**-900
+    rows = [{"participant-id": i, "predictor-alpha": z, "covariate-alpha": x,
+             "covariate-beta": 1 if i < 4 else -1, "outcome-alpha": y}
+            for i, (x, z, y) in enumerate(zip([t, -t]*4, [2, -2, 0, 0]*2, [3, -1, t, -t]*2, strict=True))]
+    method = _methods()[1]
+    method["covariate_ids"].append("covariate-beta")
+    result = _adjusted(rows, [method])
+    assert result.result_rows[0]["statistic_value"] == pytest.approx(1)
+    for row in rows:
+        row["predictor-alpha"], row["covariate-alpha"] = row["covariate-alpha"], row["predictor-alpha"]
+    result = _adjusted(rows, [method])
+    assert result.result_rows[0]["statistic_value"] is None
+    assert result.result_rows[0]["residual_degrees_of_freedom"] is None
+    assert result.computation_qc_rows[0]["code"] == "unstable_coefficients"
+
+
+@pytest.mark.parametrize("role", ["predictors", "covariates", "aliased_controls"])
+def test_adjusted_fits_require_distinct_measurement_columns(role):
+    doc = _workflow_doc()
+    if role == "aliased_controls":
+        doc["covariates"][1]["column_name"] = "covariate-alpha"
+        for method in doc["methods"]:
+            method["covariate_ids"].append("covariate-beta")
+    else:
+        doc[role][0]["column_name"] = "outcome-alpha"
+    plan = plan_tabular_association_adjusted(doc)
+    assert all(pair["code"] == "duplicate_adjusted_columns" for pair in plan.pair_plan_rows)
+    result = run_tabular_association_adjusted(doc, source_rows_by_id={"source-alpha": _regression_rows()})
+    assert [r["statistic_value"] for r in result.result_rows] == [None, None]
+    assert all(r["status"] == "deferred" for r in result.result_rows)
+
+
+def test_identical_values_in_distinct_columns_are_allowed():
+    rows = _regression_rows()
+    for row in rows:
+        row["outcome-alpha"] = row["predictor-alpha"]
+    result = _adjusted(rows)
+    assert [item["statistic_value"] for item in result.result_rows] == pytest.approx([1, 1])
+
+
+def test_shifted_covariates_keep_weak_signal_in_both_fits():
+    rows = []
+    for i in range(16):
+        z, u, v = (1 if i & bit else -1 for bit in (1, 2, 4))
+        rows.append({"participant-id": i, "covariate-alpha": 2**28 + z,
+                     "predictor-alpha": 5 + 2*z + u, "outcome-alpha": 7 - z + (u + 2*v)*2**-23})
+    result = _adjusted(rows)
+    partial, regression = result.result_rows
+    assert partial["statistic_value"] == pytest.approx(1/math.sqrt(5), rel=2e-11)
+    assert regression["statistic_value"] == pytest.approx(2**-23, abs=1e-13)
+    assert regression["residual_degrees_of_freedom"] == 13
+    assert _provenance(result.to_dict())["runtime_backend"] == "records"
+
+
+@pytest.mark.parametrize("k, h, expected", [
+    (22, 1, "ok"), (24, 2**-18, "warning"), (24, 2**-23, "error"),
+    (22, 0, "error"), (28, 1, "error"), (2, 1, "ok"),
+])
+def test_partial_checks_both_residual_norms_and_scaled_condition(k, h, expected):
+    method = _methods()[0]
+    method["covariate_ids"].append("covariate-beta")
+    rows = []
+    for i in range(16):
+        a, b, c, d = (1 if i & bit else -1 for bit in (1, 2, 4, 8))
+        rows.append({"participant-id": i, "covariate-alpha": a, "covariate-beta": a + b*2**-k,
+                     "predictor-alpha": b + h*c, "outcome-alpha": a - 2*b + h*(c + 2*d)})
+    result = _adjusted(rows, [method])
+    row, qc = result.result_rows[0], result.computation_qc_rows[0]
+    assert row["status"] == qc["status"] == expected
+    if expected == "error":
+        assert row["statistic_value"] is None
+        assert ("ill-conditioned" if k == 28 else "residual") in " ".join(qc["errors"])
+    else:
+        # Close to the roundoff threshold, tiny residuals have limited relative accuracy.
+        assert row["statistic_value"] == pytest.approx(1/math.sqrt(5), abs=1e-4 if expected == "warning" else 1e-12)
+        if expected == "warning":
+            assert any("roundoff" in warning for warning in qc["warnings"])
+
+
+def test_saturated_regression_and_one_dimensional_residuals_warn():
+    result = _adjusted(_regression_rows()[:3])
+    partial, regression = result.result_rows
+    assert abs(partial["statistic_value"]) == pytest.approx(1)
+    assert regression["statistic_value"] == pytest.approx(2)
+    assert regression["residual_degrees_of_freedom"] == 0
+    for row, qc, message in zip(result.result_rows, result.computation_qc_rows, ("one-dimensional", "variance"), strict=True):
+        assert row["status"] == qc["status"] == "warning"
+        assert message in " ".join(row["warnings"]) and message in " ".join(qc["warnings"])
+
+
+@pytest.mark.parametrize("failure", ["missing", "convergence"])
+def test_adjustment_needs_working_numerical_library(monkeypatch, failure):
+    if failure == "missing":
+        monkeypatch.setitem(sys.modules, "numpy", None)
+    else:
+        np = pytest.importorskip("numpy")
+
+        def fail(*args, **kwargs):
+            raise np.linalg.LinAlgError("raw backend message")
+
+        monkeypatch.setattr(np.linalg, "lstsq", fail)
+    result = _adjusted(_regression_rows())
+    assert len(result.result_rows) == 2
+    for row in result.result_rows:
+        assert row["statistic_value"] is None and "NumPy" in " ".join(row["errors"])
+    assert "raw backend message" not in json.dumps(result.to_dict())
+
+
+@pytest.mark.parametrize("failure", ["singular", "too_few", "unloaded", "deferred"])
+def test_withheld_regression_has_no_residual_df(failure):
+    rows, method = _regression_rows(), _methods()[1]
+    if failure == "singular":
+        for row in rows:
+            row["covariate-alpha"] = row["predictor-alpha"]
+    if failure == "deferred":
+        method.update(model_type="logistic")
+    if failure == "unloaded":
+        result = run_tabular_association_adjusted(_workflow_doc(methods=[method]))
+    else:
+        result = _adjusted(rows[:2] if failure == "too_few" else rows, [method])
+    assert result.result_rows[0]["statistic_value"] is None
+    for item in (result.result_rows[0], result.computation_qc_rows[0]):
+        assert item["model_parameter_count"] == 3
+        assert item["residual_degrees_of_freedom"] is None
+        kind = RegressionAssociationResultRow if "statistic_value" in item else tabular_associations.AdjustedAssociationComputationQcRow
+        assert kind(**item).to_tsv_row()["residual_degrees_of_freedom"] == ""
 
 
 def test_partial_failure_modes_cover_too_few_singular_and_zero_residual_variance() -> None:

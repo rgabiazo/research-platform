@@ -53,8 +53,11 @@ python -m research_platform.analysis.cli --help
 ```
 
 The base package depends on `research-ml` and on `research-utils` for text
-helpers, atomic writes, hashing, and output-path checks. The optional
-`rsatoolbox` extra adds NumPy and `rsatoolbox>=0.3,<0.4` for the guarded
+helpers, atomic writes, hashing, and output-path checks. Multiple regression
+and partial correlation load NumPy on demand. The required scikit-learn
+dependency of `research-ml` supplies it. If NumPy fails to load, check the
+workspace installation. The optional
+`rsatoolbox` extra specifies NumPy and `rsatoolbox>=0.3,<0.4` for the guarded
 crossnobis adapter. The native reference distance implementation does not
 require that extra.
 
@@ -94,8 +97,76 @@ Distinct inputs can round to the same float before calculation, especially
 at large offsets. Spearman ranks use the original decimal values and average
 ties. For Python floats, ranking uses the shortest round-trip decimal spelling.
 It cannot recover precision lost before input. A nonzero correlation that would
-round to zero raises an error. Extreme scales and nearly dependent predictors
-can make least squares estimates unstable.
+round to zero raises an error.
+
+`stats linear_model` and `linear_model_report` fit ordinary least squares
+with an intercept. Use a linear, additive relationship and distinct
+columns for the outcome and predictors. The label `intercept` is reserved
+in the coefficient mapping. The only fit results are the complete row
+count `n` and descriptive `coefficients` in the original units, regardless
+of residual degrees of freedom. At least one row per coefficient is
+required. Equality leaves no residual variance estimate. With a full-rank
+design, a constant outcome gives zero slopes.
+
+With one or two predictors, regression computes coefficients from exact
+centered products of the binary64 inputs. With two or more predictors,
+and for every partial correlation, NumPy least squares checks numerical
+rank before reporting a fit. Predictors are centered and scaled to unit
+root mean square. Each response is centered and scaled separately.
+The condition number `k` is the ratio of largest to smallest singular
+value of the scaled predictor matrix.
+Fits above `1/sqrt(eps)` (67,108,864 for binary64 machine precision `eps`)
+fail with `ill_conditioned_design` in association QC. Check the complete
+rows for constant or nearly redundant columns. Numerical checks cannot
+establish that a design is scientifically appropriate. Precision can be
+limited for small slopes and intercepts far from the observed predictor
+range. The intercept is the fitted outcome when every predictor is zero.
+Centering predictors changes this reference point.
+
+The direct fit withholds the whole report if any coefficient, including
+the intercept, would overflow or a nonzero coefficient would round to
+zero. Change the measurement units and retry. A nonzero subnormal value
+can be reported, with limited precision. Adjusted regression converts
+only the primary slope for reporting.
+
+With three or more predictors, let `s` be the larger of the scaled slope
+vector norm and the scaled response root mean square. The solver checks
+for small coefficients that could be obscured by rounding.
+
+- For `k <= 32`, a scaled slope of magnitude at most `sqrt(eps) * k² * s`
+  triggers individual checks.
+- For `k > 32`, the solver makes one QR correction. A remaining
+  correction norm above `32 * eps * k * s` fails. Individual checks apply
+  if any slope magnitude is at most `sqrt(eps) * s` before or after the
+  correction, or if a remaining change exceeds `sqrt(eps)` times that
+  slope's magnitude.
+
+The small-magnitude checks also apply to the scaled intercept, replacing `s` by
+`abs(v) + (1 + norm(u)) * s`. Here `u` and `v` are the predictor and
+response means divided by their respective scales. This checks for
+cancellation when restoring the intercept. A reported coefficient in
+input units also triggers checks if its magnitude is at least half the
+largest finite value or is positive and at most the smallest normal value.
+
+Individual checks use exact means and centered products of predictors
+and residuals, with up to four extra QR corrections. Dividing the norm
+of these products by the smallest singular value squared gives a slope
+error estimate. Multiplying by `norm(u)` gives the intercept error
+estimate. Each must be at most `sqrt(eps) / 2` times the corresponding
+reported coefficient magnitude. Near the range limits, the estimated
+error in input units must also be at most half the distance to the
+rounding boundary for zero or overflow. An adjusted regression reports
+only the primary slope, so it requires this precision only for that slope.
+
+To verify a possible zero, the solver rounds the other slopes in input
+units and checks that all centered products vanish exactly. It can also
+resolve a predictor orthogonal to every other predictor directly.
+An unresolved fit gives `unstable_coefficients` in association QC.
+Check measurement precision and whether other predictors explain nearly
+all the variation. Center predictors near observed values if the intercept
+is poorly resolved. The checks can withhold a genuine zero when other
+slopes cannot be represented exactly. They cannot guarantee relative
+accuracy.
 
 `stats anova` and `anova_report` use complete outcome and group pairs for
 one-way ANOVA. Use independent observations with a common within-group
@@ -869,6 +940,9 @@ Correlations use complete finite rows for each outcome and predictor
 pair. Partial correlations and regressions also require the covariates
 in that model. Listwise exclusion applies within the model. Different
 pairs or models can use different observations.
+Use a separate column for each role in an adjusted fit. Two variable
+IDs mapped to the same column defer the affected pair with
+`duplicate_adjusted_columns`. Distinct columns may contain equal values.
 
 Pearson and Spearman require at least two complete pairs and variation
 in both series. Each measurement must convert to finite binary64 without
@@ -883,16 +957,44 @@ spelling. Ties receive their average rank. For the three outcomes `0.3`,
 higher. The report counts two tied observations (`tie_count_outcome = 2`)
 in one group (`tie_group_count_outcome = 1`).
 
-Partial correlation fits the outcome and predictor separately against an
-intercept and the covariates. Each residual is the observed value minus
-its fitted value. Pearson then measures correlation between the residuals.
+Adjusted regression reports the fitted change in the outcome per unit
+increase in the primary predictor, holding the covariates fixed. It
+requires variation in both the outcome and the predictor. On success,
+`residual_degrees_of_freedom` equals `n_used` minus the full rank,
+including the intercept. A zero value carries a warning that residual
+variance cannot be estimated. Consumers of result and QC rows should now
+allow null (empty in TSV) when the coefficient is withheld. The nominal
+`model_parameter_count` remains available.
+
+Partial correlation fits the outcome and predictor against the same
+intercept and covariates. Pearson measures correlation between the
+two sets of residuals in the scaled coordinates. Both adjusted methods
+use the [least squares safeguards](#statistics-without-a-project)
+and report descriptive estimates without uncertainty. The records backend
+requires no dataframe library.
 For `underdetermined_covariate_design`, check that the number of complete
 rows exceeds the number of covariates plus one for the intercept.
 For `singular_covariate_design`, check for constant or redundant covariates.
-Both residual series must vary. The codes `zero_residual_variance_outcome`
-and `zero_residual_variance_predictor` identify a constant series.
-Extreme scales or nearly dependent covariates can affect the fit.
-Nonfinite residuals produce `invalid_residuals`.
+Check the within-column range for `scaling_precision_loss`. Scaling would
+erase a nonzero measurement.
+
+For each scaled response `y`, let `Z` be the scaled matrix of `p` covariates,
+`b` its fitted slopes, and `r` the residual. The roundoff diagnostic uses
+Euclidean vector norms and the largest singular value of `Z`.
+
+```text
+limit = 8 * max(n_used, p + 1) * eps * (norm(y) + sigma_max(Z) * norm(b))
+```
+
+If `norm(r) <= limit`, `zero_residual_variance_outcome` or
+`zero_residual_variance_predictor` identifies a zero or numerically
+unresolved residual. Check how well the controls explain each variable.
+If either `limit / norm(r)` exceeds `1e-6` on an accepted fit, QC warns
+that roundoff may affect the estimate. This ratio gives no accuracy
+guarantee. Decisions near the threshold can change with rounding.
+When both residuals vary, a one-dimensional residual space forces a
+correlation of ±1 in exact arithmetic. QC warns even when rounding
+changes the computed value.
 
 Exact zero is a valid correlation. A tiny nonzero magnitude can round up
 to the smallest positive binary64 value. If it would round to zero,

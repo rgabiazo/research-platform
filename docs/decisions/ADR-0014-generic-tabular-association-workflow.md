@@ -51,8 +51,11 @@ not domain-specific publication assumptions.
 
 ## What the contract covers
 
-In `research-analysis` (`research_platform.analysis.tabular_associations`),
-standard library only and without output writes:
+`research_platform.analysis.tabular_associations` operates on records
+without output writes. The records adapter uses the standard library.
+Partial correlations and multiple regression load NumPy for least squares
+when fitting. The runtime backend remains `records` for these calculations.
+The module provides the following operations.
 
 - source, schema, variable (outcome, predictor, covariate, grouping), policy
   (missing data, duplicate subject, non-finite, standardization,
@@ -297,12 +300,13 @@ family membership and adjustment arithmetic remain the supplier's responsibility
 
 ## Not covered
 
-No runtime exists for repeated-measures or mixed-model fitting
-(repeated-measures ANOVA, GLMM, regression fits), non-Benjamini-Hochberg
-multiple-comparison correction, computed effect sizes, confidence intervals,
-p-values, residuals, diagnostics, or model estimates, publication table file
-writing, visualization or report rendering from association handoff bundles,
-CLI commands, pipelines, or HPC orchestration. The decision adds no
+The association workflow does not fit repeated-measures, mixed or generalized
+linear models. It computes descriptive correlation and OLS coefficients,
+using residuals internally for partial correlation. It omits fitted residual
+tables, confidence intervals, p-values and corrections beyond Benjamini-Hochberg.
+Publication table file writing, visualization or report rendering from association
+handoff bundles, CLI commands, pipelines and HPC orchestration remain outside
+this workflow. The decision adds no
 dependencies or dependency extras. Tests use synthetic tabular rows only and
 need no real fMRI data, NIfTI files, FSL, ANTs, rsatoolbox, pandas, Polars, or
 scipy.

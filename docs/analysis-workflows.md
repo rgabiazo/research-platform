@@ -98,6 +98,20 @@ at least one nonblank cell. Individual cells can be blank as described below.
 | `linear_model` | `outcome`, ordered `predictors` | At least as many complete rows as coefficients, including the intercept. The predictors and intercept must be linearly independent. |
 | `anova` | `outcome`, `group` | Complete rows from at least two groups. Requires positive residual degrees of freedom (more complete rows than observed groups) and positive pooled within-group variation. |
 
+`linear_model` fits ordinary least squares on complete rows with equal weight.
+It reports descriptive coefficients in the input units. With one row per
+coefficient, a unique fit leaves no degrees of freedom to estimate residual
+variance. For a singular or ill-conditioned design, check for predictors
+that are constant or almost determined by other columns on the complete
+rows.
+
+The intercept is the fitted outcome when every predictor is zero. If
+that point is far from your data, consider subtracting a meaningful
+reference value from each predictor. Record these values. The intercept
+now refers to that combination of predictors. If any coefficient would
+overflow or a nonzero coefficient would round to zero, no report is
+written. Choose more suitable units and rerun the analysis.
+
 One-way ANOVA compares group means using a pooled estimate of the
 within-group variance. Use independent observations and check that a common
 variance across groups is plausible. The classical F reference distribution
@@ -122,7 +136,10 @@ The plan checks the selected names against the header and records the input
 digest. Execution checks row widths and every selected nonblank measurement,
 even when another required cell is blank. Before publishing locally, Core
 recomputes the report from the reviewed table bytes and compares settings,
-counts and results. This checks report integrity. It provides no independent
+counts and results exactly. Numerical library or solver changes can alter
+low-order digits. Reproduce the original environment to check earlier
+results, or plan a new run with a new destination. This checks report
+integrity. It provides no independent
 statistical validation. See the [package guide](../packages/research-analysis/README.md#statistics-without-a-project)
 for sample dispersion, ranking and numerical limits.
 
