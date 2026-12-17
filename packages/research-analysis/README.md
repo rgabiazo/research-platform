@@ -80,7 +80,11 @@ Neither fits a mixed model. For separate overall summaries, use
 The report's `columns` list defines the order, regardless of JSON object ordering.
 Keep column names exact. Use `--x=-sensor` or `--column=-sensor` for a leading dash.
 
-Each included row has equal weight. `n` counts rows. A person ID does not
+Each included row has equal weight. `n` counts rows. `n_total` counts all
+input records and `n_used` counts eligible records, separately by column
+for `summary_table`. These reports have no declared unit key. Participant
+and repeat counts are null and `independence_assessed` is false, even if
+a column looks like an identifier. A person ID does not
 aggregate rows or adjust uncertainty for repeated observations. Choose the
 unit of analysis first. Blank values are omitted independently by column
 for overall summaries. Grouped summaries omit rows missing either the outcome
@@ -720,9 +724,22 @@ filter observations. Duplicate participants fail a group by default.
 Choose `duplicate_subject_policy="mean"` only for comparable repeats with
 appropriate coverage. It averages all supplied repeats within participant,
 reports repeat counts in QC and gives each participant equal weight.
-Participant averages retain exact ratios of the represented binary inputs
-through centering, sign flips, resampling and leave-one-out calculations.
-Rerun earlier analyses that rounded participant means before centering.
+Enter decimal measurements and nulls as decimal text or `Decimal` and
+exact rational values as `Fraction`. Each float uses its shortest
+round-trip binary64 decimal spelling. This treats `0.3` as three tenths.
+For an exact binary measurement, pass `Fraction.from_float(x)` for each
+such value, including the null if applicable. These rules apply per
+value, including mixed inputs. Values must be finite and in the reporting
+range. The chosen ratios remain exact through participant averaging,
+centering, sign comparisons and resampling. A tie means equality on this
+scale. There is no tolerance around the observed contrast.
+
+Changing units by a common positive factor preserves sign counts if
+the values and null are rescaled exactly. Arithmetic on floats can
+change their decimal spellings, and lost precision cannot be recovered.
+Keep `null_value_ratio` and the `signflip_input_policy` provenance with
+the original observations. Rerun analyses that used binary comparisons
+for rounded measurements or rounded participant means before centering.
 Check repeat identity and completeness upstream.
 
 Require `min_n` of at least two independent participants. Earlier runs with
@@ -735,9 +752,18 @@ before group checks. For example, a row with a valid participant, group key,
 value and null can count as valid even when a blank requested measure
 causes the group to fail.
 
-The default two-sided 95% interval uses the normal approximation with
-sample SD divided by the square root of N. Check the approximation for
-small or skewed samples. With `ci_method="bootstrap"`, each draw samples N
+The default `ci_method="student_t_two_sided"` gives a pointwise 95%
+interval for the participant mean, even for a one-sided sign-flip test.
+It uses the sample SD divided by the square root of N and a Student t
+critical value with `df = N - 1`. Exact coverage assumes independent
+participant means from the same normal population. Check skew and outliers
+especially at small N. Set `confidence_level` to change the level. The
+summary stores the method and level and provenance records `ci_assumptions`.
+Earlier serialized `normal_approximation` results retain that meaning.
+Request that method explicitly for a large-sample normal approximation.
+For values 1 through 5 the 95% Student interval is 1.037 to 4.963,
+compared with 1.614 to 4.386 under the normal approximation.
+With `ci_method="bootstrap"`, each draw samples N
 participants with replacement from ascending text IDs. For B sorted means
 (default 2,000, minimum two), the zero-based lower rank is
 `k = floor((1-level) × (B-1) / 2)` and the upper rank is `B-1-k`.
@@ -753,7 +779,7 @@ unavailable with warnings. Leave-one-out rows report mean and median
 even for a retained singleton, whose sample SD and SE are undefined.
 
 The p-value tests the mean contrast under independent sign symmetry about
-the null. It includes exact ties for the represented binary inputs. The
+the null. It includes exact ties on the measurement scale above. The
 default test compares absolute mean contrasts. Use `greater` or `less`
 for one-sided alternatives.
 Exact testing covers N through `exact_max_n` (default 20, allowed 0–28).
@@ -1065,7 +1091,18 @@ block the affected estimates.
 Check each result's `status`, `errors` and `computation_qc_rows`.
 `n_total` counts source observations. `n_used` counts complete finite
 observations available to the pair or model, even when another check
-prevents estimation. An error row has no statistic. A different pair
+prevents estimation. `participant_count` counts distinct declared subject
+IDs among those eligible rows and `repeated_observation_count` counts
+additional rows beyond the first per ID. Missing identities can prevent
+both counts and block estimation. Two visits each for six participants
+give 12 observations, six IDs and six repeats. The same counts apply to
+six schools measured over two terms. Each row receives equal weight,
+so units with more eligible rows contribute more. Independence is
+unassessed even when every ID is unique. A repeated-unit warning calls
+for checking the design before using standard errors or p-values.
+Multiple-comparison correction cannot resolve within-unit dependence.
+
+An error row has no statistic. A different pair
 can still be usable if its measurements pass. Keep failed rows for
 diagnostics. Resolve failures before correcting the planned family
 and never attach p-values or q-values to a failed result.
@@ -1095,6 +1132,25 @@ family membership. A nonempty `method_ids` list restricts which methods
 can join. A missing or undeclared assignment blocks every
 Benjamini–Hochberg family in the call. An explicit correction of
 `none` leaves other families unaffected.
+
+For Pearson, Spearman, partial correlation and regression, each bound
+method contributes every planned outcome–predictor pair. Omitted variable
+lists use all variables for that role. Supply method, outcome and predictor
+IDs and the declared adjustment IDs in order. A new row label cannot turn
+a duplicate pair into a different test. Compare `n_planned` and `n_matched`
+with the supplied count `n_family_total`, valid p-values and `n_adjusted`.
+A matched identity can still have a failed test. Missing, extra, ambiguous,
+failed or explicitly excluded rows withhold the family's adjustment.
+Define smaller families in advance using separate methods with the intended
+variable lists. Do not remove unfavorable tests after seeing their results.
+
+Where no pair plan is available, such as externally defined model terms,
+`supplied_family_only` warns that only the submitted results were checked.
+Verify the complete family independently. Keep these families separate
+from planned pairs. The usual Benjamini–Hochberg guarantee needs valid
+p-values and independence or suitable positive dependence. Recreate old
+correction receipts from the raw results because the family digest now
+includes the planned count.
 
 Check the diagnostics before using q-values.
 

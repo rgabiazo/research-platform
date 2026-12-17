@@ -66,6 +66,11 @@ Choose what one row represents before running an analysis. Each included row
 has equal weight and `n` counts rows. Repeated observations give that person
 more weight. A person ID alone does not aggregate records or adjust uncertainty.
 For a participant-level analysis, first prepare one appropriate value per person.
+The Python and CLI reports give `n_total` and `n_used` (per column for
+overall summaries). They cannot establish participant identity or
+independence. For counts from a declared identifier, see the
+[association guide](../packages/research-analysis/README.md#checking-association-results).
+Recreate older managed reports in a fresh destination before exact replay.
 
 Use `rp onboard analysis` and choose `tabular`, or save a specification under
 `config/analysis/` in your project. The analysis name `transaction-manifest`

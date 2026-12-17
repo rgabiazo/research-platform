@@ -8,6 +8,47 @@ The coordinated Python distributions use
 
 ## [Unreleased]
 
+### Scientific results and compatibility
+
+Keep earlier outputs with their software version. When a change below
+applies, rerun from the original measurements in a fresh destination
+and regenerate dependent tables and figures together.
+
+- **Measurements and observations.** Malformed tables, ambiguous IDs,
+  invalid keys and nonfinite or out-of-range measurements can now stop
+  an analysis or withhold affected estimates. Complete-pair ranking,
+  least squares, ANOVA and sample dispersion can give different results.
+  Statistics and association reports count equally weighted observations
+  and flag repeated or unknown units. Subject inference requires unique
+  participants unless you explicitly request within-person averaging.
+  Use `grouped_summary` for the old descriptive `mixed_effects` request.
+- **Inference.** Subject mean intervals default to two-sided Student t.
+  Select `normal_approximation` for the earlier approximation or
+  `bootstrap` for participant resampling. Sign flips preserve decimal
+  ties through centering and pooling. Float inputs use their shortest
+  round-trip decimal. Seeded draws, bootstrap bounds and p-values can
+  change. Recheck conclusions near decision thresholds.
+- **Multiple comparisons.** Benjamini–Hochberg rounding and family
+  checks changed. Missing or duplicate planned association pairs can
+  withhold correction. Recompute from the full set of original raw
+  results before selecting display rows. Older correction receipts
+  cannot verify the new membership evidence.
+- **Prediction.** Splits keep declared groups together. Cross-validation
+  uses training rows and fits standardization within folds. Evaluation
+  intervals resample whole test units with fixed predictions and
+  row-weighted metrics. Rebuild pre-v2 splits and dependent preprocessing,
+  retrain models missing identity evidence and rescore held-out data.
+- **Imaging.** Check run identity, timing, contrasts, alignment, mask
+  support and intensity scaling before reusing derivatives. Regional
+  means, percent signal change and crossnobis distances can change.
+  Keep negative cross-validated distances and distinguish native feature
+  sums from centered, variance-normalized per-feature averages.
+
+Saved outputs are not migrated automatically. Replan incompatible
+requests and regenerate reports whose inputs, settings or fields no
+longer match. See the [analysis guide](packages/research-analysis/README.md)
+and [distance export guidance](docs/mvpa-crossnobis.md#intervals-and-tests-in-experimental-exports).
+
 ### v0.1.0a1 development series
 
 This unreleased section records completed changes in the `v0.1.0a1`

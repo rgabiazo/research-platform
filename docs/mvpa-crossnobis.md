@@ -1081,13 +1081,16 @@ contrasts for a partial matrix. Set `symmetric: false` to fill only the
 mapped direction. The diagonal is zero. Unmapped off-diagonal cells stay
 blank and contribute no long rows.
 
-Input distances are read as binary64 numbers. Pooling retains the exact
-rational average of those represented values through group means, sample
-variance, sign comparisons, rank ordering and bootstrap interpolation.
-The numeric `crossnobis` field rounds the participant mean for plotting and
-display. For an independent check, read `pooled_mean_ratio` as text from
-the figure plot data, RDM participant pairs or publication phase values.
-It gives the exact mean as an integer or a fraction such as `1/3`.
+Publication ROI and pooled phase inference read decimal distance text
+exactly within the supported numeric range. Pooling retains the exact
+rational mean through sign comparisons, rank ordering and bootstrap
+interpolation. Check `signflip_input_policy` in the table manifest.
+Use `crossnobis_ratio` in the ROI subject table and `pooled_mean_ratio`
+in the phase subject table to recover the values used for inference.
+Read them as text, for example `1/3`. The numeric `crossnobis` field is
+rounded for display. Separate figure and RDM workflows still pool the
+represented binary64 inputs and report their own `pooled_mean_ratio`.
+Ratios can differ even if displayed measurements agree.
 Keep the original distances and level membership for reruns. Reusing
 rounded participant values can change ties and adjusted p-values.
 
