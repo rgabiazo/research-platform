@@ -1777,6 +1777,59 @@ class CoreCliTests(unittest.TestCase):
         self.assertEqual(bundle["compute"]["compute"]["slurm"]["modules"], ["apptainer/1.3"])
         self.assertNotIn("pre_activate_commands", bundle["compute"]["compute"]["slurm"])
 
+    def test_deepprep_rejects_narrow_rows_before_writing_or_staging(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self._write_bids_init_workspace(root)
+        template = root / "ops/slurm/job_templates/sbatch.job.sh"
+        template.parent.mkdir(parents=True)
+        template.write_text("#!/usr/bin/env bash\n{{ command }}\n")
+        for target in ("subprocess.run", "subprocess.Popen", "research_platform.core.cli.execute_stage_plan"):
+            self.enterContext(mock.patch(target, side_effect=AssertionError))
+        raw = root / "raw"
+        for label in ("001", "002"):
+            subject = raw / f"sub-{label}"
+            (subject / "anat").mkdir(parents=True)
+            (subject / "anat" / f"sub-{label}_T1w.nii.gz").touch()
+            for ses in ("01", "02"):
+                func = subject / f"ses-{ses}/func"
+                func.mkdir(parents=True)
+                (func / f"sub-{label}_ses-{ses}_task-study_run-01_bold.nii.gz").touch()
+        (raw / "sub-003/func").mkdir(parents=True)
+        (raw / "sub-003/func/sub-003_task-study_bold.nii").touch()
+
+        def cli(*args):
+            return self._run_cli_for_workspace(
+                [*args, "--project", "project-deep"], workspace_root=root, artifact_root=root / "artifacts",
+            )
+
+        cli("project", "init", "bids-preprocess", "--study-root", str(raw), "--tool", "deepprep",
+            "--task-id", "study", "--remote-study-root", "/remote/study")
+        batch = root / "project/project-deep/manifests/batches/deepprep_default.tsv"
+        header = batch.read_text()
+        batch.write_text(header + "001\t01\tstudy\t01\n")
+        for mode in ("plan", "local", "slurm", "submit"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(SystemExit, "DeepPrep"):
+                cli("run", mode, "preprocess", "bids", "--run-id", mode)
+            self.assertFalse((root / "artifacts/runs" / mode).exists())
+        with self.assertRaisesRegex(SystemExit, "DeepPrep"):
+            cli("batch", "discover", "bids", "--batch", "bad", "--subject-id", "001", "--session-id", "01")
+        self.assertFalse(batch.with_name("bad.tsv").exists())
+        batch.write_text(header + "001\t\tstudy\t\n")
+        with self.assertRaisesRegex(SystemExit, "DeepPrep.*run_id"):
+            cli("run", "plan", "preprocess", "bids", "--run-id", "bad", "--row-run-id", "01")
+        subjects = ("--subject-id", "001", "--subject-id", "002")
+        cli("batch", "discover", "bids", "--batch", "all", *subjects)
+        self.assertEqual(batch.with_name("all.tsv").read_text(), header + "sub-001\t\ttask-study\t\nsub-002\t\ttask-study\t\n")
+        cli("run", "slurm", "preprocess", "bids", "--batch", "all", "--run-id", "ok", *subjects)
+        saved = load_yaml(root / "artifacts/runs/ok/run-manifest.yaml")
+        self.assertIn("all", saved["tool"]["scope"])
+        context = {"workspace_root": root, "workspace": load_yaml(root / "WORKSPACE.yaml")}
+        run = root / "artifacts/runs/ok"
+        core_cli.bids_run.check_inputs(context, run, saved, reviewed_batch=None)
+        saved["selection"]["run_id"] = "01"
+        with self.assertRaisesRegex(ValueError, "DeepPrep.*run_id"):
+            core_cli.bids_run.check_inputs(context, run, saved, reviewed_batch=None)
+
     def test_project_init_bids_preprocess_scaffolds_deepprep_without_derivative_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir)

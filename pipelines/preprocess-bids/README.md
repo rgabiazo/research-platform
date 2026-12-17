@@ -25,6 +25,11 @@ project supplies a complete executable imaging dataset, and no live-cluster
 validation has been accepted. Adapter presence, a rendered plan, or mocked
 execution evidence does not change that support boundary.
 
+For [DeepPrep](../../docs/how-to/run-deepprep-on-slurm.md#check-the-execution-scope),
+use one row per participant and task, or per participant for anatomy
+alone. Leave session and acquisition run fields blank. All eligible
+sessions and runs on the execution host are in scope.
+
 See the [capability matrix](../../docs/capabilities.md), the
 [HPC setup guide](../../docs/how-to/hpc-setup.md), and
 [ADR-0005](../../docs/decisions/ADR-0005-bids-tool-adapters.md).

@@ -102,7 +102,7 @@ Operational notes:
 - For BIDS preprocessing and analysis, use a batch name without the `.tsv` suffix or directory components. Discovery, including `rp run submit ... --discover`, can create a TSV or fill the exact four-column starter header from project initialization. It leaves matching columns and ordered rows untouched. Choose a fresh `--batch` for different rows, a changed header or a malformed file. Keep the batch directory and file free of links.
 - BIDS batches require POSIX directory descriptors. Creating a new TSV also requires hard links within the directory. A temporary `.pending` file coordinates writers using the same batch name. Avoid external edits or directory moves during discovery. These checks cannot lock other editors or guarantee network filesystem behavior.
 - If a batch is busy, wait for the writer to finish. If a `.pending` file remains after an interruption, leave it in place and use a fresh `--batch` for discovery, planning and submission. If someone moved the directory during discovery, check the original directory for a completed TSV before retrying.
-- BIDS preprocessing plans record scalar selectors in `selection` and all active filters, including subject lists, in `batch.filters`. Derivative-backed preprocessors discover derivative rows. Raw-BIDS preprocessors discover rows from `participants.tsv` and `sub-*` folders.
+- BIDS preprocessing plans record scalar selectors in `selection` and all active filters, including subject lists, in `batch.filters`. Derivative-backed preprocessors discover derivative rows. DeepPrep discovers eligible raw images under `sub-*` directories. Its [selected sync](run-deepprep-on-slurm.md#sync-and-verify) includes the whole `participants.tsv` when present, even for one participant.
 - `rp run local ...` writes the same contract and can execute only when `--execute` is supplied.
 - `rp run slurm ...` writes the run manifest and renders `submit.sbatch` but does not submit.
 - `rp run submit preprocess bids` reuses the same manifest contract and renders local stage and submission plans without remote calls; `--execute` explicitly stages and submits them.
@@ -266,8 +266,12 @@ or BIDS run flag only with the same label. For example, `run-02` and `02`
 agree, while `2` is different. Discovery and verification use `--session-id`
 and `--run-id`. For run commands, configure the session, use `--row-run-id`
 for the acquisition and reserve `--run-id` for the workflow run.
-These filters select batch rows. DeepPrep does not pass session or
-run restrictions to its external command.
+For [DeepPrep](run-deepprep-on-slurm.md#check-the-execution-scope) leave
+session and acquisition run cells blank and remove those selectors.
+Each functional unit covers all eligible sessions and runs for one
+participant and task on the execution host. Anatomy-only selection uses
+the participant alone. Rediscover older per-run batches and review
+`tool.scope` in a fresh plan before staging.
 
 For fMRIPost-AROMA, a session, task or run selector can narrow a field
 that is blank across all rows eligible under the other filters. The

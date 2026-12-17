@@ -6,12 +6,15 @@ import json
 from pathlib import Path
 import re
 import shlex
+import stat
+import sys
 from typing import Any, Mapping, Sequence
 
 from research_platform.core.bids_batches import read_runtime_table
 from research_platform.core.config import resolve_env_value
 
-from .selection import normalize_entity_label
+from .scope import option_enabled, resolve_scope, runtime_units as _runtime_units_from_rows
+from .selection import inventory
 
 DEFAULT_IMAGE = "docker://pbfslab/deepprep:25.1.0"
 DEFAULT_LOCAL_BACKEND = "docker"
@@ -49,29 +52,31 @@ def build_runtime_plan(
     command_script_path: str | Path,
 ) -> dict[str, Any]:
     workspace_root_path = Path(workspace_root).resolve()
-    options = manifest.get("tool", {}).get("options") or {}
+    tool = manifest.get("tool", {})
+    if not isinstance(tool, Mapping):
+        raise ValueError("DeepPrep tool must be a mapping.")
+    options = tool.get("options", {})
     batch_path = Path(workspace_root) / manifest["batch"]["path"]
     batch = read_runtime_table(batch_path, manifest["batch"], compact=compact_batch_columns(options))
+    scope = resolve_scope(options, manifest.get("selection", {}), filters=manifest["batch"].get("filters"))
+    if "scope" in tool and tool["scope"] != scope.description:
+        raise ValueError("The requested DeepPrep scope changed. Regenerate the plan.")
+    units = _runtime_units_from_rows(list(batch.rows), scope=scope, output=tool.get("output", {}))
     resolved_tool_options = _normalize_tool_options(options)
-    output_root = _resolve_manifest_path(workspace_root_path, manifest["execution"]["output_dir"])
-    work_root = _resolve_manifest_path(workspace_root_path, manifest["execution"]["work_dir"])
+    execution = manifest["execution"]
+    output_root = _directory(workspace_root_path / execution["output_dir"])
+    work_root = _directory(workspace_root_path / execution["work_dir"])
+    raw_bids_root = _resolve_manifest_path(workspace_root_path, manifest["dataset"]["root"])
+    data_name = output_data_name(tool.get("runtime_metadata", {}))
+    output_data_root = _directory(output_root / data_name)
+    unit_marker_root = _directory(output_root / "runtime-plan-markers" / "deepprep")
     plan_path_obj = Path(plan_path).resolve()
     command_script_path_obj = Path(command_script_path).resolve()
-    output_data_dirname = (
-        manifest.get("tool", {}).get("runtime_metadata", {}).get("output_data_dirname") or "deepprep_units"
-    )
-    output_data_root = output_root / str(output_data_dirname)
-    unit_marker_root = output_root / "runtime-plan-markers" / "deepprep"
-    output_data_root.mkdir(parents=True, exist_ok=True)
-    work_root.mkdir(parents=True, exist_ok=True)
-    unit_marker_root.mkdir(parents=True, exist_ok=True)
-
-    raw_bids_root = _resolve_manifest_path(workspace_root_path, manifest["dataset"]["root"])
+    _check_roles(raw_bids_root, output_root, work_root)
+    inputs = inventory(raw_bids_root, scope, units=units)
     fs_license_file = _resolve_fs_license_file(manifest=manifest, workspace_root=workspace_root_path)
     runtime_resources = _resolve_runtime_resources(manifest.get("resources"))
     runtime_backend = _resolve_runtime_backend(manifest)
-    selection = _normalize_selection(manifest.get("selection", {}))
-    output_config = dict(manifest.get("tool", {}).get("output", {})) if isinstance(manifest.get("tool", {}).get("output"), dict) else {}
     container_prep = _build_container_prep_step(
         backend=runtime_backend["backend"],
         image_reference=runtime_backend["image"],
@@ -89,14 +94,23 @@ def build_runtime_plan(
         execution_pull_mode = "never"
 
     steps: list[dict[str, Any]] = []
-    for unit in _runtime_units_from_rows(list(batch.rows), selection=selection, tool_options=resolved_tool_options):
-        unit_id = _sanitize_label(_unit_dir_name(unit=unit, output_config=output_config))
-        unit_output_root = output_data_root / unit_id
-        unit_work_root = work_root / unit_id
-        unit_output_root.mkdir(parents=True, exist_ok=True)
-        unit_work_root.mkdir(parents=True, exist_ok=True)
+    directories = [unit_marker_root]
+    for unit in units:
+        unit_id = unit["unit_id"]
+        unit_output_root = _directory(output_data_root / unit_id)
+        unit_work_root = _directory(work_root / unit_id)
+        key = (unit["subject_label"], unit["task_label"] or "")
+        files = inputs.get(key)
+        if not files:
+            required = "T1w" if scope.anat_only else "BOLD"
+            raise ValueError(f"Missing DeepPrep {required} .nii.gz inputs for {key} under {raw_bids_root}. Rediscover.")
+        if scope.bold_only:
+            files["recon"] = _recon_files(unit_output_root, key[0])
+        directories.append(unit_work_root)
+        scratch = _directory(unit_output_root / "WorkDir")
+        for child in ("home", "nextflow", "nextflow-work", "tmp"):
+            directories.append(_directory(scratch / child))
         env = _build_deepprep_environment(
-            unit_output_root=unit_output_root,
             threads=runtime_resources["cpus"],
             runtime_environment=runtime_backend["environment"],
             set_home_env=runtime_backend["backend"] == "docker",
@@ -121,10 +135,11 @@ def build_runtime_plan(
         steps.append(
             {
                 "unit_id": unit_id,
+                "inputs": {role: [str(p) for p in paths] for role, paths in files.items() if paths},
                 "subject_id": f"sub-{unit['subject_label']}",
-                "session_id": unit.get("session_id") or "",
+                "session_id": "",
                 "task_id": f"task-{unit['task_label']}" if unit.get("task_label") else "",
-                "run_id": unit.get("run_id") or "",
+                "run_id": "",
                 "row_count": len(unit["rows"]),
                 "rows": unit["rows"],
                 "output_dir": str(unit_output_root),
@@ -134,11 +149,18 @@ def build_runtime_plan(
             }
         )
 
-    if not steps:
-        container_prep = None
     units = _build_plan_units(steps, marker_root=unit_marker_root)
+    markers = [unit["marker_path"] for unit in units]
+    if container_prep:
+        markers.append(container_prep["marker_path"])
+    for path in map(Path, markers):
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
+            raise ValueError(f"Use a regular, unlinked DeepPrep marker: {path}")
+    for directory in directories:
+        directory.mkdir(parents=True, exist_ok=True)
     plan = {
         "tool": "deepprep",
+        "scope": scope.description,
         "backend": runtime_backend["backend"],
         "image": {
             "reference": runtime_backend["image"],
@@ -206,8 +228,8 @@ def _resolve_manifest_path(workspace_root: Path, value: Any) -> Path:
 def compact_batch_columns(tool_options: Mapping[str, Any]) -> tuple[str, ...]:
     if not isinstance(tool_options, Mapping):
         raise ValueError("DeepPrep tool_options must be a mapping.")
-    if _coerce_bool(tool_options.get("anat_only")):
-        if _coerce_bool(tool_options.get("bold_only")):
+    if option_enabled(tool_options.get("anat_only")):
+        if option_enabled(tool_options.get("bold_only")):
             raise ValueError("DeepPrep anat_only and bold_only cannot both be true.")
         return ("subject_id",)
     return ("subject_id", "task_id")
@@ -268,7 +290,7 @@ def _resolve_runtime_backend(manifest: Mapping[str, Any]) -> dict[str, Any]:
 
 def _resolve_nextflow_config(value: Any, *, backend: str) -> dict[str, str]:
     payload = value if isinstance(value, Mapping) else {}
-    enabled = _coerce_bool(payload.get("enabled"), default=backend in {"apptainer", "singularity"})
+    enabled = option_enabled(payload.get("enabled"), default=backend in {"apptainer", "singularity"})
     version = _resolve_config_text(payload.get("version")) or DEFAULT_NEXTFLOW_VERSION
     jar_name = _resolve_config_text(payload.get("jar_name")) or f"nextflow-{version}-one.jar"
     return {
@@ -301,68 +323,77 @@ def _normalize_tool_options(value: Any) -> dict[str, Any]:
     payload = value if isinstance(value, Mapping) else {}
     return {
         "bold_task_type": _optional_value(payload.get("bold_task_type")),
-        "anat_only": _coerce_bool(payload.get("anat_only")),
-        "bold_only": _coerce_bool(payload.get("bold_only")),
-        "bold_sdc": _coerce_bool(payload.get("bold_sdc"), default=True),
-        "bold_confounds": _coerce_bool(payload.get("bold_confounds"), default=True),
-        "bold_skip_frame": _optional_value(payload.get("bold_skip_frame") or payload.get("bold_skip_frames") or 0) or "0",
-        "bold_cifti": _coerce_bool(payload.get("bold_cifti")),
+        "anat_only": option_enabled(payload.get("anat_only")),
+        "bold_only": option_enabled(payload.get("bold_only")),
+        "bold_sdc": option_enabled(payload.get("bold_sdc"), default=True),
+        "bold_confounds": option_enabled(payload.get("bold_confounds"), default=True),
+        "bold_skip_frame": str(payload.get("bold_skip_frame", payload.get("bold_skip_frames", 0))).lstrip("0") or "0",
+        "bold_cifti": option_enabled(payload.get("bold_cifti")),
         "bold_surface_spaces": _optional_value(payload.get("bold_surface_spaces")) or "fsaverage6",
         "bold_volume_space": _optional_value(payload.get("bold_volume_space")) or "MNI152NLin6Asym",
         "bold_volume_res": _optional_value(payload.get("bold_volume_res")) or "02",
-        "skip_bids_validation": _coerce_bool(payload.get("skip_bids_validation"), default=True),
-        "ignore_error": _coerce_bool(payload.get("ignore_error")),
-        "resume": _coerce_bool(payload.get("resume"), default=True),
+        "skip_bids_validation": option_enabled(payload.get("skip_bids_validation"), default=True),
+        "ignore_error": option_enabled(payload.get("ignore_error")),
+        "resume": option_enabled(payload.get("resume"), default=True),
         "device": _optional_value(payload.get("device")) or "cpu",
     }
 
 
-def _normalize_selection(value: Any) -> dict[str, str | None]:
-    payload = value if isinstance(value, Mapping) else {}
-    return {
-        "subject_id": _optional_value(payload.get("subject_id")),
-        "session_id": _optional_value(payload.get("session_id")),
-        "task_id": _optional_value(payload.get("task_id")),
-        "run_id": _optional_value(payload.get("run_id")),
-    }
+def output_data_name(metadata: Mapping) -> str:
+    if not isinstance(metadata, Mapping):
+        raise ValueError("DeepPrep runtime_metadata must be a mapping.")
+    name = metadata.get("output_data_dirname", "deepprep_units")
+    if (not isinstance(name, str) or not re.fullmatch("[A-Za-z0-9_+.-]+", name)
+            or name.casefold() in {".", "..", "runtime-plan-markers"}):
+        raise ValueError("Choose a simple output_data_dirname separate from runtime-plan-markers.")
+    return name
 
 
-def _runtime_units_from_rows(
-    rows: Sequence[Mapping[str, str]],
-    *,
-    selection: Mapping[str, str | None],
-    tool_options: Mapping[str, Any],
-) -> list[dict[str, Any]]:
-    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
-    configured_task = normalize_entity_label(_optional_value(tool_options.get("bold_task_type")), "task")
-    selected_task = normalize_entity_label(selection.get("task_id"), "task")
-    selected_session = _prefixed_label("ses", selection.get("session_id"))
-    selected_run = _prefixed_label("run", selection.get("run_id"))
-    for row in rows:
-        subject_label = normalize_entity_label(row.get("subject_id") or selection.get("subject_id"), "sub")
-        if not subject_label:
-            continue
-        task_label = configured_task or normalize_entity_label(row.get("task_id"), "task") or selected_task
-        session_id = row.get("session_id") or selected_session or ""
-        run_id = row.get("run_id") or selected_run or ""
-        key = (subject_label, task_label or "", session_id)
-        group = grouped.setdefault(
-            key,
-            {
-                "subject_label": subject_label,
-                "task_label": task_label,
-                "session_id": session_id,
-                "run_id": run_id,
-                "rows": [],
-            },
-        )
-        group["rows"].append(dict(row))
-    return [grouped[key] for key in sorted(grouped)]
+def _directory(path: Path) -> Path:
+    resolved = path.resolve()
+    # macOS exposes its system temporary trees through top-level links.
+    system_alias = (
+        sys.platform == "darwin" and len(path.parts) > 2 and path.parts[1] in {"tmp", "var"}
+        and resolved == Path(path.anchor, "private", *path.parts[1:])
+    )
+    if ".." in path.parts or (resolved != path and not system_alias):
+        raise ValueError(f"Choose DeepPrep directories without symlinks or '..': {path}")
+    if any(p.exists() and not p.is_dir() for p in (path, *path.parents)):
+        raise ValueError(f"DeepPrep needs a directory: {path}")
+    return resolved
+
+
+def _check_roles(*roots: Path) -> None:
+    for i, path in enumerate(roots):
+        for other in roots[:i]:
+            left, right = Path(str(path).casefold()), Path(str(other).casefold())
+            if left.is_relative_to(right) or right.is_relative_to(left):
+                raise ValueError(f"Keep DeepPrep input, output and work directories separate: {path}, {other}")
+
+
+def _recon_files(output: Path, subject: str) -> list[Path]:
+    root = output / "Recon" / f"sub-{subject}"
+    files = []
+    for folder, names in {
+        "mri": [f"{name}.mgz" for name in ("T1", "brainmask", "norm", "aseg.presurf", "aseg", "aparc+aseg")],
+        "surf": [f"{side}.{name}" for side in ("lh", "rh") for name in ("pial", "white")],
+        "label": [f"{side}.{name}" for side in ("lh", "rh") for name in ("cortex.label", "aparc.annot")],
+    }.items():
+        path = _directory(root / folder)
+        for name in names:
+            file = path / name
+            try:
+                info = file.lstat()
+            except OSError as exc:
+                raise ValueError(f"DeepPrep bold_only needs pre-staged Recon inputs: {file}") from exc
+            if not stat.S_ISREG(info.st_mode) or info.st_size == 0 or info.st_nlink != 1:
+                raise ValueError(f"DeepPrep bold_only requires a nonempty unlinked Recon file: {file}")
+            files.append(file)
+    return files
 
 
 def _build_deepprep_environment(
     *,
-    unit_output_root: Path,
     threads: int,
     runtime_environment: Mapping[str, str],
     set_home_env: bool,
@@ -382,8 +413,6 @@ def _build_deepprep_environment(
     if set_home_env:
         env["HOME"] = "/output/WorkDir/home"
     env.update({str(key): str(value) for key, value in runtime_environment.items() if str(key).strip()})
-    for child in ("home", "nextflow", "nextflow-work", "tmp"):
-        (unit_output_root / "WorkDir" / child).mkdir(parents=True, exist_ok=True)
     return env
 
 
@@ -447,7 +476,7 @@ def _deepprep_args(
         "--fs_license_file",
         "/fs_license.txt",
         "--participant_label",
-        _deepprep_participant_label(subject_label),
+        f"sub-{subject_label}",
         "--device",
         str(tool_options["device"]),
         "--cpus",
@@ -462,6 +491,8 @@ def _deepprep_args(
     for name in _BOOLEAN_FLAGS:
         if tool_options.get(name):
             args.append(f"--{name}")
+        elif name in {"bold_sdc", "bold_confounds"}:
+            args.extend([f"--{name}", "false"])
     if tool_options.get("bold_skip_frame") not in (None, ""):
         args.extend(["--bold_skip_frame", str(tool_options["bold_skip_frame"])])
     for name in ("bold_surface_spaces", "bold_volume_space", "bold_volume_res"):
@@ -469,15 +500,6 @@ def _deepprep_args(
         if value is not None:
             args.extend([f"--{name}", value])
     return args
-
-
-def _deepprep_participant_label(subject_label: str) -> str:
-    normalized = normalize_entity_label(subject_label, "sub")
-    if not normalized:
-        return subject_label
-    if normalized.isdigit():
-        return f"'{normalized}'"
-    return normalized
 
 
 def _docker_command(
@@ -697,33 +719,11 @@ def _build_plan_units(steps: Sequence[Mapping[str, Any]], *, marker_root: Path) 
     return units
 
 
-def _unit_dir_name(*, unit: Mapping[str, Any], output_config: Mapping[str, Any]) -> str:
-    template = _optional_value(output_config.get("unit_dir_template"))
-    subject_id = f"sub-{unit['subject_label']}"
-    task_label = str(unit.get("task_label") or "").strip()
-    if template:
-        return template.format(subject_id=subject_id, task_id=task_label, task_label=task_label)
-    return f"{subject_id}-{task_label}" if task_label else subject_id
-
-
-def _prefixed_label(prefix: str, value: str | None) -> str | None:
-    label = normalize_entity_label(value, prefix)
-    return f"{prefix}-{label}" if label else None
-
-
 def _optional_value(value: Any) -> str | None:
     if value is None:
         return None
     text = str(value).strip()
     return text or None
-
-
-def _coerce_bool(value: Any, *, default: bool = False) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _normalize_pull_mode(value: str) -> str:
@@ -764,7 +764,3 @@ def _join_runtime_path(root: str, leaf: str) -> str:
 
 def _double_quoted_shell_value(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
-def _sanitize_label(value: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-") or "deepprep-unit"

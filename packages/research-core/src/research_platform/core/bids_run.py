@@ -10,6 +10,17 @@ from . import bids_batches
 from .paths import project_path
 from .remote_run import _check_directory
 from .run_lifecycle import RunLifecycleError
+from .tool_adapters import load_registered_bids_tool_adapter, registered_bids_tools
+
+
+def check_scope(adapter, rows, selectors, tool, *, filters=None) -> str | None:
+    """Let a preprocessing adapter check what its commands can actually select."""
+    if not callable(getattr(type(adapter), "validate_batch_scope", None)):
+        return None
+    try:
+        return adapter.validate_batch_scope(rows=rows, selectors=selectors, tool=tool, filters=filters)
+    except ValueError as exc:
+        raise bids_batches.BatchError(str(exc)) from exc
 
 
 def check_request(manifest: dict, *, action: str, options: dict, filters: dict) -> None:
@@ -79,7 +90,17 @@ def check_inputs(
         raise RunLifecycleError.for_reuse(root.name, "the reviewed SLURM or batch details are inconsistent")
     evidence = (local, batch["source_sha256"], batch["row_count"])
     if reviewed_batch is None:
-        bids_batches.read_runtime_table(local, batch, compact=None)
+        tool = manifest.get("tool", {})
+        adapter = compact = None
+        if manifest["workflow"]["action"] == "preprocess" and tool.get("name") in registered_bids_tools():
+            adapter = load_registered_bids_tool_adapter(tool["name"])
+            schema = getattr(adapter, "compact_batch_columns", None)
+            if callable(schema) and callable(getattr(adapter, "validate_batch_scope", None)):
+                compact = schema(tool.get("options", {}))
+        table = bids_batches.read_runtime_table(local, batch, compact=compact)
+        scope = check_scope(adapter, table.rows, manifest.get("selection", {}), tool, filters=batch.get("filters"))
+        if scope and tool.get("scope") != scope:
+            raise RunLifecycleError.for_reuse(root.name, "the execution scope changed. Regenerate the plan")
     elif reviewed_batch != evidence:
         raise RunLifecycleError.for_reuse(root.name, "the reviewed batch details changed")
     else:

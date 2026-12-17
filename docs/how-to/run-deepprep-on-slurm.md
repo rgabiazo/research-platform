@@ -76,9 +76,13 @@ local-default helper; it is not the beginner entry point.
 
 Create a raw-BIDS DeepPrep project when one does not already exist.
 Use an existing local directory and an absolute remote path without
-`..`. Set `TASK` to a BIDS task label (letters, digits or `+`, optionally
-prefixed by `task-`). To leave the task open, omit `--task-id` and its value
-during setup. Set `TASK` before using the later discovery and run commands.
+`..`. Choose an ASCII BIDS task label (letters, digits or `+`, optionally
+prefixed by `task-`). Avoid digit-only tasks such as `01` and any spelling of
+`true` or `false`. [Nextflow type detection](https://github.com/nextflow-io/nextflow/blob/v24.10.3/modules/nextflow/src/main/groovy/nextflow/cli/CmdRun.groovy#L646-L658)
+can change those labels. For those tasks use a separately validated workflow.
+The participant argument includes `sub-` to preserve labels such as `001`.
+To discover several tasks, omit `--task-id` during setup and discovery and
+leave `bold_task_type` unset. The examples below select one task.
 
 ```bash
 rp project init bids-preprocess \
@@ -107,6 +111,14 @@ rp hpc doctor --project "$PROJECT"
 Keep runtime choices in `project/$PROJECT/config/preprocessing.yaml`. A typical synthetic example
 sets `bold_task_type: exampletask`, the desired output spaces, and the local and remote FreeSurfer
 license paths. Keep container and Nextflow versions pinned in project compute configuration.
+
+Set `ignore_error` to false or omit it. Use one nonnegative integer for
+`bold_skip_frame` (legacy alias `bold_skip_frames`). Set `bold_confounds: false`
+to request disabling [confound generation](https://github.com/pBFSLab/DeepPrep/blob/25.1.0/deepprep/nextflow/deepprep.nf#L2819-L2826).
+Functional plans require the default `bold_sdc: true`. DeepPrep 25.1.0
+can still use field maps during [per-series processing](https://github.com/pBFSLab/DeepPrep/blob/25.1.0/deepprep/nextflow/bin/bold_preprocess.py#L237-L260)
+with `bold_sdc: false`. Requesting correction does not establish that
+correction was applied. Use a separately validated workflow if you need it disabled.
 
 If compute nodes cannot pull images or the Nextflow launcher, pre-stage them from a node with network
 access using the configured remote container and cache roots:
@@ -166,20 +178,97 @@ exactly `subject_id` and `task_id`. A subject-only header requires
 `preprocessing.tool_options.anat_only: true`. Include all four headers
 when adding metadata. Replan after editing the TSV so the saved
 [batch digest](hpc-setup.md#review-a-bids-batch-before-planning) matches.
-Give each requested subject an explicit task when filtering by task.
-Check the [preprocessing selectors](hpc-setup.md#select-preprocessing-rows)
-in the project and dataset before syncing. Session and acquisition run
-filters select batch rows. The external DeepPrep command receives no
-session or run restriction and may process more data for that participant.
-Review the planned command before deciding whether its scope is suitable.
+
+### Check the execution scope
+
+Each functional row selects a participant and one task across **all eligible
+sessions and runs on the execution host**, including distinct acquisitions
+and directions. Discovery writes one row per pair. A single task selector or
+`bold_task_type` can supply a missing task. Keep explicit tasks consistent
+with both. Each unit needs a distinct output name. The default
+`{subject_id}-{task_id}` gives `sub-synthetic01-exampletask` in this example.
+Omit `preprocessing.output.unit_dir_template` for the default. An explicit
+empty value is invalid. For a custom name use `{subject_id}` (including
+`sub-`), `{task_id}` or `{task_label}` (both bare task labels), ASCII letters,
+digits, `.`, `_`, `+` and `-`. Use one directory name without a leading
+`-`. Names must remain distinct when compared without regard to case.
+
+Leave `session_id` and `run_id` cells empty. Remove session and acquisition run
+[selectors](hpc-setup.md#select-preprocessing-rows) from the project, dataset
+and command. Keep `--run-id` on run commands for the workflow ID.
+Regenerate older per-run batches and plans under fresh names after checking
+that the wider scope is appropriate. To process only a specific session,
+prepare a separate, validated input dataset for that selection.
+
+Discovery and the execution-side plan check raw filenames. Use unlinked
+regular `.nii.gz` files, compress or separate selected `.nii` files and
+resolve duplicate or conflicting labels before rediscovery.
+Place BOLD under `func/` and T1w under `anat/` inside the participant
+directory or its session directory. For example, use
+`sub-001/ses-01/func/sub-001_ses-01_task-study_run-01_bold.nii.gz`
+and `sub-001/anat/sub-001_T1w.nii.gz`. Include the session in the filename
+exactly when it appears in the path. Use the supported
+[BIDS entity order](https://bids-specification.readthedocs.io/en/stable/appendices/entity-table.html)
+`sub`, `ses`, `task`, `acq`, `ce`, `rec`, `dir`, `run`, `echo` for BOLD.
+Omit `task` and `dir` for T1w.
+
+- The default combined mode requires matching BOLD and participant T1w images.
+- For `anat_only: true`, use one row per participant with T1w data. Remove
+  task selectors, `bold_task_type` and task values in the batch. The default
+  output name becomes `sub-synthetic01`.
+- For `bold_only: true`, discovery needs BOLD only. Before the runtime plan
+  is built, provide [Recon inputs](https://github.com/pBFSLab/DeepPrep/blob/25.1.0/deepprep/nextflow/deepprep.nf#L2887-L2917)
+  under each unit’s `outputs/deepprep_units/<unit>/Recon/<subject_id>/`.
+  Include `T1.mgz`, `brainmask.mgz`, `norm.mgz`, `aseg.presurf.mgz`,
+  `aseg.mgz` and `aparc+aseg.mgz` in `mri/`, plus both `lh.` and `rh.`
+  versions of `pial` and `white` in `surf/` and `cortex.label` and `aparc.annot`
+  in `label/`. Each file must be regular, unlinked and nonempty. Arrange
+  these separately from raw data sync. The [DeepPrep 25.1.0 BOLD-only picker](https://github.com/pBFSLab/DeepPrep/blob/25.1.0/deepprep/nextflow/bin/bold_get_bold_file_in_bids.py#L43-L54)
+  skips Recon participants whose label contains the literal `fsaverage`.
+
+**BOLD-only staging.** The combined `rp run submit` recipe below cannot
+stage Recon inputs from scratch. Creating the remote run directory first
+blocks its exclusive reservation. To plan a BOLD-only job, follow
+[separate staging and submission](hpc-setup.md#separate-staging-and-submission).
+After successful staging reserves the remote run, provide Recon on the
+execution host before standalone submission. Keep the staged controls
+unchanged. The runtime planner checks the pre-staged files. Live execution
+of this sequence remains unverified.
 
 ## Sync and verify
+
+**Review shared files before transferring data.** Selected sync and
+verification include `dataset_description.json` and the **entire**
+`participants.tsv` when present at the dataset root, even for a single
+participant. The planner leaves all rows and columns intact. Confirm the
+destination is approved for this information. Use regular files without
+symbolic or extra hard links.
 
 Plan transfers first. Selected sync includes eligible raw files and
 sidecars identified for the batch. A subject directory in the
 **Verification only** list is a path check. Sync never copies that
 directory recursively in selected mode. Review disabled subtrees and
 separate destinations and arrange any omitted inputs separately.
+
+For functional requests the selection includes all supported B0 field
+maps for each selected participant across sessions. It checks `.nii` and
+`.nii.gz` files directly inside `sub-<label>/[ses-<label>/]fmap/` with
+suffixes `epi`, `phase1`, `phase2`, `phasediff`, `fieldmap`, `magnitude`,
+`magnitude1` or `magnitude2`. Use matching participant and session labels.
+[EPI field maps](https://bids-specification.readthedocs.io/en/stable/modality-specific-files/magnetic-resonance-imaging-data.html#case-4-multiple-phase-encoded-directions-pepolar)
+require `dir`. Nested folders, hidden files and other suffixes such as
+`m0scan` are outside this selection. Review field map associations yourself.
+The planner checks filenames without interpreting `IntendedFor` or validating
+`PhaseEncodingDirection`.
+
+Selected sync and verification include applicable JSON sidecars for
+selected BOLD, T1w and field map images. Following the
+[BIDS inheritance principle](https://bids-specification.readthedocs.io/en/stable/common-principles.html#the-inheritance-principle),
+the planner checks the image directory and each parent through the dataset
+root. It includes up to one matching JSON per level with the same suffix
+and a subset of the image's entities. Resolve same-level conflicts and
+replace linked or nonregular sidecars before retrying. The planner checks
+filenames and paths without reading or merging JSON content.
 
 ```bash
 rp hpc sync workspace
@@ -200,9 +289,17 @@ The non-execute forms may write reported local plan, manifest, or status
 files; they do not prove remote reachability or readiness. The `--execute`
 forms cross the external rsync/SSH boundary.
 
+Before verification, copy the FreeSurfer license separately to
+`FS_LICENSE_REMOTE` and confirm `preprocessing.inputs.remote_fs_license_file`
+points there. Verification checks that configured remote path. Keep the
+license out of version control.
+
 **SSH-active read-only verification** checks the local batch and inputs
 first. If those checks pass, it contacts the configured host to inspect
 remote roots and expected files. Have credentials and connectivity ready.
+Extra remote runs can enter the job. Check the execution dataset separately
+for additional images, inherited metadata and field maps. Path checks alone
+cannot establish an identical inventory or validate image contents.
 
 ```bash
 rp hpc verify data \
@@ -211,8 +308,6 @@ rp hpc verify data \
   --subject-id "$SUBJECT" \
   --task-id "$TASK"
 ```
-
-Copy the FreeSurfer license separately to `FS_LICENSE_REMOTE`; never track the license.
 
 ## Render a SLURM plan
 
@@ -228,7 +323,10 @@ rp run slurm preprocess bids \
 ```
 
 Inspect `artifacts/runs/$CHECK_ID/submit.sbatch`, the filtered batch, requested resources, and the
-generated Snakemake command before submission. Use `batch.local_path` to
+generated Snakemake command before submission. Check `tool.scope` in
+`run-manifest.yaml`. A workstation plan can use a prepared batch without
+local images. The execution-side runtime plan records selected image paths
+in each step’s `inputs`. Use `batch.local_path` to
 review the workstation copy. With absolute remote roots, `batch.path` and
 the command's `batch_manifest` should name the same file under the remote
 run's `inputs/` directory. Regenerate older filtered plans without this
@@ -264,9 +362,11 @@ rp run submit preprocess bids \
   --execute
 ```
 
-For a new run after that unit fans out successfully, omit `--subject-id` to use the
-configured subject selection. With no subject default, all subjects
-matching the other filters remain eligible.
+Omitting `--subject-id` cannot expand a one-participant batch. To include
+more participants, review the configured subject defaults and rediscover
+under a fresh batch name with the intended selection. Review the rows,
+sync and verify again, then plan with the new batch and a fresh run ID.
+
 Use the platform status command to monitor the recorded controller and child jobs:
 
 ```bash

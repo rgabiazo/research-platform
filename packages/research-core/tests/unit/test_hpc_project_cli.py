@@ -5819,18 +5819,63 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         batch.write_text("subject_id\tsession_id\ttask_id\trun_id\n001\t\t\t\n")
         data = root / "local data"
         subject = data / "sub-001"
-        subject.mkdir(parents=True)
+        (subject / "anat").mkdir(parents=True)
         (data / "participants.tsv").touch()
-        (subject / "sub-001_T1w.nii.gz").touch()
+        (subject / "anat/sub-001_T1w.nii.gz").touch()
         context = {
             "project_root": root, "slice": "bids", "tool_adapter": DeepPrepAdapter(),
             "input_derivative_root": data, "remote_input_derivative_root": "/remote data",
-            "preprocessing": {"default_batch": "test"}, "data_roots": [],
+            "preprocessing": {"default_batch": "test", "tool_options": {"anat_only": True}}, "data_roots": [],
         }
         def plan():
             return _build_selected_data_sync_plan(project_name="test", project_context=context, batch_name="test")
 
         return data, context, plan
+
+    def test_selected_sync_and_verify_reject_mismatched_fieldmaps_and_linked_participant_table(self):
+        data, context, plan = self._selected_fixture()
+        context["preprocessing"]["tool_options"] = {"bold_only": True, "bold_task_type": "x"}
+        subject = data / "sub-001"
+        (subject / "func").mkdir()
+        (subject / "func/sub-001_task-x_bold.nii.gz").touch()
+        fmap = subject / "fmap"
+        fmap.mkdir()
+        (fmap / "notes.txt").touch()
+        image = fmap / "sub-001_dir-AP_epi.nii.gz"
+        image.touch()
+
+        def verify():
+            return _build_hpc_data_verification_plan(
+                project_name="test", project_context=context, batch_name="test", selectors={},
+            )["paths"]
+
+        for paths in ({entry["destination"] for entry in plan()["entries"]}, verify()):
+            self.assertIn("/remote data/sub-001/fmap/" + image.name, paths)
+            self.assertIn("/remote data/participants.tsv", paths)
+            self.assertNotIn("/remote data/sub-001/fmap/notes.txt", paths)
+        mismatch = fmap / "sub-002_dir-AP_epi.nii.gz"
+        mismatch.touch()
+        for route in (plan, verify):
+            with self.assertRaisesRegex(ValueError, mismatch.name):
+                route()
+        mismatch.unlink()
+        (data / "participants.tsv").unlink()
+        (data / "participants.tsv").symlink_to(data / "missing")
+        for route in (plan, verify):
+            with self.assertRaisesRegex(ValueError, "participants.tsv"):
+                route()
+
+    def test_selected_data_sync_and_verify_include_inherited_anatomical_json(self):
+        data, context, plan = self._selected_fixture()
+        (data / "T1w.json").touch()
+        (data / "sub-002_T1w.json").touch()
+        selected = {entry["destination"] for entry in plan()["entries"]}
+        verified = _build_hpc_data_verification_plan(
+            project_name="test", project_context=context, batch_name="test", selectors={},
+        )["paths"]
+        for paths in (selected, verified):
+            self.assertIn("/remote data/T1w.json", paths)
+            self.assertNotIn("/remote data/sub-002_T1w.json", paths)
 
     def test_selected_data_sync_plan_requires_exact_source_and_respects_disabled_roots(self):
         data, context, plan = self._selected_fixture()
@@ -5863,17 +5908,17 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
             project_name="test", project_context=context, batch_name="test", selectors={},
         )["paths"]
         with self.subTest(adapter="native"):
-            self.assertIn("/remote data/sub-001/sub-001_T1w.nii.gz", paths)
-            self.assertNotIn("/other/sub-001_T1w.nii.gz", paths)
+            self.assertIn("/remote data/sub-001/anat/sub-001_T1w.nii.gz", paths)
+            self.assertNotIn("/other/anat/sub-001_T1w.nii.gz", paths)
 
         class Custom:
             def expected_remote_input_pairs(self, **kwargs):
-                return original.expected_remote_input_pairs(**{**kwargs, "context": {}})
+                return original.expected_remote_input_pairs(**{**kwargs, "context": {"preprocessing": context["preprocessing"]}})
 
         context["tool_adapter"] = Custom()
         selected = plan()
         self.assertEqual([entry["source"] for entry in selected["entries"]], [str(data / "participants.tsv")])
-        self.assertIn("/remote data/sub-001/sub-001_T1w.nii.gz", str(selected["omissions"]))
+        self.assertIn("/remote data/sub-001/anat/sub-001_T1w.nii.gz", str(selected["omissions"]))
 
     def test_selected_data_sync_plan_checks_source_when_rendering_and_before_transfer(self):
         from research_platform.core.cli import _build_sync_plan_actions, _execute_sync_actions
@@ -5933,7 +5978,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
             batch_path = project_root / "manifests" / "batches" / "default.tsv"
             batch_path.parent.mkdir(parents=True, exist_ok=True)
             batch_path.write_text(
-                "subject_id\tsession_id\ttask_id\trun_id\nsub-001\tses-01\ttask-rest\trun-01\n",
+                "subject_id\tsession_id\ttask_id\trun_id\nsub-001\t\t\t\n",
                 encoding="utf-8",
             )
             bids_root = Path(tmp_dir) / "bids"
@@ -5948,7 +5993,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 "tool_adapter": DeepPrepAdapter(),
                 "input_derivative_root": bids_root,
                 "remote_input_derivative_root": "/remote/bids",
-                "preprocessing": {"default_batch": "default"},
+                "preprocessing": {"default_batch": "default", "tool_options": {"anat_only": True}},
                 "data_roots": [],
             }
 

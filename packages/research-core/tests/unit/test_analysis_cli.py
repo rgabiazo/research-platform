@@ -1508,9 +1508,10 @@ class AnalysisCliTests(unittest.TestCase):
         document = load_yaml(preprocessing)
         document["preprocessing"].update(
             tool="deepprep", tool_adapter="research_platform.neuro.deepprep.adapter:DeepPrepAdapter",
+            tool_options={"bold_only": True},
         )
         write_yaml(preprocessing, document)
-        batch.with_name("sessions.tsv").write_text("subject_id\tsession_id\ttask_id\trun_id\nsub-007\t\t\t\n")
+        batch.with_name("sessions.tsv").write_text("subject_id\tsession_id\ttask_id\trun_id\nsub-007\t\ttask-study\t\n")
         raw = root / "study/sub-007/func/sub-007_task-study_run-02_bold.nii.gz"
         raw.parent.mkdir(parents=True)
         raw.touch()

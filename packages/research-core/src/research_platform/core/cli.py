@@ -12171,6 +12171,7 @@ def _plan_bids_run(
     if selectors is None:
         selectors = _resolve_bids_selection(_bids_run_batch_filters(args), context)
     rows = _select_preprocessing_rows(context, context["batch"]["rows"], selectors)
+    scope = _check_preprocessing_scope(context, rows, selectors)
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "preprocess", "bids")
     run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _prepare_run_dirs(context, run_id, claim=claim)
     if selectors:
@@ -12277,6 +12278,8 @@ def _plan_bids_run(
             dry_run=bool(args.dry_run or mode == "plan"),
         ),
     }
+    if scope:
+        manifest["tool"]["scope"] = scope
     if any(value is not None for value in selection.values()):
         manifest["selection"] = {key: value for key, value in selection.items() if value is not None}
     return _finalize_run(
@@ -15217,10 +15220,19 @@ def _resolve_bids_selection(overrides: dict[str, object], context: dict[str, Any
 def _select_preprocessing_rows(
     context: dict[str, Any], rows: list[dict[str, str]], selectors: dict[str, object]
 ) -> list[dict[str, str]]:
+    if selectors:
+        _check_preprocessing_scope(context, None, selectors)
     fields = getattr(context["tool_adapter"], "fill_blank_batch_fields", ())
     return bids_batches.select_preprocessing_rows(
         rows, selectors, fill_fields=fields if isinstance(fields, tuple) else (),
     )
+
+
+def _check_preprocessing_scope(context: dict, rows: list[dict] | None, selectors: dict) -> str | None:
+    config = context.get("preprocessing", {})
+    return bids_run.check_scope(context["tool_adapter"], rows, selectors, {
+        "options": config.get("tool_options", {}), "output": config.get("output", {}),
+    })
 
 
 def _discover_preprocessing_rows(context: dict[str, Any], selectors: dict[str, object]) -> list[dict[str, str]]:
@@ -15238,7 +15250,9 @@ def _discover_preprocessing_rows(context: dict[str, Any], selectors: dict[str, o
             )
     except ValueError as exc:
         raise bids_batches.BatchError(str(exc)) from exc
-    return _select_preprocessing_rows(context, rows, selectors)
+    selected = _select_preprocessing_rows(context, rows, selectors)
+    _check_preprocessing_scope(context, selected, selectors)
+    return selected
 
 
 def _read_analysis_table(

@@ -7,33 +7,17 @@ from typing import Any, Mapping
 
 from research_platform.utils.text import optional_text as _optional_text
 
-from .command import build_runtime_plan, compact_batch_columns
+from .command import build_runtime_plan, compact_batch_columns, output_data_name
+from .scope import resolve_scope, runtime_units, validate_tool_options
 from .selection import discover_batch_rows, expected_remote_input_files, expected_remote_input_pairs
-
-_ALLOWED_TOOL_OPTIONS = frozenset(
-    {
-        "anat_only",
-        "bold_only",
-        "bold_sdc",
-        "bold_confounds",
-        "bold_skip_frame",
-        "bold_skip_frames",
-        "bold_cifti",
-        "bold_surface_spaces",
-        "bold_task_type",
-        "bold_volume_res",
-        "bold_volume_space",
-        "device",
-        "ignore_error",
-        "resume",
-        "skip_bids_validation",
-    }
-)
-_ALLOWED_SURFACE_SPACES = frozenset({"None", "fsnative", "fsaverage", "fsaverage3", "fsaverage4", "fsaverage5", "fsaverage6"})
-_ALLOWED_VOLUME_SPACES = frozenset({"None", "MNI152NLin6Asym", "MNI152NLin2009cAsym"})
 
 
 class DeepPrepAdapter:
+    fill_blank_batch_fields = ("task_id",)
+    verification_scope_note = (
+        "Checked projected paths only. DeepPrep selects all eligible sessions and runs at execution, "
+        "including any additional files on the execution host."
+    )
     compact_batch_columns = staticmethod(compact_batch_columns)
 
     def tool_name(self) -> str:
@@ -71,7 +55,7 @@ class DeepPrepAdapter:
         if tool_options is not None and not isinstance(tool_options, dict):
             errors.append("config/preprocessing.yaml preprocessing.tool_options must be a mapping.")
         elif isinstance(tool_options, dict):
-            errors.extend(_validate_tool_options(tool_options))
+            errors.extend(validate_tool_options(tool_options))
 
         try:
             runtime = self.runtime_metadata(
@@ -103,6 +87,16 @@ class DeepPrepAdapter:
         selectors: dict[str, str | None],
     ) -> list[dict[str, str]]:
         return discover_batch_rows(derivative_root, selectors=selectors)
+
+    def discover_selected_rows(self, *, derivative_root, selectors, tool_options):
+        return discover_batch_rows(derivative_root, selectors=selectors, tool_options=tool_options)
+
+    def validate_batch_scope(self, *, rows, selectors, tool, filters=None) -> str:
+        scope = resolve_scope(tool.get("options", {}), selectors, filters=filters)
+        if rows is not None:
+            runtime_units(rows, scope=scope, output=tool.get("output", {}))
+        output_data_name(tool.get("runtime_metadata", {}))
+        return scope.description
 
     expected_remote_input_pairs = staticmethod(expected_remote_input_pairs)
 
@@ -321,36 +315,6 @@ class DeepPrepAdapter:
         }
 
 
-def _validate_tool_options(tool_options: Mapping[str, Any]) -> list[str]:
-    errors: list[str] = []
-    unknown = sorted(set(tool_options) - _ALLOWED_TOOL_OPTIONS)
-    if unknown:
-        errors.append(f"Unsupported preprocessing.tool_options for deepprep: {', '.join(str(name) for name in unknown)}.")
-    surface_spaces = _optional_text(tool_options.get("bold_surface_spaces"))
-    if surface_spaces and surface_spaces not in _ALLOWED_SURFACE_SPACES:
-        allowed = ", ".join(sorted(_ALLOWED_SURFACE_SPACES))
-        errors.append(f"preprocessing.tool_options.bold_surface_spaces must be one of: {allowed}.")
-    volume_space = _optional_text(tool_options.get("bold_volume_space"))
-    if volume_space and volume_space not in _ALLOWED_VOLUME_SPACES:
-        allowed = ", ".join(sorted(_ALLOWED_VOLUME_SPACES))
-        errors.append(f"preprocessing.tool_options.bold_volume_space must be one of: {allowed}.")
-    for name in ("bold_skip_frame", "bold_skip_frames"):
-        value = _optional_text(tool_options.get(name))
-        if value is None:
-            continue
-        try:
-            int(value)
-        except ValueError:
-            errors.append(f"preprocessing.tool_options.{name} must be an integer-like value.")
-    for name in ("anat_only", "bold_only", "bold_sdc", "bold_confounds", "bold_cifti", "ignore_error", "resume", "skip_bids_validation"):
-        value = tool_options.get(name)
-        if value not in (None, "", True, False, "true", "false", "True", "False", "1", "0", "yes", "no", "on", "off"):
-            errors.append(f"preprocessing.tool_options.{name} must be a boolean-like value.")
-    if _coerce_bool(tool_options.get("anat_only")) and _coerce_bool(tool_options.get("bold_only")):
-        errors.append("preprocessing.tool_options.anat_only and bold_only cannot both be true.")
-    return errors
-
-
 def _resolve_env_text(value: Any) -> str | None:
     if value is None:
         return None
@@ -359,11 +323,3 @@ def _resolve_env_text(value: Any) -> str | None:
     except Exception:  # pragma: no cover - defensive
         return _optional_text(value)
     return resolve_env_value(value)
-
-
-def _coerce_bool(value: Any) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, bool):
-        return value
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
