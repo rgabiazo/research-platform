@@ -190,20 +190,22 @@ class RuntimePlanIdentityTests(unittest.TestCase):
             with self.subTest(raw=raw[:90]), self.assertRaises(ValueError):
                 load_runtime_plan(self.path)
 
-    def test_preprocess_dispatch_checks_all_units_once_before_running_in_unit_order(self):
-        from research_platform.core.runtime_runner import _execute_preprocessing as dispatch
-
+    def test_generated_dispatch_checks_all_units_and_snapshots_commands_before_launch(self):
         plan = self.plan()
         plan["container_prep"] = None
-        self.assertNotEqual(dispatch(plan | {"units": [], "steps": []}, cwd=self.root), 0)
+        self.assertNotEqual(execute_runtime_plan(plan | {"units": [], "steps": []}, cwd=self.root), 0)
         with self.assertRaises(ValueError):
-            dispatch(plan | {"units": []}, cwd=self.root)
+            execute_runtime_plan(plan | {"units": []}, cwd=self.root)
+        invalid = deepcopy(plan)
+        invalid["units"][-1]["steps"][-1]["command"].clear()
+        with self.assertRaises(ValueError):
+            execute_runtime_plan(invalid, cwd=self.root)
         self.run.assert_not_called()
 
         def run(args, **kwargs):
-            plan["units"][-1]["steps"][-1]["command"].clear()
+            plan["steps"][-1]["command"].clear()
             return subprocess.CompletedProcess(args, 0)
 
         self.run.side_effect = run
-        self.assertEqual(dispatch(plan, cwd=self.root), 0)
-        self.assertEqual([c.args[0][0] for c in self.run.call_args_list], ["other", "first", "second"])
+        self.assertEqual(execute_runtime_plan(plan, cwd=self.root), 0)
+        self.assertEqual([c.args[0][0] for c in self.run.call_args_list], ["first", "other", "second"])

@@ -248,6 +248,7 @@ def execute_runtime_plan_steps(
 def _execute_steps(
     steps: Sequence[Mapping[str, Any]], *, cwd: str | Path, container_prep: Mapping[str, Any] | None = None,
     before_later_step: Callable[[Mapping[str, Any]], None] | None = None,
+    after_step: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> int:
     if not _is_sequence(steps):
         raise ValueError("Runtime plan steps must be a sequence of objects.")
@@ -291,6 +292,8 @@ def _execute_steps(
             return 1
         if code:
             return code
+        if after_step is not None:
+            after_step(step)
     return 0
 
 

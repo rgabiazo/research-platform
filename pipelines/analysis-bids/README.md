@@ -27,10 +27,12 @@ Start the managed runner with empty `outputs/`. It records
 JSON plan, executable command preview and selected designs before use
 and before writing success markers. Dry runs permit only `--plan-only`.
 Even on a dry run, this action can write the plan, preview, designs and
-review without running FEAT or writing a success marker. Leave
-`--aggregate-only` to Snakemake, which supplies the unit dependencies.
-Invoked directly, it can write a completion marker without running units
-or checking their success.
+review without running FEAT or writing a success marker. Each successful
+unit must create the declared products as fresh, nonempty regular files.
+`--aggregate-only` rechecks all unit and preparation receipts and the
+recorded product metadata before marking the run complete.
+These local workflow receipts cannot establish a terminal scheduler
+state or scientific validity. Check the job status and results separately.
 
 The managed runner rechecks each selected BOLD file, its timing
 sources, EVs and any supplied confounds. It repeats timing resolution
@@ -42,9 +44,11 @@ runs and choose a fresh run ID for changes.
 See [runtime plan and command preview](../../packages/research-neuro/README.md#runtime-plan-and-command-preview)
 for file permissions and recovery limits.
 
-The runner can skip container preparation when a preparation marker
-exists. Check the actual image and expected FEAT outputs separately.
-Process exit checks cannot establish whether an earlier marker is current.
+Keep each `*.attempt.json` with its marker. After a failed or interrupted
+attempt, reconcile any running jobs and use a fresh ID. Repeating a
+verified success leaves the results in place. Read the
+[receipt limits](../../packages/research-core/README.md#managed-bids-receipts)
+and check the actual image and FEAT results separately.
 
 Ownership remains separated:
 

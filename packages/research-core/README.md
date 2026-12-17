@@ -146,7 +146,8 @@ unit selection. These checks establish internal consistency only. Review
 the plan against the intended manifest and inputs before use.
 
 Managed BIDS pipeline scripts also require a registered adapter, the
-run manifest, the batch it names and an empty `outputs/` at first use.
+run manifest, the batch it names and an empty `outputs/` at first use
+except for required DeepPrep BOLD-only Recon inputs.
 Run SLURM plans in the projected workspace with the staged `submit.sbatch`.
 For a remote run outside the workspace, supply its exact `--plan-path`
 to `--plan-only`. Dry runs permit only `--plan-only`.
@@ -154,16 +155,45 @@ to `--plan-only`. Dry runs permit only `--plan-only`.
 The first invocation creates `runtime-review.json` beside the manifest.
 Even on a dry run, `--plan-only` can write that review, the plan, command
 preview and tool files such as designs or filters. It launches no workflow
-commands and writes no success marker. Leave `--aggregate-only` to
-Snakemake, which supplies the dependencies. Invoked directly, it can
-write a completion marker without running units or checking their success.
+commands and writes no success marker.
 
 Subsequent invocations check the manifest, batch digest, plan, executable
-preview and selected unit controls. Planning and aggregation check all
-units. Leave files unlinked. For missing, changed or older controls,
-preserve the run and plan with a fresh ID. These checks assume a trusted
-initial run, stable directories and one writer. They do not verify image
-or input data identity, marker freshness or scientific outputs.
+preview and selected unit controls. Planning and aggregation check all units.
+
+### Managed BIDS receipts
+
+The runner creates an exclusive `*.attempt.json` before preparation and
+before each unit. It records success in the corresponding JSON marker,
+including when preparation requires no command. Independent units can
+run concurrently after preparation. Repeating a successful request
+rechecks its receipts without launching the commands again. For a partial
+run, the full runner verifies existing work before launching any units
+that have never started.
+If only the aggregate receipt is missing, `--aggregate-only` can create
+it without launching a tool. It requires matching preparation and unit
+receipts and unchanged products for the whole plan.
+
+Keep the review, attempts, markers and products together. An attempt
+without a matching success receipt may have failed or been interrupted.
+Check the processes, scheduler and logs before proceeding.
+Preserve the run and use a fresh run ID after reconciliation. Never delete
+an attempt to force a retry. Older reviews and count-only markers also
+require a fresh run ID.
+
+Each child must exit successfully and create its declared products at
+previously unused paths. The runner checks nonempty single-link regular
+files and records device, inode, size, modification time and change time.
+It also checks concrete image files. For registry references or paths
+with shell variables it can verify only the configured command and
+process result. Check the actual image separately.
+
+Use a trusted POSIX filesystem with stable directories and consistent
+metadata across workers. The runner checks marker contents. A timestamp
+change alone can still affect workflow scheduling. Changes to product
+timestamps or different file identities across nodes can cause refusal.
+Coarse timestamps can hide changes. The checks do not authenticate files,
+hash entire volumes, or establish scientific correctness. Check logs,
+reports and results independently.
 
 Core checks the full sequence of commands and explicit environment overrides
 for each call to `execute_runtime_plan_steps` before starting a process.

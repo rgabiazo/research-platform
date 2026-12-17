@@ -1583,7 +1583,10 @@ commas in values because they separate assignments. For native FEAT
 or set it to unquoted `false`. Put SLURM job variables such as host cache
 paths in `compute.slurm.environment` and regenerate existing plans.
 
-These are planning checks. Review the actual outputs, logs and diagnostics.
+The managed runner checks that each unit created the declared files and
+rechecks their metadata at aggregation. Preserve the
+[attempts and receipts](../packages/research-core/README.md#managed-bids-receipts).
+Review the actual outputs, logs and diagnostics.
 A file, report or successful process exit alone cannot establish valid completion
 or scientific correctness.
 

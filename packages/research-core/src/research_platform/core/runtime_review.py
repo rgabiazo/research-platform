@@ -17,7 +17,7 @@ from research_platform.hpc.slurm import verify_slurm_time
 from . import bids_batches, bids_run, tool_adapters
 from .config import parse_yaml
 from .run_lifecycle import path_entry_exists, validate_run_id, verify_plan_identity
-from .runtime_plan import _parse_runtime_plan, _runtime_plan_bytes
+from .runtime_plan import _comparison_path, _parse_runtime_plan, _plan_path, _runtime_plan_bytes
 
 
 def _path(value: str, base: Path) -> Path:
@@ -149,7 +149,7 @@ class Run:
         if prepare or unit:
             expected = self.markers / ("_container-ready.txt" if prepare else f"{unit}.txt")
         _same(_path(supplied, Path.cwd()), expected, "requested marker")
-        require_absent(expected)
+        _check_directory(expected.parent)
         return expected
 
     def verify_inputs(self) -> None:
@@ -286,9 +286,27 @@ class Review:
     plan_sha256: str
     unit: dict | None
 
+    def image(self) -> Path | None:
+        """Only concrete execution-host file paths can be observed without a shell."""
+        prep = self.plan.get("container_prep")
+        container = self.plan["steps"][0].get("container") or {}
+        if prep:
+            image = prep.get("runtime_image")
+        elif self.plan.get("backend", container.get("backend")) in {"apptainer", "singularity"}:
+            image = self.plan.get("image", {}).get("runtime_image", container.get("image"))
+        else:
+            return None
+        if not image or "$" in image or "://" in image:
+            return None
+        # A bare repository:tag becomes a registry URI in the container launcher.
+        if not prep and ":" in image and not image.startswith(("/", "./")) and not image.endswith(".sif"):
+            return None
+        return _path(str(Path(image)), self.run.workspace)
+
     def record(self) -> bytes:
         path = self.run.root / "run-manifest.yaml"
         return (json.dumps({
+            "schema": "bids-runtime-review-v2",
             "workspace": str(self.run.workspace), "manifest_sha256": self.run.inputs[path],
             "plan_sha256": self.plan_sha256,
         }, sort_keys=True) + "\n").encode()
@@ -315,6 +333,50 @@ class Review:
             run.adapter.verify_runtime_inputs(
                 manifest=run.manifest, workspace_root=run.workspace, plan=self.plan, unit=unit,
             )
+
+
+def product_paths(step: Mapping) -> list[Path]:
+    output = _plan_path(step, "output_dir")
+    names = step.get("expected_products")
+    if not isinstance(names, list) or not names:
+        raise ValueError("Each managed runtime step must declare its expected products.")
+    paths = []
+    for name in names:
+        relative = Path(name)
+        if relative.is_absolute() or not relative.parts or str(relative) != name or ".." in relative.parts:
+            raise ValueError("Expected a relative product filename without aliases.")
+        paths.append(output / relative)
+    return paths
+
+
+def _check_targets(review: Review) -> None:
+    """Check the full layout once, before binding the generated plan bytes."""
+    run = review.run
+    files = {run.completion, run.plan, run.preview}
+    for step in review.plan["steps"]:
+        if "unit_control" in step:
+            files.add(_path(step["unit_control"]["path"], run.workspace))
+    occupied = {_comparison_path(path) for path in files}
+    markers = _comparison_path(run.markers)
+    image = review.image()
+    if image:
+        key = _comparison_path(image)
+        if key in occupied or key.is_relative_to(markers) or key in markers.parents:
+            raise ValueError("Keep the runtime image separate from plan controls and receipts.")
+        occupied.add(key)
+    directories = {parent for path in occupied for parent in path.parents}
+    for step in review.plan["steps"]:
+        for path in product_paths(step):
+            key = _comparison_path(path)
+            if (
+                not path.is_relative_to(run.root / "outputs") or key.is_relative_to(markers)
+                or key in markers.parents or key in directories or key in occupied
+                or any(parent in occupied for parent in key.parents)
+            ):
+                raise ValueError(f"Use distinct product files under the run outputs: {path}")
+            occupied.add(key)
+            directories.update(key.parents)
+            require_absent(path)
 
 
 def _check_selection(run: Run) -> None:
@@ -365,6 +427,7 @@ def review_plan(run: Run, unit_id: str | None) -> Review:
     review = Review(run, plan, sha256(raw).hexdigest(), unit)
     del raw
     if fresh:
+        _check_targets(review)
         review.check(first=True)
         with run.review.open("xb") as stream:
             stream.write(review.record())

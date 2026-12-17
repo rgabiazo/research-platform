@@ -35,10 +35,11 @@ The runner records
 plan, executable preview and selected filters before use and before
 writing success markers. Dry runs permit only `--plan-only`. Even on
 a dry run, this action can write the plan, preview, filters and review
-without running preprocessing or writing a success marker. Leave
-`--aggregate-only` to Snakemake, which supplies the unit dependencies.
-Invoked directly, it can write a completion marker without running units
-or checking their success.
+without running preprocessing or writing a success marker.
+`--aggregate-only` checks the preparation and all unit receipts and
+rechecks the recorded product metadata before marking the run complete.
+These local workflow receipts cannot establish a terminal scheduler
+state or scientific validity. Check the job status and results separately.
 
 Keep the execution dataset stable after runtime planning. DeepPrep
 rechecks eligible T1w and BOLD inputs for each participant and task,
@@ -56,7 +57,8 @@ for file permissions and recovery limits.
 Review each step's `expected_products`, a minimum list of filenames
 relative to its `output_dir`. Runtime planning requires fresh product
 paths and real parent directories. If a target exists, preserve it and
-use a fresh run ID. The plan does not verify the products after execution.
+use a fresh run ID. Each successful child must produce these files as
+nonempty regular files without links before the next child runs.
 Check the actual files and diagnostics. Presence, reports or a successful
 process exit alone cannot establish valid completion or scientific correctness.
 
@@ -69,9 +71,11 @@ Omit `denoising_method` for metrics alone. A single `aggr`, `nonaggr`
 `_space-MNI152NLin6Asym_res-2_desc-<method>Denoised_bold.nii.gz`.
 Distinct products can share the same subject and session directories.
 
-The runners can skip container preparation when a preparation marker
-exists. Check the image, expected derivatives and reports separately.
-Process exit checks cannot establish whether an earlier marker is current.
+Keep each `*.attempt.json` with its marker. After a failed or interrupted
+attempt, reconcile any running jobs and use a fresh ID. Repeating a
+verified success leaves the results in place. Read the
+[receipt limits](../../packages/research-core/README.md#managed-bids-receipts)
+and check the actual image, derivatives and reports separately.
 
 Execution requires user BIDS data, Snakemake, the selected tool or container
 runtime, any tool-specific assets such as a FreeSurfer license, and site

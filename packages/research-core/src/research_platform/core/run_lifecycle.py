@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import tempfile
 from typing import Any, Mapping
 
 
@@ -85,6 +86,28 @@ def path_entry_exists(path: str | Path) -> bool:
     except (FileNotFoundError, NotADirectoryError):
         return False
     return True
+
+
+def publish_exclusive(path: Path, data: bytes) -> None:
+    """Sync a new control file before making it visible in a checked, stable directory."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".rp-write-")
+    staged = Path(name)
+    original = os.fstat(fd)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        current = staged.lstat()
+        if not os.path.samestat(original, current) or current.st_nlink != 1 or current.st_size != len(data):
+            raise RunLifecycleError(f"Temporary file changed while publishing {path}.")
+        os.link(staged, path, follow_symlinks=False)
+    finally:
+        try:
+            if os.path.samestat(original, staged.lstat()):
+                staged.unlink()
+        except FileNotFoundError:
+            pass
 
 
 class ExecutionClaim:

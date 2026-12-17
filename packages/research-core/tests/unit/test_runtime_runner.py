@@ -32,7 +32,7 @@ class RuntimeRunnerTests(unittest.TestCase):
         for target in ("cli._load_default_hpc_settings", "cli.apply_hpc_target_defaults", "config.apply_hpc_target_defaults"):
             self.enterContext(mock.patch("research_platform.core." + target, side_effect=AssertionError))
         self.run = self.enterContext(mock.patch("subprocess.run"))
-        self.run.side_effect = lambda args, **kw: subprocess.CompletedProcess(args, 0)
+        self.run.side_effect = self.succeed
         self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
         self.enterContext(mock.patch("sys.stderr", new_callable=io.StringIO))
         self.project = self.workspace / "project/demo"
@@ -104,6 +104,29 @@ class RuntimeRunnerTests(unittest.TestCase):
     def invoke(self, *args):
         return self.runner.main(["--run-manifest", str(self.manifest), *args])
 
+    @staticmethod
+    def products(step):
+        return [Path(step["output_dir"]) / name for name in step["expected_products"]]
+
+    def succeed(self, args, **kwargs):
+        plan = json.loads(self.plan.read_bytes())
+        prep = plan.get("container_prep") or {}
+        if args == prep.get("command"):
+            if "runtime_image" in prep and "$" not in prep["runtime_image"]:
+                image = Path(prep["runtime_image"])
+                self.assertTrue(image.is_relative_to(self.workspace))
+                image.parent.mkdir(exist_ok=True, parents=True)
+                if not image.exists():
+                    image.write_bytes(b"cache")
+        else:
+            step = next(s for s in plan["steps"] if s["command"] == args)
+            for path in self.products(step):
+                self.assertTrue(path.is_relative_to(self.workspace))
+                path.parent.mkdir(exist_ok=True, parents=True)
+                with path.open("xb") as file:
+                    file.write(b"synthetic")
+        return subprocess.CompletedProcess(args, 0)
+
     def refuse(self, *args):
         with self.assertRaises(SystemExit) as exc:
             self.invoke(*args)
@@ -120,7 +143,296 @@ class RuntimeRunnerTests(unittest.TestCase):
         plan = json.loads(self.plan.read_bytes())
         self.assertEqual(self.run.call_args.args[0], plan["units"][0]["steps"][0]["command"])
         self.run.assert_called_once()
-        self.assertEqual(self.marker.read_text(), "unit_id=sub-001\nsteps=1\n")
+        receipt = json.loads(self.marker.read_bytes())
+        self.assertEqual((receipt["unit_id"], receipt["step_count"]), ("sub-001", 1))
+
+    def test_aggregate_requires_all_units_and_intact_receipts(self):
+        aggregate = ["--aggregate-only", "--marker", str(self.complete)]
+        self.refuse(*aggregate)
+        self.assertEqual(self.invoke(*self.unit), 0)
+        self.run.reset_mock()
+        self.refuse(*aggregate)
+        other = self.markers / "sub-002.txt"
+        self.assertEqual(self.invoke("--unit-id", "sub-002", "--marker", str(other)), 0)
+        self.run.reset_mock()
+        for path in (self.marker, self.prep, other):
+            path.touch()
+        self.assertEqual(self.invoke(*aggregate), 0)
+        saved = self.complete.stat()
+        self.assertEqual(self.invoke(*aggregate), 0)
+        self.assertEqual(self.invoke("--marker", str(self.complete)), 0)
+        self.assertEqual(self.complete.stat().st_ctime_ns, saved.st_ctime_ns)
+        for path in (self.marker, self.prep, other, self.complete):
+            original = path.read_bytes()
+            for content in (b"", b"steps=1\n", other.read_bytes() if path != other else self.marker.read_bytes(),
+                            original.replace(b'"step_count": 1', b'"step_count": true') if path == self.marker else original + b" "):
+                with self.subTest(path=path, length=len(content)):
+                    path.write_bytes(content)
+                    self.refuse(*aggregate)
+            path.write_bytes(original)
+        (self.markers / "extra.txt").touch()
+        self.refuse(*aggregate)
+
+    def test_unit_never_retries_an_interrupted_failed_or_incomplete_attempt(self):
+        for case in ("interrupt", "failed", "missing", "deleted"):
+            with self.subTest(case=case):
+                self.generate(case)
+                self.run.reset_mock()
+                if case == "interrupt":
+                    self.run.side_effect = KeyboardInterrupt
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.invoke(*self.unit)
+                elif case == "deleted":
+                    self.run.side_effect = self.succeed
+                    self.assertEqual(self.invoke(*self.unit), 0)
+                    self.marker.unlink()
+                    for path in self.products(json.loads(self.plan.read_bytes())["steps"][0]):
+                        path.unlink()
+                else:
+                    self.run.side_effect = lambda args, **kw: subprocess.CompletedProcess(args, 17 if case == "failed" else 0)
+                    if case == "failed":
+                        self.assertEqual(self.invoke(*self.unit), 17)
+                    else:
+                        with self.assertRaises(SystemExit):
+                            self.invoke(*self.unit)
+                self.run.assert_called_once()
+                self.run.reset_mock()
+                self.run.side_effect = AssertionError("unexpected retry")
+                self.refuse(*self.unit)
+                self.assertFalse(self.marker.exists())
+
+    def test_full_run_preflights_all_existing_evidence_before_any_dispatch(self):
+        for case in ("valid", "marker", "attempt", "product", "extra"):
+            with self.subTest(case=case):
+                self.generate(case)
+                second = self.markers / "sub-002.txt"
+                self.assertEqual(self.invoke("--unit-id", "sub-002", "--marker", str(second)), 0)
+                plan = json.loads(self.plan.read_bytes())
+                self.run.reset_mock()
+                args = ["--marker", str(self.complete)]
+                if case == "valid":
+                    self.assertEqual(self.invoke(*args), 0)
+                    self.run.assert_called_once()
+                    self.assertEqual(self.run.call_args.args[0], plan["units"][0]["steps"][0]["command"])
+                    continue
+                if case == "marker":
+                    second.write_bytes(self.prep.read_bytes())
+                elif case == "attempt":
+                    second.with_suffix(".attempt.json").write_bytes(b"changed")
+                elif case == "product":
+                    product = self.products(plan["units"][1]["steps"][0])[0]
+                    before = product.stat()
+                    product.write_bytes(b"x" * before.st_size)
+                    os.utime(product, ns=(before.st_atime_ns, before.st_mtime_ns))
+                else:
+                    (self.markers / "unknown.txt").touch()
+                self.refuse(*args)
+                self.assertFalse(self.marker.exists())
+                self.assertFalse(self.complete.exists())
+
+    def test_failed_sync_never_publishes_receipts_or_authorizes_retry(self):
+        for case in ("prep", "unit", "aggregate"):
+            with self.subTest(case=case):
+                self.generate(case)
+                self.invoke("--plan-only")
+                prep = ["--prepare-container-only", "--marker", str(self.prep)]
+                if case != "prep":
+                    self.assertEqual(self.invoke(*prep), 0)
+                if case == "aggregate":
+                    self.assertEqual(self.invoke(*self.unit), 0)
+                    other = self.markers / "sub-002.txt"
+                    self.assertEqual(self.invoke("--unit-id", "sub-002", "--marker", str(other)), 0)
+                self.run.reset_mock()
+                args, target = {
+                    "prep": (prep, self.prep), "unit": (self.unit, self.marker),
+                    "aggregate": (["--aggregate-only", "--marker", str(self.complete)], self.complete),
+                }[case]
+                # A fresh preparation or unit syncs the attempt before its receipt.
+                effects = [] if case == "aggregate" else [None]
+                with mock.patch("os.fsync", side_effect=[*effects, OSError("failed sync")]):
+                    with self.assertRaisesRegex(SystemExit, "failed sync"):
+                        self.invoke(*args)
+                self.assertFalse(target.exists())
+                self.assertEqual(self.run.call_count, int(case == "unit"))
+                self.run.reset_mock()
+                if case == "aggregate":
+                    self.assertEqual(self.invoke(*args), 0)
+                    self.run.assert_not_called()
+                else:
+                    self.assertTrue(target.with_suffix(".attempt.json").is_file())
+                    self.refuse(*args)
+
+    def test_old_review_and_damaged_attempt_are_not_adopted(self):
+        self.invoke("--plan-only")
+        review = self.root / "runtime-review.json"
+        original = review.read_bytes()
+        fields = json.loads(original)
+        fields.pop("schema")
+        review.write_text(json.dumps(fields, sort_keys=True) + "\n")
+        self.refuse(*self.unit)
+        review.write_bytes(original)
+        self.assertEqual(self.invoke(*self.unit), 0)
+        self.run.reset_mock()
+        attempt = self.marker.with_suffix(".attempt.json")
+        attempt.write_bytes(attempt.read_bytes() + b" ")
+        self.refuse(*self.unit)
+        attempt.unlink()
+        self.refuse(*self.unit)
+
+    def test_exclusive_receipt_writes_preserve_competing_files(self):
+        from research_platform.core.run_lifecycle import publish_exclusive
+
+        directory = self.workspace / "evidence"
+        directory.mkdir()
+        target = directory / "receipt"
+        link = os.link
+
+        def compete(staged, destination, **kwargs):
+            destination.write_bytes(b"other")
+            link(staged, destination, **kwargs)
+
+        with mock.patch("os.link", side_effect=compete), self.assertRaises(FileExistsError):
+            publish_exclusive(target, b"new")
+        self.assertEqual(target.read_bytes(), b"other")
+        self.assertEqual(list(directory.iterdir()), [target])
+
+        def replace_stage(staged, destination, **kwargs):
+            staged.rename(directory / "moved")
+            staged.write_bytes(b"unrelated")
+            raise OSError("interrupted")
+
+        with mock.patch("os.link", side_effect=replace_stage), self.assertRaisesRegex(OSError, "interrupted"):
+            publish_exclusive(directory / "second", b"ours")
+        self.assertEqual(sorted(p.read_bytes() for p in directory.iterdir()), [b"other", b"ours", b"unrelated"])
+
+    def test_managed_product_layout_refuses_aliases_and_escapes(self):
+        self.runner = self.script("run_bids_analysis")
+        for i, other in enumerate(("résumé", "RE\u0301SUME\u0301", "RÉSUMÉ/file", "../alias", "/outside", "a//b")):
+            with self.subTest(other=other):
+                self.generate(f"layout-{i}")
+                with self.select_mock_planner("feat", products=("résumé", other)):
+                    self.refuse("--plan-only")
+                self.assertFalse((self.root / "runtime-review.json").exists())
+
+    def test_concurrent_other_unit_is_independent_but_same_unit_is_reserved(self):
+        other = self.markers / "sub-002.txt"
+
+        def overlap(args, **kw):
+            self.run.side_effect = self.succeed
+            with self.assertRaises(SystemExit):
+                self.invoke(*self.unit)
+            self.assertEqual(self.invoke("--unit-id", "sub-002", "--marker", str(other)), 0)
+            return self.succeed(args)
+
+        self.run.side_effect = overlap
+        self.assertEqual(self.invoke(*self.unit), 0)
+        self.assertEqual(self.invoke(*self.unit), 0)
+        self.assertEqual(self.invoke("--aggregate-only", "--marker", str(self.complete)), 0)
+        self.assertEqual(self.run.call_count, 2)
+
+    def test_products_must_be_fresh_regular_and_unchanged(self):
+        for case in ("stale", "empty", "link", "hardlink", "removed", "replace", "changed"):
+            with self.subTest(case=case):
+                self.generate(case)
+                self.run.reset_mock()
+                self.invoke("--plan-only")
+                path = self.products(json.loads(self.plan.read_bytes())["steps"][0])[0]
+                if case == "stale":
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"existing")
+                    self.refuse(*self.unit)
+                    self.assertEqual(path.read_bytes(), b"existing")
+                    continue
+                args = ["--marker", str(self.complete)]
+                self.assertEqual(self.invoke(*args), 0)
+                before = path.stat()
+                self.run.reset_mock()
+                if case == "hardlink":
+                    (self.root / "alias").hardlink_to(path)
+                elif case == "empty":
+                    path.write_bytes(b"")
+                elif case == "changed":
+                    path.write_bytes(b"x" * before.st_size)
+                    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                else:
+                    original = path.rename(self.root / "original")
+                    if case == "replace":
+                        shutil.copy2(original, path)
+                    elif case == "link":
+                        path.symlink_to(original)
+                self.refuse("--aggregate-only", *args)
+                self.refuse(*self.unit)
+
+    def test_concrete_prepared_image_is_rechecked(self):
+        with mock.patch.dict(os.environ, {
+            "RP_FMRIPOST_AROMA_LOCAL_BACKEND": "apptainer", "RP_FMRIPOST_AROMA_CONTAINER_PULL_MODE": "if_missing",
+            "RP_FMRIPOST_AROMA_IMAGE_ROOT": str(self.workspace / "cache"),
+        }):
+            args = ["--prepare-container-only", "--marker", str(self.prep)]
+            self.assertEqual(self.invoke(*args), 0)
+            self.assertEqual(self.invoke(*args), 0)
+            self.run.assert_called_once()
+            image = Path(json.loads(self.plan.read_bytes())["container_prep"]["runtime_image"])
+            image.write_bytes(b"wrong")
+            self.run.reset_mock()
+            self.refuse(*self.unit)
+            self.refuse(*args)
+
+    def test_no_pull_registry_and_unresolved_cache_use_command_evidence(self):
+        for mode in ("never", "if_missing"):
+            self.generate(mode)
+            with self.subTest(mode=mode), mock.patch.dict(os.environ, {
+                "RP_FMRIPOST_AROMA_LOCAL_BACKEND": "apptainer", "RP_FMRIPOST_AROMA_CONTAINER_PULL_MODE": mode,
+                "RP_FMRIPOST_AROMA_IMAGE_ROOT": "$SCRATCH/cache",
+            }):
+                self.run.reset_mock()
+                self.assertEqual(self.invoke(*self.unit), 0)
+                self.assertEqual(self.run.call_count, 1 if mode == "never" else 2)
+                self.assertEqual(json.loads(self.prep.read_bytes())["image"], {})
+
+    def test_preparation_does_not_relaunch_after_overlap_interruption_or_damage(self):
+        for case in ("overlap", "interrupt", "failure", "missing", "deleted", "unclaimed"):
+            with self.subTest(case=case), mock.patch.dict(os.environ, {
+                "RP_FMRIPOST_AROMA_LOCAL_BACKEND": "apptainer", "RP_FMRIPOST_AROMA_CONTAINER_PULL_MODE": "if_missing",
+                "RP_FMRIPOST_AROMA_IMAGE_ROOT": str(self.workspace / case),
+            }):
+                self.generate(case)
+                self.run.reset_mock()
+                args = ["--prepare-container-only", "--marker", str(self.prep)]
+
+                def prepare(issued, **kw):
+                    if case == "overlap":
+                        self.run.side_effect = AssertionError("duplicate preparation")
+                        with self.assertRaises(SystemExit):
+                            self.invoke(*args)
+                    if case == "interrupt":
+                        raise KeyboardInterrupt
+                    if case in ("failure", "missing"):
+                        return subprocess.CompletedProcess(issued, 7 if case == "failure" else 0)
+                    return self.succeed(issued)
+
+                self.run.side_effect = prepare
+                if case == "overlap":
+                    self.assertEqual(self.invoke(*args), 0)
+                    self.assertEqual(self.invoke(*args), 0)
+                    self.run.assert_called_once()
+                    continue
+                if case == "unclaimed":
+                    self.invoke("--plan-only")
+                    self.prep.write_text("steps=1\n")
+                elif case == "deleted":
+                    self.assertEqual(self.invoke(*args), 0)
+                    self.prep.unlink()
+                elif case == "failure":
+                    self.assertEqual(self.invoke(*args), 7)
+                else:
+                    with self.assertRaises(KeyboardInterrupt if case == "interrupt" else SystemExit):
+                        self.invoke(*args)
+                self.assertEqual(self.run.call_count, 0 if case == "unclaimed" else 1)
+                self.run.reset_mock()
+                self.run.side_effect = AssertionError("unexpected retry")
+                self.refuse(*args)
+                self.refuse(*self.unit)
 
     def test_managed_aroma_rejects_empty_images_before_publication(self):
         for root in (self.raw, self.derivative):
@@ -136,35 +448,43 @@ class RuntimeRunnerTests(unittest.TestCase):
     def test_managed_aroma_stops_before_launching_a_changed_later_step(self):
         for root in (self.raw, self.derivative):
             path = next((root / "sub-001/func").glob("*.nii.gz"))
-            for run in ("01", "02"):
+            for run in ("01", "02", "03"):
                 path.with_name(path.name.replace("rest", f"rest_run-{run}")).write_bytes(b"image")
             path.unlink()
         for mode in ("unit", "full"):
-            for change in ("image", "filter", "unchanged"):
+            for change in ("image", "filter", "early", "overwrite", "unchanged"):
                 with self.subTest(mode=mode, change=change):
                     self.generate(f"{mode}-{change}")
                     self.saved["tool"]["options"] = {"runtime_grouping": "row"}
                     write_yaml(self.manifest, self.saved)
                     self.invoke("--plan-only")
                     units = json.loads(self.plan.read_bytes())["units"]
-                    first, second = units[0]["steps"]
+                    first, second, _ = units[0]["steps"]
                     selected = second["matched_runs"][0]["source_file"] if change == "image" else second["bids_filter_file"]
 
                     def mutate(args, **kwargs):
-                        if change != "unchanged":
+                        result = self.succeed(args)
+                        if change in ("image", "filter"):
                             Path(selected).write_text(f"changed-{mode}")
-                        return subprocess.CompletedProcess(args, 0)
+                        if change == "early":
+                            self.products(second)[0].write_bytes(b"stale")
+                        if change == "overwrite" and args == second["command"]:
+                            self.products(first)[0].write_bytes(b"replaced")
+                        return result
 
                     self.run.reset_mock()
                     self.run.side_effect = mutate
                     args = self.unit if mode == "unit" else ["--marker", str(self.complete)]
                     if change == "unchanged":
                         self.assertEqual(self.invoke(*args), 0)
-                        self.assertEqual(self.run.call_count, 2 if mode == "unit" else 3)
+                        self.assertEqual(self.run.call_count, 3 if mode == "unit" else 4)
                         continue
                     with self.assertRaises(SystemExit):
                         self.invoke(*args)
-                    self.assertEqual([call.args[0] for call in self.run.call_args_list], [first["command"]])
+                    expected = [first["command"]]
+                    if change == "overwrite":
+                        expected.append(second["command"])
+                    self.assertEqual([call.args[0] for call in self.run.call_args_list], expected)
                     self.assertFalse(self.marker.exists())
                     self.assertFalse(self.complete.exists())
 
@@ -444,7 +764,7 @@ class RuntimeRunnerTests(unittest.TestCase):
     def test_controls_changed_by_process_block_marker(self):
         def mutate(args, **kw):
             self.preview.write_bytes(b"unrelated")
-            return subprocess.CompletedProcess(args, 0)
+            return self.succeed(args)
 
         self.run.side_effect = mutate
         with self.assertRaisesRegex(SystemExit, "preview"):
@@ -476,7 +796,7 @@ class RuntimeRunnerTests(unittest.TestCase):
                     self.assertFalse(self.plan.exists())
 
     @contextmanager
-    def select_mock_planner(self, tool):
+    def select_mock_planner(self, tool, *, products=("first.txt", "second.txt")):
         """Use registered metadata and real publication with synthetic steps and no science inputs."""
         from research_platform.core import bids_run, tool_adapters
         from research_platform.neuro._runtime_controls import pending_controls, publish_files
@@ -522,11 +842,14 @@ class RuntimeRunnerTests(unittest.TestCase):
 
         def build(*, plan_path, command_script_path, **kwargs):
             steps = [{"unit_id": "sub-001", "command": ["first"]}, {"unit_id": "sub-002", "command": ["second"]}]
+            for step, product in zip(steps, products, strict=True):
+                step.update(output_dir=str(self.root / "outputs/data"), expected_products=[product])
             units = [{"unit_id": s["unit_id"], "step_count": 1, "steps": [s],
                       "marker_path": str(self.markers / (s["unit_id"] + ".txt"))} for s in steps]
             plan = {
                 "tool": tool, "plan_path": plan_path, "command_script": command_script_path,
-                "output_root": str(self.root / "outputs"), "steps": steps, "units": units,
+                # Full managed dispatch must follow the declared unit order.
+                "output_root": str(self.root / "outputs"), "steps": steps[::-1], "units": units,
                 "container_prep": {"command": ["prep"], "marker_path": str(self.prep), "env": {"CHECK": " kept "}},
             }
             publish_files(pending_controls(plan))
@@ -548,7 +871,7 @@ class RuntimeRunnerTests(unittest.TestCase):
                     if mode == "invalid":
                         self.run.side_effect = [subprocess.CompletedProcess(["wrong"], 0)]
                         self.assertNotEqual(self.invoke(*self.unit), 0)
-                        self.run.side_effect = lambda args, **kw: subprocess.CompletedProcess(args, 0)
+                        self.run.side_effect = self.succeed
                         self.run.assert_called_once()
                         self.assertFalse(self.prep.exists())
                         self.assertFalse(self.marker.exists())
@@ -559,15 +882,21 @@ class RuntimeRunnerTests(unittest.TestCase):
                         "prepare": (["--prepare-container-only", "--marker", str(self.prep)], ["prep"]),
                         "aggregate": (["--aggregate-only", "--marker", str(self.complete)], []),
                     }[mode]
+                    if mode == "aggregate":
+                        self.refuse(*args)
+                        self.assertFalse(self.complete.exists())
+                        continue
                     self.assertEqual(self.invoke(*args), 0)
                     self.assertEqual([c.args[0][0] for c in self.run.call_args_list], commands)
                     if commands:
                         self.assertEqual(self.run.call_args_list[0].kwargs["env"]["CHECK"], " kept ")
-                        self.assertEqual(self.prep.read_text(), "steps=1\n")
+                        self.assertEqual(json.loads(self.prep.read_bytes())["step_count"], 1)
                     if mode == "unit":
-                        self.assertEqual(self.marker.read_text(), "unit_id=sub-002\nsteps=1\n")
+                        record = json.loads(self.marker.read_bytes())
+                        self.assertEqual((record["unit_id"], record["step_count"]), ("sub-002", 1))
                     elif mode != "prepare":
-                        self.assertEqual(self.complete.read_text(), "steps=2\nunits=2\n")
+                        record = json.loads(self.complete.read_bytes())
+                        self.assertEqual((record["step_count"], record["unit_count"]), (2, 2))
 
     def test_standalone_aroma_refuses_other_tools(self):
         self.runner = self.script("run_fmripost_aroma")
