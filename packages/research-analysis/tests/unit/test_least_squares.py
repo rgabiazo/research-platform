@@ -14,7 +14,15 @@ from research_platform.analysis.cli import main
 def _fit(rows, *predictors):
     report = stats.linear_model_report(rows, outcome="y", predictors=list(predictors))
     json.dumps(report, allow_nan=False)
-    assert set(report) == {"kind", "outcome", "predictors", "n", "coefficients"}
+    assert set(report) == {
+        "kind", "outcome", "predictors", "n", "coefficients",
+        "n_total", "n_used", "participant_count", "repeated_observation_count",
+        "weighting", "independence_assessed", "warnings",
+    }
+    assert report["n_total"] == len(rows) and report["n_used"] == report["n"]
+    assert report["weighting"] == "observation" and report["independence_assessed"] is False
+    assert report["participant_count"] is report["repeated_observation_count"] is None
+    assert "independence" in str(report["warnings"])
     return report["coefficients"]
 
 
