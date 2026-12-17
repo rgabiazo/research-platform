@@ -35,6 +35,8 @@ METHODS = ("metric", "engine_name", "normalization_method")
 MEASUREMENT_CONTEXT = (*ENTITIES, *METHODS, "cv_unit", *SOURCE_COLUMNS, "roi_sources")
 CONTEXT = (*MEASUREMENT_CONTEXT, "analysis_variant", "family_id", "phase_id", "contrast_id", "roi_label")
 POOL_COLUMNS = ("pooled_across", "pooled_levels", "pooled_row_count", "pooled_roi_count", "pooled_mean_ratio")
+_POOL_SETTINGS = (*POOL_COLUMNS, "roi_sources", "within_participant_aggregation", "aggregation_across")
+_POOL_AXIS_HINT = "Use session_id, task_id, run_id, roi_label or another independent repeated dimension."
 _SUPPORT_COLUMNS = (
     *COUNTS, *_NESTED_SUPPORT, *POOL_COLUMNS, "roi_count", "source_rows_count",
     "mean_roi_count_per_participant", "mean_valid_cv_units", "event_count_a", "event_count_b",
@@ -67,8 +69,8 @@ def validate_distance_column(
     across = optional_text(aggregate.get("across"))
     if column in (x, across, *group_by):
         errors.append(f"Keep {label} separate from grouping and repeated dimensions.")
-    if across in _SUPPORT_COLUMNS:
-        errors.append(f"Choose a repeated dimension for across. {across} records measurement support.")
+    if _invalid_pool_axis(across, column):
+        errors.append(f"Invalid across setting {across!r} for {label}. {_POOL_AXIS_HINT}")
 
 
 def finite_number(value: Any) -> float | None:
@@ -124,10 +126,26 @@ def configured_entities(config: Mapping[str, Any], errors: list[str] | None = No
     return result
 
 
+def validate_declarations(
+    config: Mapping[str, Any], label: str, errors: list[str], *, entities_allowed: bool = False,
+    aggregation_fields: tuple[str, ...] = (),
+) -> None:
+    entities = configured_entities(config, errors)
+    if not entities_allowed and any(entities.values()):
+        errors.append(f"{label} cannot assert entities. Set top-level output entities or use supported filters.")
+    for field in _POOL_SETTINGS:
+        if field in config and field not in aggregation_fields:
+            errors.append(f"Remove {label}.{field}. Report pooling evidence on each RDM summary row.")
+
+
 def validate_selection(
     config: Mapping[str, Any], label: str, errors: list[str], *, filters_allowed: bool = True,
+    entities_allowed: bool = False, aggregation_fields: tuple[str, ...] = (),
 ) -> None:
-    configured_entities(config, errors)
+    validate_declarations(config, label, errors, entities_allowed=entities_allowed, aggregation_fields=aggregation_fields)
+    for key in ("input", "input_table", "outputs"):
+        if isinstance(config.get(key), Mapping):
+            validate_declarations(config[key], f"{label}.{key}", errors)
     if "enabled" in config and not isinstance(config["enabled"], bool):
         errors.append(f"{label}.enabled must be true or false, without quotes.")
     if config.get("metric", "crossnobis") != "crossnobis":
@@ -557,7 +575,39 @@ def _check_row(
                 errors.append(f"{label} has an invalid {column}.")
     if row.get("run") and (not row.get("run_id") or entity_value("run_id", row["run"]) != row["run_id"]):
         errors.append(f"{label} must retain the run label in run_id.")
-    _check_pooling(row, label, errors, reported_summary=reported_summary)
+
+
+def _reported_aggregation(
+    row: dict[str, str], source: Mapping[str, Any], label: str, errors: list[str],
+) -> None:
+    for key in ("within_participant_aggregation", "aggregation_across"):
+        claims = [source[key]] if key in source else []
+        if row.get(key):
+            claims.append(row[key])
+        values = set()
+        for value in claims:
+            if not isinstance(value, str) or not value or value != value.strip():
+                errors.append(f"{label} requires nonempty, trimmed text for {key}.")
+                break
+            if key == "aggregation_across" and value != "unknown":
+                if value not in ("participant", "participant_id", "subject", "subject_id"):
+                    errors.append(f"{label} requires aggregation_across participant or unknown.")
+                    break
+                value = "participant"
+            values.add(value)
+        if len(values) > 1:
+            errors.append(f"{label} {key} conflicts with its source.")
+        row[key] = next(iter(values)) if len(values) == 1 else "unknown"
+
+
+def _invalid_pool_axis(across: str | None, distance_column: str) -> bool:
+    return across in (
+        "session", "ses", "task", "run", "dir", "participant", "subject", "participant_id", "subject_id",
+        "analysis_variant", "family_id", "cv_unit", *METHODS, *SOURCE_COLUMNS, *_SUPPORT_COLUMNS,
+        distance_column, "distance", "crossnobis", "group_mean_crossnobis", "mean_crossnobis", "mean",
+        "sd", "SD", "sem", "SEM", "ci_level", "ci_method", "ci_low", "ci_high",
+        "roi_sources", "within_participant_aggregation", "aggregation_across",
+    )
 
 
 def _check_pooling(row: dict[str, str], label: str, errors: list[str], *, reported_summary: bool) -> None:
@@ -571,33 +621,65 @@ def _check_pooling(row: dict[str, str], label: str, errors: list[str], *, report
                 or row.get("roi_labels") or row.get("roi_sources") or method not in (None, "none")):
             errors.append(f"{label} is already pooled. Supply original unpooled participant distances.")
         return
-    if across == "cv_unit":
-        errors.append(f"{label} cannot pool different cv_unit types in one matrix.")
+    if across and (across != across.strip() or _invalid_pool_axis(across, "crossnobis")):
+        errors.append(f"{label} has invalid pooled_across {across!r}. {_POOL_AXIS_HINT}")
+    if row.get("roi_sources") and across != "roi_label":
+        errors.append(f"{label} roi_sources requires pooled_across roi_label.")
     if across and (method == "none" or (method == "mean_across_rois" and across != "roi_label")):
         errors.append(f"{label} pooled_across conflicts with within_participant_aggregation.")
     if row.get("pooled_levels") and not across:
         errors.append(f"{label} requires pooled_across when pooled_levels are provided.")
+    expected = 1 if method == "none" else None
     if across:
         try:
             levels = json.loads(row.get("pooled_levels", ""))
         except (ValueError, RecursionError):
             levels = None
-        if not isinstance(levels, list) or not levels or any(not isinstance(item, str) for item in levels):
-            errors.append(f"{label} requires a JSON list of pooled_levels for {across}.")
+        if (not isinstance(levels, list) or not levels
+                or any(not isinstance(item, str) or item != item.strip() for item in levels)):
+            errors.append(f"{label} requires a JSON list of trimmed pooled_levels for {across}.")
             row["pooled_levels"] = "[]"
             return
         names = {entity_value(across, item) for item in levels}
-        for column in ("pooled_row_count", "pooled_roi_count"):
-            if row.get(column) and (count(row[column]) != len(names) or (column == "pooled_roi_count" and across != "roi_label")):
-                errors.append(f"{label} {column} disagrees with the pooled levels.")
+        expected = len(names)
         if not all(names) or len(names) != len(levels) or (row.get(across) and names != {row[across]}):
             errors.append(f"{label} requires distinct pooled_levels consistent with {across}.")
         row["pooled_levels"] = json.dumps(sorted(names))
+        if row.get("roi_sources"):
+            sources = _evidence(row, "roi_sources", label, errors)
+            if (sources.keys() != names or any(not isinstance(s, str) or s != s.strip() for s in sources.values())
+                    or (row.get("roi_source_name") and any(s != row["roi_source_name"] for s in sources.values()))):
+                errors.append(f"{label} roi_sources must match the pooled ROIs and any declared roi_source_name.")
+            else:
+                row["roi_sources"] = json.dumps(sources, sort_keys=True)
+    for column in ("pooled_row_count", "pooled_roi_count"):
+        if not row.get(column):
+            continue
+        size = count(row[column])
+        if not size or (expected is not None and size != expected):
+            errors.append(f"{label} {column} must be a positive integer consistent with the method, levels and counts.")
+        else:
+            row[column] = str(size)
+        if column == "pooled_roi_count" and across and across != "roi_label":
+            errors.append(f"{label} pooled_roi_count conflicts with pooled_across {across}.")
+        expected = size
+
+
+def check_rdm_context(rows: Sequence[Mapping[str, Any]], errors: list[str]) -> None:
+    """A matrix may vary contrasts and pair support but must share one measurement context."""
+    first: dict[str, Mapping[str, Any]] = {}
+    for row in rows:
+        name = row["rdm_id"]
+        reference = first.setdefault(name, row)
+        for column in (*CONTEXT, "pooled_across", "pooled_levels", "within_participant_aggregation", "aggregation_across"):
+            if column != "contrast_id" and row[column] != reference[column]:
+                errors.append(f"RDM {name} mixes {column} across pairs. Filter or separate the matrices.")
 
 
 def read_table(
-    path: Path, errors: list[str], *, reported_summary: bool = False, prepared_distances: bool = False,
+    path: Path, errors: list[str], *, reported_source: Mapping[str, Any] | None = None, prepared_distances: bool = False,
 ) -> tuple[list[dict[str, str]], tuple[str, ...]]:
+    reported_summary = reported_source is not None
     try:
         with path.open("r", encoding="utf-8", newline="") as handle:
             reader = csv.DictReader(handle, delimiter="\t", strict=True)
@@ -626,7 +708,10 @@ def read_table(
             errors.append(f"{path.name} row {number} contains a null character.")
             return [], columns
         label = f"{path.name} row {number}"
+        if reported_source is not None:
+            _reported_aggregation(row, reported_source, label, errors)
         _check_row(row, label, errors, reported_summary=reported_summary, prepared_distances=prepared_distances)
+        _check_pooling(row, label, errors, reported_summary=reported_summary)
         _check_group_key(row, label, errors, prepared_distances=prepared_distances)
     if not reported_summary:
         check_condition_pairs(rows, errors)
@@ -722,8 +807,7 @@ def participant_values(
 ) -> list[dict[str, Any]]:
     """Reduce one cell to one value per person, with equal weights for complete levels."""
     distance_column = value if value is not None else "crossnobis"
-    if across in ("participant_id", "subject_id", distance_column, "analysis_variant", "family_id", "cv_unit",
-                  *METHODS, *SOURCE_COLUMNS, *_SUPPORT_COLUMNS):
+    if _invalid_pool_axis(across, distance_column):
         errors.append(f"{label} needs an independent repeated dimension for across.")
         return []
     context: dict[str, str] = {}

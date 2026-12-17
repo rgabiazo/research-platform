@@ -16,6 +16,7 @@ from ._participants import (
     ENDPOINTS,
     POOL_COLUMNS,
     check_entities,
+    check_rdm_context,
     configured_entities,
     declared_levels,
     filter_rows,
@@ -80,7 +81,7 @@ def validate_mvpa_rdm_export_document(document: Mapping[str, Any] | Any) -> list
         return ["MVPA RDM export config must contain a mapping."]
     payload = _payload(document)
     errors: list[str] = []
-    validate_selection(payload, "mvpa_rdm_export", errors, filters_allowed=False)
+    validate_selection(payload, "mvpa_rdm_export", errors, filters_allowed=False, entities_allowed=True)
     if payload.get("enabled") is False:
         errors.append("This export is disabled. Skip this command or enable the export.")
     reject_inference_settings(payload, "mvpa_rdm_export", errors)
@@ -257,7 +258,7 @@ def _identifier(config: Mapping[str, Any], *keys: str) -> str | None:
 
 def _validate_rdm_mapping(rdm: Mapping[str, Any], *, index: int, seen_ids: set[str]) -> list[str]:
     errors: list[str] = []
-    validate_selection(rdm, f"rdms[{index}]", errors)
+    validate_selection(rdm, f"rdms[{index}]", errors, entities_allowed=True)
     enabled = bool(rdm.get("enabled", True))
     rdm_id = _identifier(rdm, "rdm_id", "id")
     for flag in ("strict_all_pairs", "symmetric", "annotate_cells", "annotation_text_contrast", "fail_on_layout_warning"):
@@ -730,9 +731,7 @@ def _long_summary_rows(
                 "source_contrast_id": pair["source_contrast_id"],
             }
         )
-    for column in (*CONTEXT, "pooled_across", "pooled_levels"):
-        if column != "contrast_id" and len({row[column] for row in summaries}) > 1:
-            errors.append(f"RDM {rdm_id} mixes {column} across pairs. Filter or separate the matrices.")
+    check_rdm_context(summaries, errors)
     return summaries, support
 
 

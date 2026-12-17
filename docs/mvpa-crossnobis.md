@@ -846,6 +846,12 @@ with and without its `ses-`, `task-` or `run-` prefix counts as one level.
 The same rule applies to direction labels with and without `dir-`.
 Use consistent entity values in the top-level settings and `entities`.
 Normalization applies to join keys, filters and aggregation levels.
+Declare output entities at the export's top level. You can also assert
+entities on each Table A source or individual RDM in an RDM export.
+Keep entity settings out of input and output mappings, including
+publication subject and audit paths. Remove them from the `tables` and
+`figures` containers, publication table families, phase groups, RDM
+summary sources, figures, aggregates and group summaries.
 
 Publication compares the full subject and audit tables **before filters**.
 Each participant, analysis variant, phase, ROI and contrast must match
@@ -1010,6 +1016,11 @@ or set it to the same name. Check `value_column` in the plan and export
 manifests. Keep identifiers, grouping columns and support fields separate
 from the distance. Use an actual repeated dimension such as `roi_label`
 for averaging. Counts such as `feature_count` cannot define levels.
+Use canonical column names such as `session_id`, `task_id` or `run_id`
+for `across` and `pooled_across`. Rename a repeated column called
+`session` or `ses` to `session_id` before export. A custom dimension such
+as `wave` is fine. Participant labels, distances and summary statistics
+cannot serve as repeated dimensions.
 
 Each ROI, phase pool, figure category or RDM pair needs at least two
 participants and one finite value per person after any declared averaging.
@@ -1084,6 +1095,36 @@ A publication RDM summary marks imported counts as `count_source: reported`.
 It cannot establish participant membership from those estimates alone.
 Use neutral output labels for pooled visits, tasks or runs. For example,
 omit the session label when publishing an RDM averaged across sessions.
+
+Keep one measurement context and pooling method per `rdm_id`, including
+the same pooled levels and ROI sources for every pair. Contrasts and
+participant counts can vary by pair. Use separate matrices for different
+sessions or ROI pools. In the summary TSV, give `pooled_across` and a
+JSON array of distinct `pooled_levels` together. For example, a run mean
+can use `run_id` with `["4","5"]`. Leave the flat `run_id` field blank
+when pooling multiple runs. Labels `4` and `run-4` name the same level.
+Reserve `mean_across_rois` for ROI means. When specifying `roi_sources`,
+use `pooled_across` of `roi_label` and a JSON object with one key per
+pooled ROI. An empty source name indicates an unknown source. If the row
+also specifies `roi_source_name`, every entry must agree with it. For
+mixed or unknown sources, leave that field blank and keep the mapping.
+
+Keep pooling levels, source mappings and counts on the TSV rows.
+Optional `pooled_row_count` and ROI-only `pooled_roi_count` must be
+positive integers matching the number of distinct levels. Supplied pool
+counts must agree across all pairs of the same `rdm_id`, even across
+source files or when level details are missing. Equal counts alone cannot
+establish which levels contributed. For the within-person method `none`,
+any supplied pool count must equal one. Leave missing level details blank.
+
+Report `within_participant_aggregation` for the within-person method
+and `aggregation_across` for the group unit on each row or its publication
+source. Keep these RDM declarations out of the publication and table
+defaults. Repeated declarations must agree. Use `participant` for the group
+unit. The aliases `participant_id`, `subject` and `subject_id` resolve to
+`participant`. Omit unavailable settings or leave optional TSV fields
+empty. Missing declarations remain `unknown`. Use trimmed, nonempty
+text for explicit settings.
 
 ## Intervals and tests in experimental exports
 

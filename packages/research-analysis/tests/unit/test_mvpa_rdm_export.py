@@ -605,6 +605,32 @@ def test_rdm_balanced_repeated_runs_keep_pair_membership(tmp_path: Path) -> None
     assert summary["within_participant_aggregation"] == "mean"
 
 
+def test_rejects_ignored_entity_assertions() -> None:
+    rdm = _two_condition_rdm(ses="01")
+    config = _config(rdms=[rdm], entities={"session_id": "ses-01"})
+    assert not validate_mvpa_rdm_export_document(config)
+    payload = config["mvpa_rdm_export"]
+    rdm["input_table"] = dict(payload["input"])
+    for target in (rdm["aggregate_within_participant"], rdm["group_summary"], rdm["input_table"],
+                   payload["input"], payload["outputs"]):
+        target["entities"] = {"session_id": "ses-02"}
+        assert "top-level" in str(validate_mvpa_rdm_export_document(config))
+        del target["entities"]
+
+
+@pytest.mark.parametrize("axis", ["session", "task", "dir", "subject", "distance", "wave"])
+def test_rdm_pool_axis_roles(tmp_path: Path, axis: str) -> None:
+    rows = _rows_for_two_condition()[:-1]
+    for row in rows:
+        row[axis] = "01" if row.pop("roi_label") == "RoiA" else "02"
+    _write_table(tmp_path, rows, columns=[*rows[0], "contrast_id"])
+    rdm = _two_condition_rdm(filters={}, aggregate_within_participant={"enabled": True, "across": axis})
+    result = _plan(tmp_path, rdm)
+    assert result["valid"] == (axis == "wave"), result["errors"]
+    if axis == "session":
+        assert "session_id" in str(result["errors"])
+
+
 @pytest.mark.parametrize("problem", ["aliases", "enabled", "null_filter", "metric"])
 def test_rdm_rejects_ambiguous_selection(tmp_path: Path, problem: str) -> None:
     rows = _rows_for_two_condition()[:-1]

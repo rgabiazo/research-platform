@@ -75,7 +75,7 @@ def validate_mvpa_figure_export_document(document: Mapping[str, Any] | Any) -> l
         return ["MVPA figure export config must contain a mapping."]
     payload = _payload(document)
     errors: list[str] = []
-    validate_selection(payload, "mvpa_figure_export", errors, filters_allowed=False)
+    validate_selection(payload, "mvpa_figure_export", errors, filters_allowed=False, entities_allowed=True)
     if payload.get("enabled") is False:
         errors.append("This export is disabled. Skip this command or enable the export.")
     reject_inference_settings(payload, "mvpa_figure_export", errors)

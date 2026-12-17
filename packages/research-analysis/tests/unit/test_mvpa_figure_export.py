@@ -539,6 +539,31 @@ def test_figure_does_not_drop_globally_missing_declared_levels(tmp_path: Path) -
     assert not result["valid"] and result["errors"]
 
 
+def test_rejects_ignored_entity_assertions() -> None:
+    figure = _category_figure()
+    config = _config(figures=[figure], entities={"ses": "01"})
+    assert not validate_mvpa_figure_export_document(config)
+    payload = config["mvpa_figure_export"]
+    for target in (figure, figure["aggregate"], payload["input"], payload["outputs"]):
+        target["dir"] = "AP"
+        assert "top-level" in str(validate_mvpa_figure_export_document(config))
+        del target["dir"]
+
+
+@pytest.mark.parametrize("axis", ["session", "ses", "participant", "distance", "wave"])
+def test_figure_pool_axis_roles(tmp_path: Path, axis: str) -> None:
+    rows = [{"participant_id": person, axis: visit} for person in ("A", "B") for visit in ("01", "02")]
+    path = _write_table(tmp_path, rows, columns=["participant_id", axis, "crossnobis", "roi_label"])
+    figure = _strip_figure(filters={}, order=["RoiA"], aggregate={"group_by": ["participant_id"], "across": axis})
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[figure]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert result["valid"] == (axis == "wave"), result["errors"]
+    if axis in ("ses", "session"):
+        assert "session_id" in str(result["errors"])
+    assert not (path.parent / "figures").exists()
+
+
 @pytest.mark.parametrize("problem", ["aliases", "filter_alias", "malformed", "null", "metric"])
 def test_figure_rejects_ambiguous_selection(tmp_path: Path, problem: str) -> None:
     rows = [

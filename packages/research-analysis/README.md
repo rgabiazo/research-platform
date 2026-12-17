@@ -801,6 +801,12 @@ finite value per participant in each cell, with at least two participants.
 Pooled inference retains exact averages of the binary64 input values.
 Use `pooled_mean_ratio` to check a participant mean. Regenerate older
 pooled estimates from original observations before comparing results.
+Declare output entities at the export level and use canonical names
+such as `session_id` for repeated dimensions. For imported RDMs, keep
+one measurement context and set of pooled levels per matrix. Put pooled
+counts on the TSV rows and check them against the distinct levels.
+Check the within-participant method separately from the group unit.
+Unreported aggregation remains unknown.
 For complete, equally weighted means over repeated levels, see the
 [participant configuration and migration guidance](../../docs/mvpa-crossnobis.md#participant-values-in-experimental-exports).
 

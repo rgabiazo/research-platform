@@ -42,12 +42,14 @@ from ._participants import (
     check_condition_pairs,
     check_entities,
     check_identity,
+    check_rdm_context,
     configured_entities,
     count,
     filter_rows,
     finite_number as _float,
     participant_values,
     read_table,
+    validate_declarations,
     validate_selection,
 )
 from ._path_safety import (
@@ -363,7 +365,7 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
         return ["MVPA publication export config must contain a mapping."]
     payload = _payload(document)
     errors: list[str] = []
-    validate_selection(payload, "mvpa_publication_export", errors, filters_allowed=False)
+    validate_selection(payload, "mvpa_publication_export", errors, filters_allowed=False, entities_allowed=True)
     if payload.get("enabled") is False:
         errors.append("This export is disabled. Skip this command or enable the export.")
     validate_interval(payload, "mvpa_publication_export", errors, fixed=True)
@@ -379,9 +381,12 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
     if not isinstance(inputs, Mapping):
         errors.append("mvpa_publication_export.inputs must be a mapping.")
     else:
+        validate_declarations(inputs, "inputs", errors)
         for key in ("subject_level_table", "audit_table"):
-            validate_path_settings(_mapping(inputs.get(key)), f"inputs.{key}", errors, required=True)
-            root_ref = _optional_text(_mapping(inputs.get(key)).get("root_ref"))
+            item = _mapping(inputs.get(key))
+            validate_declarations(item, f"inputs.{key}", errors)
+            validate_path_settings(item, f"inputs.{key}", errors, required=True)
+            root_ref = _optional_text(item.get("root_ref"))
             if root_ref is not None and not _safe_label(root_ref):
                 errors.append(f"mvpa_publication_export.inputs.{key}.root_ref must be a safe label.")
     outputs = payload.get("outputs", {})
@@ -399,7 +404,9 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
         settings = payload.get(section, {})
         if not isinstance(settings, Mapping):
             errors.append(f"Publication {section} must be a mapping.")
-        elif "enabled" in settings:
+            continue
+        validate_declarations(settings, section, errors)
+        if "enabled" in settings:
             errors.append(f"Remove {section}.enabled. Enable individual table families or figures instead.")
 
     tables = _mapping(payload.get("tables"))
@@ -409,7 +416,9 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
         if not isinstance(config, Mapping):
             errors.append(f"{table} must be a mapping.")
             continue
-        validate_selection(config, table, errors, filters_allowed=table != "rdm_group_summary")
+        phase_fields = ("within_participant_aggregation",) if table == "phase_pooled_group_inference" else ()
+        validate_selection(config, table, errors, filters_allowed=table != "rdm_group_summary",
+                           aggregation_fields=phase_fields)
         if table != "rdm_group_summary":
             if "statistics" in config:
                 errors.append(f"Set statistics at publication level, outside {table}.")
@@ -422,13 +431,14 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
             if isinstance(group, Mapping):
                 if "enabled" in group:
                     errors.append(f"Remove {table}.groups[].enabled. List only intended groups and review FDR families.")
-                validate_selection(group, f"{table}.groups", errors, filters_allowed=False)
+                validate_selection(group, f"{table}.groups", errors, filters_allowed=False, aggregation_fields=phase_fields)
                 reject_inference_settings(group, f"{table}.groups", errors)
         for source in _sequence(config.get("sources")):
             if isinstance(source, Mapping):
                 if "enabled" in source:
                     errors.append(f"Remove {table}.sources[].enabled. List only the intended sources.")
-                validate_selection(source, f"{table}.sources", errors, filters_allowed=False)
+                fields = ("within_participant_aggregation", "aggregation_across") if table == "rdm_group_summary" else ()
+                validate_selection(source, f"{table}.sources", errors, filters_allowed=False, aggregation_fields=fields)
                 if table == "rdm_group_summary" and config.get("enabled", True):
                     validate_path_settings(source, f"{table}.sources", errors, required=True)
                 if "statistics" in source or "fdr_by" in source:
@@ -451,6 +461,8 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
         _validate_manuscript_orders(manuscript, errors)
         plots = _mapping(manuscript.get("figures"))
         settings = [manuscript, _mapping(manuscript.get("figure_defaults")), *map(_mapping, plots.values())]
+        for item in (plots, *settings[1:]):
+            validate_declarations(item, f"{key} figures", errors)
         if "display_labels" in plots or any("display_labels" in item for item in settings):
             errors.append(f"Remove display_labels from {key}. Set labels.roi_display_labels or labels.phase_display_labels at publication level.")
         for item in settings:
@@ -920,7 +932,7 @@ def _rdm_group_summary(
     warnings: list[str] = []
     errors: list[str] = []
     pairs: set[tuple[str, str, str]] = set()
-    units_by_rdm: dict[str, str] = {}
+    pool_sizes: dict[str, str] = {}
     if not _sequence(config.get("sources")):
         errors.append("Provide RDM summary sources or disable the summary.")
     for source in _sequence(config.get("sources")):
@@ -935,7 +947,7 @@ def _rdm_group_summary(
         if not path.is_file():
             errors.append(f"RDM group summary source is missing: {relpath}.")
             continue
-        source_rows, _ = read_table(path, errors, reported_summary=True)
+        source_rows, _ = read_table(path, errors, reported_source=source)
         if not source_rows:
             errors.append(f"RDM group summary source has no rows: {relpath}.")
         configured = configured_entities(payload)
@@ -956,27 +968,22 @@ def _rdm_group_summary(
                 errors.append(f"Supply one row per matching RDM and distinct condition pair: {relpath}.")
                 continue
             pairs.add(pair)
-            unit = row.get("cv_unit", "")
-            if units_by_rdm.setdefault(name, unit) != unit:
-                errors.append(f"RDM {name} mixes cv_unit across pairs. Separate the matrices.")
+            size = row.get("pooled_row_count") or row.get("pooled_roi_count")
+            if size and pool_sizes.setdefault(name, size) != size:
+                errors.append(f"RDM {name} has different pooled counts across pairs. Check the levels or separate the matrices.")
                 continue
             try:
                 interval = _reported_interval(row, source, n)
             except (ValueError, ArithmeticError, RuntimeError) as exc:
                 errors.append(f"RDM summary {relpath} {pair} has invalid uncertainty. {exc}")
                 continue
-            declared = source.get("within_participant_aggregation")
-            method = row.get("within_participant_aggregation")
-            if (method and declared and method != declared) or (row.get("pooled_across") and declared == "none"):
-                errors.append(f"RDM summary aggregation conflicts with its source: {relpath}.")
-                continue
             rows.append(
                 {
                     **{column: row.get(column, "") for column in (*CONTEXT, "pooled_across", "pooled_levels")},
                     "rdm_id": name,
                     "aggregation_level": "rdm_condition_pair",
-                    "within_participant_aggregation": str(method or declared or "unknown"),
-                    "aggregation_across": row.get("aggregation_across") or "unknown",
+                    "within_participant_aggregation": row["within_participant_aggregation"],
+                    "aggregation_across": row["aggregation_across"],
                     "condition_a": row.get("condition_a", ""),
                     "condition_b": row.get("condition_b", ""),
                     "condition_a_label": row.get("condition_a_label") or _display_label(labels, "condition_display_labels", row.get("condition_a", "")),
@@ -990,6 +997,7 @@ def _rdm_group_summary(
                     "SEM": row.get("sem", ""),
                 }
             )
+    check_rdm_context(rows, errors)
     result["stats_rows"] = _ordered_rows(rows, RDM_STATS_COLUMNS)
     result["table_rows"] = _rdm_compact_rows(result["stats_rows"])
     result["manifest"] = {

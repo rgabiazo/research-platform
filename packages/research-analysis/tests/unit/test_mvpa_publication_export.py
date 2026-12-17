@@ -543,6 +543,55 @@ def test_config_validation_accepts_publication_export_document() -> None:
     assert validate_mvpa_publication_export_document(_config()) == []
 
 
+@pytest.mark.parametrize("scope", [
+    "roi", "phase", "group", "figure", "rdm", "source", "tables", "figures", "inputs", "outputs",
+    "subject_level_table", "audit_table",
+])
+def test_rejects_ignored_entity_assertions(tmp_path: Path, scope: str) -> None:
+    config = _config()["mvpa_publication_export"]
+    tables = config["tables"]
+    phase = tables["phase_pooled_group_inference"]
+    rdm = tables["rdm_group_summary"]
+    target = {
+        **config, **config["inputs"],
+        "roi": tables["roi_group_inference"], "phase": phase, "group": phase["groups"][0],
+        "figure": config["figures"]["items"][0], "rdm": rdm, "source": rdm["sources"][0],
+    }[scope]
+    target.update({"session": "ses-02"} if scope in {"roi", "group", "tables"} else {"entities": {"ses": "02"}})
+    _write_sources(tmp_path)
+    _assert_rejected_before_output(tmp_path, config, "top-level")
+
+
+def test_rejects_misplaced_pooling_claims() -> None:
+    config = _config()["mvpa_publication_export"]
+    tables = config["tables"]
+    phase = tables["phase_pooled_group_inference"]
+    group = phase["groups"][0]
+    rdm = tables["rdm_group_summary"]
+    phase["within_participant_aggregation"] = group["within_participant_aggregation"] = "mean_across_rois"
+    assert not validate_mvpa_publication_export_document(config)
+    for target, key, value in (
+        (config, "within_participant_aggregation", "none"), (tables, "aggregation_across", "runs"),
+        (rdm, "within_participant_aggregation", "none"), (rdm, "pooled_levels", ["01"]),
+        (rdm, "aggregation_across", "cv_unit"), (phase, "aggregation_across", "runs"),
+        (group, "aggregation_across", "runs"), (tables["roi_group_inference"], "pooled_across", "session_id"),
+        (rdm["sources"][0], "pooled_row_count", 3), (rdm["sources"][0], "pooled_roi_count", 2),
+    ):
+        target[key] = value
+        assert key in str(validate_mvpa_publication_export_document(config))
+        del target[key]
+
+
+def _assert_rejected_before_output(tmp_path: Path, config: dict, message: str) -> None:
+    for execute in (False, True):
+        result = plan_or_execute_mvpa_publication_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+        )
+        assert not result["valid"] and not result["executed"]
+        assert message in str(result["errors"])
+        assert not (tmp_path / config["outputs"]["path"]).exists()
+
+
 def test_plan_mode_is_read_only_and_separates_table_families(tmp_path: Path) -> None:
     artifact_root = tmp_path / "artifacts"
     _write_sources(artifact_root)
@@ -1231,6 +1280,153 @@ def test_publication_preserves_neutral_pooled_rdm_and_aliases(tmp_path: Path) ->
     row = _read_tsv(Path(stats["path"]))[0]
     assert row["count_source"] == "reported"
     assert json.loads(row["pooled_levels"]) == ["ses-01", "ses-02"]
+
+
+@pytest.mark.parametrize(("settings", "changes", "message"), [
+    ({"within_participant_aggregation": "mean_across_rois"}, {}, "within_participant_aggregation"),
+    ({"within_participant_aggregation": "mean"}, {"within_participant_aggregation": "median"}, "aggregation"),
+    ({"within_participant_aggregation": ""}, {}, "aggregation"),
+    ({"within_participant_aggregation": False}, {}, "aggregation"),
+    ({"within_participant_aggregation": "none "}, {}, "aggregation"),
+    ({}, {"within_participant_aggregation": " mean"}, "aggregation"),
+    ({}, {"within_participant_aggregation": " "}, "aggregation"),
+    ({"aggregation_across": "cv_unit"}, {}, "aggregation_across"),
+    ({"pooled_across": "roi_label"}, {}, "pooled_across"),
+    ({}, {"aggregation_across": "cv_unit"}, "aggregation_across"),
+    ({}, {"aggregation_across": "participant "}, "aggregation_across"),
+    ({}, {"pooled_levels": '["4"," 5"]'}, "pooled_levels"),
+    *[({}, {"pooled_across": axis}, "pooled_across")
+      for axis in ("engine_name", "participant_id", "feature_count", "cv_unit ", "crossnobis", "session", "ses",
+                   "task", "dir", "run", "subject", "participant", "mean", "sem", "ci_high", "group_mean_crossnobis")],
+])
+def test_rejects_reported_pool_conflicts(tmp_path: Path, settings: dict, changes: dict, message: str) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    source = config["tables"]["rdm_group_summary"]["sources"][0]
+    source.update(settings)
+    path = tmp_path / source["path"]
+    row = dict(_read_tsv(path)[0], pooled_across="run_id", pooled_levels='["4","5"]')
+    _write_tsv(path, [{**row, **changes}])
+    _assert_rejected_before_output(tmp_path, config, message)
+
+
+@pytest.mark.parametrize(("method", "rows", "rois", "valid"), [
+    ("none", 3, "", False), ("none", "", 3, False), ("none", 1, 1, True),
+    ("", 2, 3, False), ("", 0, "", False), ("", "", "nan", False), ("mean", "1.5", "", False),
+    ("mean_across_rois", 3, 3, True), ("", 2, "", True),
+])
+def test_reported_pool_counts_without_axis(tmp_path: Path, method: str, rows, rois, valid: bool) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    path = tmp_path / config["tables"]["rdm_group_summary"]["sources"][0]["path"]
+    _write_tsv(path, [dict(_read_tsv(path)[0], within_participant_aggregation=method,
+                           pooled_row_count=rows, pooled_roi_count=rois)])
+    if not valid:
+        _assert_rejected_before_output(tmp_path, config, "pooled_")
+        return
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"], result["errors"]
+    stats = result["table_families"]["RDMGroupSummary"]["outputs"]["stats_tsv"]
+    row = _read_tsv(Path(stats["path"]))[0]
+    assert row["pooled_across"] == row["pooled_levels"] == ""
+    assert row["within_participant_aggregation"] == (method or "unknown")
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize(("size", "separate"), [("3", False), ("2.0", False), ("3", True)])
+def test_reported_matrix_pool_counts(tmp_path: Path, split: bool, size: str, separate: bool) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    sources = config["tables"]["rdm_group_summary"]["sources"]
+    source = sources[0]
+    source.pop("rdm_id")
+    path = tmp_path / source["path"]
+    first = dict(_read_tsv(path)[0], within_participant_aggregation="mean_across_rois")
+    second = dict(first, condition_b="other", n="4", pooled_roi_count="02")
+    third = dict(first, condition_a="other")
+    third["pooled_row_count" if split else "pooled_roi_count"] = size
+    if separate:
+        third["rdm_id"] = "other_matrix"
+    if split:
+        sources.append(dict(source, path="remaining.tsv"))
+        _write_tsv(path, [third])
+        _write_tsv(tmp_path / "remaining.tsv", [second, first])
+    else:
+        _write_tsv(path, [first, second, third])
+    if size == "3" and not separate:
+        _assert_rejected_before_output(tmp_path, config, "pool")
+        return
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"], result["errors"]
+    stats = result["table_families"]["RDMGroupSummary"]["outputs"]["stats_tsv"]
+    rows = _read_tsv(Path(stats["path"]))
+    assert sorted(row["N"] for row in rows) == ["3", "3", "4"]
+    assert not {"pooled_roi_count", "pooled_row_count"}.intersection(rows[0])
+
+
+@pytest.mark.parametrize("changes", [
+    {"session_id": "02"}, {"within_participant_aggregation": "median"}, {"aggregation_across": "unknown"},
+    {"pooled_levels": '["A","C"]', "roi_sources": '{"A":"one","C":"three"}'},
+    {"roi_sources": '{"A":"one","B":"two"}', "roi_source_name": "other"},
+    *[{"roi_sources": mapping} for mapping in (
+        '{"A":"one","B":"other"}', '{"A":"one"}', '{"A":"one","B":"two","C":"three"}',
+        '{"A":"one","A":"one","B":"two"}', 'invalid',
+    )],
+    {},
+])
+def test_reported_matrix_context(tmp_path: Path, changes: dict) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    del config["entities"]["session_id"]
+    _write_sources(tmp_path)
+    subjects = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    _write_tsv(subjects, [dict(row, session_id="ses-01") for row in _read_tsv(subjects)])
+    path = tmp_path / config["tables"]["rdm_group_summary"]["sources"][0]["path"]
+    first = dict(_read_tsv(path)[0], session_id="01", within_participant_aggregation="mean_across_rois",
+                 pooled_across="roi_label", pooled_levels='["A","B"]', roi_sources='{"A":"","B":"two"}',
+                 aggregation_across="participant")
+    other = dict(first, condition_b="other", source_contrast_id="other", n="4", aggregation_across="subject_id",
+                 pooled_levels='["B","A"]',
+                 roi_sources='{"B":"two","A":""}')
+    for row in (first, other):
+        stats = _group_stats(list(range(int(row["n"]))), {})
+        row.update(group_mean_crossnobis=stats["mean_crossnobis"], sd=stats["SD"], sem=stats["SEM"])
+        row.update({key: stats[key] for key in ("ci_level", "ci_method", "ci_low", "ci_high")})
+    _write_tsv(path, [{**other, **changes}, first])
+    if changes:
+        _assert_rejected_before_output(tmp_path, config, next(iter(changes)))
+    else:
+        result = plan_or_execute_mvpa_publication_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+        )
+        assert result["valid"], result["errors"]
+        stats = result["table_families"]["RDMGroupSummary"]["outputs"]["stats_tsv"]
+        rows = _read_tsv(Path(stats["path"]))
+        assert {row["N"] for row in rows} == {"3", "4"}
+        assert len({row["roi_sources"] for row in rows}) == 1
+        assert {row["ci_low"] for row in rows} == {str(row["ci_low"]) for row in (first, other)}
+
+
+@pytest.mark.parametrize(("axis", "method"), [("run_id", "mean"), ("roi_label", "mean_across_rois"), ("", "median")])
+def test_reported_pool_source_fallback(tmp_path: Path, axis: str, method: str) -> None:
+    config = _config_without_figures()["mvpa_publication_export"]
+    _write_sources(tmp_path)
+    source = config["tables"]["rdm_group_summary"]["sources"][0]
+    source.update(within_participant_aggregation=method, aggregation_across="participant")
+    path = tmp_path / source["path"]
+    _write_tsv(path, [dict(_read_tsv(path)[0], pooled_across=axis, pooled_levels='["4","5"]' if axis else "",
+                           within_participant_aggregation="")])
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"], result["errors"]
+    stats = result["table_families"]["RDMGroupSummary"]["outputs"]["stats_tsv"]
+    row = _read_tsv(Path(stats["path"]))[0]
+    assert row["within_participant_aggregation"] == method
+    assert row["aggregation_across"] == "participant"
 
 
 @pytest.mark.parametrize("problem", [

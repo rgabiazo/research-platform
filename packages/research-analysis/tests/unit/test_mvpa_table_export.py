@@ -46,6 +46,14 @@ def _config(**overrides: object) -> dict[str, object]:
     return {"mvpa_table_export": payload}
 
 
+def test_rejects_ignored_entity_assertions() -> None:
+    config = _config()["mvpa_table_export"]
+    config["sources"][0]["ses"] = "01"
+    assert not validate_mvpa_table_export_document(config)
+    config["outputs"]["entities"] = {"ses": "02"}
+    assert "top-level" in str(validate_mvpa_table_export_document(config))
+
+
 def _write_source(
     artifact_root: Path,
     mvpa_set: str,

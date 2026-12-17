@@ -93,7 +93,7 @@ def validate_mvpa_table_export_document(document: Mapping[str, Any] | Any) -> li
         return ["MVPA table export config must contain a mapping."]
     payload = _payload(document)
     errors: list[str] = []
-    validate_selection(payload, "mvpa_table_export", errors, filters_allowed=False)
+    validate_selection(payload, "mvpa_table_export", errors, filters_allowed=False, entities_allowed=True)
     if payload.get("enabled") is False:
         errors.append("This export is disabled. Skip this command or enable the export.")
     table_set = _optional_text(payload.get("name") or payload.get("id") or payload.get("table_set"))
@@ -111,7 +111,7 @@ def validate_mvpa_table_export_document(document: Mapping[str, Any] | Any) -> li
             if not isinstance(source, Mapping):
                 errors.append(f"mvpa_table_export.sources[{index}] must be a mapping.")
                 continue
-            validate_selection(source, f"sources[{index}]", errors, filters_allowed=False)
+            validate_selection(source, f"sources[{index}]", errors, filters_allowed=False, entities_allowed=True)
             if source.get("enabled") is False:
                 errors.append(f"Remove disabled sources[{index}] or enable it and update expected counts.")
             validate_path_settings(source, f"sources[{index}]", errors, source=True)
