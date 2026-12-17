@@ -2076,6 +2076,205 @@ def test_slurm_evaluation_pins_locally_committed_training_outputs(tmp_path: Path
         assert analyze(command) == 0
 
 
+def _statistics_command(root, *, mode="local", name="stats"):
+    args = ["run", mode, "analysis", "tabular", "--project", "test-tabular",
+            "--analysis", name, "--run-id", name]
+    if mode == "local":
+        args.append("--execute")
+    return _run_cli(args, workspace_root=root, artifact_root=root / "artifacts")
+
+
+@pytest.mark.parametrize("settings", [
+    {"kind": "correlation", "x": "feature_a", "y": "unknown"},
+    {"kind": "correlation", "x": "feature_a", "y": "binary_target", "method": None},
+    {"kind": "correlation", "x": "feature_a", "y": "binary_target", "mehtod": "spearman"},
+    {"kind": "summary_table", "columns": ["feature_a", "feature_a"]},
+    {"kind": "summary_table", "columns": ["feature_a", " "]},
+    {"kind": "summary_table", "columns": "feature_a,binary_target"},
+    {"kind": "linear_model", "outcome": "feature_a", "predictors": ["feature_a"]},
+    {"kind": "anova", "outcome": "feature_a", "predictors": ["binary_target", "record_id"]},
+    {"kind": "anova", "outcome": "feature_a", "group": "record_id", "predictors": ["binary_target"]},
+    {"kind": "anova", "outcome": "feature_a", "group": "feature_a"},
+    {"kind": "grouped_summary", "outcome": "feature_a", "group": "record_id", "predictors": []},
+    {"kind": "mixed_effects", "outcome": "feature_a", "group": "record_id"},
+])
+def test_statistics_plan_requires_unambiguous_settings(tmp_path, settings):
+    project, _, table = _write_workspace(tmp_path)
+    write_yaml(project / "config/analysis/stats.yaml", {"analysis": dict(settings, input_table=str(table))})
+    code, message = _statistics_command(tmp_path, mode="plan")
+    assert code and message
+    if settings["kind"] == "mixed_effects":
+        assert "grouped_summary" in message
+    assert not (tmp_path / "artifacts/runs/stats").exists()
+
+
+@pytest.mark.parametrize("mode", ["plan", "local", "submit"])
+@pytest.mark.parametrize("path", ["a.tsv ", " a.tsv", "", 7])
+def test_statistics_rejects_padded_and_nontext_paths_before_effects(tmp_path, path, mode):
+    project, _, table = _write_workspace(tmp_path)
+    (tmp_path / "a.tsv").write_bytes(table.read_bytes())
+    (tmp_path / "a.tsv ").write_text("feature_a\n-9\n")
+    config = {"kind": "summary_table", "columns": ["feature_a"], "input_table": path}
+    write_yaml(project / "config/analysis/stats.yaml", {"analysis": config})
+    with mock.patch.object(core_cli.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
+        code, message = _statistics_command(tmp_path, mode=mode)
+    assert code and "input_table" in message
+    run.assert_not_called()
+    assert not (tmp_path / "artifacts/runs/stats").exists()
+
+
+@pytest.mark.parametrize("mode", ["slurm", "submit"])
+def test_statistics_remote_plans_check_header_before_staging(tmp_path, mode):
+    project, _, table = _write_workspace(tmp_path)
+    config = {"kind": "summary_table", "columns": ["absent"], "input_table": str(table.relative_to(tmp_path))}
+    write_yaml(project / "config/analysis/stats.yaml", {"analysis": config})
+    code, message = _statistics_command(tmp_path, mode=mode)
+    assert code and "absent" in message
+    assert not (tmp_path / "artifacts/runs/stats").exists()
+
+
+@pytest.mark.parametrize("settings, mutation", [
+    ({"kind": "summary_table", "columns": ["μ", "-sensor", "a,b"]}, None),
+    ({"kind": "summary_table", "columns": ["μ", "-sensor", "a,b"]}, "order"),
+    ({"kind": "summary_table", "columns": ["μ"]}, "count"),
+    ({"kind": "correlation", "x": "-sensor", "y": " x "}, None),
+    ({"kind": "correlation", "x": "-sensor", "y": " x "}, "r"),
+    ({"kind": "linear_model", "outcome": " x ", "predictors": ["-sensor"]}, "slope"),
+    ({"kind": "grouped_summary", "outcome": "two words", "group": "a,b"}, None),
+    ({"kind": "grouped_summary", "outcome": "two words", "group": "a,b"}, "mean"),
+    ({"kind": "anova", "outcome": "two words", "predictors": ["a,b"]}, "f"),
+])
+def test_statistics_replay_checks_results_against_input(tmp_path, settings, mutation):
+    from contextlib import chdir
+    from research_platform.analysis.cli import main as analyze
+
+    project, _, _ = _write_workspace(tmp_path)
+    table = tmp_path / "study example.csv"
+    table.write_text('μ,-sensor,"a,b",x, x ,two words\n1,2,007,3,1,1\n2,3,007,2,2,2\n3,4,7,1,3,5\n')
+    config = dict(settings, input_table=table.name)
+    write_yaml(project / "config/analysis/stats.yaml", {"analysis": config})
+    run = tmp_path / "artifacts/runs/stats"
+
+    def stage(command, **kwargs):
+        manifest = load_yaml(run / "run-manifest.yaml")
+        argv = manifest["plan"]["commands"][0][3:]
+        path = Path(kwargs["env"]["RP_TABULAR_OUTPUT_ROOT"]) / "stats.json"
+        argv[argv.index("--output") + 1] = str(path)
+        with chdir(tmp_path), redirect_stdout(io.StringIO()):
+            assert analyze(argv) == 0
+        report = json.loads(path.read_text())
+        if mutation == "order":
+            report["columns"].reverse()
+        elif mutation == "count":
+            report["summaries"]["μ"]["n"] = 3.0
+        elif mutation == "slope":
+            report["coefficients"]["-sensor"] = -4.0
+        elif mutation == "mean":
+            report["groups"]["007"]["mean"] = 1.75
+        elif mutation:
+            report[mutation] = 0.25
+        # JSON object order carries no scientific meaning.
+        path.write_text(json.dumps(report, sort_keys=True))
+        return subprocess.CompletedProcess(command, 0)
+
+    with mock.patch.object(core_cli.shutil, "which", return_value="/bin/bash"), mock.patch.object(
+        core_cli.subprocess, "run", side_effect=stage,
+    ):
+        code, message = _statistics_command(tmp_path)
+    if mutation:
+        assert code and "reviewed" in message
+        assert load_yaml(run / "status.yaml")["state"] == "failed"
+        assert not (run / "outputs").exists()
+        return
+    assert code == 0, message
+    report = json.loads((run / "outputs/stats.json").read_text())
+    if settings["kind"] == "correlation":
+        assert report["r"] == pytest.approx(1)
+        assert report["method"] == "pearson"
+    elif settings["kind"] == "summary_table":
+        assert report["columns"] == settings["columns"]
+        assert report["summaries"]["μ"]["mean"] == 2
+    else:
+        assert report["groups"]["7"]["std"] is None
+        assert report["groups"]["007"]["mean"] == 1.5
+
+
+@pytest.mark.parametrize("answers, valid", [
+    (["measure.tsv ", "stats", "correlation", "", "x", "y"], False),
+    (["measure.tsv", "stats", "correlation", "", "x", ""], False),
+    (["measure.tsv", "stats", "correlation", "", " x ", "y"], True),
+    (["measure.tsv", "-sample", "correlation", "", "x", "y"], True),
+    (["measure.tsv", "--help", "correlation", "", "x", "y"], True),
+    (["measure.tsv", "transaction-manifest", "correlation", "", "x", "y"], False),
+    (["measure.tsv", "Transaction-Manifest", "correlation", "", "x", "y"], False),
+    (["measure.tsv", "TRANSACTION-MANIFEST", "correlation", "", "x", "y"], False),
+    (["measure.tsv", "transaction-manifest-next", "correlation", "", "x", "y"], True),
+    (["measure.tsv", "stats", "grouped_summary", "y", ""], False),
+    (["measure.tsv", "stats", "grouped_summary", "y", "x"], True),
+])
+def test_statistics_onboarding_validates_before_writing(tmp_path, answers, valid):
+    _write_workspace(tmp_path)
+    (tmp_path / "measure.tsv").write_text(" x \tx\ty\n1\t3\t1\n2\t2\t2\n3\t1\t3\n")
+    project = tmp_path / "project/synthetic"
+    with mock.patch("builtins.input", side_effect=["tabular", "synthetic", *answers]), mock.patch.object(
+        core_cli, "_load_default_hpc_settings",
+    ) as defaults:
+        code, output = _run_cli(["onboard", "analysis"], workspace_root=tmp_path, artifact_root=tmp_path / "artifacts")
+    defaults.assert_not_called()
+    if not valid:
+        assert code and not project.exists()
+        return
+    assert code == 0 and "rp run plan analysis tabular" in output
+    config = load_yaml(project / f"config/analysis/{answers[1]}.yaml")["analysis"]
+    assert config.get("x", config.get("group")) == answers[-2 if "correlation" in answers else -1]
+    code, message = _run_cli(
+        output.splitlines()[-1].split()[1:], workspace_root=tmp_path, artifact_root=tmp_path / "artifacts",
+    )
+    assert code == 0, message
+
+
+@pytest.mark.parametrize("name", ["transaction-manifest", "Transaction-Manifest", "TRANSACTION-MANIFEST"])
+def test_statistics_plan_rejects_reserved_name_before_spec_lookup(tmp_path, name):
+    _write_workspace(tmp_path)
+    code, message = _statistics_command(tmp_path, mode="plan", name=name)
+    assert code and "reserved" in message and name in message
+    assert not (tmp_path / "artifacts/runs" / name).exists()
+
+
+@pytest.mark.parametrize("case", ["misplaced", "absent", "empty", "padded", "column", "value", "fallback"])
+def test_statistics_settings_expand_only_explicit_input_paths(tmp_path, monkeypatch, case):
+    project, _, table = _write_workspace(tmp_path)
+    (tmp_path / "input.tsv").write_bytes(table.read_bytes())
+    (tmp_path / "input .tsv").write_bytes(table.read_bytes())
+    monkeypatch.delenv("EXAMPLE_PATH", raising=False)
+    config = {"kind": "correlation", "x": "feature_a", "y": "binary_target", "input_table": "input.tsv"}
+    document = {"analysis": config}
+    if case == "misplaced":
+        document["method"] = "spearman"
+    elif case == "column":
+        monkeypatch.setenv("EXAMPLE_PATH", "feature_a")
+        config["x"] = "${EXAMPLE_PATH}"
+    elif case == "fallback":
+        config["input_table"] = "${EXAMPLE_PATH:-input.tsv}"
+    elif case == "value":
+        monkeypatch.setenv("EXAMPLE_PATH", "input.tsv")
+        config["input_table"] = "${EXAMPLE_PATH}"
+    else:
+        if case in ("empty", "padded"):
+            monkeypatch.setenv("EXAMPLE_PATH", "" if case == "empty" else " ")
+        config["input_table"] = "input${EXAMPLE_PATH}.tsv"
+    write_yaml(project / "config/analysis/stats.yaml", document)
+    code, message = _statistics_command(tmp_path, mode="plan")
+    if case in ("value", "fallback"):
+        assert code == 0, message
+        manifest = load_yaml(tmp_path / "artifacts/runs/stats/run-manifest.yaml")
+        assert manifest["analysis"]["config"]["input_table"] == "input.tsv"
+    else:
+        assert code and message
+        assert not (tmp_path / "artifacts/runs/stats").exists()
+
+
+
 def test_oversized_integer_correlation_fails_without_publication(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     artifacts = workspace / "artifacts"
@@ -2102,7 +2301,7 @@ def test_oversized_integer_correlation_fails_without_publication(tmp_path: Path)
             workspace_root=workspace, artifact_root=artifacts,
         )
     assert code != 0
-    assert "Correlation output has an invalid result contract" in output
+    assert "Statistics report differs from the reviewed table or settings" in output
     assert load_yaml(run / "status.yaml")["state"] == "failed"
     assert not (run / "outputs").exists()
     assert not tuple(run.glob(".outputs.*.staging"))

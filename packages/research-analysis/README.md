@@ -25,8 +25,7 @@ to their exact classifications in the
 - training-only fit and later application of numeric standardization;
 - package-level classification and regression orchestration through
   `research-ml`;
-- generic summary, correlation, linear-model, one-way ANOVA, and
-  mixed-effects-ready summary helpers;
+- overall and grouped summaries, correlation, linear models and one-way ANOVA;
 - bounded generic association calculation, QC, multiplicity, and supplied-result
   contracts;
 - no-write publication-table handoffs;
@@ -58,6 +57,46 @@ helpers, atomic writes, hashing, and output-path checks. The optional
 `rsatoolbox` extra adds NumPy and `rsatoolbox>=0.3,<0.4` for the guarded
 crossnobis adapter. The native reference distance implementation does not
 require that extra.
+
+## Statistics without a project
+
+Use a CSV or tab-delimited TSV or TXT file with a header and a new output
+path. Use distinct nonblank headers and full-width records with at least
+one nonblank cell per record. The example describes a measurement by site.
+
+```bash
+python -m research_platform.analysis.cli stats grouped_summary \
+  --table measurements.csv --outcome response --group site --output by-site.json
+```
+
+In Python, pass named rows to `research_platform.analysis.statistics.grouped_summary_report`
+with `outcome` and `group`. Replace `mixed_effects_report` or the old
+`mixed_effects` command with this descriptive summary and remove predictors.
+Neither fits a mixed model. For separate overall summaries, use
+`summary_table_report` with `columns`, or repeat `--column` with `stats summary_table`.
+The report's `columns` list defines the order, regardless of JSON object ordering.
+Keep column names exact. Use `--x=-sensor` or `--column=-sensor` for a leading dash.
+
+Each included row has equal weight. `n` counts rows. A person ID does not
+aggregate rows or adjust uncertainty for repeated observations. Choose the
+unit of analysis first. Blank values are omitted independently by column
+for overall summaries. Grouped summaries omit rows missing either the outcome
+or group and preserve nonblank group text exactly. An empty column has
+`n = 0` and null statistics. With no complete rows, a grouped summary has
+`n = 0` and `groups = {}`. One observation has no sample SD. For two or more, `std`
+uses the sample denominator `n - 1`. Rescale if a nonzero mean or sample SD
+would round to zero or overflow.
+
+`stats correlation` defaults to Pearson and needs at least two complete
+pairs with both variables varying. All selected nonblank numeric cells must
+convert to finite binary64 values without rounding a nonzero input to zero.
+Distinct inputs can round to the same float before calculation, especially
+at large offsets. Spearman ranks use the original decimal values and average
+ties. A nonzero correlation too small to represent raises an error. Extreme
+scales can affect ANOVA and least squares. Nearly dependent predictors can
+also make least squares estimates unstable. See the
+[managed statistics guide](../../docs/analysis-workflows.md#statistics-from-one-table)
+for project settings and local report checks.
 
 ## Tested tabular example
 

@@ -149,26 +149,10 @@ def _write_mock_tabular_scientific_outputs(execution_kwargs: object) -> Path:
     if workflow == {"action": "analysis", "target": "tabular"}:
         analysis = manifest["analysis"]
         config = analysis["config"]
-        kind = analysis["kind"]
-        report: dict[str, object] = {"kind": kind, "table": config["input_table"]}
-        if kind == "correlation":
-            report.update({"method": config.get("method") or "pearson", "x": config["x"], "y": config["y"], "n": 4, "r": 0.5})
-        elif kind == "summary_table":
-            columns = list(config["columns"])
-            report.update({"columns": columns, "summaries": {column: {"n": 4, "mean": 1.0, "std": 0.5, "min": 0.0, "max": 2.0} for column in columns}})
-        elif kind == "linear_model":
-            predictors = list(config["predictors"])
-            report.update({"outcome": config["outcome"], "predictors": predictors, "n": len(predictors) + 2, "coefficients": {"intercept": 0.0, **{name: 0.5 for name in predictors}}})
-        elif kind == "anova":
-            predictors = list(config.get("predictors", []))
-            group = config.get("group") or predictors[0]
-            summary = {"n": 2, "mean": 1.0, "std": 0.5, "min": 0.5, "max": 1.5}
-            report.update({"outcome": config["outcome"], "group": group, "n": 4, "groups": {"a": summary, "b": summary}, "f": 1.0, "df_between": 1, "df_within": 2})
-        elif kind == "mixed_effects":
-            predictors = list(config["predictors"])
-            report.update({"outcome": config["outcome"], "predictors": predictors, "engine": "summary-only", "n": 4})
-            if config.get("group"):
-                report.update({"group": config["group"], "groups": {"a": {"n": 4, "mean": 1.0, "std": 0.5, "min": 0.0, "max": 2.0}}})
+        from research_platform.analysis.statistics import statistics_report
+
+        source = Path(execution_kwargs["cwd"]) / config["input_table"]
+        report = statistics_report(source.read_bytes(), config)
         write_json(
             f"{analysis['name']}.json",
             report,
@@ -2635,7 +2619,7 @@ class CoreCliTests(unittest.TestCase):
                         "input_table": "datasets/ds-tabular/derivatives/features/test-tabular/toy_features.tsv",
                         "method": "pearson",
                         "x": "feature_a",
-                        "y": "feature_b",
+                        "y": "binary_target",
                     }
                 },
             )

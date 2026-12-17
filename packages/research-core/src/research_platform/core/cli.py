@@ -82,6 +82,7 @@ from .config import (
     ConfigurationParseError,
     ProjectOverlayNotFoundError,
     WorkspaceRootNotFoundError,
+    _ENV_PATTERN,
     _require_project_overlay,
     analysis_default_stage,
     analysis_inline_root_declarations,
@@ -164,6 +165,7 @@ from .tabular_status import (
 )
 from .tabular_output_transaction import (
     FINAL_OUTPUT_DIRECTORY as TABULAR_FINAL_OUTPUT_DIRECTORY,
+    TRANSACTION_MANIFEST_NAME as TABULAR_TRANSACTION_MANIFEST_NAME,
     OutputRecord as TabularOutputRecord,
     OutputSpec as TabularOutputSpec,
     OwnedStaging as TabularOwnedStaging,
@@ -1440,6 +1442,8 @@ def _handle_onboard_workflow(args: argparse.Namespace) -> int:
             subtype = _prompt_choice(f"{workflow.name.title()} subtype", workflow.subtypes, default="bids")
             if subtype == "bids":
                 project = _prompt_bids_project(workflow.name)
+            elif workflow.name == "analysis" and subtype == "tabular":
+                return _handle_onboard_tabular_analysis()
         except EOFError:
             raise SystemExit("Input ended during onboarding. Restart rp onboard to complete setup.") from None
         if subtype == "bids":
@@ -1449,8 +1453,6 @@ def _handle_onboard_workflow(args: argparse.Namespace) -> int:
         _load_default_hpc_settings()
         if workflow.name == "preprocess":
             raise SystemExit(f"Unsupported preprocess subtype: {subtype}")
-        if subtype == "tabular":
-            return _handle_onboard_tabular_analysis()
         return _handle_onboard_custom(project_note=f"Guided analysis overlay ({subtype}).")
     if workflow.name == "tabular":
         return _handle_project_init_tabular_model(
@@ -1471,38 +1473,39 @@ def _handle_onboard_workflow(args: argparse.Namespace) -> int:
 
 def _handle_onboard_tabular_analysis() -> int:
     project_name = _prompt_required("Project name")
-    input_table = _prompt_required("Input table path")
-    analysis_name = _prompt_required("Analysis name")
+    input_table = input("Input table path: ")
+    analysis_name = _validate_simple_scaffold_name(_prompt_required("Analysis name"), label="analysis name")
+    _check_tabular_analysis_name(analysis_name)
     kind = _prompt_choice(
-        "Analysis kind",
-        ("correlation", "linear_model", "anova", "mixed_effects", "summary_table"),
+        "Analysis kind", ("correlation", "linear_model", "anova", "grouped_summary", "summary_table"),
         default="correlation",
     )
-    project_root_path = _create_minimal_project_overlay(project_name, notes=f"Scaffolded tabular analysis overlay for {analysis_name}.")
-    analysis_dir = ensure_dir(project_root_path / "config" / "analysis")
-    spec: dict[str, Any] = {"analysis": {"kind": kind, "input_table": input_table}}
+    analysis: dict[str, Any] = {"kind": kind, "input_table": input_table}
     if kind == "correlation":
-        spec["analysis"]["method"] = _prompt_choice("Correlation method", ("pearson", "spearman"), default="pearson")
-        spec["analysis"]["x"] = _prompt_required("X column")
-        spec["analysis"]["y"] = _prompt_required("Y column")
-    elif kind == "summary_table":
-        spec["analysis"]["columns"] = _prompt_required("Columns, comma-separated")
-    else:
-        spec["analysis"]["outcome"] = _prompt_required("Outcome column")
-        spec["analysis"]["predictors"] = _prompt_required("Predictors/groups, comma-separated")
-    analysis_path = write_yaml(analysis_dir / f"{_validate_simple_scaffold_name(analysis_name, label='analysis name')}.yaml", spec)
-    print(
-        "\n".join(
-            [
-                f"Initialized tabular analysis project: {project_name}",
-                f"- {to_workspace_relative(project_root_path / 'project.yaml', workspace_root())}",
-                f"- {to_workspace_relative(analysis_path, workspace_root())}",
-                "",
-                "Next commands",
-                f"- rp hpc doctor --project {project_name}",
-                f"- rp run plan analysis tabular --project {project_name} --analysis {analysis_name} --run-id {project_name}-{analysis_name}",
-            ]
+        analysis["method"] = _prompt_choice("Correlation method", ("pearson", "spearman"), default="pearson")
+        analysis["x"] = input("X column: ")
+        analysis["y"] = input("Y column: ")
+    elif kind != "summary_table":
+        analysis["outcome"] = input("Outcome column: ")
+    if kind in ("summary_table", "linear_model"):
+        key = "columns" if kind == "summary_table" else "predictors"
+        answer = input(
+            f"{key.title()}, comma-separated (spaces after commas count as part of the name. "
+            "Use a YAML list for names containing commas): "
         )
+        analysis[key] = answer.split(",")
+    elif kind in ("anova", "grouped_summary"):
+        analysis["group"] = input("Group column: ")
+    run_id = validate_run_id(f"{project_name}-{analysis_name}")
+    spec = _prepare_tabular_statistics(workspace_root(), analysis)
+    project = _create_minimal_project_overlay(project_name, notes=f"Scaffolded tabular analysis overlay for {analysis_name}.")
+    path = write_yaml(project / "config" / "analysis" / f"{analysis_name}.yaml", {"analysis": spec["analysis"]})
+    print(
+        f"Initialized tabular analysis project: {project_name}\n"
+        f"- {to_workspace_relative(project / 'project.yaml', workspace_root())}\n"
+        f"- {to_workspace_relative(path, workspace_root())}\n\n"
+        "Next command\n"
+        f"rp run plan analysis tabular --project {project_name} --analysis={analysis_name} --run-id {run_id}"
     )
     return 0
 
@@ -13071,7 +13074,6 @@ def _plan_tabular_analysis_run(
     analysis_spec = _load_tabular_analysis_spec(context=context, analysis_name=analysis_name)
     run_root_path, manifest, execute_script, slurm_script, command = _render_tabular_analysis(
         args, context=context, mode=mode, analysis_name=analysis_name, analysis_spec=analysis_spec,
-        source_table_sha256=_file_sha256(analysis_spec["input_table_path"]),
     )
     context = dict(context, slice="tabular", feature_table_path=analysis_spec["input_table_path"])
     return _finalize_tabular_run(
@@ -13090,7 +13092,6 @@ def _plan_tabular_analysis_run(
 
 def _render_tabular_analysis(
     args: argparse.Namespace, *, context: dict, mode: str, analysis_name: str, analysis_spec: dict,
-    source_table_sha256: str,
 ) -> tuple[Path, dict, bytes, bytes | None, list[str]]:
     context = dict(context, slice="tabular", feature_table_path=analysis_spec["input_table_path"])
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "analysis", "tabular")
@@ -13106,8 +13107,11 @@ def _render_tabular_analysis(
         output_dir=output_dir_value,
         filename=report_filename,
     )
-    stats_command = _tabular_analysis_command(analysis_spec=analysis_spec, output_path=report_path_value)
-    stats_command.extend(["--expected-table-sha256", source_table_sha256])
+    source_table_sha256 = analysis_spec["digest"]
+    stats_command = [
+        "python3", "-m", "research_platform.analysis.cli", *analysis_spec["arguments"],
+        "--output", report_path_value, "--expected-table-sha256", source_table_sha256,
+    ]
     execute_script = _render_run_shell_script(
         commands=[stats_command],
         workspace_root_ref=_resolve_execution_workspace_root(context=context, mode=mode),
@@ -13172,15 +13176,13 @@ def _tabular_submission_request(
 ) -> tuple[dict, bytes, bytes, remote_run.ReviewedTable]:
     context = _build_project_hpc_context_for_tabular_analysis(_resolve_project_name(args.project))
     name = _validate_simple_scaffold_name(args.analysis, label="--analysis")
-    spec = _load_tabular_analysis_spec(context=context, analysis_name=name)
-    table_path = context["workspace_root"] / spec["analysis"]["input_table"]
-    spec["input_table_path"] = table_path
+    spec = _load_tabular_analysis_spec(context=context, analysis_name=name, reviewed=table)
     if table is None:
-        table = remote_run.ReviewedTable.read(table_path)
-    else:
-        table.verify(table_path)
+        table = remote_run.ReviewedTable.read(spec["input_table_path"])
+        if table.digest != spec["digest"] or table.revision != spec["revision"]:
+            raise RunLifecycleError("The input table changed during submission review.")
     requested_root, manifest, script, slurm, _ = _render_tabular_analysis(
-        args, context=context, mode="slurm", analysis_name=name, analysis_spec=spec, source_table_sha256=table.digest,
+        args, context=context, mode="slurm", analysis_name=name, analysis_spec=spec,
     )
     if requested_root != root or slurm is None:
         raise RunLifecycleError.for_reuse(root.name, "the requested SLURM run changed")
@@ -13188,75 +13190,67 @@ def _tabular_submission_request(
     return manifest, script, slurm, table
 
 
-def _load_tabular_analysis_spec(*, context: dict[str, Any], analysis_name: str) -> dict[str, Any]:
+def _check_tabular_analysis_name(name: str) -> None:
+    if f"{name}.json".casefold() == TABULAR_TRANSACTION_MANIFEST_NAME.casefold():
+        raise SystemExit(f"Analysis name {name!r} is reserved. Choose a different name.")
+
+
+def _load_tabular_analysis_spec(
+    *, context: dict[str, Any], analysis_name: str, reviewed: remote_run.ReviewedTable | None = None,
+) -> dict[str, Any]:
+    _check_tabular_analysis_name(analysis_name)
     spec_path = context["project_root"] / "config" / "analysis" / f"{analysis_name}.yaml"
     if not spec_path.exists():
-        raise SystemExit(json.dumps({"error": f"Analysis spec was not found: {spec_path}"}, indent=2))
-    document = load_yaml(spec_path)
-    analysis = document.get("analysis") if isinstance(document, dict) else None
-    if not isinstance(analysis, dict):
-        raise SystemExit(json.dumps({"error": f"Analysis spec must define analysis mapping: {spec_path}"}, indent=2))
-    kind = _normalize_optional_cli_value(str(analysis.get("kind", "")))
-    allowed = {"anova", "correlation", "linear_model", "mixed_effects", "summary_table"}
-    if kind not in allowed:
-        raise SystemExit(json.dumps({"error": f"analysis.kind must be one of: {', '.join(sorted(allowed))}"}, indent=2))
-    input_table = _normalize_optional_cli_value(str(analysis.get("input_table", "")))
-    if input_table is None:
-        raise SystemExit(json.dumps({"error": "analysis.input_table is required."}, indent=2))
-    table_path = _resolve_reference_path(context["workspace_root"], input_table)
-    if not table_path.exists():
-        raise SystemExit(json.dumps({"error": f"analysis.input_table was not found: {table_path}"}, indent=2))
-    analysis = dict(analysis)
-    analysis["kind"] = kind
-    analysis["input_table"] = to_workspace_relative(table_path, context["workspace_root"])
-    return {"path": spec_path, "analysis": analysis, "input_table_path": table_path}
+        raise RunLifecycleError(f"Analysis spec was not found: {spec_path}")
+    try:
+        document = load_yaml(spec_path, resolve_env=False)
+    except (OSError, ValueError) as exc:
+        raise RunLifecycleError(f"Cannot read analysis spec {spec_path}. {exc}") from exc
+    if not isinstance(document, dict) or not isinstance(document.get("analysis"), dict):
+        raise RunLifecycleError(f"Analysis spec must define an analysis mapping: {spec_path}")
+    if set(document) != {"analysis"}:
+        raise RunLifecycleError("Place all tabular analysis settings inside the analysis mapping.")
+    return {"path": spec_path, **_prepare_tabular_statistics(context["workspace_root"], document["analysis"], reviewed)}
 
 
-def _tabular_analysis_command(*, analysis_spec: dict[str, Any], output_path: str) -> list[str]:
-    analysis = analysis_spec["analysis"]
-    kind = analysis["kind"]
-    command = ["python3", "-m", "research_platform.analysis.cli", "stats", kind, "--table", str(analysis["input_table"]), "--output", output_path]
-    if kind == "correlation":
-        command.extend(["--x", _required_analysis_value(analysis, "x"), "--y", _required_analysis_value(analysis, "y")])
-        command.extend(["--method", str(analysis.get("method") or "pearson")])
-    elif kind == "summary_table":
-        for column in _analysis_list_value(analysis.get("columns")):
-            command.extend(["--column", column])
-    elif kind == "linear_model":
-        command.extend(["--outcome", _required_analysis_value(analysis, "outcome")])
-        for predictor in _analysis_list_value(analysis.get("predictors")):
-            command.extend(["--predictor", predictor])
-    elif kind == "anova":
-        command.extend(["--outcome", _required_analysis_value(analysis, "outcome")])
-        command.extend(["--group", _required_analysis_value(analysis, "group", fallback_key="predictors")])
-    elif kind == "mixed_effects":
-        command.extend(["--outcome", _required_analysis_value(analysis, "outcome")])
-        for predictor in _analysis_list_value(analysis.get("predictors")):
-            command.extend(["--predictor", predictor])
-        group = _normalize_optional_cli_value(str(analysis.get("group", "")))
-        if group:
-            command.extend(["--group", group])
-    return command
+def _statistics_path_value(match: re.Match[str]) -> str:
+    name, _, fallback = match.groups()
+    value = os.environ.get(name, fallback)
+    if not value or value.strip() != value:
+        raise RunLifecycleError(f"Set {name} to a nonempty, unpadded path for analysis.input_table.")
+    return value
 
 
-def _required_analysis_value(analysis: dict[str, Any], key: str, *, fallback_key: str | None = None) -> str:
-    value = analysis.get(key)
-    if value is None and fallback_key is not None:
-        values = _analysis_list_value(analysis.get(fallback_key))
-        value = values[0] if values else None
-    text = _normalize_optional_cli_value(str(value or ""))
-    if text is None:
-        raise SystemExit(json.dumps({"error": f"analysis.{key} is required."}, indent=2))
-    return text
-
-
-def _analysis_list_value(value: Any) -> list[str]:
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
-    text = _normalize_optional_cli_value(str(value or ""))
-    if text is None:
-        return []
-    return [item.strip() for item in text.split(",") if item.strip()]
+def _prepare_tabular_statistics(
+    root: Path, analysis: dict[str, Any], reviewed: remote_run.ReviewedTable | None = None,
+) -> dict[str, Any]:
+    try:
+        from research_platform.analysis.statistics import plan_statistics
+    except ImportError as exc:
+        raise RunLifecycleError("Install research-analysis to plan tabular statistics.") from exc
+    table = analysis.get("input_table")
+    if isinstance(table, str):
+        table = _ENV_PATTERN.sub(_statistics_path_value, table)
+    if not isinstance(table, str) or not table or table.strip() != table or "\0" in table or "${" in table:
+        raise RunLifecycleError("Supply analysis.input_table as a text path without leading or trailing spaces.")
+    try:
+        path = (root / table).resolve(strict=True)
+        if reviewed is None:
+            revision = _tabular_file_revision(path.lstat())
+            source = _stable_regular_file_bytes(path, label="Tabular input table")
+            digest = hashlib.sha256(source).hexdigest()
+        else:
+            # Repeated submission checks compare the full request to the header-checked plan.
+            reviewed.verify(path)
+            revision = reviewed.revision
+            source = None
+            digest = reviewed.digest
+        config, arguments = plan_statistics(source, dict(analysis, input_table=to_workspace_relative(path, root)))
+    except (OSError, RuntimeError) as exc:
+        raise RunLifecycleError("Cannot open analysis.input_table. Check the path and permissions.") from exc
+    except ValueError as exc:
+        raise RunLifecycleError(str(exc)) from exc
+    return {"analysis": config, "input_table_path": path, "digest": digest, "arguments": arguments, "revision": revision}
 
 
 def _run_paths(context: dict[str, Any], run_id: str) -> tuple[Path, Path, Path, Path, Path, Path]:
@@ -13778,135 +13772,6 @@ def _transaction_json_bytes(data: bytes, *, label: str) -> dict[str, Any]:
     return value
 
 
-def _is_finite_json_number(value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except OverflowError:
-        return False
-
-
-def _is_nonnegative_json_integer(value: Any) -> bool:
-    return not isinstance(value, bool) and isinstance(value, int) and value >= 0
-
-
-def _validate_summary_statistic(value: Any) -> bool:
-    if not isinstance(value, dict) or set(value) != {"n", "mean", "std", "min", "max"}:
-        return False
-    if not _is_nonnegative_json_integer(value.get("n")):
-        return False
-    numeric = [value.get(name) for name in ("mean", "std", "min", "max")]
-    if value["n"] == 0:
-        return all(item is None for item in numeric)
-    return (
-        all(_is_finite_json_number(item) for item in numeric)
-        and float(value["std"]) >= 0.0
-        and float(value["min"]) <= float(value["mean"]) <= float(value["max"])
-    )
-
-
-def _validate_tabular_analysis_report_structure(
-    *,
-    report: dict[str, Any],
-    kind: str,
-    config: dict[str, Any],
-    source_reference: str,
-) -> None:
-    if report.get("table") != source_reference:
-        raise TabularOutputTransactionError(
-            "Tabular analysis output conflicts with its reviewed source table."
-        )
-    if kind == "correlation":
-        if (
-            set(report) != {"kind", "method", "x", "y", "n", "r", "table"}
-            or report.get("method") != (config.get("method") or "pearson")
-            or report.get("x") != config.get("x")
-            or report.get("y") != config.get("y")
-            or not _is_nonnegative_json_integer(report.get("n"))
-            or report["n"] < 2
-            or not _is_finite_json_number(report.get("r"))
-            or abs(float(report["r"])) > 1.0
-        ):
-            raise TabularOutputTransactionError("Correlation output has an invalid result contract.")
-        return
-    if kind == "summary_table":
-        columns = _analysis_list_value(config.get("columns"))
-        summaries = report.get("summaries")
-        if (
-            set(report) != {"kind", "columns", "summaries", "table"}
-            or report.get("columns") != columns
-            or not isinstance(summaries, dict)
-            or list(summaries) != columns
-            or not all(_validate_summary_statistic(summaries[column]) for column in columns)
-        ):
-            raise TabularOutputTransactionError("Summary-table output has an invalid result contract.")
-        return
-    if kind == "linear_model":
-        predictors = _analysis_list_value(config.get("predictors"))
-        coefficients = report.get("coefficients")
-        if (
-            set(report) != {"kind", "outcome", "predictors", "n", "coefficients", "table"}
-            or report.get("outcome") != config.get("outcome")
-            or report.get("predictors") != predictors
-            or not _is_nonnegative_json_integer(report.get("n"))
-            or report["n"] <= len(predictors)
-            or not isinstance(coefficients, dict)
-            or set(coefficients) != {"intercept", *predictors}
-            or not all(_is_finite_json_number(value) for value in coefficients.values())
-        ):
-            raise TabularOutputTransactionError("Linear-model output has an invalid result contract.")
-        return
-    if kind == "anova":
-        predictors = _analysis_list_value(config.get("predictors"))
-        group = config.get("group") or (predictors[0] if predictors else None)
-        groups = report.get("groups")
-        if (
-            set(report) != {
-                "kind", "outcome", "group", "n", "groups", "f", "df_between", "df_within", "table"
-            }
-            or report.get("outcome") != config.get("outcome")
-            or report.get("group") != group
-            or not _is_nonnegative_json_integer(report.get("n"))
-            or not isinstance(groups, dict)
-            or len(groups) < 2
-            or not all(isinstance(label, str) and label and _validate_summary_statistic(value) for label, value in groups.items())
-            or not _is_finite_json_number(report.get("f"))
-            or float(report["f"]) < 0.0
-            or not _is_nonnegative_json_integer(report.get("df_between"))
-            or not _is_nonnegative_json_integer(report.get("df_within"))
-        ):
-            raise TabularOutputTransactionError("ANOVA output has an invalid result contract.")
-        return
-    if kind == "mixed_effects":
-        predictors = _analysis_list_value(config.get("predictors"))
-        group = config.get("group")
-        expected_keys = {"kind", "outcome", "predictors", "engine", "n", "table"}
-        if group:
-            expected_keys |= {"group", "groups"}
-        if (
-            set(report) != expected_keys
-            or report.get("outcome") != config.get("outcome")
-            or report.get("predictors") != predictors
-            or report.get("engine") != "summary-only"
-            or not _is_nonnegative_json_integer(report.get("n"))
-            or (group and report.get("group") != group)
-            or (
-                group
-                and (
-                    not isinstance(report.get("groups"), dict)
-                    or not all(
-                        isinstance(label, str) and label and _validate_summary_statistic(value)
-                        for label, value in report["groups"].items()
-                    )
-                )
-            )
-        ):
-            raise TabularOutputTransactionError("Mixed-effects output has an invalid result contract.")
-        return
-    raise TabularOutputTransactionError(f"Unsupported tabular analysis output kind {kind!r}.")
-
-
 def _confirm_tabular_scientific_records(
     *,
     staging: TabularOwnedStaging,
@@ -13969,12 +13834,20 @@ def _validate_tabular_scientific_contract(
         source_reference = config.get("input_table")
         if not isinstance(kind, str) or not isinstance(source_reference, str) or not source_reference:
             raise TabularOutputTransactionError("Tabular analysis provenance is incomplete.")
-        _validate_tabular_analysis_report_structure(
-            report=report,
-            kind=kind,
-            config=config,
-            source_reference=source_reference,
-        )
+        if config.get("kind") != kind:
+            raise TabularOutputTransactionError("Statistics kind differs from the reviewed settings.")
+        source_path = _resolve_reference_path(context["workspace_root"], source_reference)
+        source = _stable_regular_file_bytes(source_path, label="Tabular input table")
+        if hashlib.sha256(source).hexdigest() != manifest["source_digests"]["input_table_sha256"]:
+            raise TabularOutputTransactionError("The reviewed tabular input changed during verification.")
+        try:
+            from research_platform.analysis.statistics import validate_statistics_report
+
+            validate_statistics_report(source, config, report)
+        except ImportError as exc:
+            raise TabularOutputTransactionError("Install research-analysis to verify tabular statistics.") from exc
+        except (ValueError, ArithmeticError) as exc:
+            raise TabularOutputTransactionError(f"Statistics verification failed. {exc}") from exc
         return _confirm_tabular_scientific_records(
             staging=staging,
             specs=specs,

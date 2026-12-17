@@ -53,6 +53,72 @@ The workspace CLI orchestrates these commands:
 - `rp hpc pull --run-id <run_id>`
 - `rp hpc cancel --run-id <run_id>`
 
+### Statistics from one table
+
+Choose what one row represents before running an analysis. Each included row
+has equal weight and `n` counts rows. Repeated observations give that person
+more weight. A person ID alone does not aggregate records or adjust uncertainty.
+For a participant-level analysis, first prepare one appropriate value per person.
+
+Use `rp onboard analysis` and choose `tabular`, or save a specification under
+`config/analysis/` in your project. The analysis name `transaction-manifest`
+is reserved in any capitalization. For example, to describe a measurement
+within each site, put the following in `config/analysis/by-site.yaml` and
+substitute the path and column names from your table.
+
+```yaml
+analysis:
+  kind: grouped_summary
+  input_table: measurements.csv
+  outcome: response
+  group: site
+```
+
+```bash
+rp run plan analysis tabular --project example --analysis by-site --run-id site-summary
+rp run local analysis tabular --project example --analysis by-site --run-id site-summary --execute
+```
+
+Put all settings under `analysis`. Use a workspace-relative or absolute path
+without leading or trailing spaces. Only `input_table` accepts environment
+placeholders such as `${TABLE_DIR}/measurements.csv`. Set each variable to a
+nonempty value or give a fallback for an unset variable, such as
+`${TABLE_DIR:-tables}`. Supply literal, distinct column names, including any
+spaces in the header. Quote names that look like numbers or booleans.
+
+Use a well-formed CSV or tab-delimited TSV or TXT table. Every header must
+be distinct and nonblank. Each record must match the header width and contain
+at least one nonblank cell. Individual cells can be blank as described below.
+
+| Kind | Additional fields | Included rows |
+| --- | --- | --- |
+| `summary_table` | Ordered `columns` | Nonblank values for each column separately. An empty column has `n = 0` and null statistics. |
+| `grouped_summary` | `outcome`, `group` | Both fields present. With no complete rows, `n = 0` and `groups` is empty. |
+| `correlation` | `x`, `y`, optional `method` | At least two complete pairs with both variables varying. Pearson measures linear association by default. Choose `spearman` for ranks. |
+| `linear_model` | `outcome`, ordered `predictors` | At least as many complete rows as coefficients, including the intercept. The predictors and intercept must be linearly independent. |
+| `anova` | `outcome`, `group` | Complete rows from at least two groups. Requires positive residual degrees of freedom (more complete rows than observed groups) and positive pooled within-group variation. |
+
+Selected nonblank measurements must convert to finite binary64 values without
+rounding a nonzero input to zero. Distinct measurements can round to the same
+value before calculation, especially at large offsets. Spearman ranks use
+the original decimal values to distinguish them.
+
+Use YAML block lists for `columns` and `predictors`, with one name per line,
+especially for names containing commas. Replace older comma-separated strings
+with these lists. For one-way ANOVA, move a single legacy predictor to
+`group` and remove `predictors`. Replace `mixed_effects` with
+`grouped_summary` and remove predictors. The old command produced descriptive
+summaries without fitting a mixed model. For an overall summary use
+`summary_table`.
+
+The plan checks the selected names against the header and records the input
+digest. Execution checks row widths and every selected nonblank measurement,
+even when another required cell is blank. Before publishing locally, Core
+recomputes the report from the reviewed table bytes and compares settings,
+counts and results. This checks report integrity. It provides no independent
+statistical validation. See the [package guide](../packages/research-analysis/README.md#statistics-without-a-project)
+for sample dispersion, ranking and numerical limits.
+
 ### Run identity, review, and recovery
 
 

@@ -4,12 +4,13 @@ import argparse
 import json
 import sys
 
-from ._tabular import finite_float, read_json, read_rows, write_json, write_rows
+from ._tabular import finite_float, read_input_bytes, read_json, read_rows, write_json, write_rows
 from .cross_validation import cross_validate_partition_model
 from .prediction import EvaluationSettings, TrainingSettings, evaluate_partition_model, fit_partition_model
 from .prep import apply_standardization_plan, fit_standardization_plan
 from .splits import create_split_manifest, write_split_manifest
-from .statistics import anova_report, correlation_report, linear_model_report, mixed_effects_report, summary_table_report
+from ._statistics import MIGRATION, REPEATED, ROLES
+from .statistics import statistics_report
 
 
 class _Once(argparse.Action):
@@ -185,49 +186,39 @@ def _build_parser() -> argparse.ArgumentParser:
     regression_evaluate.add_argument("--output", required=True, help="Output evaluation report path.")
     regression_evaluate.set_defaults(handler=_run_model_evaluate)
 
-    stats = subparsers.add_parser("stats", help="Statistical analysis operations.")
-    stats_subparsers = stats.add_subparsers(dest="stats_command", required=True)
-
-    correlation = stats_subparsers.add_parser("correlation", help="Compute a Pearson or Spearman correlation.")
-    correlation.add_argument("--table", action=_Once, required=True)
-    correlation.add_argument("--expected-table-sha256", action=_Once)
-    correlation.add_argument("--x", action=_Once, required=True)
-    correlation.add_argument("--y", action=_Once, required=True)
-    correlation.add_argument("--method", action=_Once, choices=("pearson", "spearman"), default="pearson")
-    correlation.add_argument("--output", action=_Once, required=True)
-    correlation.set_defaults(handler=_run_stats_correlation)
-
-    summary = stats_subparsers.add_parser("summary_table", help="Summarize numeric columns.")
-    summary.add_argument("--table", action=_Once, required=True)
-    summary.add_argument("--expected-table-sha256", action=_Once)
-    summary.add_argument("--column", action="append", required=True)
-    summary.add_argument("--output", action=_Once, required=True)
-    summary.set_defaults(handler=_run_stats_summary_table)
-
-    linear_model = stats_subparsers.add_parser("linear_model", help="Fit a small ordinary least-squares model.")
-    linear_model.add_argument("--table", action=_Once, required=True)
-    linear_model.add_argument("--expected-table-sha256", action=_Once)
-    linear_model.add_argument("--outcome", action=_Once, required=True)
-    linear_model.add_argument("--predictor", action="append", required=True)
-    linear_model.add_argument("--output", action=_Once, required=True)
-    linear_model.set_defaults(handler=_run_stats_linear_model)
-
-    anova = stats_subparsers.add_parser("anova", help="Compute a one-way ANOVA summary.")
-    anova.add_argument("--table", action=_Once, required=True)
-    anova.add_argument("--expected-table-sha256", action=_Once)
-    anova.add_argument("--outcome", action=_Once, required=True)
-    anova.add_argument("--group", action=_Once, required=True)
-    anova.add_argument("--output", action=_Once, required=True)
-    anova.set_defaults(handler=_run_stats_anova)
-
-    mixed = stats_subparsers.add_parser("mixed_effects", help="Render a grouped mixed-effects-ready summary.")
-    mixed.add_argument("--table", action=_Once, required=True)
-    mixed.add_argument("--expected-table-sha256", action=_Once)
-    mixed.add_argument("--outcome", action=_Once, required=True)
-    mixed.add_argument("--predictor", action="append", default=[])
-    mixed.add_argument("--group", action=_Once)
-    mixed.add_argument("--output", action=_Once, required=True)
-    mixed.set_defaults(handler=_run_stats_mixed_effects)
+    weighting = (
+        "Each included row has equal weight. n counts rows. A person ID does not aggregate "
+        "observations or adjust uncertainty. Choose the unit of analysis before running."
+    )
+    stats = subparsers.add_parser("stats", help="Row-level statistics.", description=weighting)
+    choices = stats.add_subparsers(dest="stats_command", required=True)
+    descriptions = {
+        "correlation": "Use complete pairs. Omit a pair when either measurement is blank.",
+        "summary_table": "Summarize each column separately, omitting blanks.",
+        "linear_model": "Fit ordinary least squares on complete rows.",
+        "anova": "Compute a one-way ANOVA on complete outcome and group rows.",
+        "grouped_summary": "Summarize the outcome by group, omitting rows with a blank outcome or group.",
+    }
+    for kind, roles in ROLES.items():
+        description = descriptions[kind]
+        command = choices.add_parser(
+            kind, help=description, description=f"{description} {weighting}", allow_abbrev=False,
+        )
+        command.add_argument("--table", action=_Once, required=True)
+        command.add_argument("--expected-table-sha256", action=_Once)
+        command.add_argument("--output", action=_Once, required=True)
+        for role in roles:
+            command.add_argument(
+                "--" + REPEATED.get(role, role), dest=role,
+                action="append" if role in REPEATED else _Once, required=True,
+                help="Exact column name. Repeat in order." if role in REPEATED else "Exact column name.",
+            )
+        if kind == "correlation":
+            command.add_argument(
+                "--method", action=_Once, choices=("pearson", "spearman"), default=argparse.SUPPRESS,
+                help="Correlation method (default pearson).",
+            )
+        command.set_defaults(handler=_run_stats)
     return parser
 
 
@@ -367,66 +358,18 @@ def _run_model_evaluate(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_stats_correlation(args: argparse.Namespace) -> int:
+def _run_stats(args: argparse.Namespace) -> int:
     try:
-        _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
-        report = correlation_report(rows, x_column=args.x, y_column=args.y, method=args.method)
-        report["table"] = args.table
-        write_json(args.output, report)
-        print(json.dumps({"written": args.output, "r": report["r"]}, indent=2))
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    return 0
-
-
-def _run_stats_summary_table(args: argparse.Namespace) -> int:
-    try:
-        _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
-        report = summary_table_report(rows, columns=list(args.column))
-        report["table"] = args.table
-        write_json(args.output, report)
-        print(json.dumps({"written": args.output, "columns": args.column}, indent=2))
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    return 0
-
-
-def _run_stats_linear_model(args: argparse.Namespace) -> int:
-    try:
-        _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
-        report = linear_model_report(rows, outcome=args.outcome, predictors=list(args.predictor))
-        report["table"] = args.table
-        write_json(args.output, report)
-        print(json.dumps({"written": args.output, "n": report["n"]}, indent=2))
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    return 0
-
-
-def _run_stats_anova(args: argparse.Namespace) -> int:
-    try:
-        _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
-        report = anova_report(rows, outcome=args.outcome, group=args.group)
-        report["table"] = args.table
-        write_json(args.output, report)
-        print(json.dumps({"written": args.output, "f": report["f"]}, indent=2))
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    return 0
-
-
-def _run_stats_mixed_effects(args: argparse.Namespace) -> int:
-    try:
-        _, rows = read_rows(args.table, expected_sha256=args.expected_table_sha256)
-        report = mixed_effects_report(rows, outcome=args.outcome, predictors=list(args.predictor), group=args.group)
-        report["table"] = args.table
-        write_json(args.output, report)
-        print(json.dumps({"written": args.output, "engine": report["engine"]}, indent=2))
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        kind = args.stats_command
+        config = {key: getattr(args, key) for key in ROLES[kind]}
+        if hasattr(args, "method"):
+            config["method"] = args.method
+        source = read_input_bytes(args.table, expected_sha256=args.expected_table_sha256)
+        report = statistics_report(source, dict(config, kind=kind, input_table=args.table))
+        write_json(args.output, report, sort_keys=False)
+        metric = {"correlation": "r", "summary_table": "columns", "anova": "f"}.get(kind, "n")
+        print(json.dumps({"written": args.output, metric: report[metric]}, indent=2))
+    except (ValueError, ArithmeticError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     return 0
@@ -434,6 +377,9 @@ def _run_stats_mixed_effects(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:2] == ["stats", "mixed_effects"]:
+        parser.error(MIGRATION)
     args = parser.parse_args(argv)
     if args.command == "split" and "stratify_bin_count" in args._supplied and args.strategy != "stratified_binned":
         parser.error("--stratify-bin-count requires --strategy stratified_binned")

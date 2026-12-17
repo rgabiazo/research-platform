@@ -92,24 +92,32 @@ def read_input_bytes(path: str | Path, *, expected_sha256: str | None = None) ->
     return payload
 
 
-def _rows_from_bytes(
+def _table_records(
     payload: bytes, *, path: str | Path, delimiter: str | None = None
-) -> tuple[list[str], list[dict[str, str]]]:
+) -> Iterator[list[str]]:
+    """Yield the validated header, then complete records in source order."""
     if delimiter is None:
         delimiter = infer_delimiter(path)
-    rows = []
     with io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8", newline="") as stream:
         reader = csv.reader(stream, delimiter=delimiter, strict=True)
         try:
             names = next(reader, [])
             validate_header(names)
+            yield names
             for number, values in enumerate(reader, 1):
                 if len(values) != len(names) or not any(value.strip() for value in values):
                     raise ValueError(f"Blank row or incorrect number of fields at data row {number}.")
-                rows.append(dict(zip(names, values, strict=True)))
+                yield values
         except (csv.Error, ValueError) as exc:
             raise ValueError(f"Invalid input table {path}. {exc}") from exc
-    return names, rows
+
+
+def _rows_from_bytes(
+    payload: bytes, *, path: str | Path, delimiter: str | None = None
+) -> tuple[list[str], list[dict[str, str]]]:
+    records = _table_records(payload, path=path, delimiter=delimiter)
+    names = next(records)
+    return names, [dict(zip(names, values, strict=True)) for values in records]
 
 
 def read_rows(
@@ -215,10 +223,10 @@ def _json_from_bytes(payload: bytes, *, path: str | Path) -> dict[str, Any]:
     return result
 
 
-def write_json(path: str | Path, payload: dict[str, Any]) -> Path:
+def write_json(path: str | Path, payload: dict[str, Any], *, sort_keys: bool = True) -> Path:
     json_path = Path(path)
     with _new_output(json_path) as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True, allow_nan=False)
+        json.dump(payload, handle, indent=2, sort_keys=sort_keys, allow_nan=False)
         handle.write("\n")
     return json_path
 

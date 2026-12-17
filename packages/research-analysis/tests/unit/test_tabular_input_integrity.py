@@ -629,7 +629,7 @@ def test_verified_input_rejects_malformed_digest(tmp_path: Path, expected_sha256
         ["stats", "summary_table", "--column", "x"],
         ["stats", "linear_model", "--outcome", "target", "--predictor", "x"],
         ["stats", "anova", "--outcome", "x", "--group", "target"],
-        ["stats", "mixed_effects", "--outcome", "target", "--predictor", "x"],
+        ["stats", "grouped_summary", "--outcome", "target", "--group", "x"],
     ],
 )
 def test_every_scoped_table_reader_rejects_digest_mismatch_before_output(
