@@ -131,6 +131,27 @@ def _workflow_doc(
     }
 
 
+def test_inline_adjusted_qc_requires_participants_without_requiring_finer_keys():
+    doc = _workflow_doc(missing_strategy="allow")
+    rows = _partial_rows()
+    rows[0]["participant-id"] = None
+    result = run_tabular_association_adjusted(doc, source_rows_by_id={"source-alpha": rows})
+    summary = result.input_qc_summary_rows[0]
+    assert summary["status"] == "error" and summary["missingness_error_count"] == 1
+    assert any("participant-id" in error for error in summary["errors"])
+
+
+def test_adjusted_qc_rejects_invalid_custom_key_regardless_of_duplicate_policy():
+    doc = _workflow_doc()
+    doc["duplicate_subject_policy"] = {"strategy": "allow", "key_columns": ["group-alpha"]}
+    rows = _partial_rows()
+    rows[0]["group-alpha"] = {"ambiguous": True}
+    result = run_tabular_association_adjusted(doc, source_rows_by_id={"source-alpha": rows})
+    assert result.input_qc_summary_rows[0]["load_status"] == "error"
+    assert any("group-alpha" in message for message in result.errors)
+    assert not result.valid
+
+
 def _partial_rows() -> list[dict[str, object]]:
     return [
         {"participant-id": "participant-a", "outcome-alpha": "12", "predictor-alpha": "-4", "covariate-alpha": "0"},

@@ -119,6 +119,23 @@ def _workflow_doc(
     }
 
 
+def test_inline_qc_requires_selected_key_components_outside_schema():
+    doc = _workflow_doc(missing_strategy="allow")
+    doc["duplicate_subject_policy"] = {"strategy": "allow", "key_columns": ["participant-id", "trial"]}
+    result = run_tabular_association_correlations(doc, source_rows_by_id={"source-alpha": _clean_rows()})
+    summary = result.input_qc_summary_rows[0]
+    assert summary["status"] == "error" and summary["missingness_error_count"] == 1
+    assert any("trial" in error for error in summary["errors"])
+
+
+def test_inline_qc_checks_exact_numeric_participant_keys():
+    rows = _clean_rows()
+    for i, row in enumerate(rows):
+        row["participant-id"] = 1.0 if i == 0 else i
+    result = run_tabular_association_correlations(_workflow_doc(), source_rows_by_id={"source-alpha": rows})
+    assert result.input_qc_summary_rows[0]["duplicate_error_count"] >= 1
+
+
 def _clean_rows() -> list[dict[str, object]]:
     return [
         {

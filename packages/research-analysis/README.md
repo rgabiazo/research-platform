@@ -702,6 +702,47 @@ records or statistics. Numeric QC checks bounds and integrality before
 rounding can hide violations. Values that overflow or round from nonzero
 to zero in floating-point conversion are invalid measurements.
 
+### Participant and repeated-measures keys
+
+Use one representation per identifier column across the source, including
+participant, session, visit, custom duplicate, repeated-unit and cluster
+keys. Supply nonblank text or finite numbers. Booleans, containers and
+mixed text and numeric IDs fail loading. Convert mixed columns consistently
+before loading and check each conversion against the original identifiers.
+Text matches exactly, including surrounding spaces. Blank text and nulls
+are missing. Text `01`, `1` and `1.0` remain distinct. Numeric `1` and
+`1.0` match, as do signed zeros. CSV and TSV fields arrive as text.
+For every observation, supply the participant ID and all columns selected
+in `duplicate_subject_policy.key_columns`. Missing components produce
+`missing_observation_key` errors even for nullable or undeclared columns.
+
+For `repeated_measures` and `mixed_model`, use
+`run_tabular_association_repeated_measures_design_qc` to inspect the
+observed design. Declare the complete observation key in `unit_columns`,
+including the participant and any visit or trial identifiers needed to
+distinguish rows. Omitting `unit_columns` uses the participant and any
+declared session and timepoint columns. Each component is compared
+separately. Read multi-column duplicate labels as JSON arrays. Cluster
+counts include only distinct complete tuples. Check `missing_cluster_keys`
+for the number of rows with incomplete cluster labels.
+
+Use one type per within-participant factor. Numeric and text levels follow
+the identifier rules. If a factor is also a key, invalid types stop loading.
+Check `source_load_rows` for the column to correct. Other factors can also
+use boolean levels. For these factors, mixed types, containers and nonfinite
+numbers produce `invalid_repeated_factor` errors. Check `factor_summary_rows`
+for level and participant counts. Invalid factors have no level summary.
+
+In `design_summary_rows`, `balanced_design` requires equal observation totals
+and equal counts per level of each declared within-participant factor across
+participants. Counterbalanced orders can satisfy this check. When false,
+inspect `qc_rows` for `imbalanced_repeated_design` (unequal counts) or
+`repeated_design_not_assessable` (empty input, incomplete or duplicate
+observation keys, missing participants, or missing or invalid factors).
+The latter sets `imbalance_indicator` to `not_assessable`. These marginal
+counts cannot establish complete factor combinations, coverage of
+unobserved levels or model estimability. The checker fits no model.
+
 ## Publishing adjusted association rows
 
 Give each hypothesis a stable text identifier before running

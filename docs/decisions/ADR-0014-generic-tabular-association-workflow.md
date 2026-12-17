@@ -148,6 +148,36 @@ floating-point calculations still round to binary64. Conversion rejects
 overflow and nonzero decimals that would round to zero. The source
 loader does not assign categorical codes or change missing-data policy.
 
+### Observation identity and repeated designs
+
+Association source loading checks active identifier columns before
+record serialization. Each column uses either exact text or finite
+numeric identifiers. Numeric equality uses exact decimals, with the
+shortest decimal spelling for record floats. This keeps numeric aliases
+together while preserving distinct textual spellings. Nulls and blank
+text remain missing. Composite identifiers compare as tuples so a
+delimiter in one component cannot change the grouping. The duplicate
+policy applies after these checks. QC requires the participant ID and
+each selected duplicate key component on every observation, even when
+the schema permits missing values. The repeated design uses the declared
+`unit_columns` or, by default, the participant and any declared session
+and timepoint columns.
+
+Repeated-measures and mixed-model design QC compare observation totals
+and marginal counts by observed level for each within-participant factor.
+This admits counterbalanced sequences while detecting unequal replication.
+Between-participant factors stay outside this comparison. Empty input,
+incomplete participant or observation keys, duplicate observation keys
+and missing or invalid repeated factor values prevent assessment. Each
+factor uses a single type with the same numeric or text equality rules.
+Non-key factors can also use boolean levels. When `design_summary_rows`
+reports false for balance, `repeated_design_not_assessable` in `qc_rows`
+distinguishes unavailable evidence from unequal counts. Valid factor
+counts remain in `factor_summary_rows`. Distinct complete cluster tuples
+are counted separately. The check does not establish
+factorial completeness, independence or estimability. See the
+[key and balance guidance](../../packages/research-analysis/README.md#participant-and-repeated-measures-keys).
+
 ## Correction identity
 
 An association and correction must share a unique, same-named identifier

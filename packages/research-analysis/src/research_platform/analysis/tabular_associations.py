@@ -3396,7 +3396,11 @@ class RepeatedMeasuresFactorSummaryRow(_TabularQcRowMixin):
         object.__setattr__(self, "method_name", _non_empty_text(self.method_name, field_name="method_name"))
         object.__setattr__(self, "factor_column", _non_empty_text(self.factor_column, field_name="factor_column"))
         object.__setattr__(self, "level_count", int(self.level_count))
-        object.__setattr__(self, "levels", _text_tuple(self.levels, field_name="levels"))
+        # Observed labels must match the exact keys in both count mappings.
+        levels = (self.levels,) if isinstance(self.levels, str) else tuple(self.levels)
+        if any(not isinstance(level, str) or not level.strip() for level in levels):
+            raise ValueError("Observed levels must be nonblank strings.")
+        object.__setattr__(self, "levels", levels)
         object.__setattr__(
             self,
             "observations_by_level",
@@ -5871,12 +5875,18 @@ def run_tabular_association_repeated_measures_design_qc(
     for source in workflow.sources:
         if source.source_id not in source_ids_to_load:
             continue
+        plans = [plan for plan in model_plan_rows if plan.source_id == source.source_id]
+        columns = _repeated_design_columns_from_plan_rows(workflow, source, plans)
+        factor_types: dict[str, str | None] = dict.fromkeys(columns["repeated_factor_columns"])
         loaded_source = _load_qc_source(
             workflow=workflow,
             source=source,
             source_rows_by_id=rows_by_id,
             inventory_spec=spec_by_id.get(source.source_id),
+            model_plan_rows=plans,
+            factor_types=factor_types,
         )
+        loaded_source["invalid_factors"] = {column for column, kind in factor_types.items() if kind == "invalid"}
         loaded_by_id[source.source_id] = loaded_source
         source_inventory_rows.append(_source_inventory_row(workflow, source, loaded_source))
         source_load_rows.append(_source_load_row(workflow, source, loaded_source))
@@ -9339,14 +9349,7 @@ def _repeated_measures_model_plan_rows(workflow: TabularAssociationWorkflowSpec)
                         *(factor.column_name for factor in model_design.within_subject_factors if factor.column_name),
                     )
                 )
-                cluster_columns = _metadata_text_values(
-                    method.metadata,
-                    repeated_metadata,
-                    keys=("cluster_columns", "cluster_column", "cluster", "clusters", "cluster_ids"),
-                )
-                cluster_columns = _unique_texts(
-                    (*cluster_columns, *(cluster.column_name for cluster in model_design.cluster_terms if cluster.column_name))
-                )
+                cluster_columns = _cluster_columns(method, repeated_metadata, model_design)
                 fixed_effect_metadata = _metadata_subset(
                     method.metadata,
                     keys=("fixed_effects", "fixed_effect_terms", "fixed_effect_metadata", "fixed_effect_term_ids"),
@@ -9615,6 +9618,16 @@ def _repeated_measures_factor_columns(
         )
     )
     return _unique_texts(factor_columns)
+
+
+def _cluster_columns(
+    method: AssociationMethodSpec, repeated_metadata: Mapping[str, Any], design: ModelDesignMetadataSpec,
+) -> tuple[str, ...]:
+    columns = _metadata_text_values(
+        method.metadata, repeated_metadata,
+        keys=("cluster_columns", "cluster_column", "cluster", "clusters", "cluster_ids"),
+    )
+    return _unique_texts((*columns, *(term.column_name for term in design.cluster_terms if term.column_name)))
 
 
 def _metadata_text_values(
@@ -10654,6 +10667,14 @@ def _repeated_measures_design_rows_for_method_source(
 
     qc_rows: list[RepeatedMeasuresDesignQcRow] = []
     missing_required_messages: list[str] = []
+    invalid_factors = loaded_source["invalid_factors"].intersection(repeated_factor_columns)
+    for column in sorted(invalid_factors):
+        message = f"Repeated factor {column!r} must contain only text, only booleans or only finite numbers."
+        qc_rows.append(_repeated_design_qc_row(
+            workflow=workflow, source_id=source.source_id, method=method,
+            status="error", code="invalid_repeated_factor", message=message,
+            row_count=len(rows), errors=(message,), metadata={"column_name": column},
+        ))
     if rows:
         for column_name, roles in required_columns_by_role.items():
             if column_name in observed_columns:
@@ -10686,13 +10707,23 @@ def _repeated_measures_design_rows_for_method_source(
     missing_subject_count = _missing_column_value_count(rows, subject_id_column)
     missing_repeated_key_count = _missing_repeated_key_count(rows, repeated_unit_columns)
     duplicate_count, duplicate_keys = _duplicate_repeated_unit_count(rows, repeated_unit_columns)
-    cluster_count = _cluster_count(rows, cluster_columns)
+    cluster_count, missing_clusters = _cluster_count(rows, cluster_columns)
     balanced_design, imbalance_indicator = _repeated_design_balance(
         rows,
         subject_id_column=subject_id_column,
         factor_columns=repeated_factor_columns,
         participant_counts=participant_counts,
+        incomplete_keys=bool(missing_subject_count or missing_repeated_key_count or duplicate_count or invalid_factors),
     )
+
+    if missing_clusters:
+        message = f"Missing cluster identifiers in {missing_clusters} rows. Only complete cluster keys were counted."
+        qc_rows.append(_repeated_design_qc_row(
+            workflow=workflow, source_id=source.source_id, method=method,
+            status="warning", code="missing_cluster_keys", message=message,
+            row_count=len(rows), participant_count=participant_count, warnings=(message,),
+            metadata={"cluster_columns": cluster_columns, "missing_count": missing_clusters},
+        ))
 
     if not rows:
         message = "empty_source_rows: source has zero rows for repeated-measures design QC."
@@ -10789,15 +10820,20 @@ def _repeated_measures_design_rows_for_method_source(
                 warnings=(message,),
             )
         )
-    if not balanced_design and rows:
-        message = f"imbalanced_repeated_design: {imbalance_indicator or 'repeated observations are imbalanced'}."
+    if not balanced_design:
+        if imbalance_indicator == "not_assessable":
+            code = "repeated_design_not_assessable"
+            message = "Assessing balance requires observations, complete unique repeated keys and complete factor levels."
+        else:
+            code = "imbalanced_repeated_design"
+            message = f"Unequal observed participant counts for {imbalance_indicator}."
         qc_rows.append(
             _repeated_design_qc_row(
                 workflow=workflow,
                 source_id=source.source_id,
                 method=method,
                 status="warning",
-                code="imbalanced_repeated_design",
+                code=code,
                 message=message,
                 row_count=len(rows),
                 participant_count=participant_count,
@@ -10812,7 +10848,7 @@ def _repeated_measures_design_rows_for_method_source(
         method=method,
         rows=rows,
         subject_id_column=subject_id_column,
-        factor_columns=repeated_factor_columns,
+        factor_columns=tuple(c for c in repeated_factor_columns if c not in invalid_factors),
     )
     status = "error" if any(row.status == "error" for row in qc_rows) else (
         "warning" if any(row.status in {"warning", "deferred"} for row in qc_rows) else "ok"
@@ -10952,8 +10988,7 @@ def _participant_observation_counts(
         value = row.get(subject_id_column)
         if _is_missing_value(value):
             continue
-        participant_id = _safe_value_repr(value)
-        counts[participant_id] = counts.get(participant_id, 0) + 1
+        counts[value] = counts.get(value, 0) + 1
     return counts
 
 
@@ -10975,28 +11010,28 @@ def _duplicate_repeated_unit_count(
 ) -> tuple[int, tuple[str, ...]]:
     if not repeated_unit_columns:
         return 0, ()
-    counts: dict[str, int] = {}
+    counts: dict[tuple[str, ...], int] = {}
     for row in rows:
-        values = tuple(row.get(column) for column in repeated_unit_columns)
-        if any(_is_missing_value(value) for value in values):
-            continue
-        key = _key_value_repr(values)
-        counts[key] = counts.get(key, 0) + 1
-    duplicate_keys = tuple(key for key, count in counts.items() if count > 1)
+        key = tuple(row.get(column) for column in repeated_unit_columns)
+        if not any(_is_missing_value(value) for value in key):
+            counts[key] = counts.get(key, 0) + 1
+    duplicate_keys = tuple(_key_value_repr(key) for key, count in counts.items() if count > 1)
     duplicate_count = sum(count - 1 for count in counts.values() if count > 1)
     return duplicate_count, duplicate_keys
 
 
-def _cluster_count(rows: Sequence[Mapping[str, Any]], cluster_columns: Sequence[str]) -> int:
+def _cluster_count(rows: Sequence[Mapping[str, Any]], cluster_columns: Sequence[str]) -> tuple[int, int]:
     if not cluster_columns:
-        return 0
-    clusters: set[str] = set()
+        return 0, 0
+    clusters: set[tuple[str, ...]] = set()
+    missing = 0
     for row in rows:
         values = tuple(row.get(column) for column in cluster_columns)
         if any(_is_missing_value(value) for value in values):
+            missing += 1
             continue
-        clusters.add(_key_value_repr(values))
-    return len(clusters)
+        clusters.add(values)
+    return len(clusters), missing
 
 
 def _repeated_design_balance(
@@ -11005,26 +11040,25 @@ def _repeated_design_balance(
     subject_id_column: str | None,
     factor_columns: Sequence[str],
     participant_counts: Mapping[str, int],
+    incomplete_keys: bool,
 ) -> tuple[bool, str | None]:
-    if not rows or not participant_counts:
-        return True, None
+    if not rows or not subject_id_column or incomplete_keys:
+        return False, "not_assessable"
     indicators: list[str] = []
     if len(set(participant_counts.values())) > 1:
         indicators.append("observation_count_by_participant")
-    if subject_id_column:
-        for factor_column in factor_columns:
-            level_sets: dict[str, tuple[str, ...]] = {}
-            for row in rows:
-                participant_value = row.get(subject_id_column)
-                factor_value = row.get(factor_column)
-                if _is_missing_value(participant_value) or _is_missing_value(factor_value):
-                    continue
-                participant_id = _safe_value_repr(participant_value)
-                current = set(level_sets.get(participant_id, ()))
-                current.add(_safe_value_repr(factor_value))
-                level_sets[participant_id] = tuple(sorted(current))
-            if level_sets and len({levels for levels in level_sets.values()}) > 1:
-                indicators.append(f"levels_by_participant:{factor_column}")
+    for factor_column in factor_columns:
+        counts = {person: {} for person in participant_counts}
+        for row in rows:
+            value = row.get(factor_column)
+            if _is_missing_value(value):
+                return False, "not_assessable"
+            level = _safe_value_repr(value)
+            person_counts = counts[row[subject_id_column]]
+            person_counts[level] = person_counts.get(level, 0) + 1
+        reference = next(iter(counts.values()))
+        if any(levels != reference for levels in counts.values()):
+            indicators.append(f"level_counts_by_participant:{factor_column}")
     if indicators:
         return False, ",".join(indicators)
     return True, None
@@ -11054,7 +11088,7 @@ def _repeated_factor_summary_rows(
             if subject_id_column:
                 participant_value = row.get(subject_id_column)
                 if not _is_missing_value(participant_value):
-                    participants_by_level_sets.setdefault(level, set()).add(_safe_value_repr(participant_value))
+                    participants_by_level_sets.setdefault(level, set()).add(participant_value)
         levels = tuple(observations_by_level.keys())
         participants_by_level = {level: len(participants_by_level_sets.get(level, set())) for level in levels}
         warnings: list[str] = []
@@ -13838,6 +13872,8 @@ def _coerce_row_source_records(
     row_source: Any,
     *,
     spec: TabularAssociationRowSourceAdapterSpec,
+    key_columns: Sequence[str] = (),
+    factor_types: dict[str, str | None] | None = None,
 ) -> TabularAssociationRowSourceResult:
     row_source_kind = SOURCE_KIND_UNSUPPORTED
     errors: tuple[str, ...] = ()
@@ -13848,7 +13884,7 @@ def _coerce_row_source_records(
         columns = _row_source_columns(row_source)
         row_source_kind, row_values, errors = _row_source_values(row_source)
         if not errors:
-            records = _records_from_row_values(row_values, columns)
+            records = _records_from_row_values(row_values, columns, key_columns, factor_types)
             if spec.include_input_row_index:
                 if any(spec.input_row_index_field == name.strip() for name in columns):
                     collision = True
@@ -14045,10 +14081,14 @@ def _row_source_columns(row_source: Any) -> dict[str, Any]:
     return dict(zip(names, labels, strict=True))
 
 
-def _records_from_row_values(row_values: Any, columns: dict[str, Any]) -> tuple[dict[str, Any], ...]:
+def _records_from_row_values(
+    row_values: Any, columns: dict[str, Any], key_columns: Sequence[str],
+    factor_types: dict[str, str | None] | None,
+) -> tuple[dict[str, Any], ...]:
     if row_values is None or isinstance(row_values, (str, bytes, Mapping)):
         raise ValueError("Expected an iterable of records.")
     rows: list[dict[str, Any]] = []
+    key_types: dict[str, str | None] = dict.fromkeys(key_columns)
     for index, row in enumerate(row_values, start=1):
         try:
             if not isinstance(row, Mapping):
@@ -14061,13 +14101,18 @@ def _records_from_row_values(row_values: Any, columns: dict[str, Any]) -> tuple[
                     row = to_dict()
                     if not isinstance(row, Mapping):
                         raise ValueError("to_dict() did not return a mapping")
-            rows.append(_json_safe_record_mapping(row, columns))
+            rows.append(_json_safe_record_mapping(row, columns, key_types, factor_types))
         except Exception as exc:
             raise ValueError(f"unsupported row {index}: {exc}") from exc
     return tuple(rows)
 
 
-def _json_safe_record_mapping(value: Mapping[Any, Any], columns: dict[str, Any] | None = None) -> dict[str, Any]:
+def _json_safe_record_mapping(
+    value: Mapping[Any, Any],
+    columns: dict[str, Any] | None = None,
+    key_types: dict[str, str | None] | None = None,
+    factor_types: dict[str, str | None] | None = None,
+) -> dict[str, Any]:
     record: dict[str, Any] = {}
     for key, item in value.items():
         name = str(key)
@@ -14077,7 +14122,12 @@ def _json_safe_record_mapping(value: Mapping[Any, Any], columns: dict[str, Any] 
             original = columns.setdefault(name, key)
             if original is not key and (type(original) is not type(key) or original != key):
                 raise ValueError(f"Distinct column labels map to the same name {name!r}.")
-        record[name] = _row_source_json_safe(item)
+        if key_types and name in key_types:
+            record[name] = _observed_label(item, name, key_types)
+        elif factor_types and name in factor_types:
+            record[name] = _observed_label(item, name, factor_types, factor=True)
+        else:
+            record[name] = _row_source_json_safe(item)
     return record
 
 
@@ -14211,19 +14261,74 @@ def _planned_source_inventory_rows(
     return tuple(rows)
 
 
+def _observed_label(
+    value: Any, column: str, types: dict[str, str | None], *, factor: bool = False,
+) -> str | None:
+    """Check active keys and factors before serialization can erase their type."""
+    if _is_missing_value(value):
+        return None
+    if isinstance(value, str):
+        kind, label = "text", value
+    elif factor and isinstance(value, bool):
+        kind, label = "boolean", "true" if value else "false"
+    else:
+        number = _qc_decimal(value) if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool) else None
+        kind = "numeric"
+        label = _decimal_key_label(number) if number is not None and number.is_finite() else None
+    if label is None or types[column] not in (None, kind):
+        if factor:
+            types[column] = "invalid"
+            return None
+        raise ValueError(f"Use only text or only finite numbers in identifier column {column!r}.")
+    types[column] = kind
+    return label
+
+
+def _decimal_key_label(value: Decimal) -> str:
+    # Decimal.normalize() can round long keys under the caller's precision.
+    if not value:
+        return "0"
+    sign, digits, exponent = value.as_tuple()
+    end = len(digits)
+    while digits[end - 1] == 0:
+        end -= 1
+    exact = Decimal((sign, digits[:end], exponent + len(digits) - end))
+    return format(exact, "f") if -6 <= exact.adjusted() < 21 else str(exact)
+
+
 def _load_qc_source(
     *,
     workflow: TabularAssociationWorkflowSpec,
     source: TabularSourceSpec,
     source_rows_by_id: Mapping[str, Any],
     inventory_spec: TabularSourceInventorySpec | None,
+    model_plan_rows: Sequence[RepeatedMeasuresModelPlanRow] = (),
+    factor_types: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
     required = inventory_spec.required if inventory_spec is not None else True
     source_format = _source_format(source, inventory_spec)
     path = _source_path(source, inventory_spec)
+    schema = source.schema
+    keys = [
+        schema.subject_id_column, schema.session_column, schema.timepoint_column,
+        *workflow.duplicate_subject_policy.key_columns,
+    ]
+    repeated = workflow.repeated_measures
+    if repeated is not None and repeated.source_id == source.source_id:
+        keys.extend((repeated.subject_id_column, repeated.session_column, repeated.timepoint_column, *repeated.unit_columns))
+        if not model_plan_rows:
+            for method in _repeated_measures_methods(workflow):
+                design, _ = _safe_model_design_metadata_for_method(method=method, repeated_metadata=repeated.metadata)
+                keys.extend(_cluster_columns(method, repeated.metadata, design))
+            keys.extend(_metadata_text_values(repeated.metadata, keys=("cluster_columns", "cluster_column", "cluster", "clusters")))
+    for plan in model_plan_rows:
+        if plan.source_id == source.source_id:
+            keys.extend(plan.cluster_columns)
+    key_columns = tuple(name for name in keys if name)
     if source.source_id in source_rows_by_id:
         return _load_in_memory_qc_source(
-            workflow=workflow,
+            key_columns=key_columns,
+            factor_types=factor_types,
             source=source,
             source_rows=source_rows_by_id[source.source_id],
             source_format=source_format,
@@ -14266,6 +14371,8 @@ def _load_qc_source(
         )
     return _load_file_qc_source(
         source=source,
+        key_columns=key_columns,
+        factor_types=factor_types,
         source_format=source_format,
         path=path,
         row_key=_source_row_key(source, inventory_spec),
@@ -14275,18 +14382,20 @@ def _load_qc_source(
 
 def _load_in_memory_qc_source(
     *,
-    workflow: TabularAssociationWorkflowSpec,
+    key_columns: Sequence[str],
+    factor_types: dict[str, str | None] | None,
     source: TabularSourceSpec,
     source_rows: Any,
     source_format: str | None,
     path: str | None,
     required: bool,
 ) -> dict[str, Any]:
-    del workflow
-    adapter_result = coerce_tabular_association_records(
-        source_rows,
+    spec = plan_tabular_association_row_source_adapter(
         requested_backend=source.backend,
         metadata={"source_id": source.source_id, "row_source": "source_rows_by_id"},
+    )
+    adapter_result = _coerce_row_source_records(
+        source_rows, spec=spec, key_columns=key_columns, factor_types=factor_types,
     )
     errors = [f"In-memory rows for source {source.source_id!r}: {error}" for error in adapter_result.errors]
     rows = adapter_result.records
@@ -14330,6 +14439,8 @@ def _load_in_memory_qc_source(
 def _load_file_qc_source(
     *,
     source: TabularSourceSpec,
+    key_columns: Sequence[str],
+    factor_types: dict[str, str | None] | None,
     source_format: str,
     path: str,
     row_key: str | None,
@@ -14345,6 +14456,14 @@ def _load_file_qc_source(
             if row_key is not None:
                 provenance["row_key"] = row_key
             rows, observed_columns = _read_json_rows(payload, row_key=row_key)
+            key_types: dict[str, str | None] = dict.fromkeys(key_columns)
+            for row in rows:
+                for column in key_types:
+                    if column in row:
+                        row[column] = _observed_label(row[column], column, key_types)
+                for column in factor_types or ():
+                    if column in row and column not in key_types:
+                        row[column] = _observed_label(row[column], column, factor_types, factor=True)
         else:
             if row_key is not None:
                 raise ValueError("row_key requires a JSON object source.")
@@ -14788,22 +14907,33 @@ def _missingness_rows_for_source(
     source_rows = tuple(loaded_source["rows"])
     total_count = len(source_rows)
     rows: list[TabularMissingnessRow] = []
-    for column in source.schema.columns:
+    keys = _unique_texts((source.schema.subject_id_column, *workflow.duplicate_subject_policy.key_columns))
+    columns = {column.column_name: column for column in source.schema.columns}
+    if total_count:
+        for name in keys:
+            if name not in columns:
+                columns[name] = ColumnSpec(column_name=name)
+    for column in columns.values():
         missing_count = sum(1 for row in source_rows if _is_missing_value(row.get(column.column_name)))
         nonmissing_count = total_count - missing_count
-        status, code, message = _missingness_status(
-            column=column,
-            missing_count=missing_count,
-            total_count=total_count,
-            policy=workflow.missing_data_policy,
-        )
+        key = column.column_name in keys
+        if key and missing_count:
+            status, code = "error", "missing_observation_key"
+            message = f"Source {source.source_id!r} has {missing_count} rows missing key column {column.column_name!r}."
+        else:
+            status, code, message = _missingness_status(
+                column=column,
+                missing_count=missing_count,
+                total_count=total_count,
+                policy=workflow.missing_data_policy,
+            )
         rows.append(
             TabularMissingnessRow(
                 workflow_id=workflow.workflow_id,
                 source_id=source.source_id,
                 column_name=column.column_name,
                 role=column.role,
-                required=column.required,
+                required=key or column.required,
                 missing_count=missing_count,
                 nonmissing_count=nonmissing_count,
                 total_count=total_count,
@@ -14876,13 +15006,12 @@ def _duplicate_rows_for_key(
     key_type: str,
     key_columns: Sequence[str],
 ) -> tuple[TabularDuplicateRow, ...]:
-    row_numbers_by_key: dict[str, list[int]] = {}
+    row_numbers_by_key: dict[tuple[str, ...], list[int]] = {}
     for row_number, row in enumerate(source_rows, start=1):
         values = tuple(row.get(column) for column in key_columns)
         if any(_is_missing_value(value) for value in values):
             continue
-        key = _key_value_repr(values)
-        row_numbers_by_key.setdefault(key, []).append(row_number)
+        row_numbers_by_key.setdefault(values, []).append(row_number)
     rows: list[TabularDuplicateRow] = []
     for key, row_numbers in row_numbers_by_key.items():
         if len(row_numbers) <= 1:
@@ -14896,7 +15025,7 @@ def _duplicate_rows_for_key(
                 source_id=source.source_id,
                 key_type=key_type,
                 key_columns=key_columns,
-                duplicate_key=key,
+                duplicate_key=_key_value_repr(key),
                 duplicate_count=len(row_numbers),
                 row_numbers=tuple(row_numbers),
                 policy_strategy=workflow.duplicate_subject_policy.strategy,
@@ -15121,11 +15250,19 @@ def _nonfinite_token(value: Any) -> str | None:
     return None
 
 
-def _key_value_repr(values: Sequence[Any]) -> str:
-    return "|".join(_safe_value_repr(value) for value in values)
+def _key_value_repr(values: Sequence[str]) -> str:
+    if len(values) == 1:
+        label = values[0]
+        if label == label.strip() and label.isprintable() and not label.startswith('"'):
+            return label
+        return json.dumps(label)
+    return json.dumps(values, separators=(",", ":"))
 
 
 def _safe_value_repr(value: Any) -> str:
+    # Categorical labels preserve spelling even when nonfinite QC flags a token.
+    if isinstance(value, str):
+        return value
     token = _nonfinite_token(value)
     if token is not None:
         return token

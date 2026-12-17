@@ -167,6 +167,95 @@ def _codes(payload: dict[str, object], row_group: str) -> set[str]:
     return {str(row["code"]) for row in payload[row_group]}  # type: ignore[index]
 
 
+def test_composite_keys_do_not_merge_pipes_or_trim_text():
+    doc = _workflow_doc()
+    doc["duplicate_subject_policy"]["key_columns"] = ["participant-id", "session-label"]
+    rows = []
+    for person, session in [("a|b", "c"), ("a", "b|c"), ("a ", "b|c")]:
+        row = _clean_rows()[0]
+        row["participant-id"], row["session-label"] = person, session
+        rows.append(row)
+    qc = run_tabular_association_qc(doc, source_rows_by_id={"source-alpha": rows})
+    assert qc.valid and not qc.duplicate_rows
+    qc = run_tabular_association_qc(doc, source_rows_by_id={"source-alpha": rows + rows[:2]})
+    duplicates = [r for r in qc.duplicate_rows if r["key_type"] == "subject"]
+    assert [json.loads(r["duplicate_key"]) for r in duplicates] == [["a|b", "c"], ["a", "b|c"]]
+    assert [r["row_numbers"] for r in duplicates] == [[1, 4], [2, 5]]
+
+
+@pytest.mark.parametrize("left,right,duplicate", [
+    ("1", "1.0", True), ("0", "-0.0", True), ("1e800", "10e799", True),
+    ("1e-800", "2e-800", False), ("1" + "0" * 59, "1e59", True),
+    ("1.0", "1." + "0" * 52 + "1", False), ("9007199254740992", "9007199254740993", False),
+])
+def test_numeric_key_equality_before_serialization(tmp_path, left, right, duplicate):
+    rows = _clean_rows()
+    for row in rows:
+        row["participant-id"] = "TOKEN"
+        row["unrelated"] = {"details": [False]}
+    path = tmp_path / "keys.json"
+    path.write_text(json.dumps(rows).replace('"TOKEN"', left, 1).replace('"TOKEN"', right))
+    for row, token in zip(rows, (left, right)):
+        row["participant-id"] = Decimal(token) if "." in token or "e" in token else int(token)
+    with localcontext() as context:
+        context.prec = 4
+        for qc in (
+            run_tabular_association_qc(_workflow_doc(path=str(path), source_format="json")),
+            run_tabular_association_qc(_workflow_doc(), source_rows_by_id={"source-alpha": rows}),
+        ):
+            assert qc.valid is not duplicate
+            assert bool(qc.duplicate_rows) is duplicate
+            json.dumps(qc.to_dict(), allow_nan=False)
+
+
+def test_nonfinite_checks_do_not_change_identifier_spelling():
+    rows = [dict(_clean_rows()[0], **{"participant-id": name}) for name in ("INF", "inf")]
+    doc = _workflow_doc()
+    doc["nonfinite_policy"] = {"strategy": "drop_rows"}
+    qc = run_tabular_association_qc(doc, source_rows_by_id={"source-alpha": rows})
+    assert not qc.duplicate_rows
+    assert qc.nonfinite_rows[0]["nonfinite_count"] == 2
+    categories = {r["column_name"]: r for r in qc.categorical_qc_rows}
+    assert categories["participant-id"]["observed_level_count"] == len(rows)
+
+
+@pytest.mark.parametrize("bad", [True, {}, [], "01"])
+def test_json_rejects_invalid_or_mixed_key_components_before_duplicate_policy(tmp_path, bad):
+    rows = _clean_rows()
+    rows[0]["session-label"], rows[1]["session-label"] = 1, bad
+    path = tmp_path / "records.json"
+    path.write_text(json.dumps(rows))
+    doc = _workflow_doc(path=str(path), source_format="json")
+    doc["duplicate_subject_policy"] = {"strategy": "allow"}
+    qc = run_tabular_association_qc(doc)
+    assert not qc.valid and "session-label" in " ".join(qc.errors)
+    assert qc.source_load_rows[0]["load_status"] == "error"
+
+
+def test_padded_and_decimal_text_identifiers_keep_their_spelling():
+    rows = [dict(_clean_rows()[0], **{"participant-id": name}) for name in ("01", "1", "1.0")]
+    qc = run_tabular_association_qc(_workflow_doc(), source_rows_by_id={"source-alpha": rows})
+    assert qc.valid and not qc.duplicate_rows
+
+
+@pytest.mark.parametrize("column", ["participant-id", "absent", "covariate-alpha"])
+def test_observation_keys_must_be_complete_even_under_permissive_policies(column):
+    doc = _workflow_doc()
+    doc["missing_data_policy"] = {"strategy": "allow"}
+    doc["duplicate_subject_policy"] = {"strategy": "allow", "key_columns": ["covariate-alpha", "absent"]}
+    rows = _clean_rows()
+    for row in rows:
+        if column != "absent":
+            row["absent"] = "available"
+    if column != "absent":
+        rows[0][column] = " "
+    result = run_tabular_association_qc(doc, source_rows_by_id={"source-alpha": rows})
+    missing = [r for r in result.missingness_rows if r["status"] == "error"]
+    assert not result.valid and [r["column_name"] for r in missing] == [column]
+    assert missing[0]["missing_count"] == (2 if column == "absent" else 1)
+    assert any(column in error and "source-alpha" in error for error in result.errors)
+
+
 def test_plan_qc_accepts_top_level_document_and_sets_no_write_flags() -> None:
     payload = plan_tabular_association_qc({"tabular_association_workflow": _workflow_doc()}).to_dict()
 

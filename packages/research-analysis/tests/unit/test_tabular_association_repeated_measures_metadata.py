@@ -360,6 +360,19 @@ def test_model_plan_rows_include_normalized_metadata_and_remain_deferred() -> No
     json.dumps(payload, sort_keys=True, allow_nan=False)
 
 
+def test_cluster_term_checks_identifiers_without_treating_between_factors_as_keys():
+    rows = _rows()
+    for row in rows:
+        row["group-alpha"] = row["participant-alpha"] == "participant-a"
+    result = run_tabular_association_repeated_measures_design_qc(_workflow_doc(), source_rows_by_id={"source-alpha": rows})
+    assert result.valid and result.design_summary_rows[0]["balanced_design"]
+    rows[0]["cluster-alpha"] = []
+    result = run_tabular_association_repeated_measures_design_qc(_workflow_doc(), source_rows_by_id={"source-alpha": rows})
+    assert not result.valid
+    qc = tabular_associations.run_tabular_association_qc(_workflow_doc(), source_rows_by_id={"source-alpha": rows})
+    assert qc.source_load_rows[0]["load_status"] == "error"
+
+
 def test_design_qc_preserves_metadata_reports_deferred_status_and_writes_nothing() -> None:
     payload = run_tabular_association_repeated_measures_design_qc(
         _workflow_doc(),
