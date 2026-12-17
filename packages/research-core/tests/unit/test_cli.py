@@ -1105,6 +1105,274 @@ class CoreCliTests(unittest.TestCase):
         compute["slurm"]["environment"] = {"TMPDIR": "/host/tmp", "LAB_CACHE": "/host/cache"}
         return runs, config / "compute.yaml", compute, cli
 
+    def test_initial_controls_for_fresh_plans_and_owned_submit_previews(self):
+        bids, _, _, preprocess = self._bids_profile_fixture(deep=False)
+        tabular, _, _, submit = self._tabular_submit_fixture()
+        for mode in ("plan", "local", "slurm", "submit"):
+            with self.subTest(mode=mode):
+                self.assertEqual(preprocess(mode, mode)[0], 0)
+                if mode == "submit":
+                    self.assertEqual(submit(mode)[0], 0)
+                else:
+                    code, _ = self._run_cli_for_workspace(
+                        ["run", mode, "analysis", "tabular", "--analysis", "summary", "--run-id", mode],
+                        workspace_root=tabular.parents[1], artifact_root=tabular.parent, extra_env=SLURM_ROOTS,
+                    )
+                    self.assertEqual(code, 0)
+                for runs in (bids, tabular):
+                    run = runs / mode
+                    self.assertFalse((runs / f".{mode}.claim").exists())
+                    self.assertEqual(load_yaml(run / "status.yaml")["state"], "planned")
+                    self.assertEqual(stat.S_IMODE((run / "run-manifest.yaml").stat().st_mode), 0o600)
+                    self.assertEqual((run / "submit.sbatch").exists(), mode in ("slurm", "submit"))
+                self.assertEqual(stat.S_IMODE((tabular / mode / "execute.sh").stat().st_mode), 0o700)
+
+    def test_initial_controls_refuse_occupied_files_changed_roots_or_claims(self):
+        bids, _, _, preprocess = self._bids_profile_fixture(deep=False)
+        tabular, _, _, submit = self._tabular_submit_fixture()
+        mkdir = Path.mkdir
+        for kind, runs in (("bids", bids), ("tabular", tabular)):
+            for mode in ("slurm", "submit"):
+                files = ["run-manifest.yaml", "status.yaml", "submit.sbatch"]
+                if kind == "tabular":
+                    files.append("execute.sh")
+                cases = [(name, form) for name in files for form in ("existing", "link", "hard", "broken")]
+                cases.extend([("root", "replaced"), ("root", "redirected"), ("claim", "changed")])
+                if mode == "submit":
+                    cases.extend([("claim", "missing"), ("claim", "filled")])
+                for index, (name, form) in enumerate(cases):
+                    run = runs / f"{mode}-{index}"
+                    sentinel = runs.parent / f"sentinel-{run.name}"
+                    sentinel.parent.mkdir(exist_ok=True)
+                    sentinel.write_bytes(b"preserve")
+                    sentinel.chmod(0o600)
+                    inserted = []
+
+                    def inject(path, *args, **kwargs):
+                        mkdir(path, *args, **kwargs)
+                        if path != run / "logs":
+                            return
+                        inserted.append(name)
+                        if name == "root":
+                            run.rename(run.with_suffix(".original"))
+                            if form == "redirected":
+                                run.symlink_to(run.with_suffix(".original"), target_is_directory=True)
+                            else:
+                                mkdir(run)
+                        elif name == "claim":
+                            claim = runs / f".{run.name}.claim"
+                            if form == "filled":
+                                (claim / "keep").touch()
+                            else:
+                                if mode == "submit":
+                                    claim.rename(run.with_suffix(".previous"))
+                                if form != "missing":
+                                    mkdir(claim)
+                        elif form == "existing":
+                            (run / name).write_bytes(b"preserve")
+                        elif form == "hard":
+                            (run / name).hardlink_to(sentinel)
+                        else:
+                            (run / name).symlink_to(sentinel if form == "link" else run / "absent")
+
+                    with self.subTest(kind=kind, mode=mode, name=name, form=form), mock.patch.object(Path, "mkdir", inject):
+                        with self.assertRaises(SystemExit):
+                            if kind == "bids":
+                                preprocess(mode, run.name)
+                            elif mode == "submit":
+                                submit(run.name)
+                            else:
+                                self._run_cli_for_workspace(
+                                    ["run", mode, "analysis", "tabular", "--analysis", "summary", "--run-id", run.name],
+                                    workspace_root=runs.parents[1], artifact_root=runs.parent, extra_env=SLURM_ROOTS,
+                                )
+                        self.assertEqual(inserted, [name])
+                        self.assertEqual(sentinel.read_bytes(), b"preserve")
+                        self.assertEqual(stat.S_IMODE(sentinel.stat().st_mode), 0o600)
+                        self.assertFalse((run / "absent").exists())
+                        if name in files and form != "broken":
+                            self.assertEqual((run / name).read_bytes(), b"preserve")
+                        for control in set(files) - {name}:
+                            self.assertFalse((run / control).exists())
+
+    def test_initial_controls_preserve_prior_submission_evidence(self):
+        bids, _, _, preprocess = self._bids_profile_fixture(deep=False)
+        tabular, _, _, _ = self._tabular_submit_fixture()
+        for runs in (bids, tabular):
+            runs.mkdir(parents=True, exist_ok=True)
+            for case in ("empty", "broken", "intent"):
+                job = runs / f".{case}.job"
+                if case == "broken":
+                    job.symlink_to(runs / "absent")
+                else:
+                    job.mkdir()
+                    if case == "intent":
+                        (job / "intent").write_bytes(b"preserve")
+                with self.subTest(bids=runs == bids, case=case):
+                    with self.assertRaisesRegex(SystemExit, "submission attempt already exists"):
+                        if runs == bids:
+                            preprocess("local", case, "--execute")
+                        else:
+                            self._run_cli_for_workspace(
+                                ["run", "plan", "preprocess", "tabular", "--run-id", case],
+                                workspace_root=runs.parents[1], artifact_root=runs.parent,
+                            )
+                    self.assertFalse((runs / case).exists())
+                    self.assertTrue(job.is_symlink() if case == "broken" else job.is_dir())
+                    if case == "intent":
+                        self.assertEqual((job / "intent").read_bytes(), b"preserve")
+
+    def test_initial_controls_retain_claim_if_status_link_may_have_succeeded(self):
+        self._bids_profile_fixture(deep=False)
+        runs, _, _, _ = self._tabular_submit_fixture()
+        link, unlink, lstat = os.link, Path.unlink, os.lstat
+        for case in ("existing", "before", "linked", "unknown", "cleanup", "cleaned"):
+            status = runs / case / "status.yaml"
+            claim = runs / f".{case}.claim"
+            lost = False
+
+            def publish(src, dst, **kwargs):
+                nonlocal lost
+                if case == "existing" and dst == status.with_name("run-manifest.yaml"):
+                    status.write_bytes(b"preserve")
+                if dst == status and case == "before":
+                    raise OSError("link unavailable")
+                link(src, dst, **kwargs)
+                if dst == status and case in ("linked", "unknown"):
+                    lost = True
+                    raise OSError("lost link response")
+
+            def inspect(path, **kwargs):
+                if case == "unknown" and lost and path == status:
+                    raise OSError("status unavailable")
+                return lstat(path, **kwargs)
+
+            def cleanup(path, **kwargs):
+                if status.exists() and path.samefile(status):
+                    if case == "cleanup":
+                        raise OSError("cleanup unavailable")
+                    if case == "cleaned":
+                        unlink(path, **kwargs)
+                        raise OSError("lost cleanup response")
+                unlink(path, **kwargs)
+
+            with (
+                self.subTest(case=case),
+                mock.patch("os.link", side_effect=publish),
+                mock.patch("os.lstat", inspect),
+                mock.patch.object(Path, "unlink", cleanup),
+                mock.patch.object(core_cli, "tabular_atomic_no_replace_support_error", return_value=None),
+            ):
+                def execute():
+                    return self._run_cli_for_workspace(
+                        ["run", "local", "preprocess", "tabular", "--run-id", case, "--execute"],
+                        workspace_root=runs.parents[1], artifact_root=runs.parent,
+                    )
+
+                if case == "existing":
+                    with self.assertRaisesRegex(SystemExit, "status.yaml already exists"):
+                        execute()
+                    self.assertFalse(claim.exists())
+                    self.assertEqual(status.read_bytes(), b"preserve")
+                elif case == "before":
+                    with self.assertRaisesRegex(SystemExit, "link unavailable"):
+                        execute()
+                    self.assertFalse(claim.exists())
+                    self.assertFalse(status.exists())
+                else:
+                    code, output = execute()
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("retained", output)
+                    self.assertTrue(claim.is_dir())
+                    self.assertEqual(load_yaml(status)["state"], "planned")
+                    self.assertEqual(status.stat().st_nlink, 2 if case == "cleanup" else 1)
+
+    def test_initial_controls_interrupted_preview_and_execution(self):
+        _, _, _, preprocess = self._bids_profile_fixture(deep=False)
+        runs, _, _, _ = self._tabular_submit_fixture()
+        for case in ("bids", "tabular", "execute"):
+            with (
+                self.subTest(case=case),
+                mock.patch("os.fsync", side_effect=KeyboardInterrupt),
+                mock.patch.object(core_cli, "tabular_atomic_no_replace_support_error", return_value=None),
+            ):
+                try:
+                    if case == "execute":
+                        code, output = self._run_cli_for_workspace(
+                            ["run", "local", "preprocess", "tabular", "--run-id", case, "--execute"],
+                            workspace_root=runs.parents[1], artifact_root=runs.parent,
+                        )
+                        self.assertEqual(code, 130)
+                        self.assertIn("interrupted", output)
+                        self.assertTrue((runs / ".execute.claim").is_dir())
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "interrupted"):
+                            if case == "bids":
+                                preprocess("plan", case)
+                            else:
+                                self._run_cli_for_workspace(
+                                    ["run", "plan", "preprocess", "tabular", "--run-id", case],
+                                    workspace_root=runs.parents[1], artifact_root=runs.parent,
+                                )
+                except KeyboardInterrupt:
+                    self.fail("raw interrupt escaped the CLI")
+
+    def test_initial_controls_rechecked_after_directory_sync_before_execution(self):
+        bids, _, _, preprocess = self._bids_profile_fixture(deep=False)
+        tabular, _, _, _ = self._tabular_submit_fixture()
+        sync = os.fsync
+        for runs in (bids, tabular):
+            for case in ("sync", "status", "script", "work", "claim", "job"):
+                if runs == bids and case == "script":
+                    continue
+                run = runs / case
+                status = run / "status.yaml"
+                claim = runs / f".{case}.claim"
+                injected = []
+
+                def change(fd):
+                    sync(fd)
+                    if not status.exists() or not stat.S_ISDIR(os.fstat(fd).st_mode):
+                        return
+                    injected.append(case)
+                    if case == "sync":
+                        raise OSError("directory sync failure")
+                    if case == "status":
+                        status.write_text("job_id: '803'\n")
+                    elif case == "script":
+                        (run / "execute.sh").write_bytes(b"changed")
+                    elif case == "job":
+                        (runs / f".{case}.job").mkdir()
+                    elif case == "work":
+                        (run / "work").rename(run / "prior")
+                        (run / "work").mkdir()
+                    else:
+                        if runs == tabular:
+                            claim.rename(run.with_suffix(".prior"))
+                        claim.mkdir()
+
+                with (
+                    self.subTest(kind="bids" if runs == bids else "tabular", case=case),
+                    mock.patch("os.fsync", side_effect=change),
+                    mock.patch.object(core_cli, "tabular_atomic_no_replace_support_error", return_value=None),
+                    mock.patch("subprocess.run", side_effect=AssertionError("unexpected launch")) as launch,
+                ):
+                    if runs == bids:
+                        with self.assertRaises(SystemExit):
+                            preprocess("local", case, "--execute")
+                    else:
+                        code, output = self._run_cli_for_workspace(
+                            ["run", "local", "preprocess", "tabular", "--run-id", case, "--execute"],
+                            workspace_root=runs.parents[1], artifact_root=runs.parent,
+                        )
+                        self.assertNotEqual(code, 0)
+                        self.assertIn("retained", output)
+                        self.assertTrue(claim.is_dir())
+                    self.assertEqual(injected, [case])
+                    launch.assert_not_called()
+                    if case == "status":
+                        self.assertEqual(status.read_text(), "job_id: '803'\n")
+
     def test_bids_walltime_matches_controller_and_unit(self):
         runs, path, compute, cli = self._bids_profile_fixture(deep=False)
         for i, (value, expected) in enumerate((

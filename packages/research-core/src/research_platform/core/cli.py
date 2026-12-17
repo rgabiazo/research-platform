@@ -142,6 +142,7 @@ from .publish_back import build_publish_back_plan, build_publish_back_scaffold
 from .run_lifecycle import (
     ExecutionClaim,
     RunLifecycleError,
+    RunReservation,
     acquire_execution_claim,
     build_plan_identity,
     claim_path,
@@ -11971,7 +11972,7 @@ def _submit_remote_run(args: argparse.Namespace) -> int:
                 claim.verify_ownership()
                 _write_new_tabular_run(
                     run_root_path=root, manifest=manifest, execute_script=script, slurm_script=slurm,
-                    initial_state="planned", mode="slurm",
+                    mode="slurm", claim=claim,
                 )
         identity = _real_directory_identity(root, label="Run root")
         if existing:
@@ -12158,7 +12159,8 @@ def _plan_bids_run(
     scope = _check_preprocessing_scope(context, rows, selectors)
     runtime = bids_run.rule_runtime(context.get("compute", {}), mode=mode)
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "preprocess", "bids")
-    run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _prepare_run_dirs(context, run_id, claim=claim)
+    run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _run_paths(context, run_id)
+    reservation = RunReservation(run_root_path, outputs=True, claim=claim)
     if selectors:
         context = _render_filtered_bids_batch(context, run_root_path, rows, selectors)
     profile_name = context["preprocessing"]["local_profile"] if mode in {"plan", "local"} else context["preprocessing"]["slurm_profile"]
@@ -12245,12 +12247,11 @@ def _plan_bids_run(
         manifest["selection"] = {key: value for key, value in selection.items() if value is not None}
     return _finalize_run(
         context=context,
-        run_root_path=run_root_path,
+        reservation=reservation,
         manifest=manifest,
         command=command,
         mode=mode,
         execute=execute,
-        log_dir=log_dir,
         manifest_path=manifest_path,
         job_name=f"{context['preprocessing']['tool']}-{run_id}",
         hpc_connection=connection,
@@ -12286,7 +12287,8 @@ def _plan_bids_analysis_run(
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "analysis", "bids")
     selection = _resolve_analysis_selection(_bids_run_batch_filters(args), context)
     selected_rows = _filter_bids_rows(context["batch"]["rows"], selection)
-    run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _prepare_run_dirs(context, run_id, claim=claim)
+    run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _run_paths(context, run_id)
+    reservation = RunReservation(run_root_path, outputs=True, claim=claim)
     if any(selection.values()):
         context = _render_filtered_bids_batch(context, run_root_path, selected_rows, selection)
     profile_name = context["analysis"]["local_profile"] if mode in {"plan", "local"} else context["analysis"]["slurm_profile"]
@@ -12372,12 +12374,11 @@ def _plan_bids_analysis_run(
     }
     return _finalize_run(
         context=context,
-        run_root_path=run_root_path,
+        reservation=reservation,
         manifest=manifest,
         command=command,
         mode=mode,
         execute=execute,
-        log_dir=log_dir,
         manifest_path=manifest_path,
         job_name=f"{context['analysis_tool_name']}-{run_id}",
         hpc_connection=connection,
@@ -13255,29 +13256,6 @@ def _run_paths(context: dict[str, Any], run_id: str) -> tuple[Path, Path, Path, 
     return run_root_path, work_dir, output_dir, log_dir, run_root_path / "status.yaml", run_root_path / "run-manifest.yaml"
 
 
-def _prepare_run_dirs(
-    context: dict[str, Any], run_id: str, *, claim: ExecutionClaim | None = None,
-) -> tuple[Path, Path, Path, Path, Path, Path]:
-    paths = _run_paths(context, run_id)
-    run_root_path, work_dir, output_dir, log_dir, _, _ = paths
-    runs_root = run_root_path.parent
-    ensure_dir(runs_root)
-    expected_claim = claim_path(context["paths"]["artifacts_root"], run_id)
-    if claim is not None:
-        if claim.path != expected_claim:
-            raise RunLifecycleError.for_reuse(run_id, "the reserved run path changed")
-        claim.verify_ownership()
-    elif path_entry_exists(expected_claim):
-        raise RunLifecycleError.for_reuse(run_id, "an execution claim already exists")
-    try:
-        run_root_path.mkdir()
-    except FileExistsError as exc:
-        raise RunLifecycleError.for_reuse(run_id, "the run root already exists") from exc
-    for directory in (work_dir, output_dir, log_dir):
-        directory.mkdir()
-    return paths
-
-
 def _execution_block(
     *,
     mode: str,
@@ -13400,17 +13378,6 @@ def _quote_reviewed_command_part(part: str) -> str:
             raise RunLifecycleError("Tabular output arguments must remain beneath the logical output root.")
         return f'"{_TABULAR_OUTPUT_ROOT_TOKEN}/{candidate.as_posix()}"'
     return shlex.quote(part)
-
-
-def _write_run_shell_script(
-    *,
-    run_root_path: Path,
-    script_bytes: bytes,
-) -> Path:
-    script_path = run_root_path / "execute.sh"
-    script_path.write_bytes(script_bytes)
-    script_path.chmod(0o755)
-    return script_path
 
 
 def _resolve_execution_workspace_root(*, context: dict[str, Any], mode: str) -> str | Path:
@@ -13723,29 +13690,36 @@ def _write_new_tabular_run(
     manifest: dict[str, Any],
     execute_script: bytes,
     slurm_script: bytes | None,
-    initial_state: str,
     mode: str,
+    claim: ExecutionClaim | None = None,
 ) -> None:
-    run_root_path.mkdir()
-    directory_names = ("work", "outputs", "logs") if mode == "slurm" else ("work", "logs")
-    for name in directory_names:
-        (run_root_path / name).mkdir()
-    script_path = _write_run_shell_script(run_root_path=run_root_path, script_bytes=execute_script)
-    if not script_path.is_file():
-        raise RuntimeError("Failed to persist the reviewed execution script.")
-    if slurm_script is not None:
-        (run_root_path / "submit.sbatch").write_bytes(slurm_script)
-    write_run_manifest(run_root_path, manifest)
-    _write_tabular_status_atomic(
-        run_root_path=run_root_path,
-        status={
-            "run_id": manifest["run_id"],
-            "state": initial_state,
-            "last_updated": _timestamp(),
-            "job_id": "",
-            "mode": mode,
-        },
-    )
+    reservation = RunReservation(run_root_path, outputs=mode == "slurm", claim=claim)
+    try:
+        _publish_initial_run(reservation, manifest, "planned", mode, execute_script, slurm_script)
+    except RunLifecycleError as exc:
+        if reservation.status_may_be_published:
+            raise _TabularStatusPersistenceError(
+                f"Initial tabular status publication is uncertain. {exc}",
+                replacement_committed=True,
+            ) from exc
+        raise
+
+
+def _publish_initial_run(
+    reservation: RunReservation, manifest: dict, state: str, mode: str,
+    execute_script: bytes | None, slurm_script: bytes | None,
+) -> None:
+    status = {"run_id": manifest["run_id"], "state": state, "last_updated": _timestamp(), "job_id": "", "mode": mode}
+    try:
+        reservation.publish(
+            manifest=dump_yaml(manifest).encode(), status=dump_yaml(status).encode(),
+            execute_script=execute_script, slurm_script=slurm_script,
+        )
+    except KeyboardInterrupt as exc:
+        if mode == "local" and reservation.claim is not None:
+            # Local tabular execution reports interruption with its recovery paths.
+            raise
+        raise RunLifecycleError.for_reuse(reservation.root.name, "initial publication was interrupted") from exc
 
 
 class _TabularStatusPersistenceError(RuntimeError):
@@ -14199,8 +14173,6 @@ def _finalize_tabular_run(
 ) -> int:
     run_id = str(manifest["run_id"])
     expected_workflow = dict(manifest["workflow"])
-    runs_root = run_root_path.parent
-    ensure_dir(runs_root)
     manifest["plan_identity"] = build_plan_identity(
         manifest,
         execute_script=execute_script,
@@ -14210,21 +14182,10 @@ def _finalize_tabular_run(
     exists = path_entry_exists(run_root_path)
 
     if not execute:
-        if exists:
-            raise RunLifecycleError.for_reuse(run_id, "the run root already exists")
-        if path_entry_exists(claim_path(context["paths"]["artifacts_root"], run_id)):
-            raise RunLifecycleError.for_reuse(run_id, "an execution claim already exists")
-        try:
-            _write_new_tabular_run(
-                run_root_path=run_root_path,
-                manifest=manifest,
-                execute_script=execute_script,
-                slurm_script=slurm_script,
-                initial_state="planned",
-                mode=mode,
-            )
-        except FileExistsError as exc:
-            raise RunLifecycleError.for_reuse(run_id, "the run root was claimed concurrently") from exc
+        _write_new_tabular_run(
+            run_root_path=run_root_path, manifest=manifest, execute_script=execute_script,
+            slurm_script=slurm_script, mode=mode,
+        )
         if not quiet:
             print(json.dumps({"run_id": run_id, "manifest": str(run_root_path / "run-manifest.yaml"), "command": command}, indent=2))
         return 0
@@ -14277,21 +14238,10 @@ def _finalize_tabular_run(
                 raise
             manifest = stored_manifest
         else:
-            if path_entry_exists(run_root_path):
-                claim.release()
-                raise RunLifecycleError.for_reuse(run_id, "the run root was claimed concurrently")
-            try:
-                _write_new_tabular_run(
-                    run_root_path=run_root_path,
-                    manifest=manifest,
-                    execute_script=execute_script,
-                    slurm_script=slurm_script,
-                    initial_state="planned",
-                    mode="local",
-                )
-            except FileExistsError as exc:
-                claim.release()
-                raise RunLifecycleError.for_reuse(run_id, "the run root was claimed concurrently") from exc
+            _write_new_tabular_run(
+                run_root_path=run_root_path, manifest=manifest, execute_script=execute_script,
+                slurm_script=slurm_script, mode="local", claim=claim,
+            )
 
         run_root_identity = _real_directory_identity(
             run_root_path,
@@ -14692,18 +14642,18 @@ def _finalize_tabular_run(
 def _finalize_run(
     *,
     context: dict[str, Any],
-    run_root_path: Path,
+    reservation: RunReservation,
     manifest: dict[str, Any],
     command: list[str],
     mode: str,
     execute: bool,
-    log_dir: Path,
     manifest_path: Path,
     job_name: str,
     hpc_connection: dict[str, str] | None = None,
     quiet: bool = False,
     review_result: dict | None = None,
 ) -> int:
+    run_root_path = reservation.root
     manifest, slurm_script_bytes = _complete_run_manifest(
         context=context,
         run_root_path=run_root_path,
@@ -14714,16 +14664,13 @@ def _finalize_run(
         hpc_connection=hpc_connection,
     )
     if slurm_script_bytes is not None:
-        if manifest["slice"] == "bids":
-            manifest["plan_identity"] = build_plan_identity(
-                manifest, execute_script=None, slurm_script=slurm_script_bytes,
-            )
-            if review_result is not None:
-                review_result.update(manifest)
-        script_path = run_root_path / "submit.sbatch"
-        script_path.write_bytes(slurm_script_bytes)
-    write_run_manifest(run_root_path, manifest)
-    write_status(run_root_path, {"run_id": manifest["run_id"], "state": "planned" if mode != "local" or not execute else "running", "last_updated": _timestamp(), "job_id": "", "mode": mode})
+        manifest["plan_identity"] = build_plan_identity(
+            manifest, execute_script=None, slurm_script=slurm_script_bytes,
+        )
+    state = "running" if mode == "local" and execute else "planned"
+    _publish_initial_run(reservation, manifest, state, mode, None, slurm_script_bytes)
+    if review_result is not None:
+        review_result.update(manifest)
 
     if mode == "local" and execute:
         if shutil.which(command[0]) is None:

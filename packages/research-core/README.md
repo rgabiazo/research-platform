@@ -128,10 +128,17 @@ JSON files and JSON arrays or objects in TSV cells reject duplicate keys,
 non-finite numbers and nonzero numbers that round to zero. Plain TSV text
 such as a numeric-looking identifier remains text.
 
-Existing, completed, failed, changed, or malformed run identities are preserved,
-not overwritten or resumed. Generated run material remains noncanonical under
-`artifacts/`; canonical publication requires a separate workflow-specific
-policy.
+Fresh BIDS and tabular plans require a filesystem that supports hard links
+and directory sync. An existing `.<run-id>.job` beside the run directory
+reserves that ID for a prior submission attempt. New plans create scripts
+and the manifest exclusively, then write the initial status last. Wait for
+the command to succeed. A visible `status.yaml` can precede directory sync
+and final checks.
+If publication stops partway through, preserve the directory and any
+execution claim. Check local processes and scheduler jobs before using a
+fresh run ID. Never delete a claim to force a retry. Run material under
+`artifacts/` stays noncanonical. Canonical publication requires a separate
+workflow-specific policy.
 
 ## Runtime plan commands
 

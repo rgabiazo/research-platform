@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 import copy
 import hashlib
 import hmac
@@ -12,6 +13,8 @@ import re
 import stat
 import tempfile
 from typing import Any, Mapping
+
+from research_platform.hpc import attempts
 
 
 PLAN_IDENTITY_SCHEMA = "research_platform.core.run_plan_identity.v1"
@@ -88,7 +91,7 @@ def path_entry_exists(path: str | Path) -> bool:
     return True
 
 
-def publish_exclusive(path: Path, data: bytes) -> None:
+def publish_exclusive(path: Path, data: bytes, *, executable: bool = False) -> os.stat_result:
     """Sync a new control file before making it visible in a checked, stable directory."""
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".rp-write-")
     staged = Path(name)
@@ -97,11 +100,14 @@ def publish_exclusive(path: Path, data: bytes) -> None:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
             stream.flush()
+            if executable:
+                os.fchmod(stream.fileno(), 0o700)
             os.fsync(stream.fileno())
         current = staged.lstat()
         if not os.path.samestat(original, current) or current.st_nlink != 1 or current.st_size != len(data):
             raise RunLifecycleError(f"Temporary file changed while publishing {path}.")
         os.link(staged, path, follow_symlinks=False)
+        return current
     finally:
         try:
             if os.path.samestat(original, staged.lstat()):
@@ -191,6 +197,97 @@ def acquire_execution_claim(artifacts_root: str | Path, run_id: str) -> Executio
     if not stat.S_ISDIR(identity.st_mode):
         raise RunLifecycleError(f"Execution claim is not a directory: {path}")
     return ExecutionClaim(path, device=identity.st_dev, inode=identity.st_ino)
+
+
+class RunReservation:
+    """Reserve a fresh run and recheck its directories and claim during initial publication."""
+
+    def __init__(self, root: Path, *, outputs: bool, claim: ExecutionClaim | None = None):
+        self.root = root
+        self.claim = claim
+        self.status_may_be_published = False
+        self.directories: dict[Path, os.stat_result] = {}
+        validate_run_id(root.name)
+        try:
+            root.parent.mkdir(parents=True, exist_ok=True)
+            self._check()
+            children = ("work", "outputs", "logs") if outputs else ("work", "logs")
+            for directory in (root, *(root / name for name in children)):
+                directory.mkdir()
+                self.directories[directory] = directory.lstat()
+                self._check()
+        except FileExistsError as exc:
+            raise RunLifecycleError.for_reuse(root.name, "the run root already exists") from exc
+        except OSError as exc:
+            raise RunLifecycleError.for_reuse(root.name, f"could not reserve the run directories. {exc}") from exc
+
+    def _check(self) -> None:
+        try:
+            attempts.require_unused(self.root)
+        except ValueError as exc:
+            raise RunLifecycleError(str(exc)) from exc
+        for path, original in self.directories.items():
+            if not stat.S_ISDIR(original.st_mode) or not os.path.samestat(original, path.lstat()):
+                raise RunLifecycleError.for_reuse(self.root.name, f"the {path.name} directory changed")
+        expected = self.root.with_name(f".{self.root.name}.claim")
+        if self.claim is not None:
+            self.claim.verify_ownership()
+            if self.claim.path != expected or self.claim.released or any(expected.iterdir()):
+                raise RunLifecycleError.for_reuse(self.root.name, "the reserved execution claim changed")
+        elif path_entry_exists(expected):
+            raise RunLifecycleError.for_reuse(self.root.name, "an execution claim already exists")
+
+    def publish(
+        self, *, manifest: bytes, status: bytes, execute_script: bytes | None = None, slurm_script: bytes | None = None,
+    ) -> None:
+        controls = {
+            "execute.sh": execute_script, "submit.sbatch": slurm_script,
+            "run-manifest.yaml": manifest, "status.yaml": status,
+        }
+        written = {}
+
+        def verify() -> None:
+            self._check()
+            for name, data in controls.items():
+                path = self.root / name
+                if name not in written:
+                    if path_entry_exists(path):
+                        raise RunLifecycleError.for_reuse(self.root.name, f"{name} already exists")
+                    continue
+                info = path.lstat()
+                if (
+                    not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, written[name])
+                    or info.st_nlink != 1 or info.st_size != len(data)
+                    or stat.S_IMODE(info.st_mode) != (0o700 if name == "execute.sh" else 0o600)
+                    or path.read_bytes() != data
+                ):
+                    raise RunLifecycleError.for_reuse(self.root.name, f"the new {name} changed")
+
+        try:
+            for name, data in controls.items():
+                if data is None:
+                    continue
+                verify()
+                if name == "status.yaml":
+                    self.status_may_be_published = True
+                written[name] = publish_exclusive(self.root / name, data, executable=name == "execute.sh")
+            descriptor = os.open(self.root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                if not os.path.samestat(os.fstat(descriptor), self.directories[self.root]):
+                    raise RunLifecycleError.for_reuse(self.root.name, "the run directory changed before sync")
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            verify()
+        except (OSError, RunLifecycleError) as exc:
+            if self.status_may_be_published and "status.yaml" not in written:
+                # The link can commit before its response or temporary cleanup fails.
+                with suppress(OSError):
+                    if os.path.samestat(self.root.lstat(), self.directories[self.root]):
+                        self.status_may_be_published = path_entry_exists(self.root / "status.yaml")
+            if isinstance(exc, RunLifecycleError):
+                raise
+            raise RunLifecycleError.for_reuse(self.root.name, f"could not persist initial controls. {exc}") from exc
 
 
 def build_plan_identity(
