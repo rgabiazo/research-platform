@@ -934,6 +934,18 @@ class RoiConfigValidationTests(unittest.TestCase):
         self.assertEqual(validate_roi_set_scaffold(roi_document), [])
         self.assertEqual(validate_extraction_set_scaffold(extraction_document), [])
 
+    def test_featquery_scaffold_preserves_only_canonical_cope_indices(self):
+        def build(index):
+            return build_extraction_set_document(
+                "example", roi_set="loso", template="fsl_featquery",
+                overrides={"contrasts": [f"Cued:{index}"]},
+            )
+
+        for index in ("8_0", "+8", "08", "８"):
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, "--contrast"):
+                build(index)
+        self.assertEqual(build(" 8 ")["extraction_set"]["targets"][0]["contrasts"][0]["cope"], 8)
+
     def test_scaffold_extraction_metric_overrides_replace_defaults(self) -> None:
         document = build_extraction_set_document(
             "modelA_values",

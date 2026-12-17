@@ -21,7 +21,7 @@ CommandRunner = Callable[[Sequence[str]], Any]
 SUPPORTED_FEATQUERY_METRICS = frozenset({"percent_signal_change", "mean_cope", "roi_voxel_count"})
 
 _SAFE_OUTPUT_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
-_COPE = re.compile(r"((?:stats/)?cope[1-9][0-9]*)(\.nii(?:\.gz)?)?")
+_COPE = re.compile(r"((?:stats/)?cope(?P<index>[1-9][0-9]*))(\.nii(?:\.gz)?)?")
 _FSL_SUFFIXES = tuple(
     image + compression
     for image in (".nii", ".hdr", ".img")
@@ -113,6 +113,13 @@ class FeatqueryReport:
         }
 
 
+def _cope_image(value_image: str) -> re.Match[str]:
+    match = _COPE.fullmatch(value_image) if isinstance(value_image, str) else None
+    if not match:
+        raise ValueError("Use a relative COPE image such as stats/cope1 or cope1.nii.gz for featquery value_image.")
+    return match
+
+
 def build_featquery_command_plan(
     *,
     feat_dir: str | Path,
@@ -130,9 +137,7 @@ def build_featquery_command_plan(
         requested,
         include_percent_signal_change=include_percent_signal_change,
     )
-    match = _COPE.fullmatch(value_image) if isinstance(value_image, str) else None
-    if not match:
-        raise ValueError("Use a relative COPE image such as stats/cope1 or cope1.nii.gz for featquery value_image.")
+    match = _cope_image(value_image)
     name = output_name
     if (
         not isinstance(name, str) or not _SAFE_OUTPUT_NAME.fullmatch(name)

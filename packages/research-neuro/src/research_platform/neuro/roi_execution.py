@@ -74,6 +74,7 @@ ANALYSIS_VALUES_COLUMN_ORDER = (
     "roi_family",
     "source_contrast",
     "cope",
+    "feat_index",
     "mean_cope",
     "mean_psc",
     "roi_voxel_count",
@@ -87,6 +88,7 @@ ANALYSIS_VALUES_COLUMN_ORDER = (
 VALUES_TABLE_EXCLUDED_COLUMNS = frozenset(
     {
         "feat_dir",
+        "local_cope",
         "roi_mask_path",
         "featquery_output_dir",
         "report_path",
@@ -331,14 +333,6 @@ class RoiExtractionPlan:
                 "cleanup": list(self.cleanup),
             }
         )
-
-
-@dataclass(frozen=True)
-class _FslFeatqueryContrast:
-    source_contrast: str
-    cope: str
-    desc: str
-    fields: Mapping[str, Any]
 
 
 @dataclass(frozen=True)
@@ -2078,7 +2072,8 @@ def _plan_fsl_featquery_target(
     context: RoiExecutionContext,
     featquery_inputs: set[_FeatqueryInputs],
 ) -> list[RoiExtractionAction]:
-    from research_platform.neuro.fsl.featquery import build_featquery_command_plan
+    from research_platform.neuro import _featquery_selection as selection
+    from research_platform.neuro.fsl.featquery import _normalize_metrics, build_featquery_command_plan
 
     fields = dict(target.fields)
     common = _extraction_set_common_fields(extraction_set)
@@ -2087,13 +2082,14 @@ def _plan_fsl_featquery_target(
         masks = _setting((scope, ("roi_masks", "masks")), compound=True)
         if masks is not None:
             merged["roi_masks"] = masks
-    metrics = tuple(_string_list(merged.get("metrics") or DEFAULT_FEATQUERY_METRICS, label="metrics"))
-    include_percent_signal_change = _featquery_include_percent_signal_change(merged)
-    _validate_featquery_metrics(metrics, include_percent_signal_change=include_percent_signal_change)
+    contrasts = selection.contrasts(common, fields)
+    level, local, include_percent_signal_change = selection.options(common, fields)
+    requested = merged.get("metrics", DEFAULT_FEATQUERY_METRICS)
+    metrics = _normalize_metrics([requested] if isinstance(requested, str) else requested)
     feat_dir_specs = _feat_dir_specs(common, fields)
     outputs = _extraction_outputs(common, fields, context=context)
     output_name_template = outputs.get("output_name", "fq_{extraction_set}_{roi_label}_{source_contrast}_cope{cope}")
-    value_image_template = outputs.get("value_image", "stats/cope{cope}")
+    value_image_template = outputs.get("value_image")
     environment = _featquery_environment(merged)
     explicit_masks = _has_explicit_roi_masks(merged)
     build_actions = (
@@ -2104,15 +2100,16 @@ def _plan_fsl_featquery_target(
 
     actions: list[RoiExtractionAction] = []
     for base_entities in _fsl_entity_groups(common, fields):
-        for contrast in _featquery_contrasts(merged):
+        for contrast in contrasts:
             entities = {
                 **base_entities,
                 "source_contrast": contrast.source_contrast,
                 "contrast": contrast.source_contrast,
                 "contrast_id": contrast.source_contrast,
-                "contrast_desc": contrast.desc,
+                "contrast_desc": _bids_label(contrast.desc),
                 "cope": contrast.cope,
                 "cope_number": contrast.cope,
+                **({"local_cope": local} if local else {}),
                 "extraction_set": extraction_set.name,
                 "target": target.name,
                 "target_name": target.name,
@@ -2139,7 +2136,11 @@ def _plan_fsl_featquery_target(
                     entities={**entities, "feat_index": feat_index},
                     label=f"extraction target {target.name} feat_dir",
                 )
-                value_image = _render_template(str(value_image_template), entities, label="value_image")
+                value_image = (
+                    _render_template(str(value_image_template), entities, label="value_image")
+                    if value_image_template is not None else None
+                )
+                association = selection.bind_cope(feat_dir, value_image, contrast.cope, level=level, local=local)
                 for roi_spec in roi_specs:
                     roi_entities = {**entities, "roi_label": roi_spec.roi_label}
                     output_name = _render_template(output_name_template, roi_entities, label="featquery_output_name")
@@ -2147,7 +2148,7 @@ def _plan_fsl_featquery_target(
                         feat_dir=feat_dir,
                         roi_mask_path=roi_spec.mask_path,
                         output_name=output_name,
-                        value_image=value_image,
+                        value_image=association["value_image"],
                         metrics=metrics,
                         include_percent_signal_change=include_percent_signal_change,
                         environment=environment,
@@ -2184,14 +2185,16 @@ def _plan_fsl_featquery_target(
                         "roi_family": roi_spec.roi_family,
                         "source_contrast": contrast.source_contrast,
                         "cope": contrast.cope,
+                        **association,
+                        **({"feat_index": feat_index} if len(feat_dir_specs) > 1 else {}),
                         "feat_dir": str(command_plan.feat_dir),
-                        "value_image": command_plan.value_image,
                         "featquery_output_name": command_plan.output_name,
                         "featquery_output_dir": str(command_plan.output_dir),
                         "report_path": str(command_plan.report_path),
                         "command": list(command_plan.command),
                         "command_plan": command_plan.to_dict(),
                         "include_percent_signal_change": command_plan.include_percent_signal_change,
+                        "percent_signal_change_explicitly_configured": include_percent_signal_change is True,
                         "missing": _missing_config(merged),
                         "missing_inputs": missing_inputs,
                         "warnings": warnings,
@@ -2264,21 +2267,6 @@ def _execute_fsl_featquery_action(
     return row, result
 
 
-def _validate_featquery_metrics(metrics: Sequence[str], *, include_percent_signal_change: bool | None = None) -> None:
-    from research_platform.neuro.fsl.featquery import SUPPORTED_FEATQUERY_METRICS, build_featquery_command_plan
-
-    unknown = sorted(set(metrics) - set(SUPPORTED_FEATQUERY_METRICS))
-    if unknown:
-        raise ValueError(f"Unsupported featquery metric(s): {', '.join(unknown)}.")
-    build_featquery_command_plan(
-        feat_dir="validation.feat",
-        roi_mask_path="validation_mask.nii.gz",
-        output_name="validation",
-        metrics=metrics,
-        include_percent_signal_change=include_percent_signal_change,
-    )
-
-
 def _fsl_entity_groups(
     common: Mapping[str, Any], target: Mapping[str, Any],
 ) -> tuple[dict[str, Any], ...]:
@@ -2318,41 +2306,6 @@ def _fsl_entity_groups(
     return tuple(groups)
 
 
-def _featquery_contrasts(fields: Mapping[str, Any]) -> tuple[_FslFeatqueryContrast, ...]:
-    raw = fields.get("contrasts") or fields.get("source_contrasts")
-    if isinstance(raw, list) and raw:
-        contrasts: list[_FslFeatqueryContrast] = []
-        cope_values = _optional_list(fields.get("copes") or fields.get("cope_numbers"))
-        for index, item in enumerate(raw):
-            if isinstance(item, Mapping):
-                contrast_id = _optional_text(item.get("id") or item.get("name") or item.get("source_contrast") or item.get("contrast_id"))
-                cope = _optional_text(item.get("cope") or item.get("cope_number"))
-                desc = _optional_text(item.get("desc") or item.get("contrast_desc")) or contrast_id
-                fields_for_contrast = dict(item)
-            else:
-                contrast_id = _optional_text(item)
-                cope = cope_values[index] if index < len(cope_values) else None
-                desc = contrast_id
-                fields_for_contrast = {}
-            if contrast_id is None or cope is None:
-                raise ValueError(f"fsl_featquery contrasts[{index}] must define a source contrast id and cope number.")
-            contrasts.append(
-                _FslFeatqueryContrast(
-                    source_contrast=contrast_id,
-                    cope=str(cope),
-                    desc=_bids_label(desc or contrast_id),
-                    fields=fields_for_contrast,
-                )
-            )
-        return tuple(contrasts)
-
-    contrast_id = _optional_text(fields.get("source_contrast") or fields.get("contrast_id") or fields.get("contrast"))
-    cope = _optional_text(fields.get("cope") or fields.get("cope_number"))
-    if contrast_id is None or cope is None:
-        raise ValueError("fsl_featquery extraction requires contrasts or source_contrast plus cope_number.")
-    return (_FslFeatqueryContrast(source_contrast=contrast_id, cope=cope, desc=_bids_label(contrast_id), fields={}),)
-
-
 _FEAT_PATH_KEYS = ("pattern", "path", "feat_dir_pattern", "feat_dir", "cope_dir_pattern", "cope_dir")
 
 
@@ -2375,7 +2328,8 @@ def _feat_dir_specs(
 ) -> tuple[dict[str, Any], ...]:
     selected: tuple[dict[str, Any], ...] = ()
     for scope in (common, fields):
-        raw = _setting((scope, ("feat_dirs", "feat_dir", "cope_dirs", "cope_dir")), compound=True)
+        names = ("feat_dirs", "feat_dir", "cope_dirs", "cope_dir", "feat_dir_pattern", "cope_dir_pattern")
+        raw = _setting((scope, names), compound=True)
         inputs = scope.get("inputs", {})
         if not isinstance(inputs, Mapping):
             raise ValueError("Use a mapping for fsl_featquery inputs, or feat_dirs for a list of directories.")
@@ -2468,23 +2422,6 @@ def _featquery_environment(fields: Mapping[str, Any]) -> dict[str, str]:
     if isinstance(backend_settings, Mapping) and isinstance(backend_settings.get("environment"), Mapping):
         return {str(name): str(value) for name, value in dict(backend_settings["environment"]).items()}
     return {}
-
-
-def _featquery_include_percent_signal_change(fields: Mapping[str, Any]) -> bool | None:
-    for value in _featquery_setting_values(fields, "include_percent_signal_change"):
-        return _optional_bool(value, label="include_percent_signal_change")
-    return None
-
-
-def _featquery_setting_values(fields: Mapping[str, Any], setting_name: str) -> tuple[Any, ...]:
-    values: list[Any] = []
-    if fields.get(setting_name) is not None:
-        values.append(fields[setting_name])
-    for key in ("featquery", "fsl", "backend_settings", "fsl_featquery"):
-        block = fields.get(key)
-        if isinstance(block, Mapping) and block.get(setting_name) is not None:
-            values.append(block[setting_name])
-    return tuple(values)
 
 
 def _featquery_summary_table_path(
@@ -2678,6 +2615,8 @@ def _fsl_featquery_row(
         "roi_family": metadata.get("roi_family"),
         "source_contrast": metadata.get("source_contrast"),
         "cope": metadata.get("cope"),
+        "local_cope": metadata["local_cope"],
+        **({"feat_index": metadata["feat_index"]} if "feat_index" in metadata else {}),
         "feat_dir": metadata.get("feat_dir"),
         "roi_mask_path": str(action.mask_path),
         "featquery_output_dir": metadata.get("featquery_output_dir"),
@@ -2818,17 +2757,6 @@ def _scalar_template_fields(fields: Mapping[str, Any]) -> dict[str, Any]:
         for key, value in fields.items()
         if isinstance(value, (str, int, float, bool)) and value is not None
     }
-
-
-def _optional_list(value: Any) -> tuple[str, ...]:
-    if value is None:
-        return ()
-    if isinstance(value, str):
-        text = value.strip()
-        return (text,) if text else ()
-    if isinstance(value, Iterable):
-        return tuple(str(item).strip() for item in value if str(item).strip())
-    return (str(value).strip(),) if str(value).strip() else ()
 
 
 def _bids_label(value: Any) -> str:
@@ -3017,7 +2945,8 @@ def _extraction_outputs(
 
         name_keys = ("featquery_output_name", "output_name")
         name = _setting((scope, name_keys), (outputs, name_keys))
-        image = _setting((scope, ("value_image",)), (_mapping_value(scope.get("inputs")), ("value_image", "value_image_path")))
+        image_keys = ("value_image", "value_image_path")
+        image = _setting((scope, image_keys), (_mapping_value(scope.get("inputs")), image_keys))
         if name is not None:
             if not isinstance(name, str):
                 raise ValueError("Supply a single featquery output name or template.")

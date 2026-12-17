@@ -8,6 +8,8 @@ from typing import Any
 
 from .featquery import _nifti_input, _number
 
+_COPE_FOLDER = re.compile(r"cope([1-9][0-9]*)\.feat")
+
 
 def _index(value: int | None, name: str) -> int:
     if type(value) is not int or value < 1:
@@ -96,9 +98,7 @@ def _feat_inputs(
     ):
         raise ValueError("Select the actual .gfeat directory without links.")
     folder = folder.resolve(strict=True)
-    layout = folder.parent.name.endswith(".gfeat") and re.fullmatch(
-        r"cope([1-9][0-9]*)\.feat", folder.name,
-    )
+    layout = folder.parent.name.endswith(".gfeat") and _COPE_FOLDER.fullmatch(folder.name)
     if layout and (level != "fixed_effects" or int(layout[1]) != cope):
         raise ValueError("A .gfeat/copeN.feat directory requires fixed_effects and matching source cope=N.")
 

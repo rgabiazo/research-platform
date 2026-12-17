@@ -599,8 +599,8 @@ def _parse_contrasts(value: Any) -> list[dict[str, Any]]:
             cope_number = int(cope_text)
         except ValueError as exc:
             raise ValueError(_CONTRAST_ERROR) from exc
-        if cope_number <= 0:
-            raise ValueError(_CONTRAST_ERROR)
+        if cope_number <= 0 or str(cope_number) != cope_text:
+            raise ValueError(f"{_CONTRAST_ERROR} Use positive ASCII digits without leading zeros.")
         contrast: dict[str, Any] = {"id": contrast_id, "cope_number": cope_number}
         if desc is not None:
             contrast["desc"] = desc

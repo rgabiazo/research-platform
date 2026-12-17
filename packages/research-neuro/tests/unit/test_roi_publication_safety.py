@@ -528,6 +528,68 @@ def test_table_contrast_identity_matches_dataset_and_requires_one_cope(tmp_path)
     )
     with pytest.raises(RoiPublicationError, match="alias"):
         publish()
+    document["extraction_set"]["targets"][0]["contrasts"] = []
+    with pytest.raises(RoiPublicationError, match="nonempty"):
+        publish()
+
+
+@pytest.mark.parametrize("source, cope", [
+    ("ToyContrast", "1"), ("Other", "2"), (None, "2"), ("ToyContrast", None), ("ToyContrast", "02"),
+])
+def test_publication_checks_action_before_assigning_the_declared_alias(tmp_path, source, cope):
+    context, paths = _context(tmp_path)
+    tables = _write_extraction_tables(paths)
+    document = _extraction_document()
+    document["extraction_set"]["targets"][0]["contrasts"] = [
+        {"id": "ToyContrast", "cope": 2, "alias": "OppositeSign"},
+    ]
+    actions = _extraction_actions(tables)
+    for action in actions:
+        action.target_name = "ToyValues"
+        action.metadata.update(source_contrast=source, cope=cope)
+    with pytest.raises(RoiPublicationError, match="contrast|COPE"):
+        publish_loso_featquery_extraction_result(
+            document, actions=actions, tables=tables, roi_set_document=None, context=context,
+        )
+    assert not _publication_root(paths).exists()
+
+
+def test_publication_binds_each_selector_to_its_target(tmp_path):
+    context, paths = _context(tmp_path)
+    tables = _write_extraction_tables(paths)
+    document = _extraction_document()
+    extraction = document["extraction_set"]
+    extraction["contrasts"] = [{"id": "ToyContrast", "cope": 2, "alias": "Other"}]
+    extraction["targets"].append({
+        "name": "Selected", "backend": "fsl_featquery",
+        "source_contrasts": [{"id": "ToyContrast", "cope": 1, "alias": "Matched"}],
+    })
+    actions = _extraction_actions(tables)
+
+    def publish():
+        return publish_loso_featquery_extraction_result(
+            document, actions=actions, tables=tables, roi_set_document=None, context=context,
+        )
+
+    for name in (None, "Unknown", "ToyValues"):
+        for action in actions:
+            action.target_name = name
+        with pytest.raises(RoiPublicationError):
+            publish()
+    for action in actions:
+        action.target_name = "Selected"
+    for malformed in (True, 1.1):
+        actions[0].metadata["cope"] = malformed
+        with pytest.raises(RoiPublicationError, match="COPE"):
+            publish()
+    actions[0].metadata["cope"] = 1
+    result = publish()
+    assert result.complete
+    for path in result.paths:
+        if path.suffix == ".tsv":
+            assert json.loads(path.with_suffix(".json").read_text())["Contrasts"] == [
+                {"ContrastName": "ToyContrast", "ContrastAlias": "Matched", "FSLCOPE": 1},
+            ]
 
 
 def test_values_and_qc_share_only_their_own_target_entities(tmp_path):

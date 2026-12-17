@@ -1620,6 +1620,202 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                 self._refused_before_dispatch(doc, context)
                 self.assertEqual((output / "notes").read_text(), "keep")
 
+    def test_featquery_selection_preserves_explicit_mappings_and_scaffold_layouts(self):
+        from research_platform.neuro.roi_scaffold import build_extraction_set_document
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _, _, context = self._workspace_context(tmpdir)
+            doc = self._explicit_extraction_document()
+            target = doc["extraction_set"]["targets"][0]
+            target["contrasts"] = [
+                {"id": "A", "name": "A", "alias": "SeedA", "cope": 2, "cope_number": "2"},
+                {"id": "B", "cope": "2"},
+            ]
+            actions = plan_roi_extraction(doc, context=context).actions
+            self.assertEqual([a.metadata["source_contrast"] for a in actions], ["A", "B"])
+            self.assertEqual([a.metadata["local_cope"] for a in actions], ["2", "2"])
+            self.assertNotIn("feat_index", actions[0].metadata)
+
+            profile = build_extraction_set_document(
+                "demo", roi_set="example", template="fsl_featquery", path_profile="research_platform_fsl_ffx",
+                overrides={"contrasts": ["A:2"]},
+            )["extraction_set"]["targets"][0]
+            doc["extraction_set"]["direction"] = "AP"
+            target["contrasts"] = profile["contrasts"]
+            target["inputs"].update(
+                feat_dir=profile["inputs"]["feat_dir"].split("/", 1)[1],
+                value_image=profile["inputs"]["value_image"],
+            )
+            metadata = plan_roi_extraction(doc, context=context).actions[0].metadata
+            self.assertEqual((metadata["cope"], metadata["local_cope"]), ("2", "1"))
+            self.assertEqual((metadata["level"], metadata["level_source"]), ("higher_level", "layout"))
+
+            del target["contrasts"]
+            target.update(source_contrast="A", cope_number=2, level="fixed_effects", local_cope="3")
+            target["inputs"]["value_image"] = "stats/cope{local_cope}"
+            for folder in ("custom.feat", "visit.gfeat/cope2.feat"):
+                target["inputs"]["feat_dir"] = folder
+                metadata = plan_roi_extraction(doc, context=context).actions[0].metadata
+                self.assertEqual(metadata["command"][4], "stats/cope3")
+                self.assertEqual(metadata["local_cope"], "3")
+
+    def test_featquery_selection_rejects_ambiguous_scientific_settings(self):
+        first = {"id": "CondA", "cope": 1}
+        cases = [
+            {"contrasts": [{**first, **extra}]} for extra in (
+                {"contrast_id": "CondB"}, {"cope_number": 2}, {"local_cope": 2},
+                {"value_image": "stats/cope2"}, {"include_percent_signal_change": True},
+                {"featquery": {"include_percent_signal_change": True}}, {"level": "run"},
+                {"runs": ["01"]}, {"scaling": "signal"}, {"cope": True}, {"cope": "١"},
+                {"alias": "A", "compact_alias": "B"},
+                {"invalid_voxels": "omit"},
+            )
+        ] + [
+            {"source_contrasts": [{"id": "CondB", "cope": 2}]}, {"cope": 2}, {"copes": [1]},
+            {"contrasts": ["A"], "cope_numbers": [1, 2]}, {"contrasts": [first, first]},
+            {"contrasts": [first, {**first, "cope": 2}]}, {"level": "group"},
+            {"run": "01"}, {"scaling": "height"}, {"local_cope": 2},
+            {"invalid_voxels": "omit"}, {"featquery": {"invalid_voxels": "omit"}},
+            {"value_image_path": "stats/cope2"},
+            {"metrics": {"mean_cope": False}}, {"feat_dir_pattern": "other.feat"},
+            {"include_percent_signal_change": False, "fsl": {"include_percent_signal_change": True}},
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _, _, context = self._workspace_context(tmpdir)
+            for options in cases:
+                with self.subTest(options=options):
+                    doc = self._explicit_extraction_document()
+                    doc["extraction_set"]["targets"][0].update(options)
+                    with self.assertRaises(ValueError):
+                        plan_roi_extraction(doc, context=context)
+
+    def test_featquery_selection_requires_a_local_choice_for_higher_levels(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            self._write_explicit_mask(root)
+            folder = "session.gfeat/cope2.feat"
+            stats = context.resolve_root_ref("feat_root") / folder / "stats"
+            stats.mkdir(parents=True)
+            for index, value in enumerate((7.0, -7.0), 1):
+                data = np.full((5, 5, 5), value)
+                nib.save(nib.Nifti1Image(data, np.eye(4)), stats / f"cope{index}.nii.gz")
+
+            doc = self._explicit_extraction_document()
+            target = doc["extraction_set"]["targets"][0]
+            target["contrasts"] = [{"id": "B", "cope": 2}]
+            inputs = target["inputs"] = {"feat_root_ref": "feat_root", "feat_dir": folder}
+            with self.subTest(choice="absent"):
+                self._refused_before_dispatch(doc, context)
+
+            def query(argv, **kwargs):
+                data = nib.load(Path(argv[2]) / (argv[4] + ".nii.gz")).get_fdata()
+                return fake_featquery(f"Mean cope: {data.mean()}\nVoxels: 125")(argv, **kwargs)
+
+            for index, expected in ((1, 7), (2, -7)):
+                target["featquery_output_name"] = f"query{index}"
+                target["outputs"] = {"summary_table": f"table{index}.tsv"}
+                if index == 1:
+                    target["local_cope"] = index
+                else:
+                    del target["local_cope"]
+                    inputs["value_image"] = "stats/cope{cope}"
+                with (
+                    self.subTest(choice=index),
+                    mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_featquery),
+                    mock.patch("research_platform.neuro.fsl.featquery.subprocess.run", side_effect=query),
+                ):
+                    result = run_roi_extraction(doc, context=context)
+                    row = self._read_tsv(result.tables[1])[1][0]
+                    self.assertEqual((row["cope"], row["local_cope"]), ("2", str(index)))
+                    self.assertEqual(float(row["mean_cope"]), expected)
+
+            del inputs["value_image"]
+            inputs["feat_dir"] = "run.feat"
+            self.assertEqual(plan_roi_extraction(doc, context=context).actions[0].metadata["value_image"], "stats/cope2")
+            inputs["feat_dir"] = "copeCombined.feat"
+            target.update(level="fixed_effects", local_cope=1)
+            self.assertEqual(plan_roi_extraction(doc, context=context).actions[0].metadata["value_image"], "stats/cope1")
+
+    def test_featquery_selection_rejects_misplaced_conversion_in_either_scope(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            self._write_feat_dir(root)
+            self._write_explicit_mask(root)
+            for shared in (True, False):
+                for key in ("outputs", "runtime", "roi_masks", "entities", "bids_entities"):
+                    for metric in ("mean_cope", "percent_signal_change"):
+                        with self.subTest(shared=shared, key=key, metric=metric):
+                            doc = self._explicit_extraction_document(metrics=[metric])
+                            common = doc["extraction_set"]
+                            target = common["targets"][0]
+                            scope = common if shared else target
+                            if key == "roi_masks":
+                                block = scope.setdefault(key, [dict(target[key][0])])[0]
+                            else:
+                                block = scope.setdefault(key, {})
+                            block["include_percent_signal_change"] = metric == "mean_cope"
+                            self._refused_before_dispatch(doc, context)
+
+    def test_featquery_selection_binds_source_before_dispatch_for_both_metrics(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            self._write_explicit_mask(root)
+            for metric in ("mean_cope", "percent_signal_change"):
+                for folder, image, options in (
+                    ("run.feat", "stats/cope3", {}),
+                    ("session.gfeat/cope1.feat", "stats/cope1", {}),
+                    ("session.gfeat/cope01.feat", "stats/cope2", {}),
+                    ("session.gfeat/cope+2.feat", "stats/cope2", {}),
+                    ("session.gfeat/cope2.0.feat", "stats/cope2", {}),
+                    ("session.gfeat/cope2.feat", "stats/varcope2", {}),
+                    ("session.gfeat/cope2.feat", "stats/cope2", {"level": "run"}),
+                    ("session.gfeat/cope2.feat", "stats/cope1", {"local_cope": 2}),
+                    ("custom.feat", "stats/cope1", {"level": "fixed_effects"}),
+                ):
+                    with self.subTest(metric=metric, folder=folder, options=options):
+                        _write_test_nifti(context.resolve_root_ref("feat_root") / folder / (image + ".nii.gz"), binary=False)
+                        doc = self._explicit_extraction_document(metrics=[metric])
+                        target = doc["extraction_set"]["targets"][0]
+                        target.update(contrasts=[{"id": "B", "cope": 2}], **options)
+                        target["inputs"].update(feat_dir=folder, value_image=image)
+                        self._refused_before_dispatch(doc, context)
+
+    def test_featquery_selection_tracks_source_local_cope_and_original_directory_order(self):
+        from research_platform.neuro.roi_doctor import doctor_extraction_set
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            self._write_explicit_mask(root)
+            doc = self._explicit_extraction_document()
+            shared = doc["extraction_set"]
+            shared.update(contrasts=[{"id": "Other", "cope": 3}], include_percent_signal_change=True)
+            target = shared["targets"][0]
+            target.pop("contrasts")
+            target.update(source_contrasts=["B"], cope_numbers=["2"], missing={"feat_dir": "skip"},
+                          backend_settings={"include_percent_signal_change": False})
+            patterns = [f"{name}.gfeat/cope{{cope}}.feat" for name in ("missing", "first", "second")]
+            target["inputs"] = {"feat_root_ref": "feat_root", "patterns": patterns, "value_image": "stats/cope1.nii.gz"}
+            directories = [context.resolve_root_ref("feat_root") / p.format(cope=2) for p in patterns[1:]]
+            for directory in directories:
+                _write_test_nifti(directory / "stats/cope1.nii.gz", binary=False)
+            report = doctor_extraction_set(doc, context=context, command_finder=fake_find_featquery)
+            self.assertTrue(report["ready_for_execution"], report["errors"])
+            with (
+                mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_featquery),
+                mock.patch("research_platform.neuro.fsl.featquery.subprocess.run",
+                           side_effect=fake_featquery("Mean cope: 2\nVoxels: 19")) as run,
+            ):
+                result = run_roi_extraction(doc, context=context)
+            self.assertEqual([call.args[0][4] for call in run.call_args_list], ["stats/cope1.nii.gz"] * 2)
+            values, qc = (self._read_tsv(path)[1] for path in result.tables)
+            for rows in (values, qc):
+                self.assertEqual([(row["source_contrast"], row["cope"], row["feat_index"]) for row in rows],
+                                 [("B", "2", "1"), ("B", "2", "2")])
+            self.assertEqual([row["local_cope"] for row in qc], ["1", "1"])
+            self.assertEqual([row["feat_dir"] for row in qc], list(map(str, directories)))
+            for name in ("feat_index", "local_cope"):
+                self.assertEqual(_column_description(name)["Format"], "integer")
+
     def _refused_before_dispatch(self, doc, context, *, roi_set_document=None):
         check = preflight_roi_extraction(
             doc, context=context, command_finder=fake_find_featquery, validate_personal_paths=False,

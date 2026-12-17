@@ -1716,8 +1716,53 @@ For Featquery, any target-level `subject`, `subject_id`, `subjects` or
 `subject_ids` replaces the shared subject selection. The same rule
 applies to session, task and model. Use one nonempty string or a list
 of distinct strings per selector. Aliases at the same level must agree
-in order after removing optional `sub-` and `ses-` prefixes. Omit the
-session or model settings when those dimensions do not apply.
+in order after removing optional `sub-` and `ses-` prefixes. A target
+inherits shared session and model settings unless it overrides them.
+Omit a dimension at both scopes when it does not apply.
+
+Specify each source contrast once. A complete target selection replaces
+the shared selection. Use positive ASCII indices without leading zeros.
+Use `--contrast CondA:2` with `rp analysis roi extraction init` to create
+a scaffold. To change an existing extraction set, edit its YAML. Choose
+one form per scope, even for repeated values.
+
+- Prefer `contrasts` entries with a unique `id` and positive `cope` such as
+  `2` or `"2"`. Equivalent `name` and `cope_number` spellings must agree.
+  Distinct labels may refer to the same COPE.
+- For one contrast, use `source_contrast` and `cope` together.
+- For parallel lists, pair `contrasts` (or `source_contrasts`) containing
+  names with exactly as many `copes` (or `cope_numbers`) in matching order.
+
+For a run, `stats/cope2` requires source `cope: 2`. The default run image
+is `stats/cope{cope}`. Higher-level layouts require an explicit local
+choice. For example, replace the target's `contrasts` and `inputs` blocks
+with these fields to select source 2 and local contrast 1.
+
+```yaml
+contrasts:
+  -
+    id: CondA
+    cope: 2
+inputs:
+  feat_root_ref: first_level_feat_root
+  feat_dir: "{subject_dir}/{session_dir}/session.gfeat/cope{cope}.feat"
+  value_image: "stats/cope1"
+```
+
+Alternatively, set `local_cope: 1` alongside `inputs` and omit
+`value_image` from both scopes. If you supply both, the rendered image
+must match `local_cope`. The local index can differ across designs. The plan
+records `cope`, `local_cope`, `level` and `level_source`. Without an explicit
+level it interprets `.gfeat/copeN.feat` as a higher-level layout and assumes
+a run elsewhere. Verify the model, contrast direction and local design
+independently. Paths and numbers alone cannot establish them.
+
+To declare a nonstandard fixed-effects layout, set `level: fixed_effects`
+and `local_cope` alongside `inputs`. A folder named
+`copeN.feat` must still match the source index for fixed effects.
+Move per-contrast level, image and conversion choices to separate targets.
+Select runs by FEAT paths instead of `run` or `runs`. Remove native Python
+scaling and `invalid_voxels` settings from Featquery targets.
 
 Plan without running FSL:
 
@@ -1798,6 +1843,11 @@ mean. Rebuild those plans and verify the design and conversion independently
 before using the estimates. A successful command alone cannot establish
 that PSC prerequisites were met or that FSL applied the conversion.
 
+An explicit target `include_percent_signal_change` replaces the shared
+flag. Keep only one consistent value per scope, including any `featquery`,
+`fsl`, `backend_settings` or `fsl_featquery` blocks. The effective flag must
+agree with the requested metrics.
+
 For direct Python execution, choose a fresh output name. Avoid the COPE
 and mask stems or their FSL filename variants in the same directory.
 Injected runners must return an integer status or an explicit integer
@@ -1870,6 +1920,13 @@ runtime, command, usability, `qc_flags`, and `warnings` columns are omitted, and
 metric columns that are completely empty, such as an unreported `mean_psc`, are
 omitted as well. The `subject_id` and `session_id` columns use BIDS entity values
 without `sub-` or `ses-` prefixes, for example `002` and `01`.
+
+For a target with multiple FEAT directories, both tables include
+`feat_index`, the zero-based position in the declared order before missing
+directories are skipped. Use it with the participant, model, ROI and
+contrast columns to look up `feat_dir` in QC. This position supplies no
+run ID or evidence of independence. Both tables identify the source
+`cope`. QC also records the selected image's `local_cope`.
 
 Example values columns include:
 

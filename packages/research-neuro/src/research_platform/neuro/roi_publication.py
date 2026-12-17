@@ -394,7 +394,7 @@ def publish_loso_featquery_extraction_result(
         )
 
     root = _publication_root(settings, context=context, default_root=_default_extraction_publication_base(actions, tables))
-    contrast_aliases = _contrast_aliases_from_extraction_set(extraction_set, settings=settings, roi_set=roi_set)
+    contrast_aliases = _contrast_aliases_from_extraction_set(extraction_set, actions, settings=settings, roi_set=roi_set)
     contrasts = _table_contrasts(actions, aliases=contrast_aliases, settings=settings)
     files = list(_dataset_publication_files(root, settings=settings, contrast_aliases=contrast_aliases))
     expected_destinations: list[Path] = [entry.destination for entry in files]
@@ -857,7 +857,9 @@ def _column_description(column: str) -> dict[str, Any]:
         "roi_desc": "ROI description.",
         "roi_family": "ROI-generation family.",
         "source_contrast": "Configured source contrast identifier.",
-        "cope": "FSL COPE index.",
+        "cope": "Configured source contrast COPE index.",
+        "local_cope": "COPE image index within the selected FEAT directory.",
+        "feat_index": "Zero-based position in the target's FEAT directory list before skipping missing inputs.",
         "mean_cope": "Raw mean COPE value reported by featquery without percent-signal-change conversion.",
         "mean_psc": "Mean percent signal change reported by featquery with FSL's -p conversion.",
         "roi_voxel_count": "Verified mask sidecar count when supplied, otherwise the featquery report count.",
@@ -891,7 +893,7 @@ def _column_description(column: str) -> dict[str, Any]:
         payload["Units"] = "millimeters"
     if column == "z_at_peak":
         payload["Units"] = "z statistic"
-    if column in {"cope", "roi_voxel_count", "source_mask_voxel_count", "reported_voxel_count"}:
+    if column in {"cope", "local_cope", "feat_index", "roi_voxel_count", "source_mask_voxel_count", "reported_voxel_count"}:
         payload["Format"] = "integer"
     return payload
 
@@ -937,24 +939,46 @@ def _contrast_aliases_from_roi_set(roi_set: RoiSet, *, settings: Mapping[str, An
 
 def _contrast_aliases_from_extraction_set(
     extraction_set: ExtractionSet,
+    actions: Sequence[Any],
     *,
     settings: Mapping[str, Any],
     roi_set: RoiSet | None,
 ) -> dict[str, str]:
+    from ._featquery_selection import contrasts
+
     localizers = _contrast_aliases_from_roi_set(roi_set, settings=settings) if roi_set is not None else {}
-    aliases: dict[str, str] = {}
+    selections = {}
     for target in extraction_set.targets:
-        fields = {**extraction_set.fields, **target.fields}
-        for item in _sequence(fields.get("contrasts") or fields.get("source_contrasts")):
-            if not isinstance(item, Mapping):
-                continue
-            contrast_id = _text(item.get("id") or item.get("name") or item.get("source_contrast") or item.get("contrast_id"))
-            if contrast_id is None:
-                continue
-            desc = _text(item.get("desc") or item.get("contrast_desc")) or contrast_id
-            alias = contrast_alias_for(contrast_id, contrast_desc=desc, contrast_fields=item, settings=settings)
-            if aliases.setdefault(contrast_id, alias) != alias:
-                raise RoiPublicationError("Conflicting extraction aliases. Use one alias for each contrast ID.")
+        try:
+            selected = contrasts(extraction_set.fields, target.fields, required=False)
+        except ValueError as exc:
+            raise RoiPublicationError(f"Invalid extraction contrast or alias for {target.name}: {exc}") from exc
+        if target.name in selections and (selected or selections[target.name]):
+            raise RoiPublicationError("Use distinct target names when declaring extraction contrasts.")
+        selections[target.name] = {item.source_contrast: item for item in selected}
+    if not any(selections.values()):
+        return localizers
+
+    # Legacy direct actions may omit the target name for a single target.
+    default = next(iter(selections)) if len(selections) == 1 else None
+    aliases: dict[str, str] = {}
+    for action in actions:
+        metadata = _mapping(action.metadata)
+        name = getattr(action, "target_name", default)
+        if not isinstance(name, str) or name not in selections:
+            raise RoiPublicationError("Match each extraction action to a declared target_name.")
+        if not selections[name]:
+            continue
+        contrast_id = metadata.get("source_contrast")
+        item = selections[name].get(contrast_id) if isinstance(contrast_id, str) else None
+        cope = metadata.get("cope")
+        if item is None or type(cope) not in (int, str) or str(cope) != item.cope:
+            raise RoiPublicationError(f"Match the action's source_contrast and COPE to target {name}.")
+        if not item.fields:
+            continue
+        alias = contrast_alias_for(contrast_id, contrast_desc=item.desc, contrast_fields=item.fields, settings=settings)
+        if aliases.setdefault(contrast_id, alias) != alias:
+            raise RoiPublicationError("Conflicting extraction aliases. Use one alias for each contrast ID.")
     return {**localizers, **aliases}
 
 

@@ -22,7 +22,6 @@ from research_platform.neuro.roi import (
 )
 from research_platform.neuro.roi_execution import (
     RoiExecutionContext,
-    _extraction_set_common_fields,
     _roi_set_common_fields,
     plan_roi_extraction,
 )
@@ -233,16 +232,10 @@ def doctor_extraction_set(
                 validate_personal_paths=False,
             )
             expected_actions = len(plan.actions)
-            target_fields = {target.name: target.fields for target in extraction_set.targets}
-            common_fields = _extraction_set_common_fields(extraction_set)
             for action in plan.actions:
                 _check_extraction_action_inputs(action, checked_inputs=checked_inputs, missing_inputs=missing_inputs)
                 if action.backend == "fsl_featquery":
-                    check = _featquery_command_check(
-                        action,
-                        target_fields=target_fields.get(action.target_name, {}),
-                        common_fields=common_fields,
-                    )
+                    check = _featquery_command_check(action)
                     command_checks.append(check)
                     compatibility_errors.extend(check["errors"])
                     compatibility_warnings.extend(check["warnings"])
@@ -596,19 +589,14 @@ def _check_extraction_action_inputs(
     )
 
 
-def _featquery_command_check(
-    action: Any,
-    *,
-    target_fields: Mapping[str, Any],
-    common_fields: Mapping[str, Any],
-) -> dict[str, Any]:
+def _featquery_command_check(action: Any) -> dict[str, Any]:
     metadata = action.metadata if isinstance(action.metadata, Mapping) else {}
     command = tuple(str(part) for part in metadata.get("command", ()))
     roi_mask = str(action.mask_path)
     roi_positions = [index for index, part in enumerate(command) if part == roi_mask]
     extra_one = any(index > 0 and command[index - 1] == "1" for index in roi_positions)
     includes_percent_flag = "-p" in command
-    explicit_percent_flag = _include_percent_signal_change_configured(common_fields, target_fields)
+    explicit_percent_flag = metadata.get("percent_signal_change_explicitly_configured") is True
     metrics = tuple(str(metric) for metric in action.metrics)
     requests_percent_signal_change = explicit_percent_flag or "percent_signal_change" in metrics
     warnings: list[str] = []
@@ -734,20 +722,6 @@ def _roi_set_uses_backend(roi_set: RoiSet, backend: str) -> bool:
     return any((roi.backend or roi_set.backend) == backend for roi in roi_set.rois)
 
 
-def _include_percent_signal_change_configured(*payloads: Mapping[str, Any]) -> bool:
-    for payload in payloads:
-        if _truthy(payload.get("include_percent_signal_change")):
-            return True
-        for key in ("featquery", "fsl", "backend_settings", "fsl_featquery"):
-            block = payload.get(key)
-            if isinstance(block, Mapping) and _truthy(block.get("include_percent_signal_change")):
-                return True
-    return False
-
-
-
-
-
 def _payload_name(document: Mapping[str, Any], key: str) -> str:
     payload = document.get(key, document)
     if isinstance(payload, Mapping):
@@ -760,13 +734,6 @@ def _payload_name(document: Mapping[str, Any], key: str) -> str:
 def _optional_path(value: Any) -> Path | None:
     text = _optional_text(value)
     return Path(text) if text is not None else None
-
-
-def _truthy(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    text = _optional_text(value)
-    return text is not None and text.lower() in {"1", "true", "yes", "on"}
 
 
 def _render_template(template: str, values: Mapping[str, Any], *, label: str) -> str:
