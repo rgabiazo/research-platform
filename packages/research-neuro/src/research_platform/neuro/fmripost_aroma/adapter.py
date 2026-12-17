@@ -37,6 +37,9 @@ _ALLOWED_RUNTIME_GROUPINGS = frozenset({"compatible", "row"})
 
 class FmripostAromaAdapter:
     fill_blank_batch_fields = ("session_id", "task_id", "run_id")
+    verification_scope_note = (
+        "derivative paths only. Raw BOLD availability is unchecked until runtime planning on the execution host."
+    )
 
     @staticmethod
     def compact_batch_columns(tool_options: dict[str, Any]) -> tuple[str, ...]:
@@ -137,11 +140,16 @@ class FmripostAromaAdapter:
         self,
         *,
         derivative_root: str,
-        selectors: dict[str, str | None],
+        selectors: dict[str, object],
     ) -> list[dict[str, str]]:
         return discover_batch_rows(derivative_root, selectors=selectors)
 
     expected_remote_input_pairs = staticmethod(expected_remote_input_pairs)
+
+    def discover_selected_rows(
+        self, *, derivative_root: str, selectors: dict[str, object], tool_options: dict[str, Any],
+    ) -> list[dict[str, str]]:
+        return self.discover_batch_rows(derivative_root=derivative_root, selectors=selectors)
 
     def expected_remote_input_files(
         self,
@@ -238,8 +246,8 @@ class FmripostAromaAdapter:
             derivative_root=_resolve_manifest_path(workspace_root_path, manifest["dataset"]["derivative_root"]),
             derivative_name=str(manifest["dataset"]["derivative_name"]),
             batch_rows=list(batch.rows),
-            output_root=_resolve_manifest_path(workspace_root_path, manifest["execution"]["output_dir"]),
-            work_root=_resolve_manifest_path(workspace_root_path, manifest["execution"]["work_dir"]),
+            output_root=Path(workspace_root) / manifest["execution"]["output_dir"],
+            work_root=Path(workspace_root) / manifest["execution"]["work_dir"],
             plan_path=plan_path,
             command_script_path=command_script_path,
             selection=manifest.get("selection", {}),

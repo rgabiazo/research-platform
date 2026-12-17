@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 import json
+import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
+import sys
+import tempfile
 from typing import Any, Mapping, Sequence
+
+from research_platform.core.runtime_plan import runtime_plan_unit_ids
 
 from .selection import (
     build_flat_bids_filter,
-    discover_derivative_runs,
     group_runtime_plan_runs,
-    normalize_entity_label,
+    selected_runs,
+    verify_raw_inputs,
 )
 
 DEFAULT_IMAGE_REPOSITORY = "nipreps/fmripost-aroma"
@@ -76,6 +83,23 @@ def resolve_fmripost_aroma_runtime_resources(resources: Mapping[str, Any] | None
     return resolved
 
 
+def _runtime_root(value: str | Path, inputs: tuple[Path, Path]) -> Path:
+    path = Path(value).absolute()
+    resolved = path.resolve()
+    # macOS exposes its system temporary trees through top-level links.
+    system_alias = (
+        sys.platform == "darwin" and len(path.parts) > 2 and path.parts[1] in {"tmp", "var"}
+        and resolved == Path(path.anchor, "private", *path.parts[1:])
+    )
+    if ".." in path.parts or (path != resolved and not system_alias):
+        raise ValueError(f"Choose output and work directories without symlinks or '..': {path}")
+    if resolved in inputs or (resolved.exists() and any(p.exists() and resolved.samefile(p) for p in inputs)):
+        raise ValueError(f"Keep output and work directories distinct from the BIDS and derivative roots: {path}")
+    if any(parent.exists() and not parent.is_dir() for parent in (resolved, *resolved.parents)):
+        raise ValueError(f"Choose a directory for the output or work root: {path}")
+    return resolved
+
+
 def build_batch_runtime_plan(
     *,
     raw_bids_root: str | Path,
@@ -86,7 +110,7 @@ def build_batch_runtime_plan(
     work_root: str | Path,
     plan_path: str | Path,
     command_script_path: str | Path,
-    selection: Mapping[str, str | None] | None = None,
+    selection: Mapping[str, object] | None = None,
     backend: str | None = None,
     image_repository: str = DEFAULT_IMAGE_REPOSITORY,
     image_tag: str = DEFAULT_IMAGE_TAG,
@@ -99,8 +123,9 @@ def build_batch_runtime_plan(
 ) -> dict[str, Any]:
     raw_root_path = Path(raw_bids_root).resolve()
     derivative_root_path = Path(derivative_root).resolve()
-    output_root_path = Path(output_root).resolve()
-    work_root_path = Path(work_root).resolve()
+    inputs = (raw_root_path, derivative_root_path)
+    output_root_path = _runtime_root(output_root, inputs)
+    work_root_path = _runtime_root(work_root, inputs)
     plan_path_obj = Path(plan_path).resolve()
     command_script_path_obj = Path(command_script_path).resolve()
     templateflow_root = _resolve_templateflow_home(plan_path_obj, templateflow_home)
@@ -108,21 +133,13 @@ def build_batch_runtime_plan(
     output_data_root = output_root_path / "fmripost_aroma"
     unit_marker_root = output_root_path / "runtime-plan-markers" / "fmripost_aroma"
 
-    filter_root.mkdir(parents=True, exist_ok=True)
-    output_data_root.mkdir(parents=True, exist_ok=True)
-    work_root_path.mkdir(parents=True, exist_ok=True)
-    templateflow_root.mkdir(parents=True, exist_ok=True)
-    unit_marker_root.mkdir(parents=True, exist_ok=True)
-
     selected_steps: list[dict[str, Any]] = []
-    skipped_rows: list[dict[str, str]] = []
     resolved_backend = backend or DEFAULT_LOCAL_BACKEND
     image_reference = f"{image_repository}:{image_tag}"
     resolved_container_pull_mode = _normalize_apptainer_pull_mode(container_pull_mode)
     resolved_container_image_root = _optional_value(container_image_root)
     resolved_container_image_name = _normalize_image_name(_optional_value(container_image_name))
     runtime_resources = resolve_fmripost_aroma_runtime_resources(resources)
-    resolved_selection = _normalize_selectors(selection or {})
     resolved_tool_options = _normalize_tool_options(tool_options)
     runtime_grouping = str(resolved_tool_options["runtime_grouping"])
     container_prep = _build_container_prep_step(
@@ -140,77 +157,28 @@ def build_batch_runtime_plan(
     if container_prep is not None:
         execution_image_reference = str(container_prep["runtime_image"])
         execution_container_pull_mode = "never"
-    grouped_matches: dict[tuple[str, ...], dict[str, Any]] = {}
-
-    for row in batch_rows:
-        selectors = _resolve_row_selectors(row, default_selection=resolved_selection)
-        subject_id = selectors["subject_id"]
-        session_id = selectors["session_id"]
-        task_id = selectors["task_id"]
-        run_id = selectors["run_id"]
-        if not subject_id:
-            raise ValueError("Batch rows must define subject_id.")
-        derivative_runs = discover_derivative_runs(
-            derivative_root_path,
-            subject_id=subject_id,
-            session_id=session_id,
-            task_id=task_id,
-            run_id=run_id,
-        )
-        if not derivative_runs:
-            skipped_rows.append(
-                {
-                    "subject_id": subject_id,
-                    "session_id": session_id or "",
-                    "task_id": task_id or "",
-                    "run_id": run_id or "",
-                    "reason": "No matching derivative-backed BOLD runs.",
-                }
-            )
-            continue
-
-        for grouped_runs in group_runtime_plan_runs(
-            derivative_runs,
-            runtime_grouping=runtime_grouping,
-        ):
-            representative = grouped_runs[0]
-            group_key = _runtime_step_group_key(
-                runtime_grouping=runtime_grouping,
-                subject_id=subject_id,
-                run=representative,
-            )
-            group = grouped_matches.setdefault(
-                group_key,
-                {
-                    "subject_id": subject_id,
-                    "session_id": _prefixed_entity_label("ses", representative.session_id),
-                    "explicit_task_ids": set(),
-                    "runs": {},
-                },
-            )
-            group["explicit_task_ids"].add(normalize_entity_label(task_id, "task"))
-            for run in grouped_runs:
-                group["runs"][_matched_run_key(run)] = run
-
-    for group_key in sorted(grouped_matches):
-        group = grouped_matches[group_key]
-        grouped_runs = sorted(group["runs"].values(), key=_matched_run_sort_key)
+    matches = selected_runs(derivative_root_path, batch_rows, selection, runtime=True)
+    tasks = {run: row.get("task_id") for row, runs in matches for run in runs}
+    subjects = {row["subject_id"].removeprefix("sub-"): row["subject_id"] for row in batch_rows}
+    if len(subjects) != len({row["subject_id"] for row in batch_rows}):
+        raise ValueError("Use one consistent subject_id spelling per participant in the batch.")
+    groups = group_runtime_plan_runs(list(tasks), runtime_grouping=runtime_grouping)
+    for grouped_runs in groups:
         representative = grouped_runs[0]
         group_task_id = representative.task_id
         group_run_id = representative.run_id if len(grouped_runs) == 1 else None
         group_acquisition = representative.acquisition
         group_direction = representative.direction
-        subject_id = str(group["subject_id"])
-        session_id = _optional_value(group.get("session_id"))
-
-        subject_label = normalize_entity_label(subject_id, "sub") or ""
+        subject_label = representative.subject_id
+        subject_id = subjects[subject_label]
+        session_id = _prefixed_entity_label("ses", representative.session_id)
         filter_payload = build_flat_bids_filter(
             grouped_runs,
             session_id=session_id,
             task_id=group_task_id,
             run_id=group_run_id,
         )
-        filter_path = filter_root / _filter_filename(
+        label = _run_label(
             subject_id=subject_id,
             session_id=session_id,
             task_id=group_task_id,
@@ -218,17 +186,8 @@ def build_batch_runtime_plan(
             direction=group_direction,
             run_id=group_run_id,
         )
-        filter_path.write_text(json.dumps(filter_payload, indent=2) + "\n", encoding="utf-8")
-
-        step_work_root = work_root_path / _run_label(
-            subject_id=subject_id,
-            session_id=session_id,
-            task_id=group_task_id,
-            acquisition=group_acquisition,
-            direction=group_direction,
-            run_id=group_run_id,
-        )
-        step_work_root.mkdir(parents=True, exist_ok=True)
+        step_work_root = work_root_path / label
+        filter_path = filter_root / f"{label}_bids-filter.json"
         env = build_thread_environment(runtime_resources["omp_nthreads"]) | {"TEMPLATEFLOW_HOME": "/templateflow"}
         command = _build_container_command(
             backend=resolved_backend,
@@ -242,7 +201,7 @@ def build_batch_runtime_plan(
             filter_path=filter_path,
             templateflow_home=templateflow_root,
             subject_label=subject_label,
-            task_id=_command_task_id(group["explicit_task_ids"]),
+            task_id=_command_task_id({tasks[run] for run in grouped_runs}),
             tool_options=resolved_tool_options,
             nprocs=runtime_resources["nprocs"],
             omp_nthreads=runtime_resources["omp_nthreads"],
@@ -269,9 +228,18 @@ def build_batch_runtime_plan(
             }
         )
 
-    if not selected_steps:
-        container_prep = None
     units = _build_runtime_units(selected_steps, marker_root=unit_marker_root)
+    runtime_plan_unit_ids({"units": units})
+    verify_raw_inputs(raw_root_path, derivative_root_path, selected_steps)
+    directories = [output_data_root, unit_marker_root.parent, unit_marker_root]
+    directories.extend(Path(step["work_dir"]) for step in selected_steps)
+    for directory in directories:
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            raise ValueError(f"Choose real runtime directories without symlinks: {directory}")
+    pending = _pending_filters(selected_steps, filter_root, plan_path_obj, command_script_path_obj)
+    for directory in (*directories, templateflow_root):
+        directory.mkdir(parents=True, exist_ok=True)
+    _publish_filters(filter_root, pending)
 
     return {
         "tool": "fmripost_aroma",
@@ -298,8 +266,62 @@ def build_batch_runtime_plan(
         "tool_options": resolved_tool_options,
         "steps": selected_steps,
         "units": units,
-        "skipped_rows": skipped_rows,
+        "skipped_rows": [],
     }
+
+
+def _pending_filters(
+    steps: Sequence[Mapping[str, Any]], root: Path, plan: Path, script: Path,
+) -> dict[Path, bytes]:
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise ValueError(f"Choose a regular bids-filters directory without symlinks: {root}")
+    reserved = {str(path).casefold() for path in (plan, script)}
+    pending = {}
+    for step in steps:
+        path = Path(step["bids_filter_file"])
+        key = str(path).casefold()
+        if key in reserved:
+            raise ValueError(f"Conflicting BIDS filter destination: {path}")
+        reserved.add(key)
+        payload = step["bids_filter"]
+        rendered = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            pending[path] = rendered
+            continue
+        # Accept exact bytes from this writer or the previous insertion-order writer.
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_size != len(rendered)
+            or path.read_bytes() not in (rendered, (json.dumps(payload, indent=2) + "\n").encode())
+        ):
+            raise ValueError(f"Refusing to replace an existing or linked filter. Use a fresh output root: {path}")
+    return pending
+
+
+def _publish_filters(root: Path, pending: Mapping[Path, bytes]) -> None:
+    if not pending:
+        return
+    root.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root) as scratch:
+        staged = {path: Path(scratch) / path.name for path in pending}
+        for path, source in staged.items():
+            source.write_bytes(pending[path])
+            source.chmod(0o600)
+        # The private links identify our files even if a link call is interrupted.
+        try:
+            for path, source in staged.items():
+                os.link(source, path)
+            for path, source in staged.items():
+                if not os.path.samestat(source.lstat(), path.lstat()):
+                    raise ValueError(f"Filter changed during publication. Check the output directory: {path}")
+        except BaseException:
+            for path, source in staged.items():
+                with suppress(FileNotFoundError):
+                    if os.path.samestat(source.lstat(), path.lstat()):
+                        path.unlink()
+            raise
 
 
 def write_runtime_plan(plan: Mapping[str, Any], plan_path: str | Path) -> Path:
@@ -349,29 +371,6 @@ def _resolve_templateflow_home(plan_path: Path, override: str | Path | None) -> 
     if override is not None and str(override).strip():
         return Path(override).expanduser().resolve()
     return (plan_path.parents[3] / "templateflow").resolve()
-
-
-def _filter_filename(
-    *,
-    subject_id: str,
-    session_id: str | None,
-    task_id: str | None,
-    acquisition: str | None,
-    direction: str | None,
-    run_id: str | None,
-) -> str:
-    parts = [subject_id]
-    if session_id:
-        parts.append(session_id)
-    if task_id:
-        parts.append(f"task-{task_id}")
-    if acquisition:
-        parts.append(f"acq-{acquisition}")
-    if direction:
-        parts.append(f"dir-{direction}")
-    if run_id:
-        parts.append(f"run-{run_id}")
-    return "_".join(parts) + "_bids-filter.json"
 
 
 def _run_label(
@@ -594,31 +593,6 @@ def _apptainer_command(
     return ["bash", "-lc", shell]
 
 
-def _normalize_selectors(selection: Mapping[str, str | None]) -> dict[str, str | None]:
-    return {
-        "subject_id": _optional_value(selection.get("subject_id")),
-        "session_id": _optional_value(selection.get("session_id")),
-        "task_id": _optional_value(selection.get("task_id")),
-        "run_id": _optional_value(selection.get("run_id")),
-    }
-
-
-def _resolve_row_selectors(
-    row: Mapping[str, str],
-    *,
-    default_selection: Mapping[str, str | None],
-) -> dict[str, str | None]:
-    subject_id = _optional_value(row.get("subject_id"))
-    if subject_id is None:
-        raise ValueError("Batch rows must define subject_id.")
-    return {
-        "subject_id": subject_id,
-        "session_id": _optional_value(row.get("session_id")) or default_selection.get("session_id"),
-        "task_id": _optional_value(row.get("task_id")) or default_selection.get("task_id"),
-        "run_id": _optional_value(row.get("run_id")) or default_selection.get("run_id"),
-    }
-
-
 def _normalize_tool_options(tool_options: Mapping[str, Any] | None) -> dict[str, Any]:
     payload = tool_options or {}
     runtime_grouping = _optional_value(payload.get("runtime_grouping")) or "compatible"
@@ -800,50 +774,6 @@ def _build_apptainer_prep_shell(
 def _double_quoted_shell_value(value: str) -> str:
     escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`")
     return f'"{escaped}"'
-
-
-def _runtime_step_group_key(
-    *,
-    runtime_grouping: str,
-    subject_id: str,
-    run: Any,
-) -> tuple[str, ...]:
-    if runtime_grouping == "compatible":
-        return (
-            runtime_grouping,
-            subject_id,
-            _prefixed_entity_label("ses", run.session_id) or "",
-            str(run.task_id or ""),
-            str(run.acquisition or ""),
-            str(run.direction or ""),
-        )
-    if runtime_grouping == "row":
-        return (runtime_grouping, *_matched_run_key(run))
-    raise ValueError(f"Unsupported runtime grouping: {runtime_grouping}")
-
-
-def _matched_run_key(run: Any) -> tuple[str, ...]:
-    return (
-        str(run.subject_id),
-        str(run.session_id or ""),
-        str(run.task_id or ""),
-        str(run.run_id or ""),
-        str(run.acquisition or ""),
-        str(run.direction or ""),
-        str(run.source_file),
-    )
-
-
-def _matched_run_sort_key(run: Any) -> tuple[str, ...]:
-    return (
-        str(run.subject_id),
-        str(run.session_id or ""),
-        str(run.task_id or ""),
-        str(run.acquisition or ""),
-        str(run.direction or ""),
-        str(run.run_id or ""),
-        str(run.source_file),
-    )
 
 
 def _prefixed_entity_label(prefix: str, value: str | None) -> str | None:

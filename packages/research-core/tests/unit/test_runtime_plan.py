@@ -146,6 +146,9 @@ class RuntimePlanTests(unittest.TestCase):
             func = root / "derivatives" / "sub-S+Z" / "func"
             func.mkdir(parents=True)
             (func / "sub-S+Z_task-rest_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz").touch()
+            raw = root / "rawdata" / "sub-S+Z" / "func"
+            raw.mkdir(parents=True)
+            (raw / "sub-S+Z_task-rest_bold.nii.gz").touch()
             plan = build_batch_runtime_plan(
                 raw_bids_root=root / "rawdata",
                 derivative_root=root / "derivatives",

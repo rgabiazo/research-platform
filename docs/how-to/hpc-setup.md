@@ -277,6 +277,55 @@ An unrestricted blank can still cover several acquisitions. Review
 the actual inputs separately because a matching row alone cannot
 establish that the files exist.
 
+### Prepare fMRIPost-AROMA inputs
+
+Discovery, selected-only sync and row-level verification inspect the
+local derivative tree. They leave raw BOLD matching to runtime planning.
+Supply one compressed BOLD per acquisition ending in
+`_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz`. For example,
+the following pair describes run `01` in the anterior-to-posterior direction.
+
+```text
+sub-A/func/sub-A_task-study_dir-AP_run-01_bold.nii.gz
+sub-A/func/sub-A_task-study_dir-AP_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz
+```
+
+Keep subject, session, task, acquisition, direction and run labels
+consistent, including case and zero padding. A single batch row can select
+several `acq` or `dir` values. Each gets a separate filter. Keep those
+labels in the filenames and omit unsupported selector columns such as
+`acquisition`, `direction` or `echo` from the batch. Separate duplicate
+generations and index variants such as `res-02`. Avoid the literal
+substring `Query` in filter values because
+[version 0.0.12 interprets it specially](https://github.com/nipreps/fmripost-aroma/blob/0.0.12/src/fmripost_aroma/config.py#L460-L474).
+
+Selected-only sync transfers derivative files. Verification with an
+explicit `--workflow`, `--batch` or any effective selector (including
+configured defaults) requires local matches for all selected rows.
+Without those choices, verification can skip unresolved rows and report
+only root checks.
+
+On the execution host, put both inputs under `func` in their respective
+trees. Keep shared directories and all sessions of selected participants
+readable and free of symlinks, even when selecting a single session.
+The scanner skips the top-level `code`, `models`, `stimuli`, `sourcedata`
+and `derivatives` subdirectories of each input root. The configured
+derivative root itself can be named `derivatives`. Keep matching BOLD
+files out of hidden paths, `.zarr` directories and folders with ambiguous
+prefixes such as `code-old` at the top level.
+
+Runtime planning checks every row against raw `*_bold.nii` and
+`*_bold.nii.gz` files. The tool's raw query excludes echo-labelled files
+and non-magnitude parts first. The adapter requires single-echo pairs
+and rejects extra selected entities including `part-mag` and `rec`.
+A missing qualifier leaves that field unrestricted.
+For example, a filter without `run` can include extra numbered runs.
+If any match is missing, ambiguous or extra, correct the inputs or narrow
+the batch and regenerate the plan. Choose separate output and work
+directories without symlinks, each distinct from the raw and derivative
+roots. Use a fresh output directory if an existing filter differs or is
+linked. Validate the dataset, images and other files independently.
+
 ### Beginner onboarding example
 
 For guided setup, run `rp onboard preprocess` and choose BIDS. Type the

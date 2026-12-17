@@ -10644,6 +10644,10 @@ def _build_hpc_data_verification_plan(
 
     if layer_b_note and project_context.get("slice") == "bids" and (require_rows or batch_name):
         raise ValueError(f"Cannot verify the selected BIDS rows: {layer_b_note}.")
+    if sources is None and verification_rows and not layer_b_note:
+        note = getattr(project_context["tool_adapter"], "verification_scope_note", None)
+        if isinstance(note, str):
+            layer_b_note = note
 
     paths = []
     if sources is None and (remote_roots or project_context.get("tool_adapter") is not None):
@@ -15220,11 +15224,18 @@ def _select_preprocessing_rows(
 
 
 def _discover_preprocessing_rows(context: dict[str, Any], selectors: dict[str, object]) -> list[dict[str, str]]:
+    adapter = context["tool_adapter"]
+    root = str(context["input_derivative_root"])
     try:
-        rows = context["tool_adapter"].discover_batch_rows(
-            derivative_root=str(context["input_derivative_root"]),
-            selectors=_single_value_bids_selectors(selectors),
-        )
+        if callable(getattr(type(adapter), "discover_selected_rows", None)):
+            rows = adapter.discover_selected_rows(
+                derivative_root=root, selectors=selectors,
+                tool_options=context.get("preprocessing", {}).get("tool_options") or {},
+            )
+        else:
+            rows = adapter.discover_batch_rows(
+                derivative_root=root, selectors=_single_value_bids_selectors(selectors),
+            )
     except ValueError as exc:
         raise bids_batches.BatchError(str(exc)) from exc
     return _select_preprocessing_rows(context, rows, selectors)

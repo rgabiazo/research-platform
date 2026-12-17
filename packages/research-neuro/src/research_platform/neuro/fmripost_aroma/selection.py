@@ -2,22 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from research_platform.core import bids_batches
 from research_platform.core.tool_adapters import project_remote_inputs
 
-_ENTITY_PREFIXES = {
-    "sub": "subject_id",
-    "ses": "session_id",
-    "task": "task_id",
-    "run": "run_id",
-    "acq": "acquisition",
-    "dir": "direction",
+from .inventory import DerivativeRun, check_filter_label, inventory
+
+_UNSUPPORTED = {
+    "sub", "subject", "participant", "ses", "session", "task", "run", "task_label",
+    "acq", "acquisition", "dir", "direction", "ce", "rec", "reconstruction", "echo", "part",
+    "chunk", "space", "res", "resolution", "desc",
 }
-_BATCH_SELECTOR_KEYS = ("subject_id", "session_id", "task_id", "run_id")
-_STRICT_BOLD_SUFFIX = "_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"
 _FILTER_ENTITY_MAP = (
     ("session_id", "session"),
     ("task_id", "task"),
@@ -25,34 +22,6 @@ _FILTER_ENTITY_MAP = (
     ("acquisition", "acquisition"),
     ("direction", "direction"),
 )
-_SELECTOR_PREFIXES = {
-    "subject_id": "sub",
-    "session_id": "ses",
-    "task_id": "task",
-    "run_id": "run",
-}
-
-
-@dataclass(frozen=True)
-class DerivativeRun:
-    subject_id: str
-    session_id: str | None
-    task_id: str | None
-    run_id: str | None
-    acquisition: str | None
-    direction: str | None
-    source_file: str
-
-    def to_dict(self) -> dict[str, str | None]:
-        return {
-            "subject_id": self.subject_id,
-            "session_id": self.session_id,
-            "task_id": self.task_id,
-            "run_id": self.run_id,
-            "acquisition": self.acquisition,
-            "direction": self.direction,
-            "source_file": self.source_file,
-        }
 
 
 def normalize_entity_label(value: str | None, prefix: str | None = None) -> str | None:
@@ -74,90 +43,103 @@ def discover_derivative_runs(
     task_id: str | None = None,
     run_id: str | None = None,
 ) -> list[DerivativeRun]:
-    root = Path(derivative_root)
-    if not root.exists():
-        return []
+    if not subject_id:
+        raise ValueError("Provide a subject_id to discover derivative runs.")
+    selectors = dict(subject_id=subject_id, session_id=session_id, task_id=task_id, run_id=run_id)
+    return _discover(derivative_root, selectors)
 
-    subject_label = normalize_entity_label(subject_id, "sub")
-    session_label = normalize_entity_label(session_id, "ses")
-    task_label = normalize_entity_label(task_id, "task")
-    run_label = normalize_entity_label(run_id, "run")
-    discovered: dict[tuple[str, str | None, str | None, str | None, str | None, str | None], DerivativeRun] = {}
 
-    for path in root.rglob("*"):
-        if not _is_derivative_bold_candidate(path):
-            continue
-        entities = _parse_bids_entities(path.name)
-        if entities.get("subject_id") != subject_label:
-            continue
-        if session_label is not None and entities.get("session_id") != session_label:
-            continue
-        if task_label is not None and entities.get("task_id") != task_label:
-            continue
-        if run_label is not None and entities.get("run_id") != run_label:
-            continue
-        run = DerivativeRun(
-            subject_id=subject_label or "",
-            session_id=entities.get("session_id"),
-            task_id=entities.get("task_id"),
-            run_id=entities.get("run_id"),
-            acquisition=entities.get("acquisition"),
-            direction=entities.get("direction"),
-            source_file=str(path.absolute()),
-        )
-        key = (run.subject_id, run.session_id, run.task_id, run.run_id, run.acquisition, run.direction)
-        discovered[key] = run
+def _selectors(selection: Mapping[str, object]) -> dict[str, list[str]]:
+    if not isinstance(selection, Mapping) or any(k not in bids_batches.COLUMNS for k in selection):
+        raise ValueError(f"Use only these fMRIPost-AROMA selectors: {bids_batches.COLUMNS}.")
+    normalized = bids_batches.preprocessing_selection({}, selection, {})
+    return {k: v if isinstance(v, list) else [v] for k, v in normalized.items()}
 
-    return sorted(
-        discovered.values(),
-        key=lambda run: (
-            run.subject_id,
-            run.session_id or "",
-            run.task_id or "",
-            run.acquisition or "",
-            run.direction or "",
-            run.run_id or "",
-            run.source_file,
-        ),
-    )
+
+def _discover(root: str | Path, selectors: Mapping[str, object]) -> list[DerivativeRun]:
+    (runs,) = inventory(Path(root), [_selectors(selectors)])
+    return sorted(runs, key=_derivative_run_sort_key)
 
 
 def discover_batch_rows(
     derivative_root: str | Path,
     *,
-    selectors: dict[str, str | None] | None = None,
+    selectors: Mapping[str, object] | None = None,
 ) -> list[dict[str, str]]:
-    root = Path(derivative_root)
-    if not root.exists():
-        return []
-
-    normalized = {
-        "subject_id": normalize_entity_label((selectors or {}).get("subject_id"), "sub"),
-        "session_id": normalize_entity_label((selectors or {}).get("session_id"), "ses"),
-        "task_id": normalize_entity_label((selectors or {}).get("task_id"), "task"),
-        "run_id": normalize_entity_label((selectors or {}).get("run_id"), "run"),
-    }
-    discovered: dict[tuple[str, str, str, str], dict[str, str]] = {}
-    for path in root.rglob(f"*{_STRICT_BOLD_SUFFIX}"):
-        if not path.is_file():
-            continue
-        entities = _parse_bids_entities(path.name)
-        row = {
-            "subject_id": _format_entity("sub", entities.get("subject_id")),
-            "session_id": _format_entity("ses", entities.get("session_id")),
-            "task_id": _format_entity("task", entities.get("task_id")),
-            "run_id": _format_entity("run", entities.get("run_id")),
+    rows = {}
+    for run in _discover(derivative_root, {} if selectors is None else selectors):
+        rows[run.identity[:4]] = {
+            name: f"{prefix}-{getattr(run, name)}" for name, prefix in bids_batches.PREFIXES.items()
+            if getattr(run, name)
         }
-        if not row["subject_id"]:
-            continue
-        if not _matches_selectors(row, normalized):
-            continue
-        key = tuple(row.get(name, "") for name in _BATCH_SELECTOR_KEYS)
-        discovered[key] = {name: row.get(name, "") for name in _BATCH_SELECTOR_KEYS if row.get(name, "")}
-    return sorted(
-        discovered.values(),
-        key=lambda row: tuple(row.get(name, "") for name in _BATCH_SELECTOR_KEYS),
-    )
+    return bids_batches.select_preprocessing_rows([rows[key] for key in sorted(rows)], {})
+
+
+def selected_runs(
+    root: Path, rows: Sequence[Mapping[str, str]], selection: Mapping[str, object] | None = None,
+    *, runtime: bool = False,
+) -> list[tuple[dict[str, str], list[DerivativeRun]]]:
+    defaults = _selectors({} if selection is None else selection)
+    if not rows:
+        raise ValueError("Provide a nonempty batch of fMRIPost-AROMA inputs.")
+    effective = []
+    for row in rows:
+        if not isinstance(row, Mapping) or any(not isinstance(k, str) for k in row):
+            raise ValueError("Provide batch rows with named BIDS columns.")
+        invalid = [
+            k for k in row if k.lower().removesuffix("_id") in _UNSUPPORTED and k not in bids_batches.COLUMNS
+        ]
+        if invalid:
+            raise ValueError(f"Unsupported fMRIPost-AROMA selectors {invalid}. Use {bids_batches.COLUMNS}.")
+        current = {key: row[key] for key in bids_batches.COLUMNS if row.get(key) not in (None, "")}
+        if "subject_id" not in current or not isinstance(current["subject_id"], str):
+            raise ValueError("Batch rows must define subject_id.")
+        labels = {key: values[0] for key, values in _selectors(current).items()}
+        for key, values in defaults.items():
+            if labels.setdefault(key, values[0]) not in values:
+                raise ValueError(f"Batch row {labels} conflicts with {key} selection {values}.")
+        effective.append(labels)
+    if runtime:
+        effective = list({tuple(sorted(row.items())): row for row in effective}.values())
+    # Enforce complete subject coverage and reject overlapping broad and narrow rows.
+    bids_batches.select_preprocessing_rows(effective, defaults)
+    requests = [{key: [value] for key, value in row.items()} for row in effective]
+    groups = inventory(root, requests, require_func=runtime)
+    result = []
+    for row, runs in zip(effective, groups, strict=True):
+        if runtime and not runs:
+            raise ValueError(f"No matching derivative-backed BOLD runs for {row} in {root}.")
+        result.append((row, sorted(runs, key=_derivative_run_sort_key)))
+    return result
+
+
+def verify_raw_inputs(root: Path, derivative_root: Path, steps: Sequence[Mapping[str, Any]]) -> None:
+    queries = []
+    derivatives = {}
+    for step in steps:
+        payload = step["bids_filter"]
+        query = {field: payload[key] for field, key in _FILTER_ENTITY_MAP if key in payload}
+        query["subject_id"] = [normalize_entity_label(step["subject_id"], "sub")]
+        queries.append(query)
+        for run in step["matched_runs"]:
+            info = Path(run["source_file"]).stat()
+            derivatives[info.st_dev, info.st_ino] = run["source_file"]
+    groups = inventory(root, queries, derivative_root=derivative_root)
+    for step, matched in zip(steps, groups, strict=True):
+        expected = {DerivativeRun(**run).identity: run["source_file"] for run in step["matched_runs"]}
+        actual = {run.identity: run.source_file for run in matched}
+        if expected.keys() != actual.keys():
+            missing = [expected[k] for k in expected.keys() - actual.keys()]
+            extra = [actual[k] for k in actual.keys() - expected.keys()]
+            raise ValueError(
+                f"Check raw functional BOLD files under {root} for {step['subject_id']} and "
+                f"filter {step['bids_filter']}. Missing raw counterparts for {missing}, extra raw matches {extra}."
+            )
+        for path in actual.values():
+            info = Path(path).stat()
+            alias = derivatives.get((info.st_dev, info.st_ino))
+            if alias:
+                raise ValueError(f"Use distinct raw and derivative BOLD files: {path}, {alias}")
 
 
 def expected_remote_input_files(
@@ -176,26 +158,14 @@ def expected_remote_input_pairs(
     *, derivative_root: str | Path, remote_derivative_root: str,
     rows: list[Mapping[str, str]], context: dict[str, Any],
 ) -> list[list[tuple[Path, str]]]:
+    if not rows:
+        return []
     root = Path(derivative_root).resolve()
+    inputs = [[Path(run.source_file) for run in runs] for _, runs in selected_runs(root, rows)]
     return project_remote_inputs(
-        [_local_inputs(root, row) for row in rows], derivative_root=root,
+        inputs, derivative_root=root,
         remote_derivative_root=remote_derivative_root, context=context,
     )
-
-
-def _local_inputs(local_root: Path, row: Mapping[str, str]) -> list[Path]:
-    subject_id = row.get("subject_id", "")
-    if not subject_id:
-        return []
-
-    runs = discover_derivative_runs(
-        local_root,
-        subject_id=subject_id,
-        session_id=row.get("session_id"),
-        task_id=row.get("task_id"),
-        run_id=row.get("run_id"),
-    )
-    return [Path(run.source_file) for run in runs]
 
 
 def build_flat_bids_filter(
@@ -205,36 +175,31 @@ def build_flat_bids_filter(
     task_id: str | None = None,
     run_id: str | None = None,
 ) -> dict[str, list[str]]:
+    """Narrow supplied runs, then union each field. With no runs, use the explicit selectors.
+
+    Independent lists permit Cartesian matches. Runtime planning groups compatible
+    runs first and checks each filter against the raw inventory.
+    """
     if not runs and task_id is None and session_id is None and run_id is None:
         raise ValueError("Cannot build a BIDS filter without derivative-backed runs or explicit selectors.")
 
-    filter_payload: dict[str, list[str]] = {}
-    session_label = normalize_entity_label(session_id, "ses")
-    if session_label is not None:
-        filter_payload["session"] = [session_label]
-
-    if task_id is not None:
-        task_values = [normalize_entity_label(task_id, "task")]
-    else:
-        task_values = sorted({run.task_id for run in runs if run.task_id})
-    if task_values and task_values[0] is not None:
-        filter_payload["task"] = [value for value in task_values if value is not None]
-
-    explicit_run_label = normalize_entity_label(run_id, "run")
-    if explicit_run_label is not None:
-        filter_payload["run"] = [explicit_run_label]
-    else:
-        run_values = sorted({run.run_id for run in runs if run.run_id})
-        if run_values:
-            filter_payload["run"] = run_values
-
-    for entity_name, filter_key in _FILTER_ENTITY_MAP:
-        if filter_key in {"session", "task", "run"}:
-            continue
-        values = sorted({getattr(run, entity_name) for run in runs if getattr(run, entity_name)})
+    explicit = _selectors(dict(session_id=session_id, task_id=task_id, run_id=run_id))
+    if runs and explicit:
+        runs = [run for run in runs if all(getattr(run, key) in labels for key, labels in explicit.items())]
+        if not runs:
+            raise ValueError(f"No supplied BOLD runs match the requested filter {explicit}.")
+    filter_payload = {}
+    for name, key in _FILTER_ENTITY_MAP:
+        values = {getattr(run, name) for run in runs}
+        if name in explicit:
+            values = set(explicit[name])
+        if None in values and len(values) > 1:
+            raise ValueError(f"Group runs separately when only some specify {key}.")
+        values.discard(None)
         if values:
-            filter_payload[filter_key] = values
-
+            for value in values:
+                check_filter_label(value)
+            filter_payload[key] = sorted(values)
     if not filter_payload:
         raise ValueError("No flat BIDS entities were available for the filter payload.")
     return filter_payload
@@ -248,19 +213,18 @@ def group_runtime_plan_runs(
     if runtime_grouping == "compatible":
         return group_flat_filter_compatible_runs(runs)
     if runtime_grouping == "row":
-        discovered = {_derivative_run_identity(run): run for run in runs}
-        return [[run] for run in sorted(discovered.values(), key=_derivative_run_sort_key)]
+        return [[run] for run in sorted(set(runs), key=_derivative_run_sort_key)]
     raise ValueError(f"Unsupported runtime grouping: {runtime_grouping}")
 
 
 def group_flat_filter_compatible_runs(runs: Sequence[DerivativeRun]) -> list[list[DerivativeRun]]:
-    grouped: dict[tuple[str, str | None, str | None, str | None, str | None], dict[tuple[str, ...], DerivativeRun]] = {}
+    grouped: dict[tuple[str, ...], set[DerivativeRun]] = {}
     for run in runs:
-        grouped.setdefault(_flat_filter_group_key(run), {})[_derivative_run_identity(run)] = run
+        grouped.setdefault(_flat_filter_group_key(run), set()).add(run)
 
     compatible_groups: list[list[DerivativeRun]] = []
     for key in sorted(grouped):
-        grouped_runs = sorted(grouped[key].values(), key=_derivative_run_sort_key)
+        grouped_runs = sorted(grouped[key], key=_derivative_run_sort_key)
         if len(grouped_runs) > 1 and any(run.run_id is None for run in grouped_runs):
             compatible_groups.extend([[run] for run in grouped_runs])
             continue
@@ -268,72 +232,9 @@ def group_flat_filter_compatible_runs(runs: Sequence[DerivativeRun]) -> list[lis
     return compatible_groups
 
 
-def _is_derivative_bold_candidate(path: Path) -> bool:
-    return path.is_file() and path.name.endswith(_STRICT_BOLD_SUFFIX)
-
-
-def _flat_filter_group_key(run: DerivativeRun) -> tuple[str, str | None, str | None, str | None, str | None]:
-    return (
-        run.subject_id,
-        run.session_id,
-        run.task_id,
-        run.acquisition,
-        run.direction,
-    )
-
-
-def _derivative_run_identity(run: DerivativeRun) -> tuple[str, ...]:
-    return (
-        run.subject_id,
-        run.session_id or "",
-        run.task_id or "",
-        run.run_id or "",
-        run.acquisition or "",
-        run.direction or "",
-        run.source_file,
-    )
+def _flat_filter_group_key(run: DerivativeRun) -> tuple[str, ...]:
+    return run.subject_id, run.session_id or "", run.task_id or "", run.acquisition or "", run.direction or ""
 
 
 def _derivative_run_sort_key(run: DerivativeRun) -> tuple[str, ...]:
-    return (
-        run.subject_id,
-        run.session_id or "",
-        run.task_id or "",
-        run.acquisition or "",
-        run.direction or "",
-        run.run_id or "",
-        run.source_file,
-    )
-
-
-def _strip_known_extensions(name: str) -> str:
-    if name.endswith(".nii.gz"):
-        return name[:-7]
-    return Path(name).stem
-
-
-def _parse_bids_entities(name: str) -> dict[str, str]:
-    entities: dict[str, str] = {}
-    for token in _strip_known_extensions(name).split("_"):
-        key, separator, value = token.partition("-")
-        if separator != "-" or key not in _ENTITY_PREFIXES or not value:
-            continue
-        entities[_ENTITY_PREFIXES[key]] = value
-    return entities
-
-
-def _format_entity(prefix: str, value: str | None) -> str:
-    if value is None:
-        return ""
-    return f"{prefix}-{value}"
-
-
-def _matches_selectors(row: dict[str, str], selectors: dict[str, str | None]) -> bool:
-    for key in _BATCH_SELECTOR_KEYS:
-        expected = selectors.get(key)
-        if expected is None:
-            continue
-        actual = normalize_entity_label(row.get(key), _SELECTOR_PREFIXES[key])
-        if actual != expected:
-            return False
-    return True
+    return (*_flat_filter_group_key(run), run.run_id or "", run.source_file)

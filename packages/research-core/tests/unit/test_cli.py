@@ -1421,6 +1421,32 @@ class CoreCliTests(unittest.TestCase):
 
         return root, cli, config, batch, verify, actions
 
+    def test_aroma_multiselect_scopes_derivative_validation_before_discovery(self):
+        root, cli, _, batch, _, _ = self._preprocessing_selection_fixture()
+        func = root / "datasets/ds-bids-fixture/derivatives/deepprep-bold/sub-003/ses-01/func"
+        func.mkdir(parents=True, exist_ok=True)
+        (func / "sub-003_ses-01_task-rest_echo-1_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz").touch()
+        code, _ = cli("batch", "discover", "bids", "--batch", "ok", "--subject-id", "001", "002")
+        self.assertEqual(code, 0)
+        self.assertNotIn("003", batch.with_name("ok.tsv").read_text())
+        with self.assertRaisesRegex(SystemExit, "echo"):
+            cli("batch", "discover", "bids", "--batch", "bad", "--subject-id", "001", "003")
+        self.assertFalse(batch.with_name("bad.tsv").exists())
+
+    def test_explicit_aroma_verification_requires_every_selected_derivative(self):
+        _, cli, _, batch, verify, actions = self._preprocessing_selection_fixture()
+        with batch.open("a") as stream:
+            stream.write("sub-001\tses-01\ttask-rest\trun-99\tmissing\n")
+        for command in (
+            ("verify", "data", "--subject-id", "001"),
+            ("verify", "data", "--batch", batch.stem),
+            ("sync", "data", "--selected-only", "--batch", batch.stem),
+        ):
+            with self.subTest(command=command), self.assertRaisesRegex(SystemExit, "Unresolved"):
+                cli("hpc", *command)
+        verify.assert_not_called()
+        actions.assert_not_called()
+
     def test_preprocessing_prefix_never_aliases_another_subject(self):
         root, cli, _, batch, verify, _ = self._preprocessing_selection_fixture()
         original = batch.read_text()

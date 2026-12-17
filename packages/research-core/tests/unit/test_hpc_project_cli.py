@@ -5347,6 +5347,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         )
         self.assertIn("Rows checked: 1", output)
         self.assertIn("Rows with all expected remote files present: 1", output)
+        self.assertIn("Row-level verification: derivative paths only. Raw BOLD availability is unchecked", output)
         self.assertIn("Row source: batch manifest", output)
         self.assertIn("SSH profile: cli-profile (robot)", output)
         self.assertIn(f"SSH config: {ssh_config.resolve()}", output)

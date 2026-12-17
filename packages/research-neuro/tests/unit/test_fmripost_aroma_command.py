@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PACKAGE_ROOT / "src"))
@@ -19,6 +21,362 @@ from research_platform.neuro.fmripost_aroma.command import (
     write_command_script,
     write_runtime_plan,
 )
+
+
+class AcquisitionTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.raw = root / "raw"
+        self.der = self.raw / "derivatives" / "model"
+        self.func = self.der / "sub-A" / "func"
+        self.output = root / "outputs"
+        self.filters = self.output / "bids-filters"
+        self.options = dict(
+            raw_bids_root=self.raw, derivative_root=self.der, derivative_name="fmriprep",
+            output_root=self.output, work_root=root / "work", plan_path=self.output / "plan.json",
+            command_script_path=self.output / "run.sh", templateflow_home=root / "cache",
+            batch_rows=[{"subject_id": "sub-A", "note": "ignored"}],
+        )
+
+    def add(self, labels, *, derivative=True, raw=True, parent="sub-A/func"):
+        base = "sub-A_" + labels
+        if derivative:
+            self.func.mkdir(parents=True, exist_ok=True)
+            (self.func / (base + "_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz")).touch()
+        if raw:
+            path = self.raw / parent / (base + "_bold.nii")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            return path
+
+    def plan(self, **kwargs):
+        return build_batch_runtime_plan(**(self.options | kwargs))
+
+    def test_execution_requires_selected_raw_func(self):
+        self.add("task-A_run-01", raw=False)
+        for parent in ("code/sub-A/func", "sourcedata/sub-A/func", "models/sub-A/func", ".old/sub-A/func",
+                       "stimuli/sub-A/func", "derivatives/model/sub-A/func", "sub-A/anat"):
+            self.add("task-A_run-01", parent=parent, derivative=False)
+        self.add("task-A_run-01_echo-1", derivative=False)
+        with self.assertRaisesRegex(ValueError, "raw"):
+            self.plan()
+        self.assertFalse(self.output.exists())
+
+    def test_raw_file_cannot_be_another_derivative(self):
+        self.add("task-A")
+        raw = self.add("task-B")
+        raw.unlink()
+        raw.hardlink_to(next(self.func.glob("sub-A_task-A_*")))
+        with self.assertRaisesRegex(ValueError, "distinct raw"):
+            self.plan()
+
+    def test_flat_filter_cannot_include_extra_or_duplicate_acquisitions(self):
+        raw = self.add("task-A")
+        for label in ("task-A_run-02", "task-A_dir-AP", "task-A_rec-other", "task-A_part-mag"):
+            extra = self.add(label, derivative=False)
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                self.plan()
+            extra.unlink()
+        raw.with_suffix(".nii.gz").touch()
+        with self.assertRaises(ValueError):
+            self.plan()
+        self.assertFalse(self.filters.exists())
+
+    def test_exact_mixed_presence_and_deduplication(self):
+        for label in ("task-A_run-01", "task-A_acq-fast_run-02", "task-A_acq-fast_dir-AP_run-03"):
+            self.add(label)
+        self.add("task-A_run-04", derivative=False)
+        rows = [{"subject_id": "A", "run_id": run} for run in ("01", "02", "03", "03")]
+        for grouping in ("compatible", "row"):
+            plan = self.plan(batch_rows=rows, tool_options={"runtime_grouping": grouping})
+            self.assertEqual(len(plan["steps"]), 3)
+            for step in plan["steps"]:
+                self.assertEqual(json.loads(Path(step["bids_filter_file"]).read_text()), step["bids_filter"])
+
+    def test_selected_rows_share_one_derivative_and_raw_inventory(self):
+        from research_platform.neuro.fmripost_aroma import selection
+
+        for run in ("01", "02", "03"):
+            self.add(f"task-query_run-{run}")
+        rows = [{"subject_id": "A", "run_id": run} for run in ("03", "01")]
+        with patch.object(selection, "inventory", wraps=selection.inventory) as scan:
+            plan = self.plan(batch_rows=rows)
+        self.assertEqual([call.args[0] for call in scan.call_args_list], [self.der, self.raw])
+        self.assertEqual(plan["steps"][0]["bids_filter"], {"task": ["query"], "run": ["01", "03"]})
+        self.assertEqual(plan["units"][0]["unit_id"], "A")
+
+    def test_query_in_subject_does_not_enter_filter(self):
+        for path in (self.add("task-rest"), next(self.func.glob("*.nii.gz"))):
+            dest = Path(str(path).replace("sub-A", "sub-Query"))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            path.rename(dest)
+        plan = self.plan(batch_rows=[{"subject_id": "sub-Query"}])
+        self.assertEqual(plan["steps"][0]["bids_filter"], {"task": ["rest"]})
+
+    def test_empty_unmatched_unsupported_and_conflicting_requests(self):
+        self.add("task-A_run-01")
+        rows = self.options["batch_rows"]
+        for request in ({"batch_rows": []}, {"batch_rows": rows + [{"subject_id": "B"}]},
+                        {"batch_rows": rows + [{"subject_id": "A", "run_id": "01"}]},
+                        {"batch_rows": [{"subject_id": "A", "echo": "1"}]},
+                        {"selection": {"subject_id": "B"}}, {"selection": {"subject_id": ["A", "B"]}},
+                        {"selection": {"task": "A"}}, {"selection": {"run_id": "02"},
+                         "batch_rows": [{"subject_id": "A", "run_id": "01"}]}):
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                self.plan(**request)
+        self.assertFalse(self.filters.exists())
+
+    def test_query_enum_in_filter_rejected_before_writes(self):
+        self.add("task-A")
+        self.add("task-MyQueryANY2025")
+        with self.assertRaisesRegex(ValueError, "Query"):
+            self.plan()
+        self.assertFalse(self.filters.exists())
+
+    def test_derivative_must_be_indexable_as_func(self):
+        self.add("task-A")
+        source = next(self.func.glob("*.nii.gz"))
+        for location in ("", "anat/func", "anat/nested", "code/func", ".hidden/func", "stimuli/func",
+                         "sourcedata/func", "models/func"):
+            target = self.der / location / source.name
+            target.parent.mkdir(exist_ok=True, parents=True)
+            source.rename(target)
+            with self.subTest(location=location), self.assertRaises(ValueError):
+                self.plan()
+            target.rename(source)
+
+    def test_nested_derivatives_layout_is_never_a_candidate(self):
+        self.add("task-A")
+        source = next(self.func.glob("*.nii.gz"))
+        nested = self.der / "derivatives/sub-A/func" / source.name
+        nested.parent.mkdir(parents=True)
+        nested.touch()
+        self.assertEqual(len(self.plan()["steps"]), 1)
+        source.unlink()
+        with self.assertRaisesRegex(ValueError, "No matching derivative"):
+            self.plan()
+
+    def test_selected_ambiguous_layout_fails_as_sole_input_or_competitor(self):
+        raw = self.add("task-A")
+        self.options["selection"] = {"task_id": "A"}
+        derivative = next(self.func.glob("*.nii.gz"))
+        for root, path in ((self.der, derivative), (self.raw, raw)):
+            for folder in ("motion/func", "sub-A/func/.copy", "sub-A/func/vendor.zarr", "code-old/sub-A/func"):
+                target = root / folder / path.name
+                target.parent.mkdir(parents=True)
+                path.rename(target)
+                with self.subTest(root=root, folder=folder), self.assertRaises(ValueError):
+                    self.plan()
+                path.touch()
+                with self.subTest(competitor=target), self.assertRaises(ValueError):
+                    self.plan()
+                target.rename(target.with_name(target.name.replace("task-A", "task-B")))
+        self.assertEqual(len(self.plan()["steps"]), 1)
+
+    def test_nested_raw_competitor_still_matches_func(self):
+        self.add("task-A")
+        self.add("task-A_run-02", derivative=False, parent="sub-A/func/vendor")
+        with self.assertRaises(ValueError):
+            self.plan()
+        self.assertFalse(self.filters.exists())
+
+    def test_incomplete_scans_fail_before_writes(self):
+        self.add("task-A")
+        scandir = os.scandir
+        for root in (self.raw, self.der):
+            other = root / "sub-A/ses-other"
+            other.mkdir()
+
+            def deny(path):
+                if Path(path) == other:
+                    raise PermissionError(13, "denied", str(path))
+                return scandir(path)
+
+            with self.subTest(root=root), patch("os.scandir", side_effect=deny), self.assertRaises(ValueError):
+                self.plan()
+            other.rmdir()
+            other.symlink_to(self.func, target_is_directory=True)
+            with self.subTest(link=other), self.assertRaises(ValueError):
+                self.plan()
+            other.unlink()
+        self.assertFalse(self.filters.exists())
+        (self.der / "sub-B").symlink_to(self.func, target_is_directory=True)
+        self.assertEqual(len(self.plan()["steps"]), 1)
+
+    def test_input_roots_and_redirected_outputs_are_refused(self):
+        self.add("task-A")
+        alias = self.output.parent / "alias"
+        alias.symlink_to(self.der, target_is_directory=True)
+        for path in (self.raw, self.der, alias / "new"):
+            for key in ("work_root", "output_root"):
+                with self.subTest(path=path, key=key), self.assertRaises(ValueError):
+                    self.plan(**{key: path})
+
+    def test_linked_runtime_directories_are_refused(self):
+        self.add("task-A")
+        work = self.options["work_root"]
+        for path in (work, work / "sub-A_task-A", self.output / "fmripost_aroma",
+                     self.output / "runtime-plan-markers", self.output / "runtime-plan-markers/fmripost_aroma"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(self.der, target_is_directory=True)
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.plan()
+            path.unlink()
+        self.assertFalse(self.filters.exists())
+
+    def test_keyboard_interrupt_keeps_previous_filter_and_removes_new_ones(self):
+        self.add("task-A")
+        self.plan()
+        prior = next(self.filters.iterdir())
+        self.add("task-B")
+        self.add("task-C")
+        link = os.link
+
+        def interrupt(source, target):
+            if "task-C" in str(target):
+                raise KeyboardInterrupt
+            link(source, target)
+
+        with patch("os.link", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.plan()
+        self.assertEqual(list(self.filters.iterdir()), [prior])
+
+    def test_rollback_keeps_a_concurrent_filter_replacement(self):
+        self.add("task-A")
+        self.add("task-Z")
+        first = self.filters / "sub-A_task-A_bids-filter.json"
+        link = os.link
+
+        def interrupt(source, target):
+            if target == first:
+                return link(source, target)
+            replacement = self.filters / "replacement"
+            replacement.write_text("concurrent")
+            replacement.replace(first)
+            raise KeyboardInterrupt
+
+        with patch("os.link", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.plan()
+        self.assertEqual(first.read_text(), "concurrent")
+
+    def test_interrupt_immediately_after_link_removes_only_our_filter(self):
+        self.add("task-A")
+        self.plan()
+        prior = next(self.filters.iterdir())
+        self.add("task-B")
+        link = os.link
+
+        def interrupt(source, target):
+            link(source, target)
+            raise KeyboardInterrupt
+
+        with patch("os.link", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.plan()
+        self.assertEqual(list(self.filters.iterdir()), [prior])
+
+    def test_replacement_during_first_link_survives_later_interrupt(self):
+        self.add("task-A")
+        self.add("task-B")
+        first = self.filters / "sub-A_task-A_bids-filter.json"
+        competitor = self.output.parent / "competitor"
+        link = os.link
+
+        for kind in ("file", "symlink"):
+            def replace(source, target):
+                if target != first:
+                    raise KeyboardInterrupt
+                link(source, target)
+                if kind == "file":
+                    competitor.write_text("other")
+                else:
+                    competitor.symlink_to(source)
+                competitor.replace(target)
+
+            with self.subTest(kind=kind):
+                with patch("os.link", side_effect=replace), self.assertRaises(KeyboardInterrupt):
+                    self.plan()
+                self.assertEqual(list(self.filters.iterdir()), [first])
+                if kind == "file":
+                    self.assertEqual(first.read_text(), "other")
+                else:
+                    self.assertTrue(first.is_symlink())
+                first.unlink()
+
+    def test_filter_size_checked_before_read(self):
+        self.add("task-A")
+        path = Path(self.plan()["steps"][0]["bids_filter_file"])
+        path.write_bytes(b"x" * 1024)
+        with patch.object(Path, "read_bytes", side_effect=AssertionError), self.assertRaisesRegex(ValueError, "filter"):
+            self.plan()
+
+    def test_replaced_filter_cannot_be_reported_as_published(self):
+        self.add("task-A")
+        link = os.link
+
+        def replace(source, target):
+            link(source, target)
+            other = self.output / "replacement"
+            other.write_text("other")
+            other.replace(target)
+
+        with patch("os.link", side_effect=replace), self.assertRaisesRegex(ValueError, "changed"):
+            self.plan()
+        self.assertEqual([path.read_text() for path in self.filters.iterdir()], ["other"])
+
+    def test_all_filter_destinations_checked_before_publication(self):
+        self.add("task-A")
+        self.add("task-Z")
+        self.filters.mkdir(parents=True)
+        last = self.filters / "sub-A_task-Z_bids-filter.json"
+        source = self.add("task-B")
+        for kind in ("different", "symlink", "hardlink", "directory"):
+            if kind == "different":
+                last.write_text("original")
+            elif kind == "directory":
+                last.mkdir()
+            elif kind == "symlink":
+                last.symlink_to(source)
+            else:
+                last.hardlink_to(source)
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                self.plan()
+            self.assertEqual(list(self.filters.iterdir()), [last])
+            self.assertEqual(source.read_bytes(), b"")
+            if last.is_dir():
+                last.rmdir()
+            else:
+                last.unlink()
+
+    def test_linked_directories_and_interrupted_publication(self):
+        self.add("task-A")
+        self.add("task-Z")
+        for path in (self.output, self.filters):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(self.der, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                self.plan()
+            path.unlink()
+        link = os.link
+
+        def interrupt(source, target):
+            if "task-Z" in str(target):
+                raise OSError("interrupted")
+            link(source, target)
+
+        with patch("os.link", side_effect=interrupt), self.assertRaisesRegex(OSError, "interrupted"):
+            self.plan()
+        self.assertFalse(list(self.filters.glob("*")))
+
+
+def _raw_inputs(root: Path) -> Path:
+    derivatives = root / "derivatives"
+    raw = root / "rawdata"
+    for path in derivatives.rglob("*_bold.nii.gz"):
+        base = path.name.split("_space-")[0]
+        target = raw / path.parent.relative_to(derivatives) / f"{base}_bold.nii.gz"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.touch()
+    return raw
 
 
 class FmripostAromaCommandTests(unittest.TestCase):
@@ -73,7 +431,7 @@ class FmripostAromaCommandTests(unittest.TestCase):
             derivative_func.mkdir(parents=True, exist_ok=True)
             (derivative_func / "sub-003_ses-02_task-nback_dir-AP_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz").write_text("", encoding="utf-8")
             plan = build_batch_runtime_plan(
-                raw_bids_root=root / "rawdata",
+                raw_bids_root=_raw_inputs(root),
                 derivative_root=root / "derivatives",
                 derivative_name="deepprep-bold",
                 batch_rows=[{"subject_id": "sub-003", "session_id": "ses-02"}],
@@ -108,7 +466,7 @@ class FmripostAromaCommandTests(unittest.TestCase):
             derivative_func.mkdir(parents=True, exist_ok=True)
             (derivative_func / "sub-003_ses-02_task-nback_dir-AP_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz").write_text("", encoding="utf-8")
             plan = build_batch_runtime_plan(
-                raw_bids_root=root / "rawdata",
+                raw_bids_root=_raw_inputs(root),
                 derivative_root=root / "derivatives",
                 derivative_name="deepprep-bold",
                 batch_rows=[{"subject_id": "sub-003", "session_id": "ses-02"}],
@@ -144,7 +502,7 @@ class FmripostAromaCommandTests(unittest.TestCase):
                 path.write_text("", encoding="utf-8")
 
             plan = build_batch_runtime_plan(
-                raw_bids_root=root / "rawdata",
+                raw_bids_root=_raw_inputs(root),
                 derivative_root=derivative_root,
                 derivative_name="deepprep-bold",
                 batch_rows=[
@@ -181,7 +539,7 @@ class FmripostAromaCommandTests(unittest.TestCase):
                 path.write_text("", encoding="utf-8")
 
             plan = build_batch_runtime_plan(
-                raw_bids_root=root / "rawdata",
+                raw_bids_root=_raw_inputs(root),
                 derivative_root=derivative_root,
                 derivative_name="deepprep-bold",
                 batch_rows=[
@@ -225,7 +583,7 @@ class FmripostAromaCommandTests(unittest.TestCase):
                 path.write_text("", encoding="utf-8")
 
             plan = build_batch_runtime_plan(
-                raw_bids_root=root / "rawdata",
+                raw_bids_root=_raw_inputs(root),
                 derivative_root=derivative_root,
                 derivative_name="deepprep-bold",
                 batch_rows=[
@@ -271,7 +629,7 @@ class FmripostAromaCommandTests(unittest.TestCase):
                 path.write_text("", encoding="utf-8")
 
             plan = build_batch_runtime_plan(
-                raw_bids_root=root / "rawdata",
+                raw_bids_root=_raw_inputs(root),
                 derivative_root=derivative_root,
                 derivative_name="deepprep-bold",
                 batch_rows=[
@@ -308,7 +666,7 @@ class FmripostAromaCommandTests(unittest.TestCase):
             path.write_text("", encoding="utf-8")
 
             plan = build_batch_runtime_plan(
-                raw_bids_root=root / "rawdata",
+                raw_bids_root=_raw_inputs(root),
                 derivative_root=derivative_root,
                 derivative_name="deepprep-bold",
                 batch_rows=[{"subject_id": "sub-005", "session_id": "ses-01"}],
@@ -329,7 +687,7 @@ class FmripostAromaCommandTests(unittest.TestCase):
             derivative_func.mkdir(parents=True, exist_ok=True)
             (derivative_func / "sub-003_ses-02_task-nback_dir-AP_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz").write_text("", encoding="utf-8")
             plan = build_batch_runtime_plan(
-                raw_bids_root=root / "rawdata",
+                raw_bids_root=_raw_inputs(root),
                 derivative_root=root / "derivatives",
                 derivative_name="deepprep-bold",
                 batch_rows=[{"subject_id": "sub-003", "session_id": "ses-02"}],
@@ -358,7 +716,7 @@ class FmripostAromaCommandTests(unittest.TestCase):
             derivative_func.mkdir(parents=True, exist_ok=True)
             (derivative_func / "sub-003_ses-02_task-nback_dir-AP_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz").write_text("", encoding="utf-8")
             plan = build_batch_runtime_plan(
-                raw_bids_root=root / "rawdata",
+                raw_bids_root=_raw_inputs(root),
                 derivative_root=root / "derivatives",
                 derivative_name="deepprep-bold",
                 batch_rows=[{"subject_id": "sub-003", "session_id": "ses-02"}],
@@ -384,7 +742,7 @@ class FmripostAromaCommandTests(unittest.TestCase):
             derivative_func.mkdir(parents=True, exist_ok=True)
             (derivative_func / "sub-003_ses-02_task-nback_dir-AP_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz").write_text("", encoding="utf-8")
             plan = build_batch_runtime_plan(
-                raw_bids_root=root / "rawdata",
+                raw_bids_root=_raw_inputs(root),
                 derivative_root=root / "derivatives",
                 derivative_name="deepprep-bold",
                 batch_rows=[{"subject_id": "sub-003", "session_id": "ses-02"}],
@@ -417,7 +775,7 @@ class FmripostAromaCommandTests(unittest.TestCase):
                 / "sub-004_ses-01_task-rest_run-03_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"
             ).write_text("", encoding="utf-8")
             plan = build_batch_runtime_plan(
-                raw_bids_root=root / "rawdata",
+                raw_bids_root=_raw_inputs(root),
                 derivative_root=root / "derivatives",
                 derivative_name="deepprep-bold",
                 batch_rows=[{"subject_id": "sub-004", "session_id": "ses-01", "task_id": "task-rest", "run_id": "run-03"}],
