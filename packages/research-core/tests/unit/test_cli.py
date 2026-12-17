@@ -41,11 +41,10 @@ sys.path.insert(0, str(HPC_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(NEURO_PACKAGE_ROOT / "src"))
 
 from research_platform.core import cli as core_cli
+from research_platform.core.bids_run import _snakemake_core_args, _snakemake_resource_args, rule_runtime
 from research_platform.core.cli import (
     _compute_notebook_bootstrap_stamp,
     _merge_scaffold_runtime_compute_defaults,
-    _snakemake_core_args,
-    _snakemake_resource_args,
     main,
 )
 from research_platform.core.manifests import read_manifest_table
@@ -1106,6 +1105,109 @@ class CoreCliTests(unittest.TestCase):
         compute["slurm"]["environment"] = {"TMPDIR": "/host/tmp", "LAB_CACHE": "/host/cache"}
         return runs, config / "compute.yaml", compute, cli
 
+    def test_bids_walltime_matches_controller_and_unit(self):
+        runs, path, compute, cli = self._bids_profile_fixture(deep=False)
+        for i, (value, expected) in enumerate((
+            (None, None), (65, "65m"), ("00:30", "1m"), ("90:00", "90m"), ("01:04:01", "65m"),
+            ("1-03", "27h"), ("1-03:10", "1630m"), ("2-00:00:00", "2d"), ("1-03:00:59", "1621m"),
+            ("00:61:60", "62m"), ("596523:14:07", "35791395m"),
+        )):
+            with self.subTest(value=value):
+                if value is None:
+                    compute["slurm"].pop("time")
+                else:
+                    compute["slurm"]["time"] = value
+                write_yaml(path, {"compute": compute})
+                run = runs / f"duration-{i}"
+                self.assertEqual(cli("slurm", run.name)[0], 0)
+                manifest = load_yaml(run / "run-manifest.yaml", resolve_env=False)
+                script = (run / "submit.sbatch").read_text()
+                self.assertIn(f"#SBATCH --time={value or '02:00:00'}\n", script)
+                rule = manifest["tool"]["runtime_metadata"]["execution_rule_name"]
+                overrides = [arg for arg in manifest["execution"]["command"] if ":runtime=" in arg]
+                self.assertEqual(overrides, [f"{rule}:runtime={expected}"] if expected else [])
+
+    def test_bids_walltime_rejects_invalid_requests_before_writes(self):
+        runs, path, compute, cli = self._bids_profile_fixture(deep=False)
+        for i, value in enumerate((
+            0, "00:00", "0-00", "2h", "-1", "UNLIMITED", "1:2:3:4", "1-", "1::1",
+            True, 1.5, None, "", " 10", "10 ", "20\n", "٣٠", "596523:14:08", "9" * 5000,
+        )):
+            with self.subTest(value=str(value)[:20]):
+                compute["slurm"]["time"] = value
+                path.write_text(json.dumps({"compute": compute}))
+                with self.assertRaisesRegex(SystemExit, "slurm.time"):
+                    cli("slurm", f"invalid-{i}", "--subject-id", "001")
+                self.assertFalse(runs.exists())
+        compute["slurm"]["time"] = "0:00"
+        write_yaml(path, {"compute": compute})
+        for options in ((), ("--discover", "--batch", "new")):
+            with self.assertRaisesRegex(SystemExit, "slurm.time"):
+                cli("submit", "invalid", *options)
+        self.assertFalse((path.parents[1] / "manifests/batches/new.tsv").exists())
+        self.assertFalse(runs.exists())
+        self.assertEqual(cli("local", "local")[0], 0)
+
+    def test_bids_walltime_requires_one_active_template_directive(self):
+        runs, _, _, cli = self._bids_profile_fixture(deep=False)
+        template = runs.parents[1] / "ops/slurm/job_templates/sbatch.job.sh"
+        correct = "#SBATCH --time={{ time }}"
+        for i, header in enumerate((
+            "", "#SBATCH --time=0", "#SBATCH --time=05:00:00", "# " + correct, " " + correct,
+            "setup\n" + correct, "#SBATCH --time {{ time }}", "#SBATCH -t {{ time }}",
+            correct + "\n" + correct, correct + "\n#SBATCH -t0", correct + "\n#SLURM --time=0",
+            correct + "\n#SBATCH --nodes=2 --time 0", "#SBATCH --nodes=2 --time={{ time }}",
+        )):
+            with self.subTest(header=header):
+                template.write_text("#!/bin/sh\n" + header + "\n{{ command }}\n")
+                run = runs / f"bad-{i}"
+                with self.assertRaisesRegex(SystemExit, "--time"):
+                    cli("slurm", run.name)
+                self.assertFalse((run / "run-manifest.yaml").exists())
+                self.assertFalse((run / "submit.sbatch").exists())
+        template.write_text("#!/bin/sh\r\n# comment\r\n\t\r\n#SBATCH\t--time={{ time }}  \r\n{{ command }}\r\n")
+        self.assertEqual(cli("submit", "good")[0], 0)
+
+    def test_bids_walltime_rejects_inconsistent_legacy_templates_before_transfer(self):
+        runs, _, _, cli = self._bids_profile_fixture(deep=False)
+        for mode in ("stage", "submit"):
+            run = runs / mode
+            self.assertEqual(cli("slurm", mode)[0], 0)
+            script = run / "submit.sbatch"
+            script.write_bytes(script.read_bytes().replace(b"#SBATCH --time=02:00:00", b"#SBATCH --time=0"))
+            manifest = load_yaml(run / "run-manifest.yaml", resolve_env=False)
+            manifest["plan_identity"] = core_cli.build_plan_identity(
+                manifest, execute_script=None, slurm_script=script.read_bytes(),
+            )
+            write_yaml(run / "run-manifest.yaml", manifest)
+            with self.subTest(mode=mode), self.assertRaisesRegex(SystemExit, "--time"):
+                if mode == "stage":
+                    self._run_cli_for_workspace(
+                        ["hpc", "stage", "--run-id", mode, "--execute"],
+                        workspace_root=runs.parents[1], artifact_root=runs.parent, extra_env=SLURM_ROOTS,
+                    )
+                else:
+                    cli("submit", mode, "--execute")
+            self.assertFalse((run / "hpc").exists())
+
+    def test_bids_walltime_rechecks_saved_requests_before_transfer(self):
+        runs, path, compute, cli = self._bids_profile_fixture()
+        compute["slurm"]["time"] = "90:00"
+        write_yaml(path, {"compute": compute})
+        self.assertEqual(cli("slurm", "review")[0], 0)
+        run = runs / "review"
+        manifest = load_yaml(run / "run-manifest.yaml", resolve_env=False)
+        command = manifest["execution"]["command"]
+        self.assertIn(":runtime=90m", command[-3])
+        command[-3] = command[-3].replace("90m", "90h")
+        manifest["plan_identity"] = core_cli.build_plan_identity(
+            manifest, execute_script=None, slurm_script=(run / "submit.sbatch").read_bytes(),
+        )
+        write_yaml(run / "run-manifest.yaml", manifest)
+        with self.assertRaisesRegex(SystemExit, "slurm.time"):
+            cli("submit", "review", "--execute")
+        self.assertFalse((run / "hpc").exists())
+
     def test_bids_profile_preserves_job_settings_in_slurm_and_preparation(self):
         runs, path, compute, cli = self._bids_profile_fixture()
         block = {
@@ -1920,7 +2022,7 @@ class CoreCliTests(unittest.TestCase):
         self._write_bids_init_workspace(root)
         template = root / "ops/slurm/job_templates/sbatch.job.sh"
         template.parent.mkdir(parents=True)
-        template.write_text("#!/usr/bin/env bash\n{{ command }}\n")
+        template.write_text("#!/usr/bin/env bash\n#SBATCH --time={{ time }}\n{{ command }}\n")
         for target in ("subprocess.run", "subprocess.Popen", "research_platform.core.cli.execute_stage_plan"):
             self.enterContext(mock.patch(target, side_effect=AssertionError))
         raw = root / "raw"
@@ -3756,7 +3858,8 @@ class CoreCliTests(unittest.TestCase):
         for mode in ("stage", "submit"):
             with self.subTest(mode=mode):
                 # A previous renderer could review a template with no active workflow.
-                with mock.patch.object(core_cli, "render_slurm_script", return_value="#!/bin/sh\ntrue\n"):
+                legacy = "#!/bin/sh\n#SBATCH --time=02:00:00\ntrue\n"
+                with mock.patch.object(core_cli, "render_slurm_script", return_value=legacy):
                     cli("slurm", mode)
                 with self.assertRaisesRegex(SystemExit, "template"):
                     if mode == "stage":
@@ -4788,7 +4891,7 @@ class CoreCliTests(unittest.TestCase):
         resource_args = _snakemake_resource_args(
             rule_name="fmripost_aroma",
             resources={"cpus": 4, "ram_gb": 16},
-            slurm_time=None,
+            runtime=rule_runtime({}, mode="slurm"),
         )
 
         self.assertEqual(
@@ -4815,7 +4918,7 @@ class CoreCliTests(unittest.TestCase):
         resource_args = _snakemake_resource_args(
             rule_name="deepprep_unit",
             resources={"cpus": 4, "threads": 2, "n_jobs": 10, "ram_gb": 32},
-            slurm_time="24:00:00",
+            runtime=rule_runtime({"slurm": {"time": "24:00:00"}}, mode="slurm"),
         )
 
         self.assertEqual(
@@ -4834,7 +4937,7 @@ class CoreCliTests(unittest.TestCase):
         resource_args = _snakemake_resource_args(
             rule_name="fmripost_aroma",
             resources={"cpus": 4, "ram_gb": 16},
-            slurm_time="08:00:00",
+            runtime=rule_runtime({"slurm": {"time": "08:00:00"}}, mode="slurm"),
         )
 
         self.assertEqual(

@@ -451,11 +451,21 @@ class RuntimeRunnerTests(unittest.TestCase):
         saved["provision"] = {"remote_workspace_root": str(self.workspace)}
         saved["slurm"] = {"script_path": str(previous / "submit.sbatch")}
         script = self.root / "submit.sbatch"
-        script.write_bytes(b"synthetic\n")
-        saved["plan_identity"] = build_plan_identity(saved, None, script.read_bytes())
-        write_yaml(self.manifest, saved)
-        self.refuse("--plan-only")
         args = ["--plan-only", "--plan-path", str(self.plan)]
+        command = saved["execution"]["command"]
+        rule = saved["tool"]["runtime_metadata"]["execution_rule_name"]
+        saved["slurm"]["jobspec"] = {"time": "90:00"}
+        for value, limit in ((None, "90:00"), ("90h", "90:00"), ("1h30m", "90:00"), ("90m", "0"), ("90m", "90:00")):
+            script.write_text(f"#!/bin/sh\n#SBATCH --time={limit}\nsynthetic\n")
+            override = [f"{rule}:runtime={value}"] if value else []
+            saved["execution"]["command"] = [*command[:-2], *override, *command[-2:]]
+            saved["plan_identity"] = build_plan_identity(saved, None, script.read_bytes())
+            write_yaml(self.manifest, saved)
+            if value != "90m" or limit != "90:00":
+                with self.subTest(value=value, limit=limit):
+                    self.refuse(*args)
+                    self.assertFalse(self.plan.exists())
+        self.refuse("--plan-only")
         with mock.patch.object(self.runner, "WORKSPACE_ROOT", self.workspace / "other"):
             self.refuse(*args)
         self.assertFalse(self.plan.exists())
@@ -470,6 +480,19 @@ class RuntimeRunnerTests(unittest.TestCase):
             self.markers.parent.mkdir()
             self.markers.symlink_to(self.workspace, target_is_directory=True)
             self.refuse("--marker", str(self.complete))
+
+    def test_runtime_rejects_compound_and_unbounded_walltime(self):
+        args = self.saved["execution"]["command"]
+        rule = self.saved["tool"]["runtime_metadata"]["execution_rule_name"]
+        for value in ("1h5m", "90s", "0m", "35791396m"):
+            with self.subTest(value=value):
+                self.saved["execution"]["command"] = [*args[:-2], f"{rule}:runtime={value}", *args[-2:]]
+                write_yaml(self.manifest, self.saved)
+                self.refuse("--plan-only")
+                self.assertFalse(self.plan.exists())
+        self.saved["execution"]["command"] = [*args[:-2], f"{rule}:runtime=65m", *args[-2:]]
+        write_yaml(self.manifest, self.saved)
+        self.assertEqual(self.invoke("--plan-only"), 0)
 
     def test_dry_flag_and_command_must_agree_before_planning(self):
         for bad in ("false", 0, 1, None, True):

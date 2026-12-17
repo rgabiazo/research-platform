@@ -7,11 +7,11 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import re
 import stat
 import sys
 
 from research_platform.hpc.remote import resolve_remote_run_root
+from research_platform.hpc.slurm import verify_slurm_time
 
 from . import bids_batches, bids_run, tool_adapters
 from .config import parse_yaml
@@ -81,19 +81,14 @@ def _check_command(manifest: dict, manifest_path: Path, workspace: Path) -> None
     args = execution["command"]
     if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
         raise ValueError("Expected a Snakemake command list.")
-    # The optional walltime is a site choice and is not part of the resource mapping.
-    dry = execution["dry_run"]
-    end = -3 if dry else -2
-    rule = metadata["execution_rule_name"]
-    if len(args) > -end and re.fullmatch(re.escape(rule) + r":runtime=(?:[0-9]+[dhms])+", args[end - 1]):
-        args = args[:end - 1] + args[end:]
     run_manifest = str(Path(execution["output_dir"]).with_name("run-manifest.yaml"))
     _same(_path(run_manifest, workspace), manifest_path, "run manifest")
     expected = bids_run.workflow_command(
         pipeline=pipeline["root"], profile=pipeline["profile"], metadata=metadata,
         work=execution["work_dir"], output=execution["output_dir"], manifest=run_manifest,
         batch=manifest["batch"]["path"], dataset=dataset["root"], derivative=dataset["derivative_root"],
-        tool=manifest["tool"]["name"], resources=manifest["resources"], dry=dry,
+        tool=manifest["tool"]["name"], resources=manifest["resources"], dry=execution["dry_run"],
+        runtime=bids_run.reviewed_runtime(manifest),
     )
     _same(args, expected, "Snakemake command")
 
@@ -195,6 +190,7 @@ def _execution_paths(workspace: Path, root: Path, manifest: dict, *, explicit_pl
         _same(local_script.parts[-3:], script.parts[-3:], "planning script path")
         script_bytes = _read(script)
         verify_plan_identity(manifest, execute_script=None, slurm_script=script_bytes)
+        verify_slurm_time(script_bytes.decode(), manifest["slurm"]["jobspec"]["time"])
         inputs[script] = sha256(script_bytes).hexdigest()
     else:
         if {"hpc", "slurm", "plan_identity"} & manifest.keys():

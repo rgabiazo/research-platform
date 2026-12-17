@@ -137,6 +137,35 @@ def verify_slurm_command(script: str, command: str | None) -> None:
     )
 
 
+def verify_slurm_time(script: str, time: str) -> None:
+    """Require one dedicated time directive in the active SLURM header."""
+    error = (
+        "Put exactly one #SBATCH --time={{ time }} on its own unindented line in the SLURM "
+        "template before any shell commands. Remove competing time options and plan with a fresh ID."
+    )
+    found = False
+    for line in script.replace("\r\n", "\n").split("\n"):
+        text = line.lstrip(" \t")
+        if text and not text.startswith("#"):
+            break
+        directive = re.match(r"#(?:SBATCH|SLURM)(.*)", line)
+        if not directive:
+            continue
+        limit = re.fullmatch(r"#SBATCH[ \t]+--time=([^ \t]+)[ \t]*", line)
+        if limit and limit[1] == time and not found:
+            found = True
+            continue
+        try:
+            options = shlex.split(directive[1], comments=True)
+        except ValueError as exc:
+            raise ValueError(f"Check quoting in the SLURM template. {error}") from exc
+        # Short flags can precede -t in one argument (-vt0). An option like -J consumes the rest as its value.
+        if any(re.match(r"--time(?:=|$)|-[HkOQsvWhV]*t", arg) for arg in options):
+            raise ValueError(error)
+    if not found:
+        raise ValueError(error)
+
+
 def render_slurm_script(*, template_path: str | Path, jobspec: dict[str, Any]) -> str:
     text = Path(template_path).read_text(encoding="utf-8")
     verify_slurm_command(text, "{{ command }}")

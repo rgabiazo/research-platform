@@ -141,6 +141,24 @@ Operational notes:
 - Apptainer-backed preprocessing runs materialize shared container images through a one-time workflow-managed prep step before subject-level fan-out.
 - Publish-back remains planning-only in this pass.
 
+### BIDS job time limits
+
+For FEAT, DeepPrep and fMRIPost-AROMA, set `compute.slurm.time` in
+`config/compute.yaml` to request a limit for both the SLURM controller
+job and each execution unit. Use integer minutes or quote a SLURM time
+such as `"01:30:00"`. Accepted forms are `minutes`, `minutes:seconds`,
+`hours:minutes:seconds`, `days-hours`, `days-hours:minutes` and
+`days-hours:minutes:seconds`. Use ASCII digits without surrounding
+spaces. The limit must be positive and at most 2,147,483,647 seconds.
+Your cluster may set a lower maximum.
+
+SLURM rounds a partial minute up. For example, `"00:30"` requests
+30 seconds and the unit gets `1m`. Use `"00:30:00"` for 30 minutes.
+Zero means unlimited in SLURM and is unsupported here. Omitting `time`
+keeps the controller default of `02:00:00` and leaves the unit runtime
+unset. For an older plan with a compound or inconsistent unit runtime,
+preserve the reviewed files and regenerate with a fresh run ID.
+
 ### BIDS tool environments
 
 If you declare `compute.tool_profiles`, include a mapping for each
@@ -479,6 +497,13 @@ options in full, including `--execute`.
 
 If you customize `ops/slurm/job_templates/sbatch.job.sh`, keep exactly
 one `{{ command }}` on a line of its own. Put any setup on separate lines.
+For managed BIDS runs, keep exactly one `#SBATCH --time={{ time }}`
+on its own line starting in column one, before the first shell command.
+Blank lines and comments can precede it. Remove any other time options,
+including `-t`, grouped forms such as `-vt0` and legacy `#SLURM` time
+directives. Keep short options separate. The check compares the
+rendered limit with the planned request. It cannot confirm the cluster's
+effective limit or validate other directives.
 Review the resulting script, including the effect of your shell settings.
 
 When planning a BIDS or tabular run with a plain SSH host, omit `--role`

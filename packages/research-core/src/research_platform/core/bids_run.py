@@ -17,7 +17,7 @@ from .tool_adapters import load_registered_bids_tool_adapter, registered_bids_to
 
 def workflow_command(
     *, pipeline: str, profile: str, metadata: dict, work: str, output: str, manifest: str, batch: str,
-    dataset: str, derivative: str, tool: str, resources: dict, dry: bool, slurm_time: Any = None,
+    dataset: str, derivative: str, tool: str, resources: dict, dry: bool, runtime: str | None = None,
 ) -> list[str]:
     """Build the Snakemake argv shared by planning and runtime verification."""
     rule = metadata.get("execution_rule_name", metadata["rule_name"])
@@ -28,12 +28,12 @@ def workflow_command(
         f"run_manifest={manifest}", f"batch_manifest={batch}", f"dataset_root={dataset}",
         f"input_derivative_root={derivative}", f"run_output_root={output}", f"tool={tool}",
         *_snakemake_core_args(resources=resources),
-        *_snakemake_resource_args(rule_name=rule, resources=resources, slurm_time=slurm_time),
+        *_snakemake_resource_args(rule_name=rule, resources=resources, runtime=runtime),
         *(["--dry-run"] if dry else []), "--", metadata["workflow_target"],
     ]
 
 
-def _snakemake_resource_args(*, rule_name: str, resources: dict[str, Any], slurm_time: Any = None) -> list[str]:
+def _snakemake_resource_args(*, rule_name: str, resources: dict[str, Any], runtime: str | None = None) -> list[str]:
     mem_mb = int(resources["ram_gb"]) * 1024
     threads = int(resources.get("threads", resources["cpus"]))
     cpus_per_task = int(resources["cpus"])
@@ -44,9 +44,8 @@ def _snakemake_resource_args(*, rule_name: str, resources: dict[str, Any], slurm
         f"{rule_name}:mem_mb={mem_mb}",
         f"{rule_name}:cpus_per_task={cpus_per_task}",
     ]
-    runtime_value = _slurm_time_to_snakemake_runtime(slurm_time)
-    if runtime_value is not None:
-        resource_args.append(f"{rule_name}:runtime={runtime_value}")
+    if runtime is not None:
+        resource_args.append(f"{rule_name}:runtime={runtime}")
     return resource_args
 
 
@@ -56,47 +55,73 @@ def _snakemake_core_args(*, resources: dict[str, Any]) -> list[str]:
     return ["--cores", str(max(1, threads * n_jobs))]
 
 
+_MAX_SLURM_SECONDS = 2**31 - 1
+
+
 def _slurm_time_to_snakemake_runtime(value: Any) -> str | None:
-    if value is None:
+    """Translate finite SLURM time to a single span, rounding partial minutes up."""
+    if type(value) is int and 0 < value <= _MAX_SLURM_SECONDS // 60:
+        return f"{value}m"
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9]+-)?[0-9]+(?::[0-9]+){0,2}", value):
         return None
-    text = str(value).strip()
-    if not text:
+    day, _, clock = value.rpartition("-")
+    try:
+        days = int(day or 0)
+        parts = [int(field) for field in clock.split(":")]
+    except ValueError:  # Python limits integer conversion for very long strings.
         return None
 
-    days = 0
-    time_text = text
-    if "-" in time_text:
-        day_text, time_text = time_text.split("-", 1)
-        if not re.fullmatch(r"\d+", day_text):
+    # Without a day prefix the short forms are minutes and minutes:seconds.
+    if not day and len(parts) < 3:
+        parts.insert(0, 0)
+    hours, minutes, seconds = (parts + [0, 0])[:3]
+    total = ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+    if not 0 < total <= _MAX_SLURM_SECONDS:
+        return None
+    if days and total % 86400 == 0:
+        return f"{total // 86400}d"
+    if (days or hours) and total % 3600 == 0:
+        return f"{total // 3600}h"
+    return f"{(total + 59) // 60}m"
+
+
+def rule_runtime(compute: dict, *, mode: str) -> str | None:
+    slurm = compute.get("slurm", {})
+    if "time" not in slurm:
+        return None
+    runtime = _slurm_time_to_snakemake_runtime(slurm["time"])
+    if runtime is None and mode in {"submit", "slurm"}:
+        raise RunLifecycleError(
+            "Set compute.slurm.time to a positive, finite SLURM duration such as 90 or 01:30:00 "
+            "(at most 2147483647 seconds), or omit it. Zero means unlimited."
+        )
+    return runtime
+
+
+def reviewed_runtime(manifest: dict) -> str | None:
+    """Check the saved unit override before submission and on the execution host."""
+    metadata = manifest["tool"]["runtime_metadata"]
+    rule = metadata.get("execution_rule_name", metadata["rule_name"])
+    prefix = f"{rule}:runtime="
+    values = [arg[len(prefix):] for arg in manifest["execution"]["command"] if arg.startswith(prefix)]
+    slurm = manifest.get("slurm", {})
+    if "jobspec" in slurm:
+        time = slurm["jobspec"]["time"]
+        if not values and time == "02:00:00":  # Controller default when no unit override was requested.
             return None
-        days = int(day_text)
-
-    hours = 0
-    minutes = 0
-    seconds = 0
-    parts = time_text.split(":")
-    if len(parts) == 3 and all(re.fullmatch(r"\d+", part) for part in parts):
-        hours, minutes, seconds = (int(part) for part in parts)
-    elif len(parts) == 2 and all(re.fullmatch(r"\d+", part) for part in parts):
-        hours, minutes = (int(part) for part in parts)
-    elif len(parts) == 1 and re.fullmatch(r"\d+", parts[0]):
-        minutes = int(parts[0])
-    else:
+        expected = _slurm_time_to_snakemake_runtime(time)
+        if values == [expected]:
+            return expected
+    elif not values:
         return None
-
-    duration_parts: list[str] = []
-    if days:
-        duration_parts.append(f"{days}d")
-    if hours:
-        duration_parts.append(f"{hours}h")
-    if minutes:
-        duration_parts.append(f"{minutes}m")
-    if seconds:
-        duration_parts.append(f"{seconds}s")
-    if not duration_parts:
-        duration_parts.append("1m")
-    return "".join(duration_parts)
-
+    elif len(values) == 1 and "slurm" not in manifest:
+        # Local plans preserve a site override, but have no controller request to compare.
+        match = re.fullmatch(r"([1-9][0-9]{0,7})([dhm])", values[0])
+        if match:
+            minutes = int(match[1]) * {"d": 1440, "h": 60, "m": 1}[match[2]]
+            if minutes <= (_MAX_SLURM_SECONDS + 59) // 60:
+                return values[0]
+    raise RunLifecycleError("Inconsistent BIDS runtime. Review compute.slurm.time and plan with a fresh run ID.")
 
 
 def check_scope(adapter, rows, selectors, tool, *, filters=None) -> str | None:
@@ -176,6 +201,7 @@ def check_inputs(
         raise RunLifecycleError.for_reuse(root.name, "the reviewed SLURM or batch details are inconsistent")
     evidence = (local, batch["source_sha256"], batch["row_count"])
     if reviewed_batch is None:
+        reviewed_runtime(manifest)
         tool = manifest.get("tool", {})
         adapter = compact = None
         if manifest["workflow"]["action"] == "preprocess" and tool.get("name") in registered_bids_tools():

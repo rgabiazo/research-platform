@@ -24,6 +24,7 @@ from research_platform.hpc.slurm import (
     normalize_jobspec,
     normalize_slurm_batch_script,
     render_slurm_script,
+    verify_slurm_time,
     write_slurm_script,
 )
 from research_platform.hpc.sync import build_rsync_pull_command, build_rsync_push_command
@@ -200,6 +201,24 @@ class HpcHelperTests(unittest.TestCase):
         self.assertEqual(jobspec["cpus"], 3)
         self.assertEqual(jobspec["mem"], "12G")
         self.assertEqual(jobspec["time"], "00:45:00")
+
+    def test_verify_slurm_time_checks_active_directives_only(self):
+        valid = "#SBATCH\t--time=00:30 \t\r\n"
+        verify_slurm_time(
+            "#!/bin/bash\r\n  #SBATCH -t0\r\n\t\r\n#SBATCH --time-min=1\r\n"
+            + valid + "start\n#SBATCH --time=0\n", "00:30",
+        )
+        for extra in ("#SBATCH -t 0", "#SBATCH --nodes=2 '--time=0'", '#SLURM "-t0"', "#SBATCH --time 0"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "--time"):
+                verify_slurm_time(valid + extra, "00:30")
+
+    def test_verify_slurm_time_distinguishes_grouped_flags_from_values(self):
+        for directive in ("#SBATCH", "#SLURM"):
+            header = f"#SBATCH --time=00:30\n{directive} "
+            verify_slurm_time(header + "-Jtest -Aproject -p test --ntasks-per-node=2", "00:30")
+            for options in ("-vt0", "-vt 0", "-vvt 30", "-QWt10"):
+                with self.subTest(directive=directive, options=options), self.assertRaisesRegex(ValueError, "--time"):
+                    verify_slurm_time(header + options, "00:30")
 
     def test_render_slurm_script_inserts_the_literal_command_once(self):
         template = Path(self.enterContext(tempfile.TemporaryDirectory())) / "sbatch.job.sh"

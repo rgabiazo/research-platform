@@ -72,6 +72,7 @@ from research_platform.hpc.slurm import (
     normalize_shell_commands as normalize_slurm_shell_commands,
     render_slurm_script,
     verify_slurm_command,
+    verify_slurm_time,
 )
 
 from . import container_runtime
@@ -135,7 +136,6 @@ from .hpc_projects import (
     selected_sync_entries,
 )
 from . import bids_batches, bids_run, manifests, notebook_submit, remote_run
-from .bids_run import _snakemake_core_args as _snakemake_core_args, _snakemake_resource_args as _snakemake_resource_args
 from .manifests import filter_manifest_rows, normalize_filter_values
 from .paths import dataset_path, ensure_dir, pipeline_path, project_path, run_path, to_workspace_relative, workspace_paths
 from .publish_back import build_publish_back_plan, build_publish_back_scaffold
@@ -11843,6 +11843,8 @@ def _bids_plan_context(args: argparse.Namespace, project: str, *, mode: str) -> 
     connection = _manifest_hpc_connection_hint(args)
     if mode not in {"submit", "slurm"}:
         return context, connection
+    if submit:
+        bids_run.rule_runtime(context["compute"], mode=mode)
     host = context["compute"].get("slurm", {}).get("ssh_host")
     if submit and not connection and not str(host or "").strip():
         raise RunLifecycleError("Configure an SSH host or profile before using run submit.")
@@ -12011,7 +12013,11 @@ def _submit_remote_run(args: argparse.Namespace) -> int:
             script = _require_real_file(root / "submit.sbatch", run_id=run_id, label="SLURM script")
             try:
                 verify_plan_identity(manifest, execute_script=execute_script, slurm_script=script)
-                verify_slurm_command(script.decode(), manifest["slurm"]["jobspec"]["command"])
+                jobspec = manifest["slurm"]["jobspec"]
+                rendered = script.decode()
+                verify_slurm_command(rendered, jobspec["command"])
+                if bids:
+                    verify_slurm_time(rendered, jobspec["time"])
             except (RunLifecycleError, ValueError) as exc:
                 raise RunLifecycleError.for_reuse(run_id, str(exc)) from exc
             if preparing:
@@ -12150,6 +12156,7 @@ def _plan_bids_run(
         selectors = _resolve_bids_selection(_bids_run_batch_filters(args), context)
     rows = _select_preprocessing_rows(context, context["batch"]["rows"], selectors)
     scope = _check_preprocessing_scope(context, rows, selectors)
+    runtime = bids_run.rule_runtime(context.get("compute", {}), mode=mode)
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "preprocess", "bids")
     run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _prepare_run_dirs(context, run_id, claim=claim)
     if selectors:
@@ -12178,7 +12185,7 @@ def _plan_bids_run(
         manifest=manifest_path_value, batch=batch["path"], dataset=execution_paths["dataset_root"],
         derivative=execution_paths["input_derivative_root"], tool=context["preprocessing"]["tool"],
         resources=resources, dry=args.dry_run or mode == "plan",
-        slurm_time=context.get("compute", {}).get("slurm", {}).get("time"),
+        runtime=runtime,
     )
 
     manifest: dict[str, Any] = {
@@ -12267,6 +12274,7 @@ def _plan_bids_analysis_run(
         empty_ev_policy=getattr(args, "empty_ev_policy", None),
         output_desc=getattr(args, "output_desc", None),
     )
+    runtime = bids_run.rule_runtime(context.get("compute", {}), mode=mode)
     if mode == "slurm":
         _ensure_analysis_slurm_external_roots(context)
         adapter = context["tool_adapter"]
@@ -12302,7 +12310,7 @@ def _plan_bids_analysis_run(
         manifest=manifest_path_value, batch=batch["path"], dataset=execution_paths["dataset_root"],
         derivative=execution_paths["input_derivative_root"], tool=context["analysis_tool_name"],
         resources=resources, dry=args.dry_run or mode == "plan",
-        slurm_time=context.get("compute", {}).get("slurm", {}).get("time"),
+        runtime=runtime,
     )
 
     manifest: dict[str, Any] = {
@@ -13465,10 +13473,12 @@ def _complete_run_manifest(
         script_path = run_root_path / "submit.sbatch"
         template = context["paths"]["ops_root"] / "slurm" / "job_templates" / "sbatch.job.sh"
         try:
-            render = render_slurm_script(template_path=template, jobspec=jobspec)
+            render = normalize_slurm_batch_script(render_slurm_script(template_path=template, jobspec=jobspec))
+            if completed_manifest.get("slice") == "bids":
+                verify_slurm_time(render, jobspec["time"])
         except (OSError, ValueError) as exc:
             raise RunLifecycleError(f"Cannot render SLURM template {template}. {exc}") from exc
-        slurm_script_bytes = normalize_slurm_batch_script(render).encode("utf-8")
+        slurm_script_bytes = render.encode("utf-8")
         completed_manifest["slurm"] = {"script_path": to_workspace_relative(script_path, context["workspace_root"]), "jobspec": jobspec, "job_id": ""}
         completed_manifest["hpc"] = {
             "target": (context.get("hpc_target") or {}).get("name", ""),
