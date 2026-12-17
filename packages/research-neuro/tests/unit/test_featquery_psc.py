@@ -80,6 +80,66 @@ def refused(case):
     case.runner.assert_not_called()
 
 
+def add_mask(case, values):
+    path = case.mask.with_name("second.nii.gz")
+    image(path, values)
+    case.target.pop("featquery_output_name")
+    case.target["roi_masks"].append({"label": "Second", "pattern": path.name})
+
+
+def test_adjacent_masks_share_operand_reads_only_within_preflight(case, monkeypatch):
+    add_mask(case, [0, 1, 1, 0])
+    reads = []
+    read = nib.arrayproxy.ArrayProxy._get_unscaled
+
+    def track(proxy, *args, **kwargs):
+        reads.append(Path(proxy.file_like))
+        return read(proxy, *args, **kwargs)
+
+    monkeypatch.setattr(nib.arrayproxy.ArrayProxy, "_get_unscaled", track)
+    result = roi.preflight_roi_extraction(case.doc, context=case.context)
+    assert result.ready_for_execution, result.errors
+    assert reads.count(case.estimate) == reads.count(case.baseline) == 1
+    image(case.baseline, [0, 100, 300, 0])
+    result = roi.preflight_roi_extraction(case.doc, context=case.context)
+    assert not result.ready_for_execution and "positive" in result.errors[0]
+    assert reads.count(case.estimate) == reads.count(case.baseline) == 2
+
+
+@pytest.mark.parametrize("bad_cope", [True, False])
+def test_adjacent_mask_checks_newly_selected_voxels(case, bad_cope):
+    add_mask(case, [0, 0, 0, 1])
+    if not bad_cope:
+        image(case.estimate, [2, -1, 6, 1])
+    result = roi.preflight_roi_extraction(case.doc, context=case.context)
+    assert len(result.errors) == 1
+    assert ("finite COPE" if bad_cope else "positive mean_func") in result.errors[0]
+
+
+def test_cope_change_invalidates_shared_inputs(case):
+    add_mask(case, [0, 1, 1, 0])
+    case.target["contrasts"].append({"id": "Other", "cope": 2})
+    case.design.write_text("/PPheights 1 1\n/Matrix\n1 0\n0 1\n")
+    image(case.estimate.with_name("cope2.nii.gz"), [np.nan, 1, 1, 1])
+    result = roi.preflight_roi_extraction(case.doc, context=case.context)
+    assert len(result.errors) == 1
+    assert "finite COPE" in result.errors[0]
+
+
+def test_shared_operands_apply_scaling_and_precision_checks_after_selection(case):
+    add_mask(case, [0, 0, 0, 1])
+    # Negative codes in the first mask decode to positive baseline values.
+    codes = np.array([-1, -2, -3, 2**53 + 1], dtype=np.int64).reshape(4, 1, 1)
+    signal = nib.Nifti1Image(codes, np.eye(4), dtype=codes.dtype)
+    signal.header.set_xyzt_units("mm")
+    signal.header.set_slope_inter(-2, 0)
+    nib.save(signal, case.baseline)
+    image(case.estimate, [2, -1, 6, 1])
+    result = roi.preflight_roi_extraction(case.doc, context=case.context)
+    assert len(result.errors) == 1
+    assert "exact binary64 range" in result.errors[0]
+
+
 def test_run_preserves_report_and_records_input_evidence(case):
     # The three simulated per-voxel percentages 1.5, -1.5, 3 average to 1.
     values, qc = execute(case)

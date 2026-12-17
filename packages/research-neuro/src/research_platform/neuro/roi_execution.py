@@ -1224,7 +1224,12 @@ def _append_extraction_input_checks(
     image_cache: dict[Path, Any] = {}
     support: dict[Path, int] = {}
     prepared = list(plan.actions)
+    psc_operands: dict[Path, Any] | None = None
     for index, action in enumerate(plan.actions):
+        # Keep a single raw pair only for consecutive masks on the same value map.
+        if not index or action.value_map_path != plan.actions[index - 1].value_map_path:
+            following = plan.actions[index + 1] if index + 1 < len(plan.actions) else None
+            psc_operands = {} if following and following.value_map_path == action.value_map_path else None
         if action.backend == "fsl_featquery":
             psc = action.metadata["include_percent_signal_change"]
             feat_dir = action.metadata.get("feat_dir")
@@ -1269,7 +1274,7 @@ def _append_extraction_input_checks(
 
                 try:
                     metadata["psc"], metadata["psc_checks"] = _featquery_psc.prepare(
-                        metadata, action.mask_path, value_image, mask_image, selected,
+                        metadata, action.mask_path, value_image, mask_image, selected, operands=psc_operands,
                     )
                 except Exception as exc:
                     checks.append(_execution_check(

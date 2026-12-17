@@ -12,7 +12,8 @@ from typing import Any, Mapping
 import numpy as np
 
 from research_platform.neuro.nifti import (
-    _image_values, _single_file_nifti, _validate_image_grid, _validate_real_image, load_nifti_image,
+    _RawImage, _image_values, _raw_image, _single_file_nifti, _validate_image_grid,
+    _validate_real_image, load_nifti_image,
 )
 from research_platform.neuro.roi_masks import validate_binary_mask
 from research_platform.utils.hashing import file_sha256
@@ -56,6 +57,7 @@ def _check_registration(folder: Path, shape: tuple[int, ...]) -> None:
 
 def prepare(
     metadata: Mapping[str, Any], mask_path: Path, effect: Any, roi: Any, selected: np.ndarray,
+    *, operands: dict[Path, _RawImage] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Check selected voxels without calculating or predicting FSL percentages."""
     folder = Path(metadata["feat_dir"])
@@ -80,8 +82,18 @@ def prepare(
         _check_image(image, path)
     for left, right in combinations((effect, signal, roi), 2):
         _validate_image_grid(left, right)
-    cope = _image_values(effect, label="PSC COPE", mask=selected)
-    denominator = _image_values(signal, label="PSC mean_func", mask=selected)
+    if operands is not None and operands.keys() != {estimate, baseline}:
+        operands.clear()
+
+    def selected_values(path: Path, image: Any, label: str) -> np.ndarray:
+        if operands is not None:
+            if path not in operands:
+                operands[path] = _raw_image(image, label=label)
+            image = operands[path]
+        return _image_values(image, label=label, mask=selected)
+
+    cope = selected_values(estimate, effect, "PSC COPE")
+    denominator = selected_values(baseline, signal, "PSC mean_func")
     if not cope.size or not np.isfinite(cope).all():
         raise ValueError("Managed PSC requires a finite COPE throughout a nonempty mask.")
     if not np.isfinite(denominator).all() or not (denominator > 0).all():

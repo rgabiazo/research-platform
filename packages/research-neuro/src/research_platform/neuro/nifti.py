@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import math
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 import zlib
 
 import numpy as np
@@ -296,8 +296,14 @@ def _scaled_values(raw: np.ndarray, slope: float, offset: float, label: str) -> 
     return decoded
 
 
-def _image_values(image: Any, *, label: str, mask: np.ndarray | None = None) -> np.ndarray:
-    """Decode selected intensities in C order or read a mask at native width."""
+class _RawImage(NamedTuple):
+    values: np.ndarray
+    slope: float
+    offset: float
+
+
+def _raw_image(image: Any, *, label: str) -> _RawImage:
+    """Read native-width voxels once, leaving scaling until after mask selection."""
     _validate_real_image(image, label=label)
     proxy = getattr(image, "dataobj", None)
     # Select before scaling to avoid caching a full float64 volume.
@@ -316,11 +322,17 @@ def _image_values(image: Any, *, label: str, mask: np.ndarray | None = None) -> 
         raise ValueError(f"Could not read {label} voxel data. Check the image file.") from exc
     if values.dtype.kind not in "biuf" or values.shape != tuple(image.shape):
         raise ValueError(f"{label} must contain real scalar values on the declared grid.")
+    return _RawImage(values, slope, offset)
+
+
+def _image_values(image: Any, *, label: str, mask: np.ndarray | None = None) -> np.ndarray:
+    """Decode selected intensities in C order or read a mask at native width."""
+    values, slope, offset = image if isinstance(image, _RawImage) else _raw_image(image, label=label)
     if mask is not None:
         values = values[mask]
     if values.size and values.dtype.kind in "iu":
         _check_integer_codes(values, slope, offset, label)
-    if values.size and scaled:
+    if values.size and (slope != 1 or offset != 0):
         values = _scaled_values(values, slope, offset, label)
     # Widening a signaling NaN leaves a missing value for the caller's QC.
     with np.errstate(invalid="ignore"):
