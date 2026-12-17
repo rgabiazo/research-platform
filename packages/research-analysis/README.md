@@ -880,6 +880,51 @@ checks always run before estimation, even with successful prior QC.
 
 ## Publishing adjusted association rows
 
+### Plan and run correction
+
+Define the hypotheses and eligibility criteria before inspecting results.
+Pass all original uncorrected `result_rows` to
+`plan_tabular_association_multiplicity`, then use the same rows for
+`run_tabular_association_multiplicity`. Planning checks identities,
+family membership and p-values without computing q-values. Omit
+`result_rows` to review the workflow alone. An explicit empty list
+has no eligible families.
+
+Supply unpadded IDs. A row's `family_id` must agree with the method.
+If absent, the method's explicit family takes precedence over a unique
+family membership. A nonempty `method_ids` list restricts which methods
+can join. A missing or undeclared assignment blocks every
+Benjamini–Hochberg family in the call. An explicit correction of
+`none` leaves other families unaffected.
+
+Check the diagnostics before using q-values.
+
+- Duplicate identities, conflicting IDs or inconsistent populated
+  p-value aliases stop correction before family checks. Inspect
+  `errors` and `workflow_validation_rows`, repair the inputs and rerun.
+- A missing or invalid p-value withholds every q-value in its family.
+  The default `p_value_policy="warn"` reports a warning. Use `"error"`
+  to make this an error. A failed source result always counts as an
+  error and blocks its family.
+- Check `family_plan_rows`, `qc_rows` and `n_adjusted` in
+  `method_summary_rows`. A warning can leave `valid=True` with corrections
+  withheld. With `valid=False`, a separate complete family may still
+  have q-values. Rebuild older tables corrected over only available p-values.
+
+When supplying model results, a validation error withholds the entire
+`model_result_rows` list. Use the counts and indexed QC messages to fix
+the original batch, then normalize it again.
+
+Use `p_value` or name a raw column with `p_value_field`. Use an exact
+unpadded name and keep populated aliases consistent. Never use
+`q_value` as the raw column. Supply finite numbers in binary64 range.
+Nonzero values that would round to zero are invalid. Text probabilities
+and interval bounds are checked before rounding. Integral estimates and
+interval limits supplied as integers or integral decimal text retain
+their integer values. Other measurements and probabilities use binary64
+precision. Supply original text if rounding has already obscured an
+integer or a boundary.
+
 Tabular associations, subject inference and MVPA publication exports
 use the same Benjamini–Hochberg calculation. For each stored binary
 p-value, the calculation rounds `p × family size / rank` once, then
@@ -888,6 +933,14 @@ Earlier calculations could round an intermediate product and move a
 q-value across a decision threshold. Rerun correction on the original
 complete families and rebuild affected tables before comparing
 full-precision q-values with a threshold.
+
+### Build the table
+
+Use the original association rows for every table, including raw displays.
+Never feed a correction result or an adjusted table back into correction.
+Default exports retain `multiplicity_match_field` for matched rows.
+Keep that field in custom projections. Older or custom exports without
+correction evidence may go undetected, as can omitted hypotheses.
 
 With `multiplicity_rows=None`, a failed association can appear as a
 diagnostic row with blank statistic, p-value and q-value. Supplying

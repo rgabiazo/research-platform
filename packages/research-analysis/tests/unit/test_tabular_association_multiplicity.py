@@ -161,6 +161,43 @@ def test_workflow_testing_aliases_compare_bh_meaning_while_retaining_spelling():
     assert not plan_tabular_association_multiplicity(doc).valid
 
 
+def test_known_method_cannot_enter_a_family_that_lists_only_other_methods():
+    doc = _workflow_doc()
+    doc["methods"].append({"method_id": "outside", "method": "pearson"})
+    rows = [
+        {"pair_id": "A", "method_id": "method-alpha", "family_id": "family-alpha", "p_value": 0.04},
+        {"pair_id": "B", "method_id": "outside", "family_id": "family-alpha", "p_value": 0.9},
+    ]
+    for check in (plan_tabular_association_multiplicity, run_tabular_association_multiplicity):
+        rejected = check(doc, result_rows=rows)
+        assert not rejected.valid and "family" in str(rejected.errors)
+    doc["methods"][-1]["family_id"] = "family-alpha"
+    assert not plan_tabular_association_multiplicity(doc).valid
+    doc["families"][0]["method_ids"] = []
+    assert run_tabular_association_multiplicity(doc, result_rows=rows).valid
+    for family in doc["families"]:
+        family["method_ids"].append("outside")
+    doc["families"][0]["method_ids"].append("method-alpha")
+    del rows[1]["family_id"]
+    result = run_tabular_association_multiplicity(doc, result_rows=rows)
+    assert [row["q_value"] for row in result.result_rows] == [0.08, 0.9]
+
+
+def test_correction_receipts_cannot_be_reused_as_uncorrected_hypotheses():
+    doc = _workflow_doc()
+    rows = [
+        {"pair_id": label, "family_id": "family-alpha", "p_value": p, "q_value": 0.6}
+        for label, p in (("A", 0.01), ("B", 0.8))
+    ]
+    receipts = run_tabular_association_multiplicity(doc, result_rows=rows).result_rows
+    assert receipts[0]["q_value"] == 0.02
+    for evidence in (receipts, json.loads(json.dumps(receipts[:1])),
+                     [rows[0] | {"n_adjusted": 2}], [rows[0] | {"code": "benjamini_hochberg_adjusted"}]):
+        for check in (plan_tabular_association_multiplicity, run_tabular_association_multiplicity):
+            result = check(doc, result_rows=evidence)
+            assert not result.valid and "uncorrected" in str(result.errors)
+
+
 def test_testing_only_families_remain_usable_with_workflow_warnings():
     doc = _workflow_doc(families=[])
     doc["methods"] = []
@@ -325,7 +362,6 @@ def test_producer_preserves_identifier_names_and_binds_the_complete_family() -> 
     {"method_id": "method-alpha", "method_name": "spearman"},
     {"method_id": "method-beta"},
     {"method_id": "unknown"},
-    {"status": "error"},
 ])
 def test_producer_rejects_conflicting_inputs_before_adjustment(change) -> None:
     row = {"pair_id": "A", "family_id": "family-alpha", "p_value": 0.01}
@@ -371,6 +407,13 @@ def test_producer_rejects_inconsistent_declared_p_values() -> None:
     result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=[row])
     assert not result.valid
     assert not result.result_rows
+
+
+@pytest.mark.parametrize("field", ["q_value", " raw_p ", "", False])
+def test_p_value_argument_must_select_a_valid_raw_field(field):
+    rows = [{"pair_id": "A", "family_id": "family-alpha", "q_value": 0.01, "raw_p": 0.04}]
+    for check in (plan_tabular_association_multiplicity, run_tabular_association_multiplicity):
+        assert not check(_workflow_doc(), result_rows=rows, p_value_field=field).valid
 
 
 def test_producer_rejects_duplicate_pairs_in_the_same_scope() -> None:
@@ -447,7 +490,71 @@ def test_missing_p_value_rows_are_reported_without_inventing_p_or_q_values() -> 
     json.dumps(payload, sort_keys=True, allow_nan=False)
 
 
-def test_invalid_p_values_are_excluded_from_bh_and_reported_json_safely() -> None:
+@pytest.mark.parametrize("policy", ["warn", "error"])
+@pytest.mark.parametrize("bad", [
+    {"p_value": None}, {"p_value": -1}, {"p_value": "1e-800"}, {"p_value": "1.00000000000000001"},
+    {"status": "error"},
+])
+def test_planning_and_execution_withhold_only_the_incomplete_family(policy, bad):
+    doc = _workflow_doc(families=[])
+    rows = [
+        {"pair_id": letter, "method_id": "method-alpha" if letter in "AB" else "method-beta", "p_value": p}
+        for letter, p in zip("ABCD", (0.04, 0.90, 0.03, 0.75))
+    ]
+    valid = run_tabular_association_multiplicity(doc, result_rows=rows)
+    assert [row["q_value"] for row in valid.result_rows] == pytest.approx([0.08, 0.90, 0.06, 0.75])
+    rows[1].update(bad)
+    for ordered in (rows, rows[::-1]):
+        plan = plan_tabular_association_multiplicity(doc, result_rows=ordered, p_value_policy=policy)
+        result = run_tabular_association_multiplicity(doc, result_rows=ordered, p_value_policy=policy)
+        assert result.status == plan.status == ("error" if policy == "error" or "status" in bad else "warning")
+        assert plan.plan_only and not plan.executed
+        assert all(not row["executed"] and row["plan_only"] for row in plan.qc_rows)
+        assert _provenance(plan.to_dict())["adjusted_row_count"] == 0
+        for output in (plan, result):
+            assert [row["executable"] for row in output.family_plan_rows] == [False, True]
+            assert output.method_summary_rows[0]["n_family_total"] == 2
+            assert output.method_summary_rows[0]["n_adjusted"] == 0
+            assert "incomplete_family" in {row["code"] for row in output.qc_rows}
+        observed = {row["pair_id"]: row for row in result.result_rows}
+        assert observed["A"]["code"] == "incomplete_family"
+        assert observed["A"]["p_value"] == 0.04
+        assert observed["A"]["q_value"] is observed["B"]["q_value"] is None
+        if "status" in bad:
+            assert observed["B"]["status"] == "error"
+        assert [observed[key]["q_value"] for key in "CD"] == pytest.approx([0.06, 0.75])
+        assert observed["C"]["family_digest"]
+
+
+def test_supplied_plan_validates_identities_counts_and_membership_without_adjustment(monkeypatch):
+    def unexpected(*args):
+        pytest.fail("A plan must not compute q-values.")
+
+    monkeypatch.setattr(tabular_associations, "benjamini_hochberg", unexpected)
+    doc = _workflow_doc()
+    row = {"pair_id": "A", "method_id": "method-alpha", "p_value": 0.04}
+    assert plan_tabular_association_multiplicity(doc).family_plan_rows[0]["executable"]
+    empty = plan_tabular_association_multiplicity(doc, result_rows=[])
+    assert empty.warnings and not any(item["executable"] for item in empty.family_plan_rows)
+    assert not plan_tabular_association_multiplicity(doc, result_rows=[row, row]).valid
+    plan = plan_tabular_association_multiplicity(doc, result_rows=[row])
+    assert plan.method_summary_rows[0]["n_valid_p"] == 1
+    assert _provenance(plan.to_dict())["input_row_count"] == 1
+
+
+@pytest.mark.parametrize("unresolved", [{}, {"family_id": "unknown"}])
+def test_unassignable_rows_block_adjustment_but_explicitly_deferred_families_do_not(unresolved):
+    doc = _workflow_doc()
+    doc["multiple_testing"][1]["method"] = "none"
+    row = {"pair_id": "A", "method_id": "method-alpha", "p_value": 0.04}
+    other = {"pair_id": "B", "p_value": 0.9}
+    result = run_tabular_association_multiplicity(doc, result_rows=[row, other | unresolved])
+    assert result.result_rows[0]["q_value"] is None
+    resolved = run_tabular_association_multiplicity(doc, result_rows=[row, other | {"method_id": "method-beta"}])
+    assert resolved.result_rows[0]["q_value"] == 0.04
+
+
+def test_invalid_p_values_withhold_the_full_family_and_are_reported_json_safely() -> None:
     rows = [
         {"result_row_id": "result-valid", "family_id": "family-alpha", "p_value": 0.05},
         {"result_row_id": "result-negative", "family_id": "family-alpha", "p_value": -0.01},
@@ -463,7 +570,9 @@ def test_invalid_p_values_are_excluded_from_bh_and_reported_json_safely() -> Non
     payload = run_tabular_association_multiplicity(_workflow_doc(), result_rows=rows).to_dict()
     result_by_id = {row["result_row_id"]: row for row in payload["result_rows"]}
 
-    assert result_by_id["result-valid"]["q_value"] == pytest.approx(0.05)
+    assert result_by_id["result-valid"]["q_value"] is None
+    assert result_by_id["result-valid"]["n_adjusted"] == 0
+    assert result_by_id["result-valid"]["code"] == "incomplete_family"
     assert result_by_id["result-blank"]["code"] == "missing_p_value"
     for result_id in (
         "result-negative",
@@ -601,7 +710,8 @@ def test_result_rows_are_tsv_safe_and_omit_generation_model_interval_and_publica
     # A supplied estimate can identify a stale correction. Multiplicity never generates one.
     assert all(item["effect_size"] is None for item in payload["result_rows"])
     supplied = run_tabular_association_multiplicity(
-        _workflow_doc(), result_rows=[dict(row, effect_size=-0.50)]
+        _workflow_doc(), result_rows=[{"result_row_id": "result-alpha", "family_id": "family-alpha",
+                                       "p_value": 0.01, "effect_size": -0.50}]
     )
     assert supplied.result_rows[0]["effect_size"] == -0.50
     assert forbidden_fields.isdisjoint(row)

@@ -119,6 +119,41 @@ def test_reversed_pairs_keep_original_bh_adjustments(publish) -> None:
     ]
 
 
+def test_adjusted_display_subset_cannot_be_recorrected_as_a_smaller_family():
+    rows = _pairs()
+    result = run_tabular_association_multiplicity(_workflow(), result_rows=rows)
+    subset = build_tabular_association_publication_tables(rows[:1], multiplicity_rows=result.result_rows)
+    assert subset.valid and subset.association_machine_rows[0]["q_value"] == 0.02
+    for projection in (subset.association_table_rows, subset.association_machine_rows, subset.association_display_rows):
+        replay = run_tabular_association_multiplicity(_workflow(), result_rows=json.loads(json.dumps(projection)))
+        assert not replay.valid and "uncorrected" in str(replay.errors)
+    raw = build_tabular_association_publication_tables(rows)
+    assert run_tabular_association_multiplicity(_workflow(), result_rows=raw.association_machine_rows).valid
+
+
+@pytest.mark.parametrize("publish", PUBLISHERS)
+def test_raw_projection_cannot_clear_correction_or_identity_evidence(publish):
+    rows = _pairs()
+    corrections = run_tabular_association_multiplicity(_workflow(), result_rows=rows).result_rows
+    subset = publish(rows[:1], multiplicity_rows=corrections)
+    assert subset.association_machine_rows[0]["q_value"] == 0.02
+    for invalid, code in (
+        (subset.association_machine_rows[0], "already_adjusted"),
+        (corrections[0], "already_adjusted"),
+        (dict(rows[0], pair_id=" A "), "invalid_association_identity"),
+        (dict(rows[0], comparison_family_id="other"), "invalid_association_identity"),
+    ):
+        for supplied in (None, corrections):
+            for first in (rows[1], dict(rows[1], workflow_id="other")):
+                result = publish([first, invalid], multiplicity_rows=supplied)
+                _assert_invalid(result, code)
+                assert result.input_summary_rows[0]["row_count"] == 2
+                assert result.qc_table_rows[0]["input_row_index"] == 1
+                assert not result.association_table_rows
+                assert not result.association_display_rows and not result.association_machine_rows
+    assert publish([dict(rows[0], q_value=0.25)]).valid
+
+
 def test_bh_publication_preserves_probabilities_just_above_threshold() -> None:
     p = math.nextafter(0.05, 1.0)
     rows = [dict(_pairs()[0], pair_id=f"pair-{i}", p_value=p) for i in range(23)]
@@ -532,6 +567,72 @@ def test_used_count_cannot_exceed_total_in_one_row_or_across_matched_rows(publis
         assert not publication.valid
         assert "n_used" in publication.errors[0] and "n_total" in publication.errors[0]
         assert publication.association_machine_rows[0]["q_value"] is None
+
+
+@pytest.mark.parametrize("key", ["statistic_value", "effect_size", "coefficient", "model_fit_metric_value"])
+def test_integral_estimate_text_retains_identity_in_producer_and_external_corrections(key):
+    value = 2**53 + 1
+    row = _pairs()[0] | {key: f"{value}.0"}
+    produced = run_tabular_association_multiplicity(_workflow(), result_rows=[row])
+    assert produced.result_rows[0][key] == value
+    for corrections in (produced.result_rows, [dict(row, q_value=0.01)]):
+        for publish in PUBLISHERS:
+            result = publish([row], multiplicity_rows=corrections)
+            assert result.valid, result.errors
+            table = result.association_table_rows[0]
+            assert table.get(key, table["extra_fields"].get(key)) == value
+            _assert_invalid(publish([row | {key: value - 1}], multiplicity_rows=corrections), "conflicting_identity")
+
+
+@pytest.mark.parametrize("value", ["1e-800", "-1e-800", "1.00000000000000001"])
+def test_original_bounds_apply_to_raw_publication_and_external_correction(value):
+    row = _pairs()[0]
+    for publish in PUBLISHERS:
+        raw = publish([dict(row, p_value=value)])
+        assert raw.association_machine_rows[0]["p_value"] is None and raw.warnings
+        _assert_invalid(publish([row], multiplicity_rows=[dict(row, q_value=value)]), "invalid_q_value")
+
+
+@pytest.mark.parametrize("changes", [
+    {"p_value_field": "raw_p", "raw_p": 0.95},
+    {"p_value_field": " raw_p ", "raw_p": 0.95},
+    {"p_value_field": "q_value", "p_value": None, "q_value": 0.08},
+])
+def test_raw_p_field_must_be_unambiguous(changes):
+    row = _pairs()[0] | changes
+    assert not run_tabular_association_multiplicity(_workflow(), result_rows=[row]).valid
+    for publish in PUBLISHERS:
+        result = publish([row])
+        assert result.warnings or result.errors
+        assert result.association_machine_rows[0]["p_value"] is None
+
+
+def test_local_identifiers_require_enough_shared_scope_to_disambiguate():
+    rows = [
+        {"pair_id": "term", "method_id": m, "family_id": f, "p_value": 0.04}
+        for m, f in (("first", "f"), ("second", "g"))
+    ]
+    corrections = [dict(rows[0], q_value=0.05), dict(rows[1], q_value=0.09)]
+    for publish in PUBLISHERS:
+        result = publish(rows[::-1], multiplicity_rows=corrections)
+        assert [row["q_value"] for row in result.association_machine_rows] == [0.09, 0.05]
+        assert publish([dict(rows[0], family_id=None), rows[1]], multiplicity_rows=corrections).valid
+        ambiguous = dict(rows[0], method_id=None, family_id=None)
+        _assert_invalid(publish([ambiguous, rows[1]], multiplicity_rows=corrections), "duplicate_identity")
+
+
+@pytest.mark.parametrize("change", [
+    {"workflow_id": " sim"}, {"pair_id": "A "}, {"method_id": " m"}, {"family_id": "f "},
+    {"predictor_id": "x1 "}, {"outcome_id": " y"}, {"source_id": " s"}, {"covariate_id": " z"},
+    {"comparison_family_id": " f"}, {"covariate_ids": ["z "]},
+])
+def test_padded_identifiers_cannot_be_rebound_to_another_hypothesis(change):
+    row = _pairs()[0]
+    correction = dict(row, q_value=0.02)
+    assert not run_tabular_association_multiplicity(_workflow(), result_rows=[row | change]).valid
+    for publish in PUBLISHERS:
+        _assert_invalid(publish([row | change], multiplicity_rows=[correction]), "invalid_association_identity")
+        _assert_invalid(publish([row], multiplicity_rows=[correction | change]), "invalid_association_identity")
 
 
 def test_count_above_float_precision_survives_publication() -> None:

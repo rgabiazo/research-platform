@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+from decimal import localcontext
 from pathlib import Path
 
 import pytest
@@ -76,6 +77,38 @@ def _model_result_row(**updates: object) -> dict[str, object]:
     }
     row.update(updates)
     return row
+
+
+@pytest.mark.parametrize("changes", [
+    {"standard_error": -0.001}, {"degrees_of_freedom": "-0.1"},
+    {"ci_low": "0.30000000000000001", "ci_high": "0.30"},
+    {"ci_low": 2**53 + 1, "ci_high": 2**53},
+    {"p_value": "1.00000000000000001"}, {"q_value": "1.00000000000000001"},
+    {"confidence_level": "1.00000000000000001"}, {"effect_size": "1e-800"},
+    {"coefficient": "1e999999999"}, {"p_value_field": "q_value"},
+])
+def test_model_receipt_checks_original_numeric_bounds(changes):
+    row = _model_result_row(**changes)
+    with localcontext() as ctx:
+        ctx.prec = 6
+        assert not normalize_tabular_association_model_result_rows([row]).valid
+        with pytest.raises(ValueError):
+            ModelFixedEffectResultRow(**row)
+
+
+def test_model_receipt_preserves_large_integral_text_and_subnormal_probabilities():
+    value = 2**53 + 1
+    row = _model_result_row(
+        ci_low=f"-{value}.0", ci_high=str(value), coefficient=f"{value}.0",
+        p_value="-0e-800", q_value="5e-324", confidence_level="0.99999999999999999",
+        standard_error=0, degrees_of_freedom="0.5",
+    )
+    for output in (ModelFixedEffectResultRow(**row).to_dict(),
+                   normalize_tabular_association_model_result_rows([row]).model_result_rows[0]):
+        assert output["ci_low"] == -value and output["ci_high"] == output["coefficient"] == value
+        assert math.copysign(1, output["p_value"]) == -1
+        assert output["q_value"] == math.ulp(0.0)
+        assert output["degrees_of_freedom"] == 0.5 and output["standard_error"] == 0
 
 
 def _workflow_doc(method: str = "mixed_model") -> dict[str, object]:
@@ -290,6 +323,45 @@ def test_model_plan_and_metadata_reference_validation_emit_qc_rows() -> None:
         "unknown_model_contrast_reference",
     }.issubset(_codes(payload))
     json.dumps(payload, sort_keys=True, allow_nan=False)
+
+
+@pytest.mark.parametrize("bad", ["bad", "1e-800", "1.0000000000000000001"])
+def test_invalid_batch_retains_diagnostics_without_exposing_a_partial_model_family(bad):
+    rows = [_model_result_row(p_value=0.04), _model_result_row(result_id="B", result_row_id="B", p_value=bad)]
+    for receive in (validate_tabular_association_model_result_rows, normalize_tabular_association_model_result_rows):
+        batch = receive(rows)
+        assert not batch.valid and not batch.model_result_rows
+        assert (batch.row_count, batch.valid_row_count, batch.invalid_row_count) == (2, 1, 1)
+        assert batch.qc_rows and batch.provenance_rows
+    rows[1]["p_value"] = ""
+    complete = normalize_tabular_association_model_result_rows(rows)
+    assert complete.valid and len(complete.model_result_rows) == 2
+    run = run_tabular_association_multiplicity(_workflow_doc(), result_rows=complete.model_result_rows)
+    assert [row["q_value"] for row in run.result_rows] == [None, None]
+
+
+def test_normalization_cannot_remove_evidence_of_prior_correction():
+    result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=[_model_result_row()])
+    assert result.valid
+    batch = normalize_tabular_association_model_result_rows(result.result_rows)
+    assert not batch.valid and not batch.model_result_rows and "uncorrected" in str(batch.errors)
+
+
+def test_malformed_items_do_not_shift_later_qc_positions():
+    batch = normalize_tabular_association_model_result_rows([_model_result_row(), None, _model_result_row(p_value="bad")])
+    errors = {row["code"]: row["input_row_index"] for row in batch.qc_rows if row["status"] == "error"}
+    assert errors["malformed_model_result_row"] == 1 and errors["invalid_supplied_p_value"] == 2
+    assert (batch.valid_row_count, batch.invalid_row_count) == (1, 2)
+
+
+@pytest.mark.parametrize("field", ["pair_id", "model_id", "source_id", "covariate_ids", "covariate_source_ids"])
+def test_supplied_identifiers_are_checked_before_normalization(field):
+    row = _model_result_row(**{field: [" padded"] if field.endswith("_ids") else "padded "})
+    assert not normalize_tabular_association_model_result_rows([row]).valid
+    with pytest.raises(ValueError, match=field):
+        ModelFixedEffectResultRow(**row)
+    valid = _model_result_row(pair_id="internal space", term_label=" Display ", row_id=None)
+    assert normalize_tabular_association_model_result_rows([valid]).valid
 
 
 def test_normalized_rows_are_multiplicity_compatible_without_contract_q_values() -> None:

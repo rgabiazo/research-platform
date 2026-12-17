@@ -221,6 +221,16 @@ supplied values on unsuccessful results. See the
 
 ## Correction identity
 
+Planning and adjustment use the same checks on the caller's hypothesis
+list. An explicit row family must agree with the method declaration.
+In its absence, use the method's family, then a unique membership.
+A nonempty family method list constrains every identified method.
+Benjamini–Hochberg requires a successful result and a valid raw p-value
+for every supplied member. Dropping a failed member changes the number
+of hypotheses and can change decisions. Unresolved membership blocks
+all Benjamini–Hochberg adjustments in the call. An absent row cannot
+be inferred from the workflow's variable combinations.
+
 An association and correction must share a unique, same-named identifier
 (`result_row_id`, `pair_id`, `row_id`, `association_id` or `result_id`). Reuse requires
 distinct family or method IDs that disambiguate both sides. Each correction
@@ -238,9 +248,17 @@ never generates a p-value or recalculates correction.
 
 Supplied model results retain their original identifier fields through
 normalization. For example, `row_id` remains separate from `result_row_id`.
+Identifiers cannot have surrounding whitespace. Invalid batches retain
+counts, provenance and indexed QC without exposing a partial set of rows.
+Normalization and correction reject prior correction receipts and marked
+adjusted tables. A supplied q-value by itself does not establish prior
+processing by this package.
 Normalization stores a declared custom raw p-value in `p_value` and retains
-its original field name. Multiplicity carries a supplied effect size for
-comparison without estimating one.
+its original field name. Supplied probabilities must be in [0, 1] and
+confidence levels in (0, 1] before conversion to binary64. Standard
+errors and degrees of freedom must be nonnegative. Interval bounds
+must be ordered in the supplied representation. Multiplicity carries
+a supplied effect size for comparison without estimating one.
 
 Matching compares shared sample counts exactly. Only `n` and `n_rows`
 are aliases. Rows used, total rows, observations, participants and clusters
