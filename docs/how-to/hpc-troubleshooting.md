@@ -168,6 +168,10 @@ and keep the claim and `hpc/transfer.json` if present. Standalone
 submission requires both `staged` status and the matching receipt.
 Compare the run ID, SSH target, remote manifest if present and
 scheduler history. Ask the site operator to confirm ownership if needed.
+If submission reports older generated commands and says the request
+stopped before submission, that request never reached the scheduler.
+This says nothing about earlier attempts. Check previous activity and
+replan with a new ID. Keep any outstanding submission intent for reconciliation.
 An existing directory may belong to another client. A lost SSH reply
 can leave a directory behind even if no files were transferred.
 
@@ -179,6 +183,8 @@ review a new plan before execution.
 
 ## Remote workspace reservation
 
+A visible workspace reservation stops staging before it creates the remote
+run directory. A concurrent reservation can still win after that check.
 A generated stage with a configured workspace claims
 `<remote-workspace>/.rp-workspace-in-use` before shared transfers. A
 `run-<sha256>` child identifies the run by the SHA-256 of its absolute remote
@@ -343,7 +349,15 @@ artifacts/runs/<run-id>/hpc/pulled/
 
 Use the plan printed without `--execute` to review the remote source and
 final destination. The CLI uses merge-oriented `rsync -az` only in private
-staging. After rsync exits successfully, the CLI checks for at least one
+staging. For a legacy source beginning with `~/`, keep the saved manifest
+intact. Confirm the absolute remote path and run identity with the site,
+then use a site-approved transfer to a fresh directory for that run.
+Configure an absolute remote run root for future runs.
+
+Before rsync the CLI tests that it can move a directory to a free name and
+that a collision preserves both directories. If that check fails, no
+transfer starts. Restore native support or choose a writable local
+`--destination`. After rsync exits successfully, the CLI checks for at least one
 nonempty regular file and publishes the tree with a local no-replace rename.
 This requires native support on macOS or Linux and the destination filesystem. Symlinks and special files cause the pull to fail. The pull
 does not prove that the scheduler job succeeded or give a digest receipt.
@@ -360,6 +374,16 @@ it beside the tree. For default pulls this is `.pulled.rp-pull`. Older or
 moved exports may lack this protection. An interruption after reservation
 can leave that marker without a published result. Inspect the destination
 and preserve the marker while reconciling any uncertain publication.
+
+All writers must respect the claim throughout the pull, including cleanup.
+A definite refusal before publication can release the current attempt's
+empty marker when ownership is clear. Once support is restored, retry the
+same plan only if the source is still stable and the destination, claim and
+marker are all absent. A successful probe cannot guarantee later publication.
+On network or unidentified storage a rename error can leave the outcome
+uncertain. Keep any marker, check both paths with the storage operator and
+use a fresh destination after reconciliation. Never remove another client's
+reservation.
 
 After interruption also inspect the parent for `.<destination-name>.claim` and
 temporary `.rp-pull-*` directories. Preserve the incomplete material and

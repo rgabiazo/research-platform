@@ -122,6 +122,54 @@ class StagingTests(unittest.TestCase):
         self.assertIn("template", report["error"])
         self.process.assert_not_called()
 
+    def test_submit_rejects_older_staged_commands_without_intent_or_dispatch(self):
+        run = self.make_run("old-submit")
+        with mock.patch(
+            "research_platform.hpc.remote.render_submit_command",
+            side_effect=lambda root, workspace=None: f"cd {root} && sbatch --parsable submit.sbatch",
+        ):
+            self.assertEqual(self.cli(run, "stage", "--execute")[0], 0)
+        self.assert_older_stage_refused(run)
+
+    def test_submit_rejects_stage_prepared_without_workspace_precheck(self):
+        from research_platform.hpc import remote
+
+        run = self.make_run("old-prepare")
+        manifest = load_yaml(run / "run-manifest.yaml")
+        workspace = manifest["hpc"]["remote_workspace_root"] = "/remote/workspace"
+        write_yaml(run / "run-manifest.yaml", manifest)
+        current = remote._prepare_run_command
+        marker = workspace + "/.rp-workspace-in-use"
+
+        def previous(roots, entries):
+            return current(roots, entries).removeprefix(f"test ! -e {marker} && test ! -L {marker} && ")
+
+        with mock.patch.object(remote, "_prepare_run_command", side_effect=previous):
+            self.assertEqual(self.cli(run, "stage", "--execute")[0], 0)
+
+        self.assert_older_stage_refused(run)
+
+    def assert_older_stage_refused(self, run):
+        self.process.reset_mock()
+        controls = {
+            path: path.read_bytes() for path in (
+                run / "status.yaml", run / "hpc/stage-plan.yaml", run / "hpc/transfer.json",
+            )
+        }
+        for options in ((), ("--execute",)):
+            with self.subTest(options=options):
+                code, report = self.cli(run, "submit", *options)
+                self.assertNotEqual(code, 0)
+                self.assertIn("older generated commands", report["error"])
+                self.assertIn("before submission", report["error"])
+                self.assertIn("fresh run ID", report["error"])
+                self.assertNotIn("submit_command", report)
+        self.process.assert_not_called()
+        self.assertFalse((self.workspace / f".{run.name}.job").exists())
+        self.assertFalse((self.workspace / f".{run.name}.claim").exists())
+        for path, original in controls.items():
+            self.assertEqual(path.read_bytes(), original)
+
     def test_submission_evidence_blocks_retry_even_after_status_reset(self):
         for name, output, code in (("accepted", "517;site\n", 0), ("uncertain", "ambiguous", 0),
                                    ("failed", "", 23), ("lost", None, 0)):

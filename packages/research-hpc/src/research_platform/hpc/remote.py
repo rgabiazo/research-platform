@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+import errno
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import subprocess
 import tempfile
 from typing import Any, Callable
 
+from ._pull_storage import PullBackendUnavailable, local_pull_storage, publish_pull as _publish_pull
 from ._yaml import write_yaml
 from .workspace import acquire, reservation, run_owner
 from .manifest import _directory, _run_claim, verify_stage_files
@@ -519,34 +521,29 @@ def _check_pulled_files(path: Path) -> None:
         raise ValueError("The transfer returned no nonempty regular files. Check the remote source and exclusions.")
 
 
-def _publish_pull(source: Path, destination: Path, identity: tuple[int, int]) -> None:
-    """Fail closed when the host cannot rename a directory without replacing another."""
-    import ctypes
-    import sys
-
-    if sys.platform.startswith("linux"):
-        symbol, flag = "renameat2", 1  # RENAME_NOREPLACE
-    elif sys.platform == "darwin":
-        symbol, flag = "renameatx_np", 4  # RENAME_EXCL
-    else:
-        raise ValueError("Pull requires native no-replace rename support on Linux or macOS.")
+def _probe_pull_publication(scratch: Path) -> None:
+    """Verify both successful and exclusive directory rename on this filesystem."""
+    source, target = scratch / "probe", scratch / "occupied"
+    parent = _directory(scratch)
     try:
-        rename = getattr(ctypes.CDLL(None, use_errno=True), symbol)
-    except (OSError, AttributeError) as exc:
-        raise ValueError("Pull requires native no-replace rename support.") from exc
-    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-    rename.restype = ctypes.c_int
-    parent = destination.parent
-    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        info = os.fstat(fd)
-        if (info.st_dev, info.st_ino) != identity:
-            raise ValueError("Pull destination parent changed.")
-        if rename(fd, os.fsencode(source.relative_to(parent)), fd, os.fsencode(destination.name), flag):
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code), destination)
-    finally:
-        os.close(fd)
+        source.mkdir()
+        original = _directory(source)
+        _publish_pull(source, target, parent)
+        if _directory(target) != original:
+            raise ValueError("The probe directory changed.")
+        source.mkdir()
+        other = _directory(source)
+        try:
+            _publish_pull(source, target, parent)
+        except FileExistsError:
+            if _directory(source) == other and _directory(target) == original:
+                return
+        raise ValueError("The filesystem did not preserve both probe directories.")
+    except (ValueError, OSError) as exc:
+        raise ValueError(
+            "Cannot verify native no-replace publication here. No transfer started. "
+            f"Choose a writable local --destination on a supported Linux or macOS filesystem. {exc}"
+        ) from exc
 
 
 def _pull_marker(path: Path) -> Path:
@@ -581,6 +578,11 @@ def _pull_paths(plan: dict) -> tuple[Path, Path, list[str]]:
     ):
         raise ValueError("The pull plan changed. Generate a fresh plan before executing.")
     # Historical manifests can name a directory relative to the SSH login directory.
+    if source == "~" or source.startswith("~/"):
+        raise ValueError(
+            "Legacy ~/ sources need a verified absolute remote path. Keep the original manifest intact "
+            "and use a site-approved transfer for this run. Configure an absolute run root for future runs."
+        )
     if source.startswith("-") or source == ".":
         raise ValueError("Choose a literal remote run directory for the pull.")
     _absolute_destination(source if source.startswith("/") else "/" + source, "pull source")
@@ -601,6 +603,48 @@ def _check_pull_tree(tree: Path, incoming: Path, target: tuple[int, int]) -> Non
     _check_pulled_files(incoming)
 
 
+# A lost reply or an I/O error can follow a committed rename on network storage.
+_PULL_REFUSALS = frozenset({
+    errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.EXDEV,
+    errno.EEXIST, errno.ENOTEMPTY, errno.EISDIR, errno.ENOTDIR,
+    errno.EROFS, errno.EPERM, errno.EACCES, errno.ENOSPC, errno.EDQUOT, errno.ENAMETOOLONG,
+})
+
+
+def _commit_pull(
+    tree: Path, root: Path, parent: tuple[int, int], check_claim: Callable[[], None], evidence: dict,
+) -> None:
+    """Keep a sibling marker for published trees and uncertain outcomes."""
+    marker = _pull_marker(root)
+    original = _directory(tree)
+    marker.mkdir(mode=0o700)
+    evidence["reservation"] = str(marker)
+    written = evidence["local_files_written"]
+    written.append(str(marker))
+    # Pin the identity until cleanup, even if the name is removed and reused.
+    fd = os.open(marker, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            _publish_pull(tree, root, parent)
+        except (OSError, PullBackendUnavailable) as exc:
+            if isinstance(exc, PullBackendUnavailable) or (
+                exc.errno in _PULL_REFUSALS and local_pull_storage(fd)
+            ):
+                check_claim()
+                if (
+                    _directory(root.parent) == parent and _directory(tree) == original
+                    and os.path.samestat(marker.lstat(), os.fstat(fd))
+                ):
+                    # rmdir also refuses a marker to which another writer added evidence.
+                    marker.rmdir()
+                    written.remove(str(marker))
+                    del evidence["reservation"]
+            raise
+        written.append(str(root))
+    finally:
+        os.close(fd)
+
+
 def execute_pull_plan(plan: dict[str, Any]) -> dict[str, Any]:
     """Publish a fresh directory after one transfer in a cooperative workspace."""
     executed = []
@@ -608,6 +652,8 @@ def execute_pull_plan(plan: dict[str, Any]) -> dict[str, Any]:
     evidence: dict[str, Any] = {"commands": executed, "local_files_written": written}
 
     def failure(message: str, code: int = 1) -> dict:
+        if "reservation" in evidence:
+            message += " Publication or ownership is uncertain. Preserve the reservation and inspect both paths."
         return {"ok": False, "returncode": code, "error": message, **evidence}
 
     try:
@@ -619,6 +665,7 @@ def execute_pull_plan(plan: dict[str, Any]) -> dict[str, Any]:
         with _run_claim(root) as check_claim:
             _check_pull_location(root)
             with tempfile.TemporaryDirectory(prefix=".rp-pull-", dir=parent) as scratch:
+                _probe_pull_publication(Path(scratch))
                 tree = Path(scratch) / "contents"
                 incoming = tree / destination.relative_to(root)
                 incoming.mkdir(mode=0o700, parents=True)
@@ -636,16 +683,11 @@ def execute_pull_plan(plan: dict[str, Any]) -> dict[str, Any]:
                 _check_pull_location(root)
                 check_claim()
                 _check_pull_tree(tree, incoming, target)
-                # Keep this sibling outside the retrieved content. A later nested
-                # destination must not silently extend an earlier export.
-                marker = _pull_marker(root)
-                marker.mkdir(mode=0o700)
-                evidence["reservation"] = str(marker)
-                written.append(str(marker))
-                _publish_pull(tree, root, identity)
-                written.append(str(root))
+                _commit_pull(tree, root, identity, check_claim, evidence)
     except FileExistsError:
         return failure("Pull destination or its claim already exists. Check for an active or interrupted pull.")
+    except PullBackendUnavailable as exc:
+        return failure(f"{exc} Check the destination filesystem before retrying with a fresh path.")
     except KeyboardInterrupt:
         return failure("Pull interrupted. Check the destination before retrying.", 130)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
@@ -1268,7 +1310,11 @@ def _prepare_run_command(roots: dict, entries: list[dict]) -> str:
     run = PurePosixPath(remote_run_root)
     command = f"mkdir -p {shlex.quote(str(run.parent))} && mkdir {shlex.quote(remote_run_root)}"
     if remote_workspace_root:
-        command += " && " + acquire(run_owner(remote_workspace_root, remote_run_root))
+        marker = shlex.quote(str(reservation(remote_workspace_root)))
+        # This precheck avoids consuming a run name on a workspace already in use.
+        # The exclusive mkdir still arbitrates concurrent arrivals.
+        owner = run_owner(remote_workspace_root, remote_run_root)
+        command = f"test ! -e {marker} && test ! -L {marker} && {command} && {acquire(owner)}"
     remaining = dict.fromkeys(path for path in required if PurePosixPath(path) != run)
     if remaining:
         command += " && mkdir -p " + shlex.join(remaining)

@@ -4235,7 +4235,11 @@ class CoreCliTests(unittest.TestCase):
                     report = json.loads(output)["stage"]
                     prepare, = report["prepare_commands"]
                     parent = "/remote/workspace/artifacts/runs"
-                    self.assertTrue(prepare[-1].startswith(f"mkdir -p {parent} && mkdir {parent}/{name} && mkdir -p "))
+                    marker = "/remote/workspace/.rp-workspace-in-use"
+                    self.assertTrue(prepare[-1].startswith(
+                        f"test ! -e {marker} && test ! -L {marker} && "
+                        f"mkdir -p {parent} && mkdir {parent}/{name} && mkdir -p /remote/workspace && mkdir {marker} && "
+                    ))
                     reviewed = {item["path"]: item["sha256"] for item in report["exclude_policies"]}
                     self.assertEqual(reviewed[str(policy)], hashlib.sha256(policy.read_bytes()).hexdigest())
                     bundle, *shared = report["push_commands"]

@@ -21,7 +21,12 @@ The coordinated Python distributions use
   workspace through job completion. Review [manual release and uncertain
   submissions](docs/how-to/hpc-troubleshooting.md#remote-workspace-reservation)
   before reusing the workspace. Reconcile earlier jobs before regenerating
-  older plans with new IDs.
+  older plans with new IDs. Standalone submission checks saved commands
+  before preview or execution. A busy workspace stops preparation before
+  run creation if already occupied at the initial check.
+- Pulls test exclusive directory publication before transfer. See
+  [pull recovery](docs/how-to/hpc-troubleshooting.md#pull-outputs)
+  for retry conditions and legacy `~/` sources.
 
 ### Scientific results and compatibility
 
@@ -29,6 +34,10 @@ Keep earlier outputs with their software version. When a change below
 applies, rerun from the original measurements in a fresh destination
 and regenerate dependent tables and figures together.
 
+- **Correction families and publication.** Supply every declared method
+  and keep covariate evidence in plan order. External families without
+  an enumerable plan still require a manual completeness check. Publication
+  tables include participant and repeat counts when available.
 - **Measurements and observations.** Malformed tables, ambiguous IDs,
   invalid keys and nonfinite or out-of-range measurements can now stop
   an analysis or withhold affected estimates. Complete-pair ranking,

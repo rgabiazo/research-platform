@@ -631,7 +631,10 @@ rereading a table or unfiltered batch TSV outside the run directory.
 If an older `hpc/stage-plan.yaml` lacks `submission_record`, check scheduler
 records and the remote directory, then replan with a fresh ID. This
 applies even if the plan lists the destination and has a transfer receipt,
-or if you only prepared a local preview.
+or if you only prepared a local preview. Standalone submission also checks
+saved preparation and submission commands before preview or execution.
+Reconcile and regenerate plans with outdated commands, including workspace
+plans that lack the occupancy check.
 
 ### Remote directories and transfer checks
 
@@ -651,7 +654,10 @@ before attempting another run. Review a fresh plan with a new ID after reconcili
 commands lack the current run, workspace and submission protections.
 
 For a stage with a configured remote workspace, the command also reserves
-`.rp-workspace-in-use` there before shared transfers. Its
+`.rp-workspace-in-use` there before shared transfers. It first checks for
+an existing reservation before creating the remote run directory. Concurrent
+clients may pass that check together. Only one can acquire the workspace
+and a losing client may leave a run directory behind. The reservation's
 `run-<sha256>` child identifies the absolute remote run path. The generated
 submission checks that the reservation belongs to that run. Keep it through
 terminal scheduler state and until all processes using the workspace finish,
@@ -813,12 +819,16 @@ env PATH="/tmp/research-platform-venv/bin:$PATH" \
 The full pull publishes to `artifacts/runs/demo-submit/hpc/pulled`.
 With `--subpath` and no `--destination`, the files appear at that subpath
 inside a fresh `hpc/pulled` tree. The command uses merge-oriented `rsync -az`
-only in private staging. After a successful transfer and local file checks,
+only in private staging. Before transfer, it tests native no-replace rename
+on the destination filesystem using disposable directories.
+After a successful transfer and local file checks,
 it publishes the new tree. Plan output leaves run records untouched. Use
 the CLI to execute so the transfer goes through private staging. Use a
 canonical absolute remote run path and a literal subpath without wildcards.
 For older manifests with a relative run path, verify the SSH login directory
-and target before retrieval. The execution report lists the local paths
+and target before retrieval. For a `~/` source, follow the
+[legacy retrieval instructions](hpc-troubleshooting.md#pull-outputs).
+The execution report lists the local paths
 created, including any reservation left after a publication failure. Keep the [sibling reservation](hpc-troubleshooting.md#pull-outputs)
 beside the retrieved tree. Choose a fresh destination for each later pull.
 

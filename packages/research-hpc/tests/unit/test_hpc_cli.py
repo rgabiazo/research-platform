@@ -887,7 +887,9 @@ class HpcCliTests(unittest.TestCase):
         self.assertEqual(prepare_command[:2], ["ssh", "example-hpc"])
         self.assertEqual(
             prepare_command[-1],
-            "mkdir -p /remote && mkdir /remote/run && mkdir -p /remote/workspace "
+            "test ! -e /remote/workspace/.rp-workspace-in-use "
+            "&& test ! -L /remote/workspace/.rp-workspace-in-use "
+            "&& mkdir -p /remote && mkdir /remote/run && mkdir -p /remote/workspace "
             "&& mkdir /remote/workspace/.rp-workspace-in-use "
             f"&& mkdir /remote/workspace/.rp-workspace-in-use/run-{hashlib.sha256(b'/remote/run').hexdigest()} "
             "&& mkdir -p /remote/run/logs /remote/run/work /remote/run/outputs /remote/workspace/packages/research-core",

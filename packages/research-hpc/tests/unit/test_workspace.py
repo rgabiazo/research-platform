@@ -37,6 +37,36 @@ def test_only_one_run_can_stage_to_the_same_workspace(tmp_path):
     assert _prepare(_plan(tmp_path, "fourth", "separate")) == 0
 
 
+def test_occupied_workspace_does_not_create_run_directory(tmp_path):
+    assert _prepare(_plan(tmp_path, "first")) == 0
+    claim = tmp_path / "shared/.rp-workspace-in-use"
+    original = list(claim.iterdir())
+
+    assert _prepare(_plan(tmp_path, "second")) != 0
+    assert not (tmp_path / "runs/second").exists()
+    assert list(claim.iterdir()) == original
+
+
+def test_dangling_workspace_reservation_does_not_create_run_directory(tmp_path):
+    claim = tmp_path / "shared/.rp-workspace-in-use"
+    claim.parent.mkdir()
+    claim.symlink_to(tmp_path / "missing")
+
+    assert _prepare(_plan(tmp_path, "first")) != 0
+    assert not (tmp_path / "runs/first").exists()
+    assert claim.is_symlink()
+
+
+def test_existing_run_does_not_claim_an_idle_workspace(tmp_path):
+    run = tmp_path / "runs/first"
+    run.mkdir(parents=True)
+    (run / "earlier").touch()
+
+    assert _prepare(_plan(tmp_path, "first")) != 0
+    assert not (tmp_path / "shared/.rp-workspace-in-use").exists()
+    assert (run / "earlier").exists()
+
+
 def test_submit_requires_its_original_workspace_reservation(tmp_path):
     plan = _plan(tmp_path, "one")
     assert _prepare(plan) == 0

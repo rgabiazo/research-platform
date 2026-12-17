@@ -289,8 +289,31 @@ def stage(
         return report | {"local_files_written": written, "execution": result, "returncode": result["returncode"]}
 
 
-def _verified_transfer(run: _Run, plan: bytes, options: dict) -> dict:
+def _current_submission_stage(run: _Run, plan: bytes) -> dict:
     saved = parse_yaml(plan.decode())
+    try:
+        prepare, = saved["prepare_commands"]
+        submit = saved["submit_command"]
+        expected_prepare = remote._prepare_run_command(saved["remote_roots"], saved["push_commands"][1:])
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ValueError(
+            "The saved stage commands are incomplete or invalid. Preserve the stage, reconcile the remote run "
+            "and scheduler records, then replan with a fresh run ID."
+        ) from exc
+    if (
+        not isinstance(prepare, list) or prepare[-1:] != [expected_prepare]
+        or not isinstance(submit, list) or submit[-1:] != [remote.submission_command(run.manifest)]
+    ):
+        raise ValueError(
+            "The stage has older generated commands or no longer matches the current run. "
+            "This request stopped before submission. "
+            "Preserve the stage, reconcile the remote run and scheduler records, then replan with a fresh run ID."
+        )
+    return saved
+
+
+def _verified_transfer(run: _Run, plan: bytes, options: dict) -> dict:
+    saved = _current_submission_stage(run, plan)
     workspace = Path(saved["workspace_root"])
     files = set(saved["files_sha256"])
     _inventory(run, files, prepared=True)
@@ -312,7 +335,8 @@ def submit(root: Path, *, options: dict, execute: bool, dispatch) -> dict:
     if not execute:
         workspace = None
         if "stage_sha256" in run.status:
-            workspace = parse_yaml(_saved_plan(run).decode())["workspace_root"]
+            saved = _current_submission_stage(run, _saved_plan(run))
+            workspace = saved["workspace_root"]
         return remote.build_submit_plan(
             manifest=run.manifest, status=run.status, workspace_root=workspace, **options,
         ) | {"executed": False}
