@@ -405,6 +405,11 @@ Within each unit, the ROI mask and any usable noise image must match the
 parameter-estimate (PE) image's spatial shape and NIfTI spatial unit label.
 Matching `unknown` labels are allowed. The affines selected by NiBabel must
 be finite and agree to absolute tolerance `1e-5` with zero relative tolerance.
+The [extraction grid checks](roi-workflows.md#example-generic-nifti-extraction)
+require independent spatial axes and consistent handedness across selected
+affines and coded sforms and qforms. Displacement between selected affines
+must stay within `0.01` voxel per axis in both grids out to the outer voxel
+boundaries. Extraction does not resample images.
 A mask mismatch blocks the pattern. A noise mismatch leaves the PE pattern
 available without noise normalization. Check registration independently.
 

@@ -139,6 +139,23 @@ def test_mask_and_noise_spatial_units_must_match_pe(tmp_path: Path, unit: str) -
     assert row.noise_voxel_index_hash is None
 
 
+def test_opposing_coded_orientation_blocks_only_affected_mvpa_values(tmp_path: Path) -> None:
+    data = np.ones((2, 2, 2))
+    valid = _write_image(tmp_path / "valid.nii", data)
+    image = nib.Nifti1Image(data, np.eye(4))
+    image.set_qform(np.diag([-1, 1, 1, 1]), code=1)
+    conflict = tmp_path / "conflict.nii"
+    nib.save(image, conflict)
+    for plan in (_plan(valid, conflict), _plan(conflict, valid)):
+        result = extract_mvpa_patterns_from_discovery_plan(plan)
+        assert not result.pattern_rows
+        assert result.qc_rows[0].status == "geometry_mismatch"
+    result = extract_mvpa_patterns_from_discovery_plan(_plan(valid, valid, noise_path=conflict), load_noise=True)
+    row = result.pattern_rows[0]
+    assert row.usable and not row.noise_usable
+    assert row.noise_status == "noise_geometry_mismatch"
+
+
 @pytest.mark.parametrize("shift, valid", [(5e-6, True), (2e-5, False)])
 def test_mask_and_noise_affine_tolerance_within_a_unit(tmp_path: Path, shift: float, valid: bool) -> None:
     data = np.ones((2, 2, 2))

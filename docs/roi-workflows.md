@@ -289,9 +289,9 @@ lists or create Cartesian combinations. The reference and value images must
 each be 3D and expose a finite 4x4 affine. The configured xyz coordinate is a
 world-millimetre coordinate, the radius must be positive, and the resulting
 sphere must contain at least one in-grid voxel. The value image and mask must
-have equal 3D shapes, matching spatial units and affines equal with
-relative tolerance zero and absolute tolerance `1e-5`. There is no resampling,
-registration, transform, or 4D time-series behavior in this path.
+pass the [extraction grid checks](#example-generic-nifti-extraction).
+This path performs no resampling, registration, transforms or 4D
+time-series analysis.
 
 Only finite selected values contribute to numeric summaries. `voxel_count`
 counts every voxel selected by the binary mask. `valid_voxel_count` counts
@@ -958,9 +958,10 @@ without an uncompressed fallback. A custom mask may use `.nii` or `.nii.gz`.
 Both a link and its resolved target must name single-file NIfTI images
 inside the source root with matching compression. Paired
 `.hdr` and `.img` files are unsupported. Supply real scalar 3D images
-with matching shape, affine and spatial units. Every run mask must be
-binary and cover exactly the same nonempty
-set of voxels. On these voxels, COPE values must be finite and VARCOPE
+with matching shape, affine and spatial units. The same
+[grid checks](#example-generic-nifti-extraction) apply to run inputs, merged
+volumes and fitted images. Every run mask must be binary and cover exactly
+the same nonempty set of voxels. On these voxels, COPE values must be finite and VARCOPE
 values finite and positive. Resolve grid or coverage differences explicitly
 before replanning. Grid agreement cannot establish registration, independent
 observations, common effect units or contrast direction.
@@ -1350,9 +1351,18 @@ build_functional_threshold_map_roi(
 
 Use a real scalar 3D value map and a 3D mask containing only finite
 zeros and ones. Both images must have the same shape and NIfTI spatial
-unit. Two `unknown` units can match. The selected affines must be finite
-and agree to absolute tolerance `1e-5` with zero relative tolerance.
-Verify anatomical alignment independently.
+unit. Two `unknown` units can match. NiBabel prefers a coded sform over
+a coded qform and uses a fallback affine when neither is coded.
+The selected affines and all coded forms must be
+finite, have three independent spatial axes and agree in handedness.
+The two forms in one header can describe different coordinate frames.
+
+Between images, selected affines must agree to absolute tolerance `1e-5`
+with zero relative tolerance. Across the full field, including outer
+voxel boundaries, displacement along each axis must also stay within
+`0.01` voxel in both grids. This catches shifts that can pass the first
+check when coordinates are in meters. Extraction does not resample
+images or convert units. Verify anatomical alignment independently.
 
 Generic extraction summarizes finite selected intensities, including
 zeros, in the decoded map's units. It performs no percent signal change

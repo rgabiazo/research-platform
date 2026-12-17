@@ -209,6 +209,10 @@ For generic NIfTI summaries, compare `voxel_count` (mask size) with
 need at least one finite value. Count-only requests retain zero counts.
 Check the [ROI workflow guide](../../docs/roi-workflows.md#example-generic-nifti-extraction)
 for image and grid requirements, scaling limits and reasons for excluded rows.
+Generic ROI extraction, image-backed MVPA and localizer fixed effects
+check handedness across coded transforms and selected affines. In addition
+to absolute affine tolerance `1e-5`, displacement must stay within `0.01`
+voxel per axis across the full field in both grids.
 
 The evidence verifies two nonempty seven-voxel masks on a synthetic regular
 grid. It does not establish anatomical validity, atlas validity, registration

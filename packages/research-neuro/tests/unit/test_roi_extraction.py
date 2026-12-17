@@ -97,6 +97,32 @@ def test_image_representation_and_units(complex_mask) -> None:
         extract_roi_metrics(_image([1], unit="meter"), _image([1], unit="mm"))
 
 
+@pytest.mark.parametrize("version", [nib.Nifti1Image, nib.Nifti2Image])
+@pytest.mark.parametrize("scales,offset,reason", [
+    ((-1, 1, 1), (0, 0, 0), "handedness"),
+    ((1, 1, 1), (1, 0, 0), "voxel"),
+    ((-1, -1, 1), (3, 3, 0), "voxel"),  # half turn around the center
+    ((1.003, 1, 1), (0, 0, 0), "voxel"),  # drift only exceeds the bound at the outer edge
+    ((1, 1, 0.9802), (0, 0, 0), "voxel"),  # singleton axis, only exceeds in the second grid
+    ((1, 1, 1), (0.001, 0, 0), None),
+])
+def test_meter_grids_in_both_directions(version, scales, offset, reason) -> None:
+    affine = np.diag([3e-6, 3e-6, 4e-6, 1])
+    change = np.diag([*scales, 1.0])
+    change[:3, 3] = offset
+    mask = np.zeros((4, 4, 1))
+    mask[0, 0, 0] = 1
+    first, second = version(mask, affine), version(mask, affine @ change)
+    first.header.set_xyzt_units(xyz="meter")
+    second.header.set_xyzt_units(xyz="meter")
+    for values, roi in ((first, second), (second, first)):
+        if reason:
+            with pytest.raises(ValueError, match=reason):
+                extract_roi_metrics(values, roi)
+        else:
+            assert extract_roi_metrics(values, roi)["mean"] == 1
+
+
 @pytest.mark.parametrize("mask_value", [-1, 0.5, 2, math.inf, math.nan, TINY])
 def test_mask_must_be_exactly_binary(mask_value) -> None:
     with pytest.raises(ValueError):

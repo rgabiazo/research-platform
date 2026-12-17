@@ -88,22 +88,79 @@ def validate_compatible_geometry(
         raise GeometryMismatchError("Affine matrices differ beyond tolerance.")
 
 
-def _validate_image_grid(reference: Any, other: Any) -> str:
-    """Check the extraction grid, including declared spatial units."""
-    validate_compatible_geometry(reference, other)
+def _handedness(affine: np.ndarray, label: str) -> float:
+    linear = affine[:3, :3]
+    try:
+        if np.linalg.matrix_rank(linear) == 3:
+            sign, _ = np.linalg.slogdet(linear)
+            if sign in (-1, 1):
+                return float(sign)
+    except (np.linalg.LinAlgError, FloatingPointError) as exc:
+        raise GeometryMismatchError(f"Cannot determine {label} handedness.") from exc
+    raise GeometryMismatchError(f"{label} is numerically singular. Check all three spatial axes.")
 
-    def spatial_unit(image: Any) -> str:
-        header = getattr(image, "header", None)
-        if header is None:
-            return "unknown"
+
+def _image_grid(image: Any) -> tuple[np.ndarray, float, str]:
+    try:
+        selected = affine_matrix(image)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise GeometryMismatchError(f"Invalid selected affine: {exc}") from exc
+    sign = _handedness(selected, "Selected affine")
+    header = getattr(image, "header", None)
+    if header is None:
+        return selected, sign, "unknown"
+    try:
+        unit = header.get_xyzt_units()[0]
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
+        raise GeometryMismatchError("Invalid NIfTI spatial units.") from exc
+
+    backend = _require_nibabel()
+    for name in ("sform", "qform"):
         try:
-            return header.get_xyzt_units()[0]
-        except (AttributeError, KeyError, IndexError, TypeError) as exc:
-            raise GeometryMismatchError("Invalid NIfTI spatial units.") from exc
+            form, _ = getattr(header, f"get_{name}")(coded=True)
+            if form is None or np.array_equal(form, selected):
+                continue
+            matrix = affine_matrix(form)
+        except (
+            AttributeError, KeyError, IndexError, TypeError, ValueError, ArithmeticError,
+            backend.spatialimages.HeaderDataError, backend.spatialimages.HeaderTypeError,
+        ) as exc:
+            raise GeometryMismatchError(f"Invalid coded NIfTI {name}: {exc}") from exc
+        if _handedness(matrix, name) != sign:
+            raise GeometryMismatchError(f"Coded {name} and selected affine have opposite handedness.")
+    return selected, sign, unit
 
-    unit = spatial_unit(reference)
-    if unit != spatial_unit(other):
+
+def _validate_image_grid(reference: Any, other: Any) -> str:
+    """Check orientation and alignment over the full extraction grid."""
+    validate_compatible_geometry(reference, other, check_affine=False)
+    first, sign, unit = _image_grid(reference)
+    if reference is other:
+        return unit
+    second, other_sign, other_unit = _image_grid(other)
+    if unit != other_unit:
         raise GeometryMismatchError("NIfTI spatial units differ.")
+    if sign != other_sign:
+        raise GeometryMismatchError("Selected affines have opposite handedness.")
+    if np.array_equal(first, second):
+        return unit
+    with np.errstate(over="ignore"):
+        if not np.allclose(first, second, rtol=0.0, atol=1e-5):
+            raise GeometryMismatchError("Affine matrices differ beyond tolerance.")
+
+    # For each axis, the worst absolute displacement over the voxel boundaries
+    # [-0.5, n-0.5] is the absolute center displacement plus the projected radii.
+    radius = np.asarray(spatial_shape(reference)) / 2
+    center = radius - 0.5
+    for source, target in ((first, second), (second, first)):
+        try:
+            shift = np.linalg.solve(source[:3, :3], target[:3] - source[:3])
+            linear = shift[:, :3]
+            maximum = np.abs(linear @ center + shift[:, 3]) + np.abs(linear) @ radius
+        except (np.linalg.LinAlgError, FloatingPointError) as exc:
+            raise GeometryMismatchError("Cannot determine voxel displacement between grids.") from exc
+        if not np.all(maximum <= 0.01):
+            raise GeometryMismatchError("Grid displacement exceeds 0.01 voxel along a spatial axis.")
     return unit
 
 
