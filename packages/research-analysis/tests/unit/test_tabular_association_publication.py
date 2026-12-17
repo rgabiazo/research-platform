@@ -66,7 +66,9 @@ def _association_row(**updates: object) -> dict[str, object]:
     return row
 
 
-def _workflow() -> dict[str, object]:
+def _workflow(n: int = 2) -> dict[str, object]:
+    # Declare the full family independently of any later display subset.
+    predictors = [f"x{i}" for i in range(1, n + 1)]
     return {
         "workflow_id": "sim",
         "backend": "records",
@@ -74,12 +76,12 @@ def _workflow() -> dict[str, object]:
             {
                 "source_id": "s",
                 "backend": "records",
-                "schema": {"subject_id_column": "id", "columns": ["id", "y", "x1", "x2", "x3"]},
+                "schema": {"subject_id_column": "id", "columns": ["id", "y", *predictors]},
             }
         ],
         "outcomes": [{"variable_id": "y", "column_name": "y", "source_id": "s"}],
         "predictors": [
-            {"variable_id": name, "column_name": name, "source_id": "s"} for name in ("x1", "x2", "x3")
+            {"variable_id": name, "column_name": name, "source_id": "s"} for name in predictors
         ],
         "methods": [
             {
@@ -87,7 +89,7 @@ def _workflow() -> dict[str, object]:
                 "method": "pearson",
                 "family_id": "f",
                 "outcome_ids": ["y"],
-                "predictor_ids": ["x1", "x2", "x3"],
+                "predictor_ids": predictors,
             }
         ],
         "families": [{"family_id": "f", "method_ids": ["m"]}],
@@ -156,8 +158,8 @@ def test_raw_projection_cannot_clear_correction_or_identity_evidence(publish):
 
 def test_bh_publication_preserves_probabilities_just_above_threshold() -> None:
     p = math.nextafter(0.05, 1.0)
-    rows = [dict(_pairs()[0], pair_id=f"pair-{i}", p_value=p) for i in range(23)]
-    result = run_tabular_association_multiplicity(_workflow(), result_rows=rows)
+    rows = [dict(_pairs()[0], pair_id=f"pair-{i}", predictor_id=f"x{i+1}", p_value=p) for i in range(23)]
+    result = run_tabular_association_multiplicity(_workflow(23), result_rows=rows)
     assert result.valid, result.errors
     publication = build_tabular_association_publication_tables(rows[::-1], multiplicity_rows=result.result_rows)
     assert publication.valid, publication.errors
@@ -295,7 +297,7 @@ def test_three_pairs_keep_adjustments_in_every_independent_order(publish) -> Non
     rows = _pairs()
     rows.append(dict(rows[0], pair_id="C", predictor_id="x3", p_value=0.08))
     expected = {"A": 0.03, "B": 0.80, "C": 0.12}
-    result = run_tabular_association_multiplicity(_workflow(), result_rows=rows)
+    result = run_tabular_association_multiplicity(_workflow(3), result_rows=rows)
     corrections = json.loads(json.dumps(result.to_dict(), allow_nan=False))["result_rows"]
     before = json.dumps((rows, corrections))
     for associations in permutations(rows):
@@ -507,7 +509,7 @@ def test_p_and_q_outside_float_range_invalidate_corrections(publish) -> None:
 ])
 def test_same_hypothesis_and_p_value_with_a_changed_count_rejects_the_correction(key) -> None:
     row = _pairs()[0] | {key: 101}
-    result = run_tabular_association_multiplicity(_workflow(), result_rows=[row])
+    result = run_tabular_association_multiplicity(_workflow(1), result_rows=[row])
     assert result.valid
     for publish in PUBLISHERS:
         stale = publish([row | {key: 2}], multiplicity_rows=result.result_rows)
@@ -516,7 +518,7 @@ def test_same_hypothesis_and_p_value_with_a_changed_count_rejects_the_correction
 
 def test_declared_variable_sources_and_columns_survive_sparse_corrections() -> None:
     row = _pairs()[0]
-    result = run_tabular_association_multiplicity(_workflow(), result_rows=[row])
+    result = run_tabular_association_multiplicity(_workflow(1), result_rows=[row])
     for key in ("predictor_column", "outcome_column", "predictor_source_id", "outcome_source_id"):
         stale = build_tabular_association_publication_tables([row | {key: "other"}], multiplicity_rows=result.result_rows)
         _assert_invalid(stale, "conflicting_identity")
@@ -526,7 +528,14 @@ def test_declared_variable_sources_and_columns_survive_sparse_corrections() -> N
 def test_family_only_correction_retains_declared_variable_evidence_without_method(publish) -> None:
     row = _pairs()[0]
     del row["method_id"]
-    result = run_tabular_association_multiplicity(_workflow(), result_rows=[row])
+    workflow = _workflow(1)
+    assert run_tabular_association_multiplicity(workflow, result_rows=[row]).result_rows[0]["q_value"] is None
+    workflow["methods"] = []
+    workflow["families"] = []
+    result = run_tabular_association_multiplicity(workflow, result_rows=[row])
+    assert "supplied_family_only" in str(result.warnings)
+    published = publish([row], multiplicity_rows=result.result_rows)
+    assert "supplied_family_only" in str(published.association_table_rows[0]["warnings"])
     assert result.valid
     assert result.result_rows[0]["method_id"] is None
     assert publish([row], multiplicity_rows=result.result_rows).valid
@@ -537,7 +546,7 @@ def test_family_only_correction_retains_declared_variable_evidence_without_metho
 
 @pytest.mark.parametrize("publish", PUBLISHERS)
 def test_sparse_regression_preserves_covariate_columns_and_sources(publish) -> None:
-    workflow = _workflow()
+    workflow = _workflow(1)
     workflow["methods"][0].update(method="regression", covariate_ids=["z"])
     workflow["sources"][0]["schema"]["columns"].append("adjustment")
     workflow["covariates"] = [{"variable_id": "z", "source_id": "s", "column_name": "adjustment"}]
@@ -573,7 +582,7 @@ def test_used_count_cannot_exceed_total_in_one_row_or_across_matched_rows(publis
 def test_integral_estimate_text_retains_identity_in_producer_and_external_corrections(key):
     value = 2**53 + 1
     row = _pairs()[0] | {key: f"{value}.0"}
-    produced = run_tabular_association_multiplicity(_workflow(), result_rows=[row])
+    produced = run_tabular_association_multiplicity(_workflow(1), result_rows=[row])
     assert produced.result_rows[0][key] == value
     for corrections in (produced.result_rows, [dict(row, q_value=0.01)]):
         for publish in PUBLISHERS:
@@ -600,7 +609,7 @@ def test_original_bounds_apply_to_raw_publication_and_external_correction(value)
 ])
 def test_raw_p_field_must_be_unambiguous(changes):
     row = _pairs()[0] | changes
-    assert not run_tabular_association_multiplicity(_workflow(), result_rows=[row]).valid
+    assert not run_tabular_association_multiplicity(_workflow(1), result_rows=[row]).valid
     for publish in PUBLISHERS:
         result = publish([row])
         assert result.warnings or result.errors
@@ -638,7 +647,7 @@ def test_padded_identifiers_cannot_be_rebound_to_another_hypothesis(change):
 def test_count_above_float_precision_survives_publication() -> None:
     n = 2**53 + 1
     row = dict(_pairs()[0], n=str(n))
-    result = run_tabular_association_multiplicity(_workflow(), result_rows=[row])
+    result = run_tabular_association_multiplicity(_workflow(1), result_rows=[row])
     publication = build_tabular_association_publication_tables([row], multiplicity_rows=result.result_rows)
     assert publication.valid
     assert publication.association_machine_rows[0]["n"] == n
@@ -647,7 +656,7 @@ def test_count_above_float_precision_survives_publication() -> None:
 
 def test_only_n_and_n_rows_are_aliases() -> None:
     row = dict(_pairs()[0], n=None, n_rows="101", n_used=98, n_total=110)
-    result = run_tabular_association_multiplicity(_workflow(), result_rows=[row])
+    result = run_tabular_association_multiplicity(_workflow(1), result_rows=[row])
     assert result.valid
     assert result.result_rows[0]["n"] == 101
     publish = build_tabular_association_publication_tables
@@ -672,7 +681,7 @@ def test_invalid_count_is_never_rounded_or_ignored(value) -> None:
 
 def test_changed_statistic_with_same_raw_p_invalidates_producer_corrections() -> None:
     rows = [dict(_pairs()[0], statistic_value=0.35)]
-    result = run_tabular_association_multiplicity(_workflow(), result_rows=rows)
+    result = run_tabular_association_multiplicity(_workflow(1), result_rows=rows)
     changed = [dict(rows[0], statistic_value=-0.35)]
     payload = build_tabular_association_publication_tables(changed, multiplicity_rows=result.result_rows)
     _assert_invalid(payload, "conflicting_identity")

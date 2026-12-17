@@ -163,11 +163,15 @@ def test_workflow_testing_aliases_compare_bh_meaning_while_retaining_spelling():
 
 def test_known_method_cannot_enter_a_family_that_lists_only_other_methods():
     doc = _workflow_doc()
-    doc["methods"].append({"method_id": "outside", "method": "pearson"})
+    doc["methods"][0].update(outcome_ids=["outcome-alpha"], predictor_ids=["predictor-alpha"])
+    doc["methods"].append({"method_id": "outside", "method": "pearson",
+                           "outcome_ids": ["outcome-beta"], "predictor_ids": ["predictor-beta"]})
     rows = [
         {"pair_id": "A", "method_id": "method-alpha", "family_id": "family-alpha", "p_value": 0.04},
         {"pair_id": "B", "method_id": "outside", "family_id": "family-alpha", "p_value": 0.9},
     ]
+    for row, name in zip(rows, ("alpha", "beta")):
+        row.update(outcome_id=f"outcome-{name}", predictor_id=f"predictor-{name}")
     for check in (plan_tabular_association_multiplicity, run_tabular_association_multiplicity):
         rejected = check(doc, result_rows=rows)
         assert not rejected.valid and "family" in str(rejected.errors)
@@ -183,8 +187,14 @@ def test_known_method_cannot_enter_a_family_that_lists_only_other_methods():
     assert [row["q_value"] for row in result.result_rows] == [0.08, 0.9]
 
 
+def _external_families():
+    doc = _workflow_doc(families=[])
+    doc["methods"] = []
+    return doc
+
+
 def test_correction_receipts_cannot_be_reused_as_uncorrected_hypotheses():
-    doc = _workflow_doc()
+    doc = _external_families()
     rows = [
         {"pair_id": label, "family_id": "family-alpha", "p_value": p, "q_value": 0.6}
         for label, p in (("A", 0.01), ("B", 0.8))
@@ -228,11 +238,12 @@ def test_bh_matches_exact_minimum_in_input_order(probabilities: list[float]) -> 
     }
     for values in (probabilities, probabilities[::-1]):
         rows = [
-            {"result_row_id": f"r{i}", "family_id": "family-alpha", "method_id": "method-alpha", "p_value": p}
+            {"result_row_id": f"r{i}", "family_id": "family-alpha", "p_value": p}
             for i, p in enumerate(values)
         ]
-        result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=rows)
+        result = run_tabular_association_multiplicity(_external_families(), result_rows=rows)
         assert result.valid, result.errors
+        assert "supplied_family_only" in str(result.warnings)
         expected = [float(min(ratio for x, ratio in ratios.items() if x >= p)) for p in values]
         assert [row["q_value"] for row in result.result_rows] == expected
 
@@ -345,8 +356,8 @@ def test_producer_preserves_identifier_names_and_binds_the_complete_family() -> 
         {key: "same-text", "family_id": "family-alpha", "p_value": p}
         for key, p in zip(ids, (0.01, 0.02, 0.03, 0.04))
     ]
-    result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=rows)
-    reversed_result = run_tabular_association_multiplicity(_workflow_doc(), result_rows=rows[::-1])
+    result = run_tabular_association_multiplicity(_external_families(), result_rows=rows)
+    reversed_result = run_tabular_association_multiplicity(_external_families(), result_rows=rows[::-1])
     for output in (result.input_rows, result.result_rows):
         for original, supplied in zip(rows, output):
             assert all(original.get(key) == supplied[key] for key in ids)
@@ -432,7 +443,7 @@ def test_multiple_families_are_adjusted_independently_and_tied_p_values_keep_inp
         {"result_row_id": "result-delta", "family_id": "family-beta", "p_value": 0.04},
     ]
 
-    payload = run_tabular_association_multiplicity(_workflow_doc(), result_rows=rows).to_dict()
+    payload = run_tabular_association_multiplicity(_external_families(), result_rows=rows).to_dict()
     q_by_id = {row["result_row_id"]: row["q_value"] for row in payload["result_rows"]}
 
     assert [row["result_row_id"] for row in payload["result_rows"]] == [
@@ -501,6 +512,12 @@ def test_planning_and_execution_withhold_only_the_incomplete_family(policy, bad)
         {"pair_id": letter, "method_id": "method-alpha" if letter in "AB" else "method-beta", "p_value": p}
         for letter, p in zip("ABCD", (0.04, 0.90, 0.03, 0.75))
     ]
+    doc["methods"][0]["outcome_ids"] = ["outcome-alpha"]
+    doc["methods"][1]["predictor_ids"] = ["predictor-alpha", "predictor-beta"]
+    for row, predictor in zip(rows, ["alpha", "beta"] * 2):
+        adjusted = row["method_id"] == "method-beta"
+        row.update(outcome_id="outcome-beta" if adjusted else "outcome-alpha",
+                   predictor_id=f"predictor-{predictor}", covariate_ids=["covariate-beta"] if adjusted else [])
     valid = run_tabular_association_multiplicity(doc, result_rows=rows)
     assert [row["q_value"] for row in valid.result_rows] == pytest.approx([0.08, 0.90, 0.06, 0.75])
     rows[1].update(bad)
@@ -546,7 +563,8 @@ def test_supplied_plan_validates_identities_counts_and_membership_without_adjust
 def test_unassignable_rows_block_adjustment_but_explicitly_deferred_families_do_not(unresolved):
     doc = _workflow_doc()
     doc["multiple_testing"][1]["method"] = "none"
-    row = {"pair_id": "A", "method_id": "method-alpha", "p_value": 0.04}
+    doc["methods"][0].update(outcome_ids=["outcome-alpha"], predictor_ids=["predictor-alpha"])
+    row = dict(_planned_pairs()[0], pair_id="A", p_value=0.04)
     other = {"pair_id": "B", "p_value": 0.9}
     result = run_tabular_association_multiplicity(doc, result_rows=[row, other | unresolved])
     assert result.result_rows[0]["q_value"] is None
@@ -777,3 +795,78 @@ def test_tabular_association_multiplicity_has_no_forbidden_imports_or_study_spec
     for text in forbidden_production_text:
         assert text not in production_text
     assert re.search("sub-" + r"\d{3}", combined_text) is None
+
+
+def _planned_pairs():
+    return [
+        {"pair_id": f"test-{i}", "method_id": "method-alpha", "outcome_id": f"outcome-{y}",
+         "predictor_id": f"predictor-{x}", "p_value": p}
+        for i, (y, x, p) in enumerate([
+            ("alpha", "alpha", .01), ("alpha", "beta", .08),
+            ("beta", "alpha", .03), ("beta", "beta", .9),
+        ])
+    ]
+
+
+@pytest.mark.parametrize("problem", ["omitted", "duplicate", "missing", "failed", "excluded", "ambiguous", "flag", "ineligible"])
+def test_planned_membership_blocks_only_the_affected_family(problem):
+    doc = _workflow_doc()
+    rows = _planned_pairs()
+    if problem == "omitted":
+        rows = rows[:2]
+    elif problem == "duplicate":
+        rows[-1] = dict(rows[0], pair_id="alias")
+    elif problem == "ambiguous":
+        del rows[-1]["predictor_id"]
+    elif problem == "missing":
+        rows[-1]["p_value"] = None
+    elif problem == "flag":
+        rows[-1]["excluded"] = True
+    elif problem == "ineligible":
+        rows[-1]["eligible"] = False
+    else:
+        rows[-1]["status"] = problem
+    rows.append(dict(_planned_pairs()[-1], method_id="method-beta", covariate_ids=["covariate-beta"]))
+    for ordered in (rows, rows[::-1]):
+        for check in (plan_tabular_association_multiplicity, run_tabular_association_multiplicity):
+            result = check(doc, result_rows=ordered)
+            first, second = result.family_plan_rows
+            assert not first["executable"] and first["n_planned"] == 4 and second["executable"]
+            assert result.warnings or result.errors
+            summary = result.method_summary_rows[0]
+            assert summary["n_planned"] == 4 and summary["n_family_total"] == len(rows) - 1
+            assert summary["n_matched"] == (2 if problem == "omitted" else
+                                             3 if problem in ("ambiguous", "duplicate") else 4)
+            if check is run_tabular_association_multiplicity:
+                assert all(r["q_value"] is None and r["n_adjusted"] == 0 for r in result.result_rows
+                           if r["family_id"] == "family-alpha")
+                assert [r["q_value"] for r in result.result_rows if r["family_id"] == "family-beta"] == [.9]
+                publication = tabular_associations.build_tabular_association_publication_tables(
+                    ordered, multiplicity_rows=result.result_rows
+                )
+                assert not publication.valid
+
+
+def test_complete_and_prespecified_smaller_families_are_distinct():
+    doc = _workflow_doc()
+    for n, expected in [(4, [.04, .08 * 4 / 3, .06, .9]), (2, [.02, .08])]:
+        rows = _planned_pairs()[:n]
+        for ordered in (rows, rows[::-1]):
+            result = run_tabular_association_multiplicity(doc, result_rows=ordered)
+            assert result.valid and result.family_plan_rows[0]["n_planned"] == n
+            assert [r["q_value"] for r in sorted(result.result_rows, key=lambda r: r["pair_id"])] == pytest.approx(expected)
+        doc["methods"][0]["outcome_ids"] = ["outcome-alpha"]
+
+
+def test_incomplete_family_cannot_be_relabelled_or_shrunk_by_sparse_evidence():
+    doc = _workflow_doc()
+    del doc["methods"][0]["family_id"]
+    del doc["methods"][0]["predictor_ids"]
+    rows = _planned_pairs()
+    for evidence in (rows[:2], [dict(row, outcome_id=None, predictor_id=None) for row in rows],
+                     rows + [dict(rows[0], pair_id="extra")]):
+        result = run_tabular_association_multiplicity(doc, result_rows=evidence, p_value_policy="error")
+        assert not result.valid and "incomplete_family" in str(result.errors)
+        assert all(r["q_value"] is None for r in result.result_rows)
+    result = run_tabular_association_multiplicity(doc, result_rows=rows)
+    assert result.valid and all(r["n_adjusted"] == 4 for r in result.result_rows)

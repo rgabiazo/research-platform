@@ -1,0 +1,63 @@
+"""Compare supplied associations to declared method-by-variable families."""
+
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .tabular_associations import TabularAssociationWorkflowSpec
+
+
+@dataclass(frozen=True)
+class Membership:
+    planned: int
+    matched: int
+    mixed_scope: bool
+
+    def complete(self, supplied: int) -> bool:
+        return not self.mixed_scope and self.planned == self.matched == supplied
+
+
+def family_membership(
+    workflow: "TabularAssociationWorkflowSpec", rows: Sequence[Mapping[str, Any]], *,
+    deferred: frozenset[str], partial: str, regression: str,
+) -> dict[str, Membership]:
+    """Count distinct planned pairs without allocating their Cartesian product."""
+    outcomes = frozenset(v.variable_id for v in workflow.outcomes)
+    predictors = frozenset(v.variable_id for v in workflow.predictors)
+    covariates = tuple(v.variable_id for v in workflow.covariates)
+    memberships = defaultdict(set)
+    for family in workflow.families:
+        for method_id in family.method_ids:
+            memberships[method_id].add(family.family_id)
+    domains = {}
+    sizes = defaultdict(int)
+    external = set()
+    for method in workflow.methods:
+        families = {method.family_id} if method.family_id else memberships[method.method_id]
+        if method.method_name in deferred:
+            external.update(families)
+            continue
+        ys = frozenset(method.outcome_ids) or outcomes
+        xs = frozenset(method.predictor_ids) or predictors
+        adjustment = None
+        if method.method_name in (partial, regression):
+            adjustment = tuple(method.covariate_ids)
+            if not adjustment and method.method_name == partial:
+                adjustment = covariates
+        for family_id in families:
+            domains[family_id, method.method_id] = ys, xs, adjustment
+            sizes[family_id] += len(ys) * len(xs)
+
+    seen = defaultdict(set)
+    for row in rows:
+        family, method = row["family_id"], row["method_id"]
+        domain = domains.get((family, method))
+        if domain is None:
+            continue
+        ys, xs, adjustment = domain
+        y, x = row["outcome_id"], row["predictor_id"]
+        if y in ys and x in xs and (adjustment is None or tuple(row["covariate_ids"]) == adjustment):
+            seen[family].add((method, y, x))
+    return {family: Membership(size, len(seen[family]), family in external) for family, size in sizes.items()}

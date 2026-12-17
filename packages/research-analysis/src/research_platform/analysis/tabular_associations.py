@@ -28,6 +28,7 @@ from research_platform.utils.text import (
 )
 
 from . import _least_squares
+from ._family_membership import Membership, family_membership
 from ._identity import validate_header
 from ._numeric import average_ranks as _average_ranks, benjamini_hochberg, pearson as _pearson
 from ._tabular import _rows_from_bytes, _unique_object, finite_float, read_input_bytes
@@ -4054,6 +4055,8 @@ class AssociationMultiplicityFamilyPlanRow(_TabularQcRowMixin):
     plan_only: bool = True
     will_write: bool = False
     output_written: bool = False
+    n_planned: int | None = None
+    n_matched: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "workflow_id", _non_empty_text(self.workflow_id, field_name="workflow_id"))
@@ -4211,6 +4214,7 @@ class AssociationMultiplicityResultRow(_MultiplicitySourceFields):
     output_written: bool = False
     family_digest: str | None = None
     p_value_field: str = "p_value"
+    n_planned: int | None = None
 
     def __post_init__(self) -> None:
         _validate_result_identifiers(vars(self))
@@ -4319,6 +4323,8 @@ class AssociationMultiplicityMethodSummaryRow(_TabularQcRowMixin):
     plan_only: bool = True
     will_write: bool = False
     output_written: bool = False
+    n_planned: int | None = None
+    n_matched: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "workflow_id", _non_empty_text(self.workflow_id, field_name="workflow_id"))
@@ -6223,7 +6229,11 @@ def _multiplicity_payload(
     family_counts = _multiplicity_family_counts(row_infos)
     unresolved = any(info["family_code"] in {"missing_family_id", "undeclared_family_id"} for info in row_infos)
     family_plan_rows = _multiplicity_family_plan_rows(
-        workflow, family_counts, supplied=supplied, unresolved=unresolved, p_value_policy=p_value_policy
+        workflow, family_counts, family_membership(
+            workflow, row_infos, deferred=DEFERRED_ASSOCIATION_METHODS,
+            partial=METHOD_PARTIAL_CORRELATION, regression=METHOD_REGRESSION,
+        ),
+        supplied=supplied, unresolved=unresolved, p_value_policy=p_value_policy,
     )
     by_family = {row.family_id: row for row in family_plan_rows}
     q_values = {} if plan_only else _benjamini_hochberg_q_values_by_index(row_infos, family_plan_rows)
@@ -7631,7 +7641,7 @@ _COVARIATE_FIELDS = (
 _IDENTITY_KEYS = (*_MODEL_RESULT_TEXT_FIELDS, "result_kind")
 _ESTIMATE_KEYS = ("statistic_value", "coefficient", "model_fit_metric_value", "effect_size")
 _CORRECTION_FIELDS = frozenset({
-    "family_digest", "n_family_total", "n_adjusted", "n_valid_p", "n_invalid_p", "n_missing_p",
+    "family_digest", "n_planned", "n_family_total", "n_adjusted", "n_valid_p", "n_invalid_p", "n_missing_p",
 })
 _MATCH_FIELDS = ("multiplicity_match_field", "multiplicity_match_value", "multiplicity_input_row_index")
 
@@ -7723,6 +7733,8 @@ def _successful_association(row: Mapping[str, Any]) -> bool:
     return (
         row.get("status", "ok") in ("ok", "warning", "supplied")
         and not row.get("errors")
+        and row.get("excluded", False) is False
+        and row.get("eligible", True) is True
         and row.get("valid", True) is True
         and row.get("plan_only", False) is False
         and row.get("executed", True) is True
@@ -7806,6 +7818,12 @@ def _bind_multiplicity_families(
     return results
 
 
+_SUPPLIED_ONLY = (
+    "supplied_family_only: Adjustment covers the supplied results. "
+    "Check the intended family independently. Planned membership could not be verified."
+)
+
+
 def _validate_publication_families(
     rows: Sequence[Mapping[str, Any]], identities: Sequence[Mapping[str, Any]]
 ) -> set[str]:
@@ -7836,6 +7854,7 @@ def _validate_publication_families(
             row = rows[index]
             if (
                 not family or row.get("family_digest") != digest
+                or row.get("n_planned") not in (None, len(group))
                 or row.get("n_family_total") != len(group) or row.get("n_adjusted") != len(group)
                 or row.get("n_valid_p") != len(group) or row.get("n_missing_p") != 0 or row.get("n_invalid_p") != 0
                 or row.get("correction_method") != "benjamini_hochberg"
@@ -8005,6 +8024,8 @@ def _association_publication_table_row(
                    status="deferred" if row.get("status") == "deferred" else "error")
         match = None
     matched_row = match["row"] if match else {}
+    if match and (not matched_row.get("family_digest") or matched_row.get("n_planned") is None):
+        row_warnings.append(_SUPPLIED_ONLY)
     identity = _association_identity(row)
     p_value = _publication_raw_p(row, row_warnings, matched_row)
     q_value = _publication_number_or_none(matched_row.get("q_value"), field_name="q_value", warnings=row_warnings)
@@ -8132,6 +8153,8 @@ def _publication_multiplicity_table_rows(
     table_rows: list[AssociationPublicationMultiplicityTableRow] = []
     for index, row in enumerate(rows):
         row_warnings = list(_publication_messages(row.get("warnings")))
+        if (not row.get("family_digest") or row.get("n_planned") is None) and _SUPPLIED_ONLY not in row_warnings:
+            row_warnings.append(_SUPPLIED_ONLY)
         p_value = _publication_raw_p(row, row_warnings)
         q_value = _publication_number_or_none(row.get("q_value"), field_name="q_value", warnings=row_warnings)
         warnings.extend(row_warnings)
@@ -8466,6 +8489,7 @@ def _unique_text(values: Sequence[str]) -> tuple[str, ...]:
 def _multiplicity_family_plan_rows(
     workflow: TabularAssociationWorkflowSpec,
     counts: Mapping[str, Mapping[str, int]],
+    membership: Mapping[str, Membership],
     *,
     supplied: bool,
     unresolved: bool,
@@ -8485,6 +8509,7 @@ def _multiplicity_family_plan_rows(
         warnings: tuple[str, ...] = ()
         errors: tuple[str, ...] = ()
         group = counts.get(family_id, {})
+        members = membership.get(family_id)
         executable = False
         if spec is None:
             code = "missing_multiple_testing_spec"
@@ -8506,9 +8531,23 @@ def _multiplicity_family_plan_rows(
                 errors = (message,)
             else:
                 warnings = (message,)
+        elif members and (members.mixed_scope or (group and not members.complete(group["n_family_total"]))):
+            code = "incomplete_family"
+            message = (
+                f"{code}: {family_id!r} matched {members.matched} of {members.planned} planned pairs "
+                f"across {group.get('n_family_total', 0)} supplied results. Supply each method, outcome, predictor "
+                "and adjustment exactly once. Separate externally defined families."
+            )
+            if p_value_policy == "error":
+                errors = (message,)
+            else:
+                warnings = (message,)
         else:
             executable = True
             code = "multiple_testing_family_planned"
+            if members is None:
+                code = "supplied_family_only"
+                warnings = (_SUPPLIED_ONLY,)
         rows.append(
             AssociationMultiplicityFamilyPlanRow(
                 workflow_id=workflow.workflow_id,
@@ -8516,6 +8555,8 @@ def _multiplicity_family_plan_rows(
                 multiple_testing_method=multiple_testing_method,
                 correction_method=correction_method,
                 method_ids=method_ids,
+                n_planned=members.planned if members else None,
+                n_matched=members.matched if members and supplied else None,
                 declared_in_families=family is not None,
                 declared_in_multiple_testing=spec is not None,
                 executable=executable,
@@ -8863,7 +8904,10 @@ def _multiplicity_result_row(
         assert family is not None and not family.executable
         status, code = family.status, family.code
         message = (family.errors or family.warnings)[0]
+    if q_value is not None and family and family.n_planned is None:
+        message = _SUPPLIED_ONLY
     return AssociationMultiplicityResultRow(
+        n_planned=family.n_planned if family else None,
         workflow_id=str(info["workflow_id"]),
         p_value_field=info["p_value_field"],
         family_id=family_id,
@@ -8945,7 +8989,7 @@ def _multiplicity_qc_rows(
         if family.errors or family.warnings:
             status = "error" if family.errors else "warning"
             add(key, method, family.code, (family.errors or family.warnings)[0], status)
-            if family.code == "incomplete_family" and not family_counts[key]["n_valid_p"]:
+            if family.code == "incomplete_family" and key in family_counts and not family_counts[key]["n_valid_p"]:
                 add(key, method, "no_valid_p_values", f"No valid p-values were supplied for {key!r}.", status)
         elif adjusted_by_family.get(key):
             add(key, method, "benjamini_hochberg_adjusted", "Adjusted the complete supplied family.", "ok")
@@ -8971,6 +9015,8 @@ def _multiplicity_method_summary_rows(
             correction_method=family.correction_method,
             executable=family.executable,
             deferred=family.deferred,
+            n_planned=family.n_planned,
+            n_matched=family.n_matched,
             n_family_total=counts.get("n_family_total", 0),
             n_valid_p=counts.get("n_valid_p", 0),
             n_missing_p=counts.get("n_missing_p", 0),
