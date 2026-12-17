@@ -85,6 +85,11 @@ provide the ROI document and confirm the participant subset, paths and
 contrasts selected by the ROIs. Check `handoff.valid` first. In a valid
 handoff, an available job has no matched ROI input.
 
+For [FEAT ROI extraction](../../docs/roi-workflows.md#percent-signal-change-with-fsl-featquery),
+keep one image per COPE and mask stem. Review past PSC commands that
+passed `.nii` or `.nii.gz` to `featquery -p` because FSL may have returned
+a raw mean. The current command passes the extensionless COPE for PSC.
+
 For a [standalone FEAT smoke check](../../docs/mvpa-crossnobis.md#standalone-feat-smoke-check),
 use the local command or `compute_manual_crossnobis_smoke` from
 `research_platform.neuro.mvpa.manual_smoke` with the `analysis` extra.
@@ -263,10 +268,9 @@ shows how to check fold membership, complete inputs and cache reuse.
 Its cleanup policy removes the runtime cache after successful publication.
 Distinct participant IDs and files alone cannot establish independence.
 
-No percent-signal-change or PSC workflow is claimed as runnable in this alpha.
-The existence of Featquery planning/parsing code and a
-`percent_signal_change` metric does not promote PSC extraction to supported
-local behaviour.
+The experimental `percent_signal_change` route requires local FSL for
+execution. Verify the design and conversion independently before using
+PSC estimates.
 
 Likewise, image-backed MVPA, FEAT-derived PE discovery, real-data MVPA, HPC
 execution, and deferred BIDS-derivative, Nilearn, or surface adapters are not

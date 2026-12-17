@@ -53,6 +53,19 @@ def fake_find_featquery(tool: str, **_: object) -> str | None:
     return None
 
 
+def fake_featquery(report: str, *, fail: bool = False):
+    def run(argv, **kwargs):
+        folder = Path(argv[2]) / argv[5]
+        assert folder.name.startswith(".roi-runtime-")
+        folder.mkdir()
+        (folder / "report.txt").write_text(report, encoding="utf-8")
+        if fail:
+            raise RuntimeError("injected featquery failure")
+        return SimpleNamespace(returncode=0, args=argv)
+
+    return run
+
+
 class FslFeatqueryPhase5Tests(unittest.TestCase):
     def test_featquery_mean_cope_command_plan_is_shell_safe_and_does_not_require_fsl(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -471,14 +484,11 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
             roi_document = self._published_loso_roi_document()
             self._write_published_loso_mask(root)
 
-            def fake_execute(command_plan: object) -> Path:
-                command_plan.output_dir.mkdir(parents=True, exist_ok=True)
-                command_plan.report_path.write_text("Mean cope: 4.5\n", encoding="utf-8")
-                return command_plan.report_path
+            fake_execute = fake_featquery("Mean cope: 4.5\n")
 
             with (
                 mock.patch(
-                    "research_platform.neuro.fsl.featquery.execute_featquery_command_plan",
+                    "research_platform.neuro.fsl.featquery.subprocess.run",
                     side_effect=fake_execute,
                 ),
                 mock.patch(
@@ -522,17 +532,11 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
             self._write_feat_dir(root)
             self._write_explicit_mask(root)
 
-            def fake_execute(command_plan: object) -> Path:
-                command_plan.output_dir.mkdir(parents=True, exist_ok=True)
-                command_plan.report_path.write_text(
-                    "1 stats/cope1 117 -18.97 0 31.71 32.88 65.28 88.15 24.42 44 34 69 -2.0 -58.0 66.0\n",
-                    encoding="utf-8",
-                )
-                return command_plan.report_path
+            fake_execute = fake_featquery("1 stats/cope1 117 -18.97 0 31.71 32.88 65.28 88.15 24.42 44 34 69 -2.0 -58.0 66.0\n")
 
             with (
                 mock.patch(
-                    "research_platform.neuro.fsl.featquery.execute_featquery_command_plan",
+                    "research_platform.neuro.fsl.featquery.subprocess.run",
                     side_effect=fake_execute,
                 ),
                 mock.patch(
@@ -570,6 +574,62 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
             self.assertIn("report.txt", qc_rows[0]["report_path"])
             self.assertIn("featquery", qc_rows[0]["featquery_command"])
 
+    def test_changed_staged_report_cannot_be_promoted_with_earlier_values(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            self._write_feat_dir(root)
+            self._write_explicit_mask(root)
+            document = self._explicit_extraction_document()
+            output = plan_roi_extraction(document, context=context).actions[0].metadata["featquery_output_dir"]
+
+            def change(*args, **kwargs):
+                tables = _write_extraction_summary_tables(*args, **kwargs)
+                next(root.rglob("report.txt")).write_text("Mean cope: 2\nVoxels: 19\n")
+                return tables
+
+            with (
+                mock.patch(
+                    "research_platform.neuro.fsl.featquery.subprocess.run",
+                    side_effect=fake_featquery("Mean cope: 1\nVoxels: 19\n"),
+                ),
+                mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_featquery),
+                mock.patch("research_platform.neuro.roi_execution._write_extraction_summary_tables", side_effect=change),
+                self.assertRaisesRegex(RoiRuntimeOutputError, "report"),
+            ):
+                run_roi_extraction(document, context=context)
+            self.assertFalse(Path(output).exists())
+
+    def test_staged_psc_preserves_the_requested_cope_and_invalid_report_qc(self):
+        for text in (
+            "1 stats/cope1 19 0 0 1 1 2 3 0.5 1 2 3",
+            "1 stats/cope2 19 0 0 1 1 2 3 0.5 1 2 3",
+            "Mean PSC: 1\nMean PSC: 1.0000000000002",
+        ):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmpdir:
+                root, _, context = self._workspace_context(tmpdir)
+                self._write_feat_dir(root)
+                self._write_explicit_mask(root)
+                document = self._explicit_extraction_document(metrics=["percent_signal_change"])
+                target = document["extraction_set"]["targets"][0]
+                target["inputs"]["value_image"] = "stats/cope{cope}.nii.gz"
+
+                with (
+                    mock.patch(
+                        "research_platform.neuro.fsl.featquery.subprocess.run", side_effect=fake_featquery(text),
+                    ) as runner,
+                    mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_featquery),
+                ):
+                    result = run_roi_extraction(document, context=context)
+                runner.assert_called_once()
+                self.assertEqual(runner.call_args.args[0][4], "stats/cope1")
+                _, rows = self._read_tsv(result.tables[1])
+                if text.startswith("1 stats/cope1"):
+                    self.assertEqual(rows[0]["mean_psc"], "1.0")
+                else:
+                    self.assertEqual(rows[0]["usable"], "False")
+                    self.assertEqual(rows[0]["mean_psc"], "")
+                    self.assertIn("ambiguous_report_values", rows[0]["qc_flags"])
+
     def test_percent_signal_change_execution_writes_mean_psc_not_mean_cope(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root, _project_root, context = self._workspace_context(tmpdir)
@@ -577,17 +637,11 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
             self._write_explicit_mask(root)
             document = self._explicit_extraction_document(metrics=["percent_signal_change", "roi_voxel_count"], include_psc=True)
 
-            def fake_execute(command_plan: object) -> Path:
-                command_plan.output_dir.mkdir(parents=True, exist_ok=True)
-                command_plan.report_path.write_text(
-                    "1 stats/cope1 117 -18.97 0 1.25 1.10 2.5 3.0 0.9 44 34 69 -2.0 -58.0 66.0\n",
-                    encoding="utf-8",
-                )
-                return command_plan.report_path
+            fake_execute = fake_featquery("1 stats/cope1 117 -18.97 0 1.25 1.10 2.5 3.0 0.9 44 34 69 -2.0 -58.0 66.0\n")
 
             with (
                 mock.patch(
-                    "research_platform.neuro.fsl.featquery.execute_featquery_command_plan",
+                    "research_platform.neuro.fsl.featquery.subprocess.run",
                     side_effect=fake_execute,
                 ),
                 mock.patch(
@@ -626,17 +680,11 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
             }
             extraction_set["runtime"] = {"existing_output": "replace"}  # type: ignore[index]
 
-            def fake_execute(command_plan: object) -> Path:
-                command_plan.output_dir.mkdir(parents=True, exist_ok=True)
-                command_plan.report_path.write_text(
-                    "1 stats/cope1 117 -18.97 0 31.71 32.88 65.28 88.15 24.42 44 34 69 -2.0 -58.0 66.0\n",
-                    encoding="utf-8",
-                )
-                return command_plan.report_path
+            fake_execute = fake_featquery("1 stats/cope1 117 -18.97 0 31.71 32.88 65.28 88.15 24.42 44 34 69 -2.0 -58.0 66.0\n")
 
             with (
                 mock.patch(
-                    "research_platform.neuro.fsl.featquery.execute_featquery_command_plan",
+                    "research_platform.neuro.fsl.featquery.subprocess.run",
                     side_effect=fake_execute,
                 ),
                 mock.patch(
@@ -692,14 +740,11 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                 "table_desc": "{model}LOSOFlame1Featquery",
             }
 
-            def fake_execute(command_plan: object) -> Path:
-                command_plan.output_dir.mkdir(parents=True, exist_ok=True)
-                command_plan.report_path.write_text("Mean cope: 4.5\nVoxels = 19\n", encoding="utf-8")
-                return command_plan.report_path
+            fake_execute = fake_featquery("Mean cope: 4.5\nVoxels = 19\n")
 
             with (
                 mock.patch(
-                    "research_platform.neuro.fsl.featquery.execute_featquery_command_plan",
+                    "research_platform.neuro.fsl.featquery.subprocess.run",
                     side_effect=fake_execute,
                 ),
                 mock.patch(
@@ -1078,14 +1123,11 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            def fake_execute(command_plan: object) -> Path:
-                command_plan.output_dir.mkdir(parents=True, exist_ok=True)
-                command_plan.report_path.write_text("Mean cope: 4.5\n", encoding="utf-8")
-                return command_plan.report_path
+            fake_execute = fake_featquery("Mean cope: 4.5\n")
 
             with (
                 mock.patch(
-                    "research_platform.neuro.fsl.featquery.execute_featquery_command_plan",
+                    "research_platform.neuro.fsl.featquery.subprocess.run",
                     side_effect=fake_execute,
                 ),
                 mock.patch(
@@ -1115,14 +1157,11 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
             target["featquery"] = {"include_percent_signal_change": True}  # type: ignore[index]
             target["missing"] = {"report_values": "fail"}  # type: ignore[index]
 
-            def fake_execute(command_plan: object) -> Path:
-                command_plan.output_dir.mkdir(parents=True, exist_ok=True)
-                command_plan.report_path.write_text("Mean cope: 31.71\nVoxels = 117\n", encoding="utf-8")
-                return command_plan.report_path
+            fake_execute = fake_featquery("Mean cope: 31.71\nVoxels = 117\n")
 
             with (
                 mock.patch(
-                    "research_platform.neuro.fsl.featquery.execute_featquery_command_plan",
+                    "research_platform.neuro.fsl.featquery.subprocess.run",
                     side_effect=fake_execute,
                 ),
                 mock.patch(
@@ -1147,14 +1186,10 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
             sentinel.parent.mkdir(parents=True)
             sentinel.write_text("keep\n", encoding="utf-8")
 
-            def fail_after_partial_output(command_plan: object) -> Path:
-                self.assertTrue(command_plan.output_name.startswith(".roi-runtime-"))
-                command_plan.output_dir.mkdir(parents=True)
-                command_plan.report_path.write_text("partial\n", encoding="utf-8")
-                raise RuntimeError("injected featquery failure")
+            fail_after_partial_output = fake_featquery("partial\n", fail=True)
 
             with mock.patch(
-                "research_platform.neuro.fsl.featquery.execute_featquery_command_plan",
+                "research_platform.neuro.fsl.featquery.subprocess.run",
                 side_effect=fail_after_partial_output,
             ), mock.patch(
                 "research_platform.neuro.roi_execution.shutil.which",
@@ -1177,7 +1212,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                 self.skipTest("numpy and nibabel are required for ROI execution tests")
             nib.save(nib.Nifti1Image(np.ones((4, 4, 4), dtype=np.uint8), np.eye(4)), mask)
 
-            with mock.patch("research_platform.neuro.fsl.featquery.execute_featquery_command_plan") as execute:
+            with mock.patch("research_platform.neuro.fsl.featquery.subprocess.run") as execute:
                 with self.assertRaisesRegex(Exception, "not ready for execution"):
                     run_roi_extraction(self._explicit_extraction_document(), context=context)
 
@@ -1197,14 +1232,10 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
             stale.parent.mkdir(parents=True)
             stale.write_text("replace me\n", encoding="utf-8")
 
-            def fake_execute(command_plan: object) -> Path:
-                self.assertTrue(command_plan.output_name.startswith(".roi-runtime-"))
-                command_plan.output_dir.mkdir(parents=True)
-                command_plan.report_path.write_text("Mean cope: 4.5\nVoxels = 19\n", encoding="utf-8")
-                return command_plan.report_path
+            fake_execute = fake_featquery("Mean cope: 4.5\nVoxels = 19\n")
 
             with mock.patch(
-                "research_platform.neuro.fsl.featquery.execute_featquery_command_plan",
+                "research_platform.neuro.fsl.featquery.subprocess.run",
                 side_effect=fake_execute,
             ), mock.patch(
                 "research_platform.neuro.roi_execution.shutil.which",
@@ -1237,10 +1268,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                 table_path.write_text(f"keep {table_path.name}\n", encoding="utf-8")
                 table_sentinels[table_path] = table_path.read_text(encoding="utf-8")
 
-            def fake_execute(command_plan: object) -> Path:
-                command_plan.output_dir.mkdir(parents=True)
-                command_plan.report_path.write_text("Mean cope: 4.5\nVoxels = 19\n", encoding="utf-8")
-                return command_plan.report_path
+            fake_execute = fake_featquery("Mean cope: 4.5\nVoxels = 19\n")
 
             real_replace = runtime_outputs.os.replace
 
@@ -1253,7 +1281,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
 
             with (
                 mock.patch(
-                    "research_platform.neuro.fsl.featquery.execute_featquery_command_plan",
+                    "research_platform.neuro.fsl.featquery.subprocess.run",
                     side_effect=fake_execute,
                 ),
                 mock.patch(

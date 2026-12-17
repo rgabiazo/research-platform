@@ -1417,11 +1417,21 @@ write_extraction_table(
 
 ## Example: FSL Featquery Extraction
 
+This experimental local workflow requires FSL for execution. Use the
+published `SeedA` mask from `loso_demo` above and an existing FEAT directory
+on the same grid. In `config/analysis.yaml`, set
+`analysis.external_input_roots.first_level_feat_root.local_root` to the
+directory containing `sub-001/`. Confirm that `CondA` is COPE 1 in the
+selected design and that the FEAT directory is writable for local output.
+Save this extraction set as
+`project/project-demo/config/analysis/extraction_sets/modelA_featquery.yaml`.
+
 ```yaml
 extraction_set:
   name: modelA_featquery
   roi_set_ref: loso_demo
-  subjects: [sub-001]
+  subjects:
+    - sub-001
   session: ses-01
   task: exampletask
   model: ModelA
@@ -1434,22 +1444,25 @@ extraction_set:
     format: tsv
   runtime:
     existing_output: fail
-    cleanup:
-      after_extraction: extraction_runtime
   targets:
-    - name: FeatqueryValues
+    -
+      name: FeatqueryValues
       backend: fsl_featquery
       desc: ModelAFeatquery
-      metrics: [mean_cope, roi_voxel_count]
+      metrics:
+        - mean_cope
+        - roi_voxel_count
       inputs:
         feat_root_ref: first_level_feat_root
         feat_dir: "{subject_dir}/{session_dir}/func/sub-{subject_id}_{session_dir}_task-{task_id}_model-{model}.feat"
         value_image: "stats/cope{cope}"
       contrasts:
-        - id: CondA
+        -
+          id: CondA
           cope: 1
           desc: CondA
-      roi_labels: [SeedA]
+      roi_labels:
+        - SeedA
       featquery_output_name: "fq_{roi_label}_{source_contrast}_cope{cope}"
       missing:
         feat_dir: warn
@@ -1473,15 +1486,18 @@ When ROI masks come from an ROI set, `roi_set_ref` points at
 `config/analysis/roi_sets/<roi-set>.yaml`. New generated featquery configs use
 published masks from the referenced ROI set's `publication.root/masks/`; old
 configs without `roi_mask_source` continue to use runtime masks from
-`outputs.root/rois/<roi_set>/`. For explicit masks, omit `roi_set_ref` or keep
-it only for metadata, and configure `roi_masks` on the target:
+`outputs.root/rois/<roi_set>/`. For an explicit mask, remove `roi_set_ref`
+and `roi_mask_source` and replace the target's `roi_labels` with the following
+block at the same indentation as `inputs`. Supply the file under
+`config/analysis/masks/`.
 
 ```yaml
-      roi_masks:
-        - label: SeedA
-          family: manual_mask
-          root_ref: project_roi_root
-          pattern: "masks/{subject_dir}/{session_dir}/func/sub-{subject_id}_{session_dir}_task-{task_id}_label-SeedA_mask.nii.gz"
+roi_masks:
+  -
+    label: SeedA
+    family: manual_mask
+    root_ref: project_roi_root
+    pattern: "masks/{subject_dir}/{session_dir}/func/sub-{subject_id}_{session_dir}_task-{task_id}_label-SeedA_mask.nii.gz"
 ```
 
 Plan-only output includes missing-input warnings, expected featquery output
@@ -1500,16 +1516,23 @@ remain shell-safe.
 percent-signal-change conversion. Existing `mean_cope` configurations keep this
 behavior and render commands without `-p`.
 
-`percent_signal_change` requests FSL `featquery` percent signal change. The
-platform does not manually compute PSC; it asks `featquery` to do the conversion
-with `-p`, and records the resulting value in the `mean_psc` output column.
+`percent_signal_change` requests conversion by FSL `featquery` with `-p`
+and records the reported mean in `mean_psc`. Use a relative `value_image`
+such as `stats/cope1` or `cope1` with an optional `.nii` or `.nii.gz` suffix.
+Use a positive index without leading zeros. Keep one NIfTI file per stem
+for both the COPE and the separate ROI mask. Remove competing formats,
+including Analyze pairs, from the lookup directory.
 
-Use a PSC-only featquery target when PSC is needed:
+For PSC, replace the target's `metrics` block with these two settings at
+the same indentation as `inputs`. Choose a distinct output name if keeping
+the raw extraction.
 
 ```yaml
-      metrics: [percent_signal_change, roi_voxel_count]
-      featquery:
-        include_percent_signal_change: true
+metrics:
+  - percent_signal_change
+  - roi_voxel_count
+featquery:
+  include_percent_signal_change: true
 ```
 
 That target renders command argument vectors such as:
@@ -1518,10 +1541,36 @@ That target renders command argument vectors such as:
 featquery 1 <feat_dir> 1 stats/cope1 fq_SeedA_CondA_cope1 -p <roi_mask>
 ```
 
-Do not request `mean_cope` and `percent_signal_change` in the same featquery
-target. Raw COPE and PSC use different featquery command semantics because PSC
-uses `-p`; configure separate extraction targets or extraction sets if both are
-needed.
+Use separate targets for `mean_cope` and `percent_signal_change`. The plan
+retains the requested filename, but passes the extensionless COPE operand
+for `-p` so FSL can recognize the trailing contrast number. Review earlier
+PSC runs that passed a suffix to FSL. A plausible result may be a raw
+mean. Rebuild those plans and verify the design and conversion independently
+before using the estimates. A successful command alone cannot establish
+that PSC prerequisites were met or that FSL applied the conversion.
+
+For direct Python execution, choose a fresh output name. Avoid the COPE
+and mask stems or their FSL filename variants in the same directory.
+Injected runners must return an integer status or an explicit integer
+`returncode`. Success requires zero and a new, regular, nonempty
+`report.txt`. Managed extraction
+checks the parsed report's SHA-256 again before promotion. Review the QC
+table when `missing.report_values` is `warn`. Use `fail` to stop on missing
+or ambiguous values. The parser retains a zero count as evidence and
+marks that report unusable. In managed raw and PSC extraction,
+`roi_voxel_count` uses the ROI sidecar's `voxel_count` when present, then
+falls back to the report. Inspect `report.txt` for the count that FSL
+reported.
+
+When checked against a single-image command, a positional FSL report
+row must identify FEAT index 1 and the selected COPE. It includes
+maximum voxel coordinates and optionally three millimetre
+coordinates. Standalone parsing also accepts shorter legacy rows. Its
+`required_metrics` is the caller's assertion about conversion for positional
+means. For labelled reports, use one explicit value per line, such as
+`Mean PSC: 1.25` or `Mean cope: 2.5`. A generic mean is raw. Labels alone
+cannot confirm the source image or conversion. Replace duplicate fields and
+column-header tables with a single unambiguous report.
 
 By default, extraction writes BIDS-like group-level derivatives under the
 configured output root:

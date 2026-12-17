@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from pathlib import Path
 from string import Formatter
 from typing import Any
@@ -707,7 +708,7 @@ def run_roi_extraction(
                 raise RoiRuntimeOutputError("ROI extraction staged an unexpected summary-table destination set.")
             written_tables.extend((table_path, _qc_summary_table_path(table_path)))
         _validate_staged_extraction_outputs(table_outputs, transaction)
-        _validate_staged_featquery_outputs(plan, transaction)
+        _validate_staged_featquery_outputs(executed, transaction)
         transaction.promote()
 
     executed_actions = tuple(executed)
@@ -1624,12 +1625,12 @@ def _validate_staged_extraction_outputs(
 
 
 def _validate_staged_featquery_outputs(
-    plan: RoiExtractionPlan,
+    actions: Sequence[RoiExtractionAction],
     transaction: RoiRuntimeOutputTransaction,
 ) -> None:
-    from research_platform.neuro.fsl.featquery import parse_featquery_report
+    from research_platform.neuro.fsl.featquery import _report_bytes
 
-    for action in plan.actions:
+    for action in actions:
         if action.backend != "fsl_featquery":
             continue
         final_output_dir = Path(str(action.metadata["featquery_output_dir"]))
@@ -1637,15 +1638,12 @@ def _validate_staged_featquery_outputs(
         report_name = Path(str(action.metadata["report_path"])).name
         staged_report = staged_output_dir / report_name
         try:
-            if staged_report.is_symlink() or not staged_report.is_file():
-                raise ValueError("featquery report is missing or is not a regular file")
-            parse_featquery_report(
-                staged_report,
-                required_metrics=_featquery_report_required_metrics(action.metrics, action.metadata),
-            )
-        except Exception as exc:
+            digest = sha256(_report_bytes(staged_report)).hexdigest()
+            if digest != (action.result or {}).get("report_sha256"):
+                raise ValueError("Staged featquery report changed after parsing.")
+        except (OSError, ValueError) as exc:
             raise RoiRuntimeOutputError(
-                f"ROI extraction staged an unreadable featquery report for {action.target_name}/{action.roi_label}."
+                f"Changed or unreadable staged featquery report for {action.target_name}/{action.roi_label}."
             ) from exc
 
 
@@ -2103,15 +2101,14 @@ def _execute_fsl_featquery_action(
             include_percent_signal_change=metadata.get("include_percent_signal_change"),
             environment=dict(metadata.get("command_plan", {})).get("environment", {}),
         )
-        featquery.execute_featquery_command_plan(command_plan)
-        report = featquery.parse_featquery_report(
-            command_plan.report_path,
+        report = featquery._run_featquery_report(
+            command_plan,
             required_metrics=_featquery_report_required_metrics(action.metrics, metadata),
         )
         if staged_output_name is not None:
             report = replace(report, report_path=Path(str(metadata["report_path"])))
         warnings.extend(report.warnings)
-        if "missing_report_values" in report.qc_flags and _missing_policy(metadata, "report_values") == "fail":
+        if not report.usable and _missing_policy(metadata, "report_values") == "fail":
             raise ValueError("; ".join(report.warnings) or f"Missing featquery report values: {command_plan.report_path}")
 
     row = _fsl_featquery_row(action, report=report, warnings=warnings, missing_inputs=missing_inputs)
@@ -2125,6 +2122,7 @@ def _execute_fsl_featquery_action(
             "qc_flags": row.get("qc_flags"),
             "warnings": row.get("warnings"),
             "report_path": row.get("report_path"),
+            "report_sha256": report.report_sha256 if report is not None else None,
         }.items()
         if value not in (None, "")
     }
