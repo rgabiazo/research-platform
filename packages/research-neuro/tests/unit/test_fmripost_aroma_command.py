@@ -27,7 +27,9 @@ from research_platform.neuro.fmripost_aroma.command import (
 
 class AcquisitionTests(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        # A TMPDIR named "runs" must not turn this fixture into a managed run.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "workspace"
+        root.mkdir()
         self.raw = root / "raw"
         self.der = self.raw / "derivatives" / "model"
         self.func = self.der / "sub-A" / "func"
