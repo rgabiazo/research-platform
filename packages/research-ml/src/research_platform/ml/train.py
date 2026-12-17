@@ -24,11 +24,14 @@ if TYPE_CHECKING:
     import numpy as np
 
 
-def _probabilities(matrix: np.ndarray, weights: np.ndarray, intercept: float) -> np.ndarray:
+def _sigmoid(scores: np.ndarray) -> np.ndarray:
     import numpy as np
 
-    scores = linear_sums(matrix, weights, intercept)
-    return 1.0 / (1.0 + np.exp(-np.clip(scores, -35.0, 35.0)))
+    z = np.clip(scores, -35.0, 35.0)
+    # Near zero, adding one to exp(-z) can erase a decision. The centered
+    # linear approximation has error at most |z|³/48, below 10⁻²³ here.
+    with np.errstate(under="ignore"):
+        return np.where(np.abs(z) <= 2**-24, 0.5 + 0.25 * z, 1.0 / (1.0 + np.exp(-z)))
 
 
 def fit_logistic_regression(
@@ -51,9 +54,11 @@ def fit_logistic_regression(
     weights = np.zeros(len(columns))
     intercept = 0.0
     scale = rate / len(matrix)
+    signs = 1.0 - 2.0 * labels
 
     for _ in range(steps):
-        errors = _probabilities(matrix, weights, intercept) - labels
+        # For class 1, use -sigmoid(-z) to avoid subtracting one after rounding.
+        errors = signs * _sigmoid(signs * linear_sums(matrix, weights, intercept))
         gradient = linear_sums(matrix.T, errors, gradient=True)
         intercept_gradient = math.fsum(errors)
         if intercept_gradient == 0 and not gradient.any():
@@ -65,7 +70,7 @@ def fit_logistic_regression(
         if not np.isfinite(weights).all() or not math.isfinite(intercept):
             raise ValueError("Logistic updates must be finite. Check the learning rate and feature scales.")
 
-    predicted = _probabilities(matrix, weights, intercept) >= 0.5
+    predicted = _sigmoid(linear_sums(matrix, weights, intercept)) >= 0.5
     return {
         "kind": "logistic_regression",
         "table_path": reference,
@@ -83,7 +88,7 @@ def _predict_probabilities(feature_rows: list[dict[str, float]], model: dict[str
     import numpy as np
 
     columns, weights, intercept = validate_logistic_model(model)
-    return _probabilities(feature_matrix(feature_rows, columns), np.asarray(weights), intercept)
+    return _sigmoid(linear_sums(feature_matrix(feature_rows, columns), np.asarray(weights), intercept))
 
 
 def predict_probability(*, row: dict[str, float], model: dict[str, Any]) -> float:

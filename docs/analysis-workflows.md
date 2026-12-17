@@ -696,8 +696,8 @@ train with the same settings and evaluate once on the reserved test set.
 #### Fitting and evaluating the final model
 
 Use `prep apply` with the matching `--split` to generate labeled features.
-Omit `--split` to transform a compatible new table without assigning it
-training or test labels.
+Omit both `--split` and `--expected-split-sha256` to transform a compatible
+new table without assigning it training or test labels.
 
 Pass the same `--plan` when training on prepared features. Omit it only
 when training directly on the original table used to create the split.
@@ -732,8 +732,12 @@ and signed or unsigned spellings of NaN, Inf and Infinity are rejected.
 Training records `positive_label` and `negative_label`. Evaluation uses
 that same mapping. In predictions, `probability` refers to the positive
 class and `actual` and `predicted` use 1 for positive and 0 for negative.
-The model predicts the chosen positive class at probabilities of 0.5 or higher.
-Retrain older logistic models missing the labels.
+The model predicts the chosen positive class at reported probabilities
+of 0.5 or higher, including ties rounded to 0.5. Training and scoring
+clip logits to ±35. Rounding changes can affect weights and decisions
+near 0.5. Retrain older logistic models missing the labels. To compare
+earlier fits consistently, rerun cross-validation, training and evaluation
+with the same software version and new output paths.
 
 Read null precision as no predicted positives and null recall as no actual
 positives in the test rows. A numeric zero means the denominator was positive

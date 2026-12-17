@@ -374,8 +374,13 @@ or line breaks, or be signed or unsigned NaN, Inf or Infinity in any case.
 
 The logistic model digest covers `positive_label` and `negative_label`.
 Evaluation verifies these against the training classes and copies both to
-the report. Predictions use 1 for positive and 0 for negative. Probability
-is for the positive class. Retrain models missing the class labels.
+the report. Predictions use 1 for positive and 0 for negative. A reported
+positive-class probability of 0.5 or higher predicts 1, including values
+that round to 0.5. The [logistic calculation](../research-ml/README.md#binary-logistic-regression)
+preserves small differences near this threshold. Rounding changes can
+affect the fitted weights and predictions. Retrain models missing the
+class labels. For comparisons across versions, rerun cross-validation,
+training and evaluation with the same implementation.
 
 Classification reports set `metrics.precision` to null with
 `precision_reason="no_predicted_positives"` if no row is predicted positive.

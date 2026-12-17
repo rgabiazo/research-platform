@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+from decimal import Decimal, localcontext
 from itertools import permutations
 
 import numpy as np
@@ -111,6 +112,60 @@ def test_scores_use_float64_and_clip_only_finite_logits():
         _fit(feature_rows=[{"x": 1e308, "z": 0}, {"x": -1e308, "z": 0}], targets=[0, 1])
     with pytest.raises(ValueError, match="finite"):
         _fit(feature_rows=[{"x": 1e308, "z": 0}, {"x": -1e308, "z": 0}] * 2, targets=[0, 1] * 2)
+
+
+def _reference_probability(logit):
+    with localcontext() as context:
+        context.prec = 120
+        score = Decimal.from_float(max(-35.0, min(35.0, logit)))
+        return float(1 / (1 + (-score).exp()))
+
+
+def test_near_ties_and_formula_transitions_preserve_binary_decisions():
+    model = _fit() | {"weights": {"x": 1, "z": 0}, "intercept": 0}
+    logits = {-1000., -35., -5., -1.4e-16, -1e-30, 0., 1e-30, 1.4e-16, 5., 35., 1000.}
+    for center in (-2**-24, -2**-53, 2**-53, 2**-24):
+        logits.add(center)
+        for direction in (-math.inf, math.inf):
+            score = center
+            for _ in range(8):
+                score = math.nextafter(score, direction)
+                logits.add(score)
+    rows = [{"x": score, "z": 0} for score in sorted(logits)]
+    targets = [int(row["x"] >= -(2**-53)) for row in rows]
+    report = _evaluate(model, feature_rows=rows, targets=targets)
+    probabilities = [p["probability"] for p in report["predictions"]]
+    assert probabilities == sorted(probabilities)
+    for row, probability, predicted in zip(rows, probabilities, report["predictions"], strict=True):
+        expected = _reference_probability(row["x"])
+        assert predicted["predicted"] == int(expected >= .5)
+        assert abs(probability - expected) <= 2 * math.ulp(expected)
+        assert predict_probability(row=row, model=model) == probability
+    assert report["metrics"]["accuracy"] == 1
+
+
+@pytest.mark.parametrize("x, rate, steps", [(2e-9, .2, 350), (1., .2, 350), (10., .7, 2)])
+def test_opposite_scores_and_labels_keep_intercept_zero(x, rate, steps):
+    rows = [{"x": -x}, {"x": x}]
+    reference = 0.
+    for _ in range(steps):
+        reference += rate * x * _reference_probability(-reference * x)
+    for order in ([0, 1], [1, 0]):
+        model = _fit(feature_rows=[rows[i] for i in order], feature_columns=["x"], targets=order,
+                     learning_rate=rate, iterations=steps)
+        assert model["intercept"] == 0
+        assert model["weights"]["x"] == pytest.approx(reference, rel=1e-14, abs=0)
+        assert model["training_metrics"]["accuracy"] == 1
+
+
+def test_positive_label_retains_the_small_gradient_after_logit_clipping():
+    model = _fit(
+        feature_rows=[{"x": 20}, {"x": 0}], feature_columns=["x"], targets=[1, 0],
+        learning_rate=1, iterations=2,
+    )
+    # The first step gives weight 5. Only the positive row contributes to
+    # the next weight update, with logit 100 clipped to 35.
+    assert model["weights"]["x"] == 5 + 10 * _reference_probability(-35.)
 
 
 @pytest.mark.parametrize("residual, scale", [(1, 1e16), (2**-51, 16.0), (1e-8, 16.0)])

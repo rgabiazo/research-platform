@@ -189,10 +189,20 @@ as float64 and numeric labels of 0 or 1. The Python helpers reject booleans,
 strings and missing values. Training requires both classes. Evaluation accepts
 a single class and requires the fitted target name and complete model metadata.
 
-The estimator starts at zero and takes a positive integer number of full-batch
-gradient steps at a fixed positive learning rate. It clips logits to ±35 and
-predicts class 1 at probabilities of 0.5 or higher. The iteration count alone
-does not establish convergence.
+The estimator starts at zero and uses a fixed positive learning rate.
+`iterations` records the requested maximum number of full-batch steps.
+If all computed gradients are exactly zero, the fit skips the remaining
+identical steps. The iteration count alone cannot establish convergence.
+The estimator clips logits to ±35 and predicts class 1 at probabilities
+of 0.5 or higher.
+
+Decisions use the reported float64 probability, including ties rounded
+to 0.5. For logits `|z| <= 2^-24`, the estimator uses `0.5 + z/4` to
+preserve differences near the threshold. The approximation error before
+rounding is at most `|z|³/48`. The logit `-2^-53` rounds to a tie, while
+the next more negative float gives a probability below 0.5. For a positive
+training label the gradient uses `-sigmoid(-z)`, retaining small errors
+and symmetry between opposite scores with opposite labels.
 
 Log loss clips probabilities to `[1e-9, 1 - 1e-9]` without changing reported
 probabilities or decisions. Precision is null when there are no predicted
@@ -204,6 +214,9 @@ for rounding risk, including cancellation near the decision threshold. It
 recomputes flagged sums with exact products before rounding once to float64.
 Rescale features if a sum falls outside the representable range. This local
 check does not bound error across training iterations.
+Changes in rounding can affect fitted weights and near-tie decisions.
+For consistent comparisons with earlier runs, refit and rescore using
+the same implementation.
 
 ## Evidence
 

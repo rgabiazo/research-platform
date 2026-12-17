@@ -91,6 +91,29 @@ def test_repeated_predictor_lists_preserve_option_like_names(tmp_path, capsys, c
     assert report["standardize"] is False
 
 
+def test_raw_grouped_binary_cli_distinguishes_probability_just_below_half(tmp_path):
+    rows = [{"id": str(i), "x": value, "label": label} for i in range(10)
+            for value, label in [("-2e-9", "fail"), ("2e-9", "pass")]]
+    table = _tabular.write_rows(tmp_path / "data.tsv", fieldnames=list(rows[0]), rows=rows)
+    split = create_split_manifest(
+        rows=rows, table_path=table, target_column="label", seed=23, test_fraction=.3,
+        objective="new_groups", unit_column="id", split_strategy="random",
+    )
+    manifest = _tabular.write_json(tmp_path / "split.json", split)
+    inputs = ["--table", str(table), "--split", str(manifest)]
+    settings = ["--feature-columns", "x", "--positive-label", "pass"]
+    cv, model, test = (tmp_path / name for name in ("cv.json", "model.json", "test.json"))
+    assert main(["model", "cross-validate", *inputs, *settings, "--folds", "3", "--output", str(cv)]) == 0
+    assert main(["model", "train", *inputs, *settings, "--output", str(model)]) == 0
+    assert main(["model", "evaluate", *inputs, "--model", str(model), "--output", str(test)]) == 0
+    assert _tabular.read_json(model)["training_metrics"]["accuracy"] == 1
+    for path in (cv, test):
+        report = _tabular.read_json(path)
+        assert report["metrics"]["accuracy"] == 1
+        for p in report["predictions"]:
+            assert (p["probability"] >= .5) == p["predicted"] == p["actual"]
+
+
 def test_binary_fold_assignment_statistics_and_pooled_scores():
     rows = _rows()
     inputs = _inputs(rows, strategy="stratified_binary")
