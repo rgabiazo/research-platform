@@ -31,11 +31,18 @@ supported options. A saved tabular analysis plan with a nonempty `--batch`
 cannot be reused. Keep the plan, check whether it was already submitted and
 use a fresh run ID if you still need to submit.
 
-The analysis package also provides a minimal continuous-target regression path:
+For a continuous regression target, choose `--strategy random` when you run
+`split create`. This works for both independent rows and whole groups.
+The default, `stratified_binary`, requires exactly two target values.
 
-- split strategies: `random`, `stratified_binary`, `stratified_binned`
-- regression commands: `regression cross-validate`, `regression train`, `regression evaluate`
-- initial regression model kinds: `elastic_net_regression`, optional `xgboost_regression`
+For independent rows you can also choose `--strategy stratified_binned`.
+The splitter ranks finite outcomes in ascending order, breaking ties in
+input order. It rounds the requested test count in each bin and keeps
+at least one row on each side. Check the resulting counts, especially
+with small bins.
+
+Use `regression cross-validate`, `regression train` and `regression evaluate`
+with `elastic_net_regression` or the optional `xgboost_regression`.
 
 The workspace CLI orchestrates these commands:
 

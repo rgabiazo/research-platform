@@ -1607,8 +1607,11 @@ use `--scaling signal` and omit `--height`. For fixed effects, use
 or explicit images. Use `--scaling fixed-heights` with `--height` and
 `--mean-run-height` only when both factors apply.
 
-Add `--plan` for a JSON preview with resolved files, scaling, grid and
-deferred checks. It writes nothing. Read the JSON summary on standard
+Add `--plan` to preview the resolved files, scaling and grid. The JSON
+shows `status` as `planned` and lists `deferred_checks`. Planning writes
+no files and leaves voxel counts and PSC for execution.
+
+Run without `--plan` to calculate PSC. Read the JSON summary on standard
 output and check `status`, `valid_voxel_count` and `mean_psc`. Invalid
 selected values cause failure by default. `--invalid-voxels omit` permits
 partial support. A status of `invalid_voxels` or `no_support` gives a

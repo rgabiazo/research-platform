@@ -1152,13 +1152,20 @@ effect that rounds to zero also stops the export. Check the participant
 values since changing units cannot fix these ratios. Compact tables and annotations retain
 extra digits when rounding would collapse an interval or displace its mean.
 
-Publication imports RDM bounds as `ci_source: reported`. The compact
-column is now `Reported CI`. Supply both finite, increasing bounds or
-leave both blank. The row and its source declaration must agree on any
-known `ci_level` and `ci_method`. Missing metadata remains `unknown`.
-Supported reported methods are `student_t_two_sided`, its legacy 95%
-label `t_95_two_sided`, and `percentile`. Use `not_available` for absent
-bounds. Regenerate older RDM summaries to recover missing metadata.
+Publication imports RDM bounds as `ci_source: reported` and labels the
+compact column `Reported CI`. The row and its source declaration must
+agree on any known `ci_level` and `ci_method`. Missing metadata remains
+`unknown`. Regenerate older RDM summaries to recover missing metadata.
+
+- A declared `student_t_two_sided`, legacy `t_95_two_sided` or `percentile`
+  interval requires two finite bounds with `ci_low < ci_high`.
+- Use `not_available` when no interval was available and leave both
+  bounds blank. If a declared method is missing its bounds, recover
+  them from the source before importing.
+- When the method is unknown in both the row and source, supply both
+  finite, increasing bounds if reported, or leave both blank.
+
+The legacy `t_95_two_sided` label implies a 95% confidence level.
 For a reported Student interval, the two bounds must be compatible with
 a symmetric interval about the mean. If both are present, SEM must match
 SD divided by the square root of the count. A known level and either
