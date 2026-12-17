@@ -74,6 +74,7 @@ from research_platform.hpc.slurm import (
     verify_slurm_command,
 )
 
+from . import container_runtime
 from .bootstrap import build_bootstrap_manifest
 from .compute import resolve_resource_plan
 from .config import (
@@ -5766,15 +5767,18 @@ def _handle_hpc_verify_data(args: argparse.Namespace) -> int:
 def _handle_hpc_container_prepare(args: argparse.Namespace) -> int:
     project_name = _resolve_project_name(args.project)
     context = _build_context(project_name, allow_missing_batch=True)
+    try:
+        spec = _resolve_project_container_prepare_spec(
+            context=context,
+            backend_override=getattr(args, "backend", None),
+            image_override=getattr(args, "image", None),
+            source_image_override=getattr(args, "source_image", None),
+        )
+        remote_command = _build_hpc_container_prepare_remote_command(context=context, spec=spec)
+    except ValueError as exc:
+        raise SystemExit(f"Cannot prepare the container: {exc}") from exc
     profile, config_path, role = _load_hpc_profile(args)
     mode = _hpc_profile_mode(role)
-    spec = _resolve_project_container_prepare_spec(
-        context=context,
-        backend_override=getattr(args, "backend", None),
-        image_override=getattr(args, "image", None),
-        source_image_override=getattr(args, "source_image", None),
-    )
-    remote_command = _build_hpc_container_prepare_remote_command(context=context, spec=spec)
     ssh_command = build_ssh_command(profile, mode=mode, remote_command=remote_command, allocate_tty=False)
     print(
         "\n".join(
@@ -9272,9 +9276,9 @@ def _add_hpc_verify_data_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_hpc_container_prepare_args(parser: argparse.ArgumentParser) -> None:
     _add_project_hpc_args(parser)
-    parser.add_argument("--backend", choices=("apptainer", "singularity"), default=None, help="Container backend override.")
-    parser.add_argument("--image", default=None, help="Remote runtime .sif path override.")
-    parser.add_argument("--source-image", default=None, help="Container source image override, for example docker://...")
+    parser.add_argument("--backend", action=_RunSelector, choices=("apptainer", "singularity"), help="Container backend override.")
+    parser.add_argument("--image", action=_RunSelector, help="Remote runtime .sif path override.")
+    parser.add_argument("--source-image", action=_RunSelector, help="Container source image override, for example docker://...")
     parser.add_argument("--execute", action="store_true", help="Run the rendered SSH command.")
 
 
@@ -10856,54 +10860,58 @@ def _resolve_project_container_prepare_spec(
     container = slurm_profile.get("container", {})
     if not isinstance(container, dict):
         container = {}
+    nextflow = slurm_profile.get("nextflow", {})
+    if not isinstance(nextflow, dict):
+        nextflow = {}
+    tool = context.get("preprocessing", {}).get("tool") or context.get("runtime_profile_name")
+    if tool == "deepprep":
+        try:
+            from research_platform.neuro.deepprep.command import resolve_container_profile
+        except ImportError as exc:
+            raise SystemExit("Install research-neuro to resolve the DeepPrep container profile.") from exc
+        container = resolve_container_profile(slurm_profile, mode="slurm")
+        nextflow = container["nextflow"]
 
-    backend = _normalize_optional_cli_value(backend_override)
-    if backend is None:
-        backend = _normalize_optional_cli_value(container.get("backend")) or _normalize_optional_cli_value(
-            slurm_profile.get("execution_backend")
-        )
+    declared_backend = _normalize_optional_cli_value(container.get("backend"))
+    execution_backend = _normalize_optional_cli_value(slurm_profile.get("execution_backend"))
+    if declared_backend and execution_backend and declared_backend != execution_backend:
+        raise ValueError("Set container.backend and execution_backend to the same runtime.")
+    backend = _normalize_optional_cli_value(backend_override) or declared_backend or execution_backend
     if backend not in {"apptainer", "singularity"}:
         raise SystemExit(
             "Project container preparation requires an Apptainer/Singularity runtime profile. "
             "Set compute.tool_profiles.<tool>.slurm.execution_backend to apptainer or singularity."
         )
 
-    raw_image = _normalize_optional_cli_value(resolve_env_value(container.get("image")))
-    image_name = _normalize_sif_name(
-        _normalize_optional_cli_value(resolve_env_value(container.get("image_name")))
-        or f"{context.get('runtime_profile_name') or 'container'}.sif"
-    )
-    image_root = _normalize_optional_cli_value(resolve_env_value(container.get("image_root"))) or "$SCRATCH/containers"
-    runtime_image = _normalize_optional_cli_value(resolve_env_value(image_override))
-    if runtime_image is None:
-        if raw_image and raw_image.startswith("docker://"):
-            runtime_image = _join_remote_path(image_root, image_name)
-        else:
-            runtime_image = raw_image
-    source_image = _normalize_optional_cli_value(resolve_env_value(source_image_override))
-    if source_image is None:
-        source_image = _normalize_optional_cli_value(resolve_env_value(container.get("source_image")))
-    if source_image is None and raw_image and raw_image.startswith("docker://"):
-        source_image = raw_image
+    raw_image = container_runtime.cache_setting(container.get("image"))
+    registry = raw_image if raw_image and raw_image.startswith("docker://") else None
+    configured_path = raw_image
+    if registry:
+        if tool == "deepprep" and container.get("pull_mode") == "never" and image_override is None:
+            raise ValueError("For DeepPrep with pull_mode: never, set container.image to the prepared .sif path.")
+        image_name = container_runtime.image_name(container.get("image_name"))
+        if image_name is None:
+            image_name = container_runtime.image_name(str(context.get("runtime_profile_name") or "container"))
+        image_root = container_runtime.cache_setting(container.get("image_root")) or "$SCRATCH/containers"
+        configured_path = container_runtime.cache_path(image_root, image_name)
+    runtime_image = container_runtime.cache_setting(image_override) or configured_path
+    configured_source = container_runtime.cache_setting(container.get("source_image"))
+    source_image = container_runtime.cache_setting(source_image_override) or configured_source or registry
+    source_changed = len({registry, configured_source, source_image} - {None}) > 1
+    if configured_path and PurePosixPath(runtime_image) == PurePosixPath(configured_path):
+        if source_changed:
+            raise ValueError("Match the configured registry image or choose an independent --image destination.")
+        configured_path = None
 
-    nextflow = slurm_profile.get("nextflow", {})
-    if not isinstance(nextflow, dict):
-        nextflow = {}
-    nextflow_enabled = _normalize_config_bool(
-        nextflow.get("enabled"),
-        default=bool(context.get("runtime_profile_name") == "deepprep"),
-    )
-    nextflow_version = _normalize_optional_cli_value(resolve_env_value(nextflow.get("version"))) or "24.10.3"
-    nextflow_jar_name = (
-        _normalize_optional_cli_value(resolve_env_value(nextflow.get("jar_name")))
-        or f"nextflow-{nextflow_version}-one.jar"
-    )
+    nextflow_enabled = _normalize_config_bool(nextflow.get("enabled"), default=False)
+    nextflow_version = container_runtime.cache_setting(nextflow.get("version")) or "24.10.3"
+    nextflow_jar_name = container_runtime.cache_setting(nextflow.get("jar_name")) or f"nextflow-{nextflow_version}-one.jar"
     nextflow_home = (
-        _normalize_optional_cli_value(resolve_env_value(nextflow.get("host_home") or nextflow.get("home")))
+        container_runtime.cache_setting(nextflow.get("host_home", nextflow.get("home")))
         or "$SCRATCH/deepprep/nextflow"
     )
     nextflow_jar_url = (
-        _normalize_optional_cli_value(resolve_env_value(nextflow.get("jar_url")))
+        container_runtime.cache_setting(nextflow.get("jar_url"))
         or f"https://www.nextflow.io/releases/v{nextflow_version}/{nextflow_jar_name}"
     )
 
@@ -10921,6 +10929,8 @@ def _resolve_project_container_prepare_spec(
         "backend": backend,
         "runtime_image": runtime_image,
         "source_image": source_image,
+        "configured_image": configured_path or "",
+        "source_changed": "true" if source_changed else "false",
         "pull_mode": _normalize_optional_cli_value(container.get("pull_mode")) or "",
         "runtime_profile": str(context.get("runtime_profile_name") or ""),
         "nextflow_enabled": "true" if nextflow_enabled else "false",
@@ -10941,52 +10951,37 @@ def _build_hpc_container_prepare_remote_command(*, context: dict[str, Any], spec
         pre_activate_commands=_normalize_notebook_shell_commands(slurm_config.get("pre_activate_commands")),
         prepare_directories=_resolve_slurm_prepare_directories(slurm_config),
     )
-    backend = spec["backend"]
-    return "\n".join(
-        [
-            "set -euo pipefail",
-            *setup_commands,
-            f"RUNTIME_IMAGE={_double_quoted_remote_shell_value(spec['runtime_image'])}",
-            f"IMAGE_SOURCE={_double_quoted_remote_shell_value(spec['source_image'])}",
-            'IMAGE_ROOT="$(dirname "$RUNTIME_IMAGE")"',
-            'TMP_IMAGE="${RUNTIME_IMAGE}.tmp.$$"',
-            'cleanup(){ rm -f "$TMP_IMAGE" 2>/dev/null || true; }',
-            "trap cleanup EXIT INT TERM",
-            'mkdir -p "$IMAGE_ROOT"',
-            'rm -rf "${RUNTIME_IMAGE}.lock.d"',
-            'if [ ! -s "$RUNTIME_IMAGE" ]; then',
-            f"  {shlex.quote(backend)} pull \"$TMP_IMAGE\" \"$IMAGE_SOURCE\"",
-            '  mv "$TMP_IMAGE" "$RUNTIME_IMAGE"',
-            "fi",
-            'ls -lh "$RUNTIME_IMAGE"',
-            *_build_nextflow_prepare_remote_lines(spec),
-        ]
-    )
+    lines = ["set -euo pipefail", *setup_commands]
+    jar = None
+    if spec.get("nextflow_enabled") == "true":
+        jar = container_runtime.nextflow_jar(
+            spec["nextflow_home"], spec["nextflow_version"], spec["nextflow_jar_name"],
+        )
+    lines.extend(container_runtime.prepare_image(
+        spec["backend"], spec["runtime_image"], spec["source_image"], jar=jar,
+        configured_image=spec.get("configured_image"), source_changed=spec.get("source_changed") == "true",
+    ))
+    lines.append('ls -lh -- "$RUNTIME_IMAGE"')
+    if jar is not None:
+        lines.extend(_build_nextflow_prepare_remote_lines(spec))
+    return "\n".join(lines)
 
 
 def _build_nextflow_prepare_remote_lines(spec: dict[str, str]) -> list[str]:
-    if spec.get("nextflow_enabled") != "true":
-        return []
-    return [
-        f"NEXTFLOW_HOME={_double_quoted_remote_shell_value(spec['nextflow_home'])}",
-        f"NEXTFLOW_VERSION={_double_quoted_remote_shell_value(spec['nextflow_version'])}",
-        f"NEXTFLOW_JAR_NAME={_double_quoted_remote_shell_value(spec['nextflow_jar_name'])}",
-        f"NEXTFLOW_JAR_URL={_double_quoted_remote_shell_value(spec['nextflow_jar_url'])}",
-        'NEXTFLOW_JAR="$NEXTFLOW_HOME/framework/$NEXTFLOW_VERSION/$NEXTFLOW_JAR_NAME"',
-        'TMP_NEXTFLOW_JAR="${NEXTFLOW_JAR}.tmp.$$"',
-        'mkdir -p "$(dirname "$NEXTFLOW_JAR")"',
-        'if [ ! -s "$NEXTFLOW_JAR" ]; then',
-        '  if command -v curl >/dev/null 2>&1; then',
-        '    curl -fL --retry 3 --connect-timeout 30 -o "$TMP_NEXTFLOW_JAR" "$NEXTFLOW_JAR_URL"',
-        '  elif command -v wget >/dev/null 2>&1; then',
-        '    wget -O "$TMP_NEXTFLOW_JAR" "$NEXTFLOW_JAR_URL"',
-        "  else",
-        '    echo "ERROR: curl or wget is required to fetch $NEXTFLOW_JAR_URL" >&2',
-        "    exit 127",
-        "  fi",
-        '  mv "$TMP_NEXTFLOW_JAR" "$NEXTFLOW_JAR"',
+    download = [
+        'if command -v curl >/dev/null 2>&1; then',
+        '  curl -fL --retry 3 --connect-timeout 30 -o "$TMP_NEXTFLOW_JAR" -- "$NEXTFLOW_JAR_URL"',
+        'elif command -v wget >/dev/null 2>&1; then',
+        '  wget -O "$TMP_NEXTFLOW_JAR" -- "$NEXTFLOW_JAR_URL"',
+        "else",
+        '  echo "ERROR: curl or wget is required to fetch $NEXTFLOW_JAR_URL" >&2',
+        "  exit 127",
         "fi",
-        'ls -lh "$NEXTFLOW_JAR"',
+    ]
+    return [
+        f"NEXTFLOW_JAR_URL={container_runtime.shell_setting(spec['nextflow_jar_url'])}",
+        *container_runtime.prepare_file("NEXTFLOW_JAR", "TMP_NEXTFLOW_JAR", download),
+        'ls -lh -- "$NEXTFLOW_JAR"',
     ]
 
 
@@ -11030,18 +11025,6 @@ def _render_hpc_container_prepare_report(
         ]
     )
     return lines
-
-
-def _normalize_sif_name(value: str) -> str:
-    return value if value.endswith(".sif") else f"{value}.sif"
-
-
-def _join_remote_path(root: str, leaf: str) -> str:
-    return f"{root.rstrip('/')}/{leaf}" if root.rstrip("/") else leaf
-
-
-def _double_quoted_remote_shell_value(value: str) -> str:
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def _read_preprocessing_table(

@@ -41,6 +41,163 @@ class DeepPrepScopeTests(unittest.TestCase):
             command_script_path=self.root / "commands.sh",
         )
 
+    def test_mounts_home_and_nextflow_keep_literal_paths(self):
+        output = "out # $trial 'a' \"b\""
+        self.manifest["execution"]["output_dir"] = output
+        self.manifest["tool"]["inputs"]["fs_license_file"] = "license $trial"
+        for backend in ("docker", "apptainer", "singularity"):
+            with self.subTest(backend=backend):
+                profile = {"execution_backend": backend}
+                self.manifest["tool"]["runtime_profile"] = {"config": {"local": profile}}
+                plan = self.plan()
+                step, = plan["steps"]
+                argv = step["command"]
+                flag = "-v"
+                if backend != "docker":
+                    shell = argv[-1]
+                    work = Path(step["output_dir"]) / "WorkDir"
+                    self.assertIn(f"DEEPPREP_HOME_HOST={shlex.quote(str(work / 'home'))}", shell)
+                    target = work / "nextflow/framework/24.10.3/nextflow-24.10.3-one.jar"
+                    self.assertIn(f"NEXTFLOW_JAR_TARGET={shlex.quote(str(target))}", shell)
+                    self.assertIn("os.link(", shell)
+                    self.assertNotIn('cp "$NEXTFLOW_JAR_SOURCE" "$NEXTFLOW_JAR_TARGET"', shell)
+                    self.assertIn("os.link(", plan["container_prep"]["command"][-1])
+                    argv, flag = shlex.split(shell.splitlines()[-1]), "--bind"
+                self.assertEqual([argv[i + 1] for i, arg in enumerate(argv) if arg == flag], [
+                    f"{self.raw}:/input:ro", f"{step['output_dir']}:/output",
+                    f"{self.root}/license $trial:/fs_license.txt:ro",
+                ])
+
+    def test_rejects_unsafe_paths_before_plan_writes(self):
+        self.manifest["execution"]["mode"] = "slurm"
+        for block, key, value in (
+            ("container", "image_name", "../outside"), ("container", "image_root", "$SCRATCH/../x"),
+            ("nextflow", "version", ".."), ("nextflow", "jar_name", "/other.jar"),
+            ("nextflow", "jar_name", "x\n"), ("nextflow", "host_home", "$(touch x)"),
+        ):
+            with self.subTest(key=key, value=value):
+                profile = {block: {key: value}}
+                self.manifest["tool"]["runtime_profile"] = {"config": {"slurm": profile}}
+                with self.assertRaises(ValueError):
+                    self.plan()
+                self.assertFalse((self.root / "plan.json").exists())
+                self.assertFalse((self.root / "out").exists())
+
+    def test_site_paths_remain_explicit_and_jar_directory_cannot_redirect_writes(self):
+        profile = {
+            "execution_backend": "singularity", "container": {"image": "$IMAGE", "pull_mode": "never"},
+            "nextflow": {"host_home": "${HOME_DIR:-$SCRATCH/site}"},
+        }
+        self.manifest["tool"]["runtime_profile"] = {"config": {"local": profile}}
+        plan = self.plan()
+        self.assertIsNone(plan["container_prep"])
+        step, = plan["steps"]
+        self.assertIn('RUNTIME_IMAGE="$IMAGE"', step["command"][-1])
+        self.assertIn('NEXTFLOW_JAR_SOURCE="${HOME_DIR:-$SCRATCH/site}/framework/', step["command"][-1])
+        framework = Path(step["output_dir"]) / "WorkDir/nextflow/framework"
+        framework.symlink_to(self.raw, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            self.plan()
+
+    def test_writable_output_cannot_expose_license(self):
+        license_file = self.root / "out/deepprep_units/sub-001-A+B/license"
+        alias = self.root / "link"
+        alias.symlink_to(license_file)
+        for backend in ("docker", "apptainer", "singularity"):
+            profile = {"execution_backend": backend}
+            self.manifest["tool"]["runtime_profile"] = {"config": {"local": profile}}
+            for path in (license_file, alias):
+                self.manifest["tool"]["inputs"]["fs_license_file"] = str(path)
+                with self.subTest(backend=backend, path=path), self.assertRaisesRegex(ValueError, "mount"):
+                    self.plan()
+        self.assertFalse((self.root / "out").exists())
+
+    def test_job_paths_checked_before_image_pull_and_jar_copy(self):
+        profile = {
+            "execution_backend": "singularity",
+            "container": {"image_root": "$IMG/framework/v", "image_name": "cached.sif"},
+            "nextflow": {"host_home": "$JARS", "version": "v", "jar_name": "cached.sif"},
+        }
+        self.manifest["tool"]["runtime_profile"] = {"config": {"local": profile}}
+        plan = self.plan()
+        prep = plan["container_prep"]["command"][-1]
+        self.assertIn("$JARS/framework/v/cached.sif", prep)
+        self.assertIn(plan["output_data_root"], prep)
+        self.assertLess(prep.index("os.path.commonpath"), prep.index("singularity pull"))
+        self.assertLess(prep.index("Choose distinct cache files"), prep.index("singularity pull"))
+        run = plan["steps"][0]["command"][-1]
+        self.assertLess(run.index("os.path.abspath"), run.index("cp --"))
+        profile["nextflow"]["host_home"] = "$IMG"
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            self.plan()
+        profile["nextflow"]["host_home"] = plan["output_data_root"]
+        with self.assertRaisesRegex(ValueError, "unit output tree"):
+            self.plan()
+
+    def test_prestaged_files_stay_outside_writable_units(self):
+        managed = self.root / "out/deepprep_units/sub-001-A+B"
+        for mode in ("never", "if_missing"):
+            for enabled in (False, True):
+                profile = {
+                    "execution_backend": "apptainer",
+                    "container": {"image": str(managed / "image.sif"), "pull_mode": mode},
+                    "nextflow": {"enabled": enabled, "host_home": "$JARS"},
+                }
+                self.manifest["tool"]["runtime_profile"] = {"config": {"local": profile}}
+                with self.subTest(mode=mode, enabled=enabled), self.assertRaisesRegex(ValueError, "unit output tree"):
+                    self.plan()
+                if enabled:
+                    profile["container"]["image"] = "$SITE/image.sif"
+                    profile["nextflow"]["host_home"] = str(managed / "other-cache")
+                    with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "unit output tree"):
+                        self.plan()
+        self.assertFalse((self.root / "out").exists())
+
+    def test_prestaged_path_recheck_with_and_without_nextflow(self):
+        for enabled in (False, True):
+            profile = {
+                "execution_backend": "singularity",
+                "container": {"image": "$IMAGE", "pull_mode": "never"},
+                "nextflow": {"enabled": enabled, "host_home": "$JARS"},
+            }
+            self.manifest["tool"]["runtime_profile"] = {"config": {"local": profile}}
+            with self.subTest(enabled=enabled):
+                plan = self.plan()
+                self.assertIsNone(plan["container_prep"])
+                shell = plan["steps"][0]["command"][-1]
+                self.assertIn(plan["output_data_root"], shell)
+                self.assertLess(shell.index("os.path.commonpath"), shell.index("exec singularity"))
+                self.assertLess(shell.index('"$RUNTIME_IMAGE" == *://*'), shell.index("exec singularity"))
+                if enabled:
+                    self.assertLess(shell.index("os.path.commonpath"), shell.index("cp --"))
+                    self.assertIn('"$RUNTIME_IMAGE" "$NEXTFLOW_JAR_SOURCE" "$NEXTFLOW_JAR_TARGET"', shell)
+                else:
+                    self.assertNotIn("NEXTFLOW_JAR", shell)
+
+    def test_registry_never_requires_a_prestaged_apptainer_image(self):
+        for backend in ("apptainer", "singularity"):
+            for uri in ("oras://demo:1", "docker://demo:1"):
+                profile = {"execution_backend": backend, "container": {"image": uri, "pull_mode": "never"}}
+                self.manifest["tool"]["runtime_profile"] = {"config": {"local": profile}}
+                with self.subTest(backend=backend, uri=uri), self.assertRaisesRegex(ValueError, "sif"):
+                    self.plan()
+        profile["execution_backend"] = "docker"
+        self.assertIn("demo:1", self.plan()["steps"][0]["command"])
+
+    def test_deepprep_refuses_conflicting_cache_settings_before_planning(self):
+        self.manifest["execution"]["mode"] = "slurm"
+        for profile in (
+            {"execution_backend": "singularity", "container": {"backend": "apptainer"}},
+            {"container": {"image": "docker://demo:2", "source_image": "docker://demo:1"}},
+            {"nextflow": {"container_home": "/output/other"}},
+            {"environment": {"NXF_HOME": "/output/other"}},
+            {"nextflow": {"enabled": "maybe"}},
+        ):
+            self.manifest["tool"]["runtime_profile"] = {"config": {"slurm": profile}}
+            with self.subTest(profile=profile), self.assertRaises(ValueError):
+                self.plan()
+        self.assertFalse((self.root / "out").exists())
+
     def test_command_labels_survive_both_backends(self):
         for mode in ("local", "slurm"):
             self.manifest["execution"]["mode"] = mode

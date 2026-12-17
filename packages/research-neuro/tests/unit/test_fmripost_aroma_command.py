@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 import tempfile
 import unittest
@@ -51,6 +52,46 @@ class AcquisitionTests(unittest.TestCase):
 
     def plan(self, **kwargs):
         return build_batch_runtime_plan(**(self.options | kwargs))
+
+    def test_declared_mount_modes_survive_container_rendering(self):
+        self.add("task-A")
+        cache = self.raw.parent / "Template # $trial 'a' \"b\""
+        for backend in ("docker", "apptainer", "singularity"):
+            with self.subTest(backend=backend):
+                command = self.plan(backend=backend, templateflow_home=cache)["steps"][0]["command"]
+                argv, flag = (command, "-v") if backend == "docker" else (shlex.split(command[-1]), "--bind")
+                self.assertEqual([argv[i + 1] for i, arg in enumerate(argv) if arg == flag], [
+                    f"{self.raw}:/data:ro", f"{self.der}:/derivatives/fmriprep:ro",
+                    f"{self.output}/fmripost_aroma:/out", f"{self.options['work_root']}:/work",
+                    f"{self.filters}:/filters:ro", f"{cache}:/templateflow",
+                ])
+
+    def test_bad_mounts_and_image_paths_precede_filters(self):
+        self.add("task-A")
+        for backend in ("docker", "apptainer", "singularity"):
+            options = [{"derivative_name": "a:b"}]
+            if backend != "docker":
+                options.extend([{"templateflow_home": self.raw.parent / "a,b"},
+                                {"container_image_name": "/escaped.sif"}, {"container_image_root": "../other"}])
+            for choice in options:
+                with self.subTest(backend=backend, choice=choice), self.assertRaises(ValueError):
+                    self.plan(backend=backend, **choice)
+                self.assertFalse(self.filters.exists())
+
+    def test_writable_mounts_cannot_overlap_input_or_filter_trees(self):
+        self.add("task-A")
+        alias = self.raw.parent / "link"
+        alias.symlink_to(self.der, target_is_directory=True)
+        for backend in ("docker", "apptainer", "singularity"):
+            for choice in (
+                {"templateflow_home": self.raw}, {"templateflow_home": alias},
+                {"templateflow_home": self.func}, {"work_root": self.raw.parent},
+                {"work_root": self.raw / "sub-A/func"}, {"work_root": self.filters},
+                {"templateflow_home": self.filters / "sub"},
+            ):
+                with self.subTest(backend=backend, choice=choice), self.assertRaisesRegex(ValueError, "mount"):
+                    self.plan(backend=backend, **choice)
+        self.assertFalse(self.output.exists())
 
     def test_execution_requires_selected_raw_func(self):
         self.add("task-A_run-01", raw=False)
@@ -104,6 +145,26 @@ class AcquisitionTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in scan.call_args_list], [self.der, self.raw])
         self.assertEqual(plan["steps"][0]["bids_filter"], {"task": ["query"], "run": ["01", "03"]})
         self.assertEqual(plan["units"][0]["unit_id"], "A")
+
+    def test_distinct_groups_share_one_checked_mount_list(self):
+        from research_platform.neuro.fmripost_aroma import command
+
+        self.add("task-A")
+        self.add("task-B")
+        for backend in ("docker", "apptainer", "singularity"):
+            with (
+                self.subTest(backend=backend),
+                patch.object(command, "mount_arguments", wraps=command.mount_arguments) as mounts,
+            ):
+                first, second = self.plan(backend=backend)["steps"]
+                mounts.assert_called_once()
+                self.assertNotEqual(first["bids_filter_file"], second["bids_filter_file"])
+                for step in (first, second):
+                    argv = step["command"]
+                    if backend != "docker":
+                        argv = shlex.split(argv[-1])
+                    self.assertIn(str(self.filters) + ":/filters:ro", argv)
+                    self.assertIn("/filters/" + Path(step["bids_filter_file"]).name, argv)
 
     def test_query_in_subject_does_not_enter_filter(self):
         for path in (self.add("task-rest"), next(self.func.glob("*.nii.gz"))):
@@ -448,7 +509,8 @@ class FmripostAromaCommandTests(unittest.TestCase):
             self.assertEqual(prep_command[:2], ["bash", "-lc"])
             self.assertIn('export APPTAINER_TMPDIR="${APPTAINER_TMPDIR:-${SLURM_TMPDIR:-$SCRATCH/apptainer-tmp}}"', prep_command[2])
             self.assertIn('apptainer pull "$TMP_IMAGE" "$IMAGE_SOURCE"', prep_command[2])
-            self.assertIn('rm -rf "${RUNTIME_IMAGE}.lock.d"', prep_command[2])
+            self.assertIn("os.link(", prep_command[2])
+            self.assertNotIn(".lock.d", prep_command[2])
             command = plan["steps"][0]["command"]
             self.assertEqual(command[:2], ["bash", "-lc"])
             self.assertNotIn("apptainer pull", command[2])

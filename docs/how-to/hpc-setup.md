@@ -118,7 +118,7 @@ Operational notes:
 - Local validation remains lenient when an analysis external root's `remote_root` env var is unset, but `rp run slurm analysis bids` and `rp run submit analysis bids` fail early if a selected external analysis root outside the workspace has no remote destination.
 - FEAT-backed `analysis bids` runs can now use `compute.tool_profiles.<profile>.{local,slurm}.execution_backend` with `native`, `apptainer`, or `singularity`.
 - Newly scaffolded `rp project init bids-analysis --tool feat` projects now get a container-ready `compute.tool_profiles.fsl` by default, while cluster-specific module loading still stays in base `compute.slurm.modules` / `compute.slurm.pre_activate_commands` and optional `WORKSPACE.yaml hpc.runtime_defaults`.
-- When the selected FSL runtime profile uses a container backend and `container.image` is a `docker://...` URI with `pull_mode: if_missing`, the FEAT runtime materializes the `.sif` automatically during unit execution and reuses it on later runs.
+- When the selected FSL runtime profile uses a container backend and `container.image` is a `docker://...` URI with `pull_mode: if_missing`, FEAT prepares the `.sif` before running the selected units.
 - Containerized FEAT units automatically identity-bind the workspace root, dataset root, derivative root, selected analysis external input roots, and run output root, so the normal HPC flow does not require hand-maintained bind lists or FEAT-specific path rewriting.
 - Non-interactive FEAT execution is headless by default in the FSL layer, so HPC runs do not try to open a browser while still producing normal FEAT reports.
 - Layer A still runs when unrelated project validation issues are present.
@@ -140,6 +140,37 @@ Operational notes:
 - Runtime planning artifacts stay in `artifacts/runs/<run_id>/outputs/`; adapter metadata chooses tool-specific plan and command-script filenames.
 - Apptainer-backed preprocessing runs materialize shared container images through a one-time workflow-managed prep step before subject-level fan-out.
 - Publish-back remains planning-only in this pass.
+
+### Container cache requirements
+
+For DeepPrep, fMRIPost-AROMA and FEAT image preparation, use a trusted,
+stable cache directory on the execution host. The generated commands need
+Bash, `mktemp -d`, Python 3 (`python3`) and a filesystem that supports hard
+links within each destination directory. The same requirements apply to
+Nextflow jar staging, including the copy into the DeepPrep work directory.
+
+Set `container.image_root` to a directory and `container.image_name` to one
+literal filename. Put subdirectories and site variables such as `$CACHE_ROOT`
+or `${ROOT:-$CACHE_ROOT/site}` in the root. Avoid `..` components. Choose
+site variable names distinct from `RUNTIME_IMAGE`, `CONFIGURED_IMAGE`,
+`NEXTFLOW_JAR` and `IMAGE_SOURCE`, including in defaults. To use an
+existing image directly, specify its path in `container.image` with
+`pull_mode: never`. For login-node preparation, supply each override
+(`--backend`, `--image`, `--source-image`) at most once. Use a file path
+for `--image` and a registry URI for `--source-image`. Even with an existing
+DeepPrep image, retain `container.source_image` or supply `--source-image`
+when preparing the Nextflow jar.
+
+Use the same DeepPrep SLURM profile and site variable values on the preparation
+and compute hosts. Keep `container.backend` consistent with `execution_backend`.
+An override names a separate preparation request and leaves the job profile
+unchanged. Choose a new image destination when changing the registry source.
+Keep the image and shared jar outside the managed per-unit output tree.
+
+Preparation reuses an existing nonempty regular file. Check the version
+and integrity separately. Use distinct destinations for different sources
+and [review cache errors](hpc-troubleshooting.md#container-prep-takes-a-long-time)
+before retrying.
 
 ### Choose a BIDS workflow for a batch
 

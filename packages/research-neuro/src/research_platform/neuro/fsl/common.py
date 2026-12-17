@@ -163,10 +163,12 @@ def resolve_fsl_runtime_backend(profile_config: Mapping[str, Any], *, mode: str)
         supported = ", ".join(sorted(_SUPPORTED_FSL_PULL_MODES))
         raise ValueError(f"Unsupported FSL container pull_mode {pull_mode!r}. Expected one of: {supported}.")
 
-    image_name = _normalize_image_name(_optional_text(container_block.get("image_name")))
+    from research_platform.core import container_runtime as cache
+
+    image_name = cache.image_name(container_block.get("image_name"))
     if image.startswith("docker://") and pull_mode == "if_missing" and image_name is None:
         image_name = _derive_container_image_name(image)
-    image_root = _optional_text(container_block.get("image_root"))
+    image_root = cache.cache_setting(container_block.get("image_root"))
     if image.startswith("docker://") and pull_mode == "if_missing" and image_root is None:
         raise ValueError(
             f"FSL {mode} container.image_root is required when container.image is a docker URI and pull_mode=if_missing."
@@ -254,11 +256,13 @@ def resolve_fsl_container_runtime_image(container: FslContainerSpec) -> dict[str
     requires_pull = False
 
     if image_reference.startswith("docker://") and container.pull_mode == "if_missing":
-        image_name = _normalize_image_name(container.image_name) or _derive_container_image_name(image_reference)
+        from research_platform.core import container_runtime as cache
+
+        image_name = cache.image_name(container.image_name) or _derive_container_image_name(image_reference)
         image_root = container.image_root
         if image_root is None:
             raise ValueError("container.image_root is required when materializing a docker:// FSL image.")
-        runtime_image = _join_runtime_path(image_root, image_name)
+        runtime_image = cache.cache_path(image_root, image_name)
         requires_pull = True
 
     return {
@@ -300,6 +304,8 @@ def build_fsl_container_prepare_and_exec_shell(
     env: Mapping[str, Any] | None,
     command: Sequence[str],
 ) -> str:
+    from research_platform.core import container_runtime as cache
+
     image_details = resolve_fsl_container_runtime_image(container)
     exec_shell = _build_fsl_container_exec_shell(
         backend=backend,
@@ -309,44 +315,13 @@ def build_fsl_container_prepare_and_exec_shell(
         command=command,
     )
 
-    image_root = container.image_root or ""
-    image_path = str(image_details["runtime_image"])
-    image_source = str(image_details["image_reference"])
-    lines = [
-        "set -euo pipefail",
-        f"RUNTIME_IMAGE={_double_quoted_shell_value(image_path)}",
-    ]
-    if not image_details["requires_pull"]:
-        lines.append(exec_shell)
-        return "\n".join(lines)
-
-    lines.extend(
-        [
-            f"IMAGE_ROOT={_double_quoted_shell_value(image_root)}",
-            f"IMAGE_SOURCE={_double_quoted_shell_value(image_source)}",
-            'LOCK_DIR="${RUNTIME_IMAGE}.lock.d"',
-            'TMP_IMAGE="${RUNTIME_IMAGE}.tmp.$$"',
-            'cleanup(){',
-            '  if [ -n "${LOCK_DIR:-}" ]; then',
-            '    rmdir "$LOCK_DIR" 2>/dev/null || true',
-            "  fi",
-            '  if [ -n "${TMP_IMAGE:-}" ] && [ -f "$TMP_IMAGE" ]; then',
-            '    rm -f "$TMP_IMAGE"',
-            "  fi",
-            "}",
-            "trap cleanup EXIT INT TERM",
-            'mkdir -p "$IMAGE_ROOT"',
-            'while ! mkdir "$LOCK_DIR" 2>/dev/null; do',
-            "  sleep 1",
-            "done",
-            'if [ ! -s "$RUNTIME_IMAGE" ]; then',
-            f"  {shlex.quote(backend)} pull \"$TMP_IMAGE\" \"$IMAGE_SOURCE\"",
-            '  mv "$TMP_IMAGE" "$RUNTIME_IMAGE"',
-            "fi",
-            exec_shell,
-        ]
-    )
-    return "\n".join(lines)
+    image_path = image_details["runtime_image"]
+    lines = ["set -euo pipefail"]
+    if image_details["requires_pull"]:
+        lines.extend(cache.prepare_image(backend, image_path, image_details["image_reference"]))
+    else:
+        lines.append(f"RUNTIME_IMAGE={cache.shell_setting(image_path)}")
+    return "\n".join([*lines, exec_shell])
 
 
 def build_fsl_container_prepare_shell(
@@ -361,29 +336,16 @@ def build_fsl_container_prepare_shell(
     if not image_details["requires_pull"]:
         return "set -euo pipefail\nexit 0"
 
-    image_root = container.image_root or ""
-    image_path = str(image_details["runtime_image"])
-    image_source = str(image_details["image_reference"])
-    lines = [
+    from research_platform.core import container_runtime as cache
+
+    return "\n".join([
         "set -euo pipefail",
         f'export APPTAINER_CACHEDIR="${{APPTAINER_CACHEDIR:-{DEFAULT_FSL_APPTAINER_CACHE_DIR}}}"',
         f'export APPTAINER_TMPDIR="${{APPTAINER_TMPDIR:-{DEFAULT_FSL_APPTAINER_TMPDIR}}}"',
         'export TMPDIR="${TMPDIR:-$APPTAINER_TMPDIR}"',
-        f"RUNTIME_IMAGE={_double_quoted_shell_value(image_path)}",
-        f"IMAGE_SOURCE={_double_quoted_shell_value(image_source)}",
-        f"IMAGE_ROOT={_double_quoted_shell_value(image_root)}",
-        'TMP_IMAGE="${RUNTIME_IMAGE}.tmp.$$"',
-        'mkdir -p "$IMAGE_ROOT" "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR"',
-        'if [ -s "$RUNTIME_IMAGE" ]; then',
-        "  exit 0",
-        "fi",
-        'rm -rf "${RUNTIME_IMAGE}.lock.d"',
-        'rm -f "${RUNTIME_IMAGE}"',
-        'rm -f "${RUNTIME_IMAGE}.tmp."*',
-        f'{shlex.quote(backend)} pull "$TMP_IMAGE" "$IMAGE_SOURCE"',
-        'mv "$TMP_IMAGE" "$RUNTIME_IMAGE"',
-    ]
-    return "\n".join(lines)
+        'mkdir -p -- "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR"',
+        *cache.prepare_image(backend, image_details["runtime_image"], image_details["image_reference"]),
+    ])
 
 
 def _resolve_optional_manifest_path(workspace_root: Path, value: Any) -> Path | None:
@@ -403,12 +365,6 @@ def _normalize_environment(value: Any) -> dict[str, str]:
     }
 
 
-def _normalize_image_name(value: str | None) -> str | None:
-    if value is None:
-        return None
-    return value if value.endswith(".sif") else f"{value}.sif"
-
-
 def _derive_container_image_name(image_reference: str) -> str:
     sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", image_reference.removeprefix("docker://")).strip("-")
     if not sanitized:
@@ -426,10 +382,6 @@ def _current_process_env(name: str) -> str | None:
     return normalized or None
 
 
-def _join_runtime_path(root: str, leaf: str) -> str:
-    return f"{root.rstrip('/')}/{leaf}" if root.rstrip("/") else leaf
-
-
 def _build_fsl_container_exec_shell(
     *,
     backend: str,
@@ -445,11 +397,6 @@ def _build_fsl_container_exec_shell(
     bind_part = "".join(f" --bind {shlex.quote(f'{root}:{root}')}" for root in bind_roots)
     command_part = " ".join(shlex.quote(str(part)) for part in command)
     return f"exec {shlex.quote(backend)} exec --cleanenv{env_part}{bind_part} {runtime_image_variable} {command_part}"
-
-
-def _double_quoted_shell_value(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`")
-    return f'"{escaped}"'
 
 
 def _dedupe_bind_roots(paths: Sequence[Path]) -> list[Path]:

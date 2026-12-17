@@ -120,14 +120,35 @@ can still use field maps during [per-series processing](https://github.com/pBFSL
 with `bold_sdc: false`. Requesting correction does not establish that
 correction was applied. Use a separately validated workflow if you need it disabled.
 
-If compute nodes cannot pull images or the Nextflow launcher, pre-stage them from a node with network
-access using the configured remote container and cache roots:
+For DeepPrep, the Apptainer and Singularity backends enable Nextflow
+staging by default. Prepare the jar before launching jobs. Setting
+`nextflow.enabled: false` skips both the preparation download and the
+per-unit copy. Check that your runtime can supply Nextflow in that case.
+
+Use a separate `nextflow.host_home` and give `nextflow.version` and
+`nextflow.jar_name` one literal path component each. Leave
+`nextflow.container_home` and `NXF_HOME` at `/output/WorkDir/nextflow`.
+Keep shared caches outside the managed unit output tree. Choose matching
+registry sources and site paths on both hosts. With `pull_mode: never`,
+Apptainer and Singularity require a pre-staged image path such as a
+`.sif` file in `container.image`. Keep its registry URI in
+`container.source_image` or pass `--source-image` for jar preparation.
+Docker can use a registry image directly.
+
+Check the [cache requirements](hpc-setup.md#container-cache-requirements) on the
+preparation and compute hosts. The preparation host needs network access
+and `curl` or `wget` for a missing jar. Both hosts need Python 3 for
+path checks, including compute jobs with pre-staged images. When overriding
+the image destination, define the original profile's path variables on
+the preparation host too. Preview the command first.
 
 ```bash
 rp hpc container prepare --project "$PROJECT"
 ```
 
-Review the rendered remote command and destination, then authorize the preparation explicitly:
+Review both destinations and the configured sources. Existing nonempty
+regular files are reused without a checksum check. Authorize the remote
+preparation only after checking site policy and the versions.
 
 ```bash
 rp hpc container prepare --project "$PROJECT" --execute

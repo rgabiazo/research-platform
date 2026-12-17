@@ -10,9 +10,11 @@ import stat
 import sys
 from typing import Any, Mapping, Sequence
 
+from research_platform.core import container_runtime as cache
 from research_platform.core.bids_batches import read_runtime_table
 from research_platform.core.config import resolve_env_value
 
+from .._container import apptainer_options, docker_command, mount_arguments
 from .scope import option_enabled, resolve_scope, runtime_units as _runtime_units_from_rows
 from .selection import inventory
 
@@ -84,6 +86,8 @@ def build_runtime_plan(
         image_root=runtime_backend["image_root"],
         image_name=runtime_backend["image_name"],
         marker_root=unit_marker_root,
+        nextflow=runtime_backend["nextflow"],
+        output_data_root=output_data_root,
     )
     execution_image = runtime_backend["image"]
     execution_pull_mode = runtime_backend["pull_mode"]
@@ -263,43 +267,73 @@ def _resolve_runtime_backend(manifest: Mapping[str, Any]) -> dict[str, Any]:
     profile_block = config.get("slurm" if mode == "slurm" else "local", {}) if isinstance(config, Mapping) else {}
     if not isinstance(profile_block, Mapping):
         profile_block = {}
+    profile = resolve_container_profile(profile_block, mode=mode)
+    if profile["image"].startswith("docker://") and profile["source_image"] not in (None, profile["image"]):
+        raise ValueError("Use the same DeepPrep registry URI for container.image and container.source_image.")
+    profile["environment"] = _resolve_environment(profile_block.get("environment"))
+    return profile
+
+
+def resolve_container_profile(profile_block: Mapping[str, Any], *, mode: str) -> dict[str, Any]:
+    """Use the same DeepPrep image and Nextflow settings for preparation and execution."""
+    container_block = profile_block.get("container", {})
+    if not isinstance(container_block, Mapping):
+        raise ValueError("DeepPrep container must be a mapping.")
     backend = _optional_value(profile_block.get("execution_backend"))
-    if backend is None:
-        backend = DEFAULT_HPC_BACKEND if mode == "slurm" else DEFAULT_LOCAL_BACKEND
+    declared = _optional_value(container_block.get("backend"))
+    if backend and declared and declared != backend:
+        raise ValueError("DeepPrep container.backend and execution_backend must agree.")
+    backend = backend or declared or (DEFAULT_HPC_BACKEND if mode == "slurm" else DEFAULT_LOCAL_BACKEND)
     if backend not in _SUPPORTED_BACKENDS:
         supported = ", ".join(sorted(_SUPPORTED_BACKENDS))
         raise ValueError(f"Unsupported DeepPrep execution backend {backend!r}. Expected one of: {supported}.")
 
-    container_block = profile_block.get("container", {}) if isinstance(profile_block.get("container", {}), Mapping) else {}
-    image = _resolve_config_text(container_block.get("image")) or _resolve_config_text(profile_block.get("image")) or DEFAULT_IMAGE
-    pull_mode = _resolve_config_text(container_block.get("pull_mode")) or DEFAULT_APPTAINER_PULL_MODE
-    image_root = _resolve_config_text(container_block.get("image_root")) or DEFAULT_APPTAINER_IMAGE_ROOT
-    image_name = _normalize_image_name(_resolve_config_text(container_block.get("image_name")) or DEFAULT_APPTAINER_IMAGE_NAME)
-    environment = _resolve_environment(profile_block.get("environment"))
+    image_setting = _resolve_config_text if backend == "docker" else cache.cache_setting
+    image = image_setting(container_block.get("image")) or image_setting(profile_block.get("image")) or DEFAULT_IMAGE
+    source = cache.cache_setting(container_block.get("source_image"))
+    if backend != "docker":
+        image = _normalize_apptainer_image_reference(image)
+    name = cache.image_name(container_block.get("image_name"))
+    if name is None:
+        name = DEFAULT_APPTAINER_IMAGE_NAME if image == DEFAULT_IMAGE else _derive_container_image_name(image)
     nextflow = _resolve_nextflow_config(profile_block.get("nextflow"), backend=backend)
+    if nextflow["enabled"] == "true":
+        environment = profile_block.get("environment", {})
+        homes = [nextflow["container_home"]]
+        if isinstance(environment, Mapping):
+            homes.extend(v for k, v in environment.items() if str(k).strip() == "NXF_HOME")
+        if any(home != DEFAULT_NEXTFLOW_CONTAINER_HOME for home in homes):
+            raise ValueError(
+                f"Nextflow staging requires NXF_HOME and nextflow.container_home to use {DEFAULT_NEXTFLOW_CONTAINER_HOME}."
+            )
     return {
         "backend": backend,
         "image": image,
-        "pull_mode": pull_mode,
-        "image_root": image_root,
-        "image_name": image_name,
-        "environment": environment,
+        "source_image": source,
+        "pull_mode": _normalize_pull_mode(container_block.get("pull_mode") or DEFAULT_APPTAINER_PULL_MODE),
+        "image_root": cache.cache_setting(container_block.get("image_root")) or DEFAULT_APPTAINER_IMAGE_ROOT,
+        "image_name": name,
         "nextflow": nextflow,
     }
 
 
 def _resolve_nextflow_config(value: Any, *, backend: str) -> dict[str, str]:
-    payload = value if isinstance(value, Mapping) else {}
-    enabled = option_enabled(payload.get("enabled"), default=backend in {"apptainer", "singularity"})
-    version = _resolve_config_text(payload.get("version")) or DEFAULT_NEXTFLOW_VERSION
-    jar_name = _resolve_config_text(payload.get("jar_name")) or f"nextflow-{version}-one.jar"
+    if value is not None and not isinstance(value, Mapping):
+        raise ValueError("DeepPrep nextflow must be a mapping.")
+    payload = value or {}
+    setting = payload.get("enabled")
+    if setting is not None and str(setting).strip().lower() not in {"true", "1", "on", "yes", "false", "0", "off", "no"}:
+        raise ValueError("Set nextflow.enabled to true or false.")
+    enabled = option_enabled(setting, default=backend in {"apptainer", "singularity"})
+    version = cache.cache_setting(payload.get("version")) or DEFAULT_NEXTFLOW_VERSION
+    jar_name = cache.cache_setting(payload.get("jar_name")) or f"nextflow-{version}-one.jar"
     return {
         "enabled": "true" if enabled else "false",
         "version": version,
-        "host_home": _resolve_config_text(payload.get("host_home") or payload.get("home")) or DEFAULT_NEXTFLOW_HOST_HOME,
-        "container_home": _resolve_config_text(payload.get("container_home")) or DEFAULT_NEXTFLOW_CONTAINER_HOME,
+        "host_home": cache.cache_setting(payload.get("host_home", payload.get("home"))) or DEFAULT_NEXTFLOW_HOST_HOME,
+        "container_home": cache.cache_setting(payload.get("container_home")) or DEFAULT_NEXTFLOW_CONTAINER_HOME,
         "jar_name": jar_name,
-        "jar_url": _resolve_config_text(payload.get("jar_url")) or f"https://www.nextflow.io/releases/v{version}/{jar_name}",
+        "jar_url": cache.cache_setting(payload.get("jar_url")) or f"https://www.nextflow.io/releases/v{version}/{jar_name}",
     }
 
 
@@ -439,13 +473,15 @@ def _build_container_command(
         tool_options=tool_options,
         resources=resources,
     )
-    mounts = [
+    mounts = mount_arguments([
         (raw_bids_root, "/input", True),
         (output_root, "/output", False),
         (fs_license_file, "/fs_license.txt", True),
-    ]
+    ], backend=backend)
     if backend == "docker":
-        return _docker_command(image_reference=_docker_image_reference(image_reference), env=env, mounts=mounts, container_args=container_args)
+        return docker_command(
+            image_reference=_docker_image_reference(image_reference), env=env, mounts=mounts, container_args=container_args,
+        )
     if backend in {"apptainer", "singularity"}:
         return _apptainer_command(
             backend=backend,
@@ -456,7 +492,7 @@ def _build_container_command(
             pull_mode=pull_mode,
             image_root=image_root,
             image_name=image_name,
-            home_host=output_root / "WorkDir" / "home",
+            unit_output_root=output_root,
             nextflow=_nextflow_runtime_paths(nextflow=nextflow, unit_output_root=output_root),
         )
     raise ValueError(f"Unsupported DeepPrep backend: {backend}")
@@ -502,35 +538,17 @@ def _deepprep_args(
     return args
 
 
-def _docker_command(
-    *,
-    image_reference: str,
-    env: Mapping[str, str],
-    mounts: Sequence[tuple[Path, str, bool]],
-    container_args: Sequence[str],
-) -> list[str]:
-    command = ["docker", "run", "--rm"]
-    for key, value in env.items():
-        command.extend(["-e", f"{key}={value}"])
-    for host_path, container_path, read_only in mounts:
-        suffix = ":ro" if read_only else ""
-        command.extend(["-v", f"{host_path}:{container_path}{suffix}"])
-    command.append(image_reference)
-    command.extend(container_args)
-    return command
-
-
 def _apptainer_command(
     *,
     backend: str,
     image_reference: str,
     env: Mapping[str, str],
-    mounts: Sequence[tuple[Path, str, bool]],
+    mounts: Sequence[str],
     container_args: Sequence[str],
     pull_mode: str,
     image_root: str,
     image_name: str,
-    home_host: Path,
+    unit_output_root: Path,
     nextflow: Mapping[str, str],
 ) -> list[str]:
     image_details = _resolve_apptainer_runtime_image(
@@ -545,7 +563,8 @@ def _apptainer_command(
         mounts=mounts,
         container_args=container_args,
         runtime_image=str(image_details["runtime_image"]),
-        home_host=home_host,
+        require_file=pull_mode == "never",
+        unit_output_root=unit_output_root,
         nextflow_jar_source=nextflow.get("jar_source", ""),
         nextflow_jar_target=nextflow.get("jar_target", ""),
     )
@@ -558,10 +577,9 @@ def _nextflow_runtime_paths(*, nextflow: Mapping[str, str], unit_output_root: Pa
     version = nextflow.get("version") or DEFAULT_NEXTFLOW_VERSION
     jar_name = nextflow.get("jar_name") or f"nextflow-{version}-one.jar"
     host_home = nextflow.get("host_home") or DEFAULT_NEXTFLOW_HOST_HOME
-    return {
-        "jar_source": _join_runtime_path(_join_runtime_path(host_home, f"framework/{version}"), jar_name),
-        "jar_target": str(unit_output_root / "WorkDir" / "nextflow" / "framework" / version / jar_name),
-    }
+    source = cache.nextflow_jar(host_home, version, jar_name)
+    target_dir = _directory(unit_output_root / "WorkDir" / "nextflow" / "framework" / version)
+    return {"jar_source": source, "jar_target": str(target_dir / jar_name)}
 
 
 def _build_container_prep_step(
@@ -572,6 +590,8 @@ def _build_container_prep_step(
     image_root: str,
     image_name: str,
     marker_root: Path,
+    nextflow: Mapping[str, str],
+    output_data_root: Path,
 ) -> dict[str, Any] | None:
     if backend not in {"apptainer", "singularity"}:
         return None
@@ -583,6 +603,9 @@ def _build_container_prep_step(
     )
     if not image_details["requires_pull"]:
         return None
+    jar = None
+    if nextflow["enabled"] == "true":
+        jar = cache.nextflow_jar(nextflow["host_home"], nextflow["version"], nextflow["jar_name"])
     marker_path = marker_root / "_container-ready.txt"
     return {
         "marker_path": str(marker_path),
@@ -592,12 +615,13 @@ def _build_container_prep_step(
         "command": [
             "bash",
             "-lc",
-            _build_apptainer_prep_shell(
-                backend=backend,
-                runtime_image=str(image_details["runtime_image"]),
-                image_source=str(image_details["image_source"]),
-                image_root=str(image_details["image_root"]),
-            ),
+            "\n".join([
+                "set -euo pipefail",
+                *cache.prepare_image(
+                    backend, image_details["runtime_image"], image_details["image_source"],
+                    jar=jar, output_tree=output_data_root,
+                ),
+            ]),
         ],
     }
 
@@ -611,11 +635,13 @@ def _resolve_apptainer_runtime_image(
 ) -> dict[str, Any]:
     image_source = _normalize_apptainer_image_reference(image_reference)
     normalized_pull_mode = _normalize_pull_mode(pull_mode)
-    normalized_image_name = _normalize_image_name(image_name) or _derive_container_image_name(image_source)
+    normalized_image_name = cache.image_name(image_name) or _derive_container_image_name(image_source)
     runtime_image = image_source
     requires_pull = False
-    if image_source.startswith("docker://") and normalized_pull_mode == "if_missing":
-        runtime_image = _join_runtime_path(image_root, normalized_image_name)
+    if normalized_pull_mode == "never" and "://" in image_source:
+        raise ValueError("For DeepPrep with pull_mode: never, set container.image to the prepared .sif path.")
+    if image_source.startswith("docker://"):
+        runtime_image = cache.cache_path(image_root, normalized_image_name)
         requires_pull = True
     return {
         "image_source": image_source,
@@ -629,79 +655,50 @@ def _build_apptainer_run_shell(
     *,
     backend: str,
     env: Mapping[str, str],
-    mounts: Sequence[tuple[Path, str, bool]],
+    mounts: Sequence[str],
     container_args: Sequence[str],
     runtime_image: str,
-    home_host: Path | None = None,
+    require_file: bool,
+    unit_output_root: Path,
     nextflow_jar_source: str = "",
     nextflow_jar_target: str = "",
 ) -> str:
-    env_part = ""
-    if env:
-        env_part = " --env " + shlex.quote(",".join(f"{key}={env[key]}" for key in sorted(env)))
-    bind_part = "".join(f" --bind {_double_quoted_shell_value(f'{host_path}:{container_path}')}" for host_path, container_path, _ in mounts)
-    args_part = " ".join(shlex.quote(str(part)) for part in container_args)
-    setup_lines: list[str] = []
-    home_part = ""
-    if home_host is not None:
-        setup_lines.extend(
-            [
-                f"DEEPPREP_HOME_HOST={_double_quoted_shell_value(str(home_host))}",
-                'DEEPPREP_HOME_DEST="/home/${USER:-deepprep}"',
-                'mkdir -p "$DEEPPREP_HOME_HOST"',
-            ]
-        )
-        home_part = ' --home "$DEEPPREP_HOME_HOST:$DEEPPREP_HOME_DEST"'
-    if nextflow_jar_source and nextflow_jar_target:
-        setup_lines.extend(
-            [
-                f"NEXTFLOW_JAR_SOURCE={_double_quoted_shell_value(nextflow_jar_source)}",
-                f"NEXTFLOW_JAR_TARGET={_double_quoted_shell_value(nextflow_jar_target)}",
-                'if [ ! -s "$NEXTFLOW_JAR_SOURCE" ]; then',
-                '  echo "ERROR: Missing pre-staged Nextflow jar: $NEXTFLOW_JAR_SOURCE" >&2',
-                "  exit 66",
-                "fi",
-                'mkdir -p "$(dirname "$NEXTFLOW_JAR_TARGET")"',
-                'if [ ! -s "$NEXTFLOW_JAR_TARGET" ]; then',
-                '  cp "$NEXTFLOW_JAR_SOURCE" "$NEXTFLOW_JAR_TARGET"',
-                "fi",
-            ]
-        )
-    return "\n".join(
-        [
-            "set -euo pipefail",
-            f"RUNTIME_IMAGE={_double_quoted_shell_value(runtime_image)}",
-            *setup_lines,
-            f"exec {shlex.quote(backend)} run --cleanenv{home_part}{env_part}{bind_part} \"$RUNTIME_IMAGE\" {args_part}",
-        ]
-    )
-
-
-def _build_apptainer_prep_shell(
-    *,
-    backend: str,
-    runtime_image: str,
-    image_source: str,
-    image_root: str,
-) -> str:
-    return "\n".join(
-        [
-            "set -euo pipefail",
-            f"RUNTIME_IMAGE={_double_quoted_shell_value(runtime_image)}",
-            f"IMAGE_SOURCE={_double_quoted_shell_value(image_source)}",
-            f"IMAGE_ROOT={_double_quoted_shell_value(image_root)}",
-            'LOCK_DIR="${RUNTIME_IMAGE}.lock.d"',
-            'TMP_IMAGE="${RUNTIME_IMAGE}.tmp.$$"',
-            'cleanup(){ rmdir "$LOCK_DIR" 2>/dev/null || true; rm -f "$TMP_IMAGE" 2>/dev/null || true; }',
-            "trap cleanup EXIT INT TERM",
-            'mkdir -p "$IMAGE_ROOT"',
-            'while ! mkdir "$LOCK_DIR" 2>/dev/null; do sleep 5; done',
-            'if [ ! -s "$RUNTIME_IMAGE" ]; then',
-            f"  {shlex.quote(backend)} pull \"$TMP_IMAGE\" \"$IMAGE_SOURCE\"",
-            '  mv "$TMP_IMAGE" "$RUNTIME_IMAGE"',
+    options = apptainer_options(env, mounts)
+    files = {"RUNTIME_IMAGE": runtime_image}
+    lines = ["set -euo pipefail", f"RUNTIME_IMAGE={cache.shell_setting(runtime_image)}"]
+    if require_file:
+        lines.extend([
+            'if [[ -z "$RUNTIME_IMAGE" || "$RUNTIME_IMAGE" == *://* ]]; then',
+            '  echo "For pull_mode: never, set container.image to the prepared .sif path." >&2',
+            "  exit 1",
             "fi",
-        ]
-    )
+        ])
+    if nextflow_jar_source:
+        files["NEXTFLOW_JAR_SOURCE"] = nextflow_jar_source
+        lines.extend([
+            f"NEXTFLOW_JAR_SOURCE={cache.shell_setting(nextflow_jar_source)}",
+            f"NEXTFLOW_JAR_TARGET={shlex.quote(nextflow_jar_target)}",
+        ])
+    lines.append(cache.distinct_cache_files(
+        output_tree=unit_output_root.parent, job_target=nextflow_jar_target or None, **files,
+    ))
+    if nextflow_jar_source:
+        lines.extend([
+            'if [[ -L "$NEXTFLOW_JAR_SOURCE" || ! -f "$NEXTFLOW_JAR_SOURCE" || ! -s "$NEXTFLOW_JAR_SOURCE" ]]; then',
+            '  echo "ERROR: Missing pre-staged Nextflow jar or unsafe file: $NEXTFLOW_JAR_SOURCE" >&2',
+            "  exit 66",
+            "fi",
+            *cache.prepare_file("NEXTFLOW_JAR_TARGET", "TMP_JAR", ['cp -- "$NEXTFLOW_JAR_SOURCE" "$TMP_JAR"']),
+        ])
+    home_host = unit_output_root / "WorkDir" / "home"
+    lines.extend([
+        f"DEEPPREP_HOME_HOST={shlex.quote(str(home_host))}",
+        'DEEPPREP_HOME_DEST="/home/${USER:-deepprep}"',
+        'mkdir -p "$DEEPPREP_HOME_HOST"',
+        f'exec {shlex.quote(backend)} run --cleanenv --home "$DEEPPREP_HOME_HOST:$DEEPPREP_HOME_DEST" '
+        f'{options} "$RUNTIME_IMAGE" {shlex.join(container_args)}',
+    ])
+    return "\n".join(lines)
 
 
 def _build_plan_units(steps: Sequence[Mapping[str, Any]], *, marker_root: Path) -> list[dict[str, Any]]:
@@ -747,20 +744,6 @@ def _docker_image_reference(value: str) -> str:
     return value.removeprefix("docker://")
 
 
-def _normalize_image_name(value: str | None) -> str | None:
-    if value is None:
-        return None
-    return value if value.endswith(".sif") else f"{value}.sif"
-
-
 def _derive_container_image_name(value: str) -> str:
     sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", value.removeprefix("docker://")).strip("-")
     return f"{sanitized or 'deepprep'}.sif"
-
-
-def _join_runtime_path(root: str, leaf: str) -> str:
-    return f"{root.rstrip('/')}/{leaf}" if root.rstrip("/") else leaf
-
-
-def _double_quoted_shell_value(value: str) -> str:
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'

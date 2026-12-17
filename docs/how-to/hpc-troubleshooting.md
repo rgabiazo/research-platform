@@ -254,25 +254,36 @@ For FEAT runs with Apptainer, the first run may spend time in `bids_analysis_con
 building or reusing the FSL image. This is normal on shared filesystems. Later runs should reuse the
 same `.sif`.
 
-If container preparation fails with temporary or lock state, preserve the
-failed logs, remote paths, and lock evidence. Review site policy and use a new
-configured temporary path or run identity where the established collision
-policy requires it. Do not delete lock or recovery material merely to force a
-retry.
+If preparation fails, preserve logs, paths, temporary files and any old
+locks. A new pull or jar download uses a private directory beside its
+destination and a hard link to publish the completed file. An empty file,
+directory, symbolic link or competing publication at the destination stops
+preparation. Check for another active job and inspect the file with your
+site operator. Verify the intended version and checksum before reuse or
+choose a fresh cache path. Leave other jobs' files and locks alone.
+Check [cache requirements](hpc-setup.md#container-cache-requirements)
+if Python or hard linking fails.
 
 If container preparation fails with a registry timeout from a compute node,
 an operator may pre-stage a reviewed `.sif` from a site-approved host and set
 `container.image` to a path beneath the configured remote container root with
-`container.pull_mode: never`. Container versions, paths, and preparation hosts
-are site-specific choices. `rp hpc container prepare --project <project>
---execute` crosses the remote boundary and runs the configured preparation
-command; repository tests do not validate that operation on a live site.
+`container.pull_mode: never`. When using `rp hpc container prepare` for
+the Nextflow jar, retain the matching registry URI in `container.source_image`
+or supply `--source-image` even if the image already exists. Adding
+`--execute` runs preparation remotely. Repository tests do not validate
+that operation on a live site.
 
-If DeepPrep starts but fails while downloading Nextflow, the compute node likely cannot reach
-`www.nextflow.io`. Keep the DeepPrep runtime profile configured with `nextflow.enabled: true`, then
-rerun `rp hpc container prepare --project <project> --execute`. The prepare command stages both the
-SIF and the configured Nextflow jar under the configured remote roots so submitted jobs can copy it into each run's
-`WorkDir/nextflow` before DeepPrep starts.
+If DeepPrep reports a missing Nextflow jar, check that the same profile
+and site variables select the same files on both hosts. Verify that
+`<host_home>/framework/<version>/<jar_name>` is a nonempty regular
+file without a symbolic link. The shared image, shared jar and job-local
+jar must resolve to three different files, including through symbolic or
+hard links.
+With `nextflow.enabled: true`,
+[pre-stage the image and jar](run-deepprep-on-slurm.md) from an approved
+host with registry access and `curl` or `wget`. The job stages the jar
+under its own `WorkDir/nextflow` before DeepPrep starts. Leave
+`nextflow.container_home` and `NXF_HOME` at `/output/WorkDir/nextflow`.
 
 If DeepPrep reaches `bold_get_bold_file_in_bids` and reports missing `sub-*` outputs, check the
 selected raw BIDS inputs rather than the container. DeepPrep intersects matching BOLD runs with raw

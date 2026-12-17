@@ -3407,6 +3407,134 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
             args = parser.parse_args(list(argv))
             self.assertEqual(args.handler.__name__, expected_handler)
 
+    def test_hpc_container_prepare_overrides_are_unambiguous(self):
+        parser = _build_parser()
+        for route in (["hpc", "container", "prepare"], ["hpc", "prepare-container"]):
+            route += ["--project", "example"]
+            self.assertEqual(parser.parse_args(route + ["--image", "one.sif"]).image, "one.sif")
+            for flag, first, second in (("--image", "a.sif", "b.sif"), ("--source-image", "docker://a", "docker://b"),
+                                        ("--backend", "apptainer", "singularity")):
+                for args in ([flag, first, flag, second], [flag, ""], [flag, " padded"]):
+                    with self.subTest(route=route, args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        parser.parse_args(route + args)
+
+    def test_hpc_container_prepare_invalid_plan_stops_before_ssh(self):
+        context = {"slice": "bids", "runtime_profile": {"slurm": {"execution_backend": "apptainer",
+                   "container": {"image": "docker://example", "image_name": "../unsafe"}}}}
+        args = _build_parser().parse_args(["hpc", "container", "prepare", "--project", "example", "--execute"])
+        with (
+            mock.patch("research_platform.core.cli._resolve_project_name", return_value="example"),
+            mock.patch("research_platform.core.cli._build_context", return_value=context),
+            mock.patch("research_platform.core.cli._load_hpc_profile") as profile,
+            mock.patch("research_platform.core.cli.build_ssh_command") as ssh,
+            mock.patch("subprocess.run") as run,
+            self.assertRaisesRegex(SystemExit, "image_name"),
+        ):
+            args.handler(args)
+        profile.assert_not_called()
+        ssh.assert_not_called()
+        run.assert_not_called()
+
+    def test_hpc_container_prepare_rejects_unsafe_destinations(self):
+        slurm = {"execution_backend": "apptainer"}
+        context = {"slice": "bids", "runtime_profile_name": "deepprep", "runtime_profile": {"slurm": slurm}}
+        for block, key, value in (
+            ("container", "image_name", "../escape"), ("container", "image_root", "/a/../b"),
+            ("container", "image", "/cache/$(command).sif"), ("container", "image", "/x/../y"),
+            ("nextflow", "jar_name", "/bad"), ("nextflow", "version", "../v"),
+            ("nextflow", "host_home", "/cache/`command`"),
+            ("container", "image", "$SCRATCH/deepprep/nextflow/framework/24.10.3/nextflow-24.10.3-one.jar"),
+        ):
+            slurm["container"] = {"image": "docker://demo", "source_image": "docker://demo"}
+            slurm["nextflow"] = {"enabled": True, "host_home": "$SCRATCH/deepprep/nextflow"}
+            slurm[block][key] = value
+            with self.subTest(key=key, value=value), self.assertRaises((SystemExit, ValueError)):
+                spec = _resolve_project_container_prepare_spec(context=context)
+                _build_hpc_container_prepare_remote_command(context=context, spec=spec)
+        with self.assertRaises((SystemExit, ValueError)):
+            spec = _resolve_project_container_prepare_spec(context=context, image_override="docker://demo")
+            _build_hpc_container_prepare_remote_command(context=context, spec=spec)
+
+    def test_hpc_container_prepare_uses_deepprep_cache_choices(self):
+        from research_platform.neuro.deepprep.command import (
+            DEFAULT_APPTAINER_IMAGE_NAME, DEFAULT_APPTAINER_IMAGE_ROOT, DEFAULT_IMAGE, DEFAULT_NEXTFLOW_HOST_HOME,
+        )
+
+        context = {"slice": "bids", "runtime_profile_name": "custom", "preprocessing": {"tool": "deepprep"}}
+        for container, expected in (
+            ({"image": DEFAULT_IMAGE}, f"{DEFAULT_APPTAINER_IMAGE_ROOT}/{DEFAULT_APPTAINER_IMAGE_NAME}"),
+            ({"image": DEFAULT_IMAGE, "image_name": "site"}, f"{DEFAULT_APPTAINER_IMAGE_ROOT}/site.sif"),
+            ({"image": DEFAULT_IMAGE, "image_root": "$IMG"}, f"$IMG/{DEFAULT_APPTAINER_IMAGE_NAME}"),
+            ({"image": "docker://demo:2", "image_root": "$IMG"}, "$IMG/demo-2.sif"),
+        ):
+            with self.subTest(container=container):
+                context["runtime_profile"] = {"slurm": {"execution_backend": "apptainer", "container": container}}
+                spec = _resolve_project_container_prepare_spec(context=context)
+                self.assertEqual(spec["runtime_image"], expected)
+                self.assertEqual(spec["source_image"], container["image"])
+                self.assertEqual(spec["nextflow_enabled"], "true")
+                self.assertEqual(spec["nextflow_home"], DEFAULT_NEXTFLOW_HOST_HOME)
+
+    def test_hpc_container_prepare_rejects_conflicting_deepprep_settings(self):
+        context = {"slice": "bids", "runtime_profile_name": "deepprep"}
+        for settings in (
+            {"container": {"image": "docker://demo:1", "backend": "singularity"}},
+            {"container": {"image": "docker://demo:1", "source_image": "docker://demo:2"}},
+            {"nextflow": {"container_home": "/output/alternate"}},
+            {"nextflow": {"enabled": "typo"}}, {"environment": {"NXF_HOME": "/output/alternate"}},
+        ):
+            slurm = {"execution_backend": "apptainer", "container": {"image": "docker://demo:1"}}
+            context["runtime_profile"] = {"slurm": slurm | settings}
+            with self.subTest(settings=settings), self.assertRaises((ValueError, SystemExit)):
+                _resolve_project_container_prepare_spec(context=context)
+        context["runtime_profile"] = {"slurm": slurm}
+        with self.assertRaises((ValueError, SystemExit)):
+            _resolve_project_container_prepare_spec(context=context, source_image_override="docker://demo:2")
+        spec = _resolve_project_container_prepare_spec(
+            context=context, image_override="$IMG/demo-2.sif", source_image_override="docker://demo:2",
+        )
+        self.assertEqual(spec["runtime_image"], "$IMG/demo-2.sif")
+        self.assertEqual(spec["source_image"], "docker://demo:2")
+        slurm["container"].update({"image_root": "$IMG", "image_name": "demo-1"})
+        with self.assertRaises((ValueError, SystemExit)):
+            _resolve_project_container_prepare_spec(
+                context=context, image_override="$IMG/demo-1.sif", source_image_override="docker://demo:2",
+            )
+
+    def test_hpc_container_prepare_checks_expanded_override_destinations_before_writes(self):
+        container = {"image": "docker://demo:1", "image_root": "$IMG", "image_name": "demo-1"}
+        slurm = {"container": container, "nextflow": {"enabled": False}}
+        context = {"slice": "bids", "runtime_profile_name": "deepprep", "runtime_profile": {"slurm": slurm}}
+        for override in ("${IMG}/demo-1.sif", "$ALIAS/demo-1.sif", "/cache/new.sif"):
+            with self.subTest(override=override):
+                spec = _resolve_project_container_prepare_spec(
+                    context=context, image_override=override, source_image_override="docker://demo:2",
+                )
+                script = _build_hpc_container_prepare_remote_command(context=context, spec=spec)
+                self.assertIn('CONFIGURED_IMAGE="$IMG/demo-1.sif"', script)
+                self.assertIn(f'RUNTIME_IMAGE="{override}"', script)
+                self.assertIn('"$RUNTIME_IMAGE" "$CONFIGURED_IMAGE"', script)
+                self.assertLess(script.index("os.path.realpath"), script.index("apptainer pull"))
+                self.assertLess(script.index("s.st_ino"), script.index("apptainer pull"))
+
+        slurm["nextflow"] = {"enabled": True, "host_home": "$CACHE"}
+        spec = _resolve_project_container_prepare_spec(context=context, image_override="$OTHER/one.sif")
+        script = _build_hpc_container_prepare_remote_command(context=context, spec=spec)
+        self.assertIn('"$CONFIGURED_IMAGE" "$NEXTFLOW_JAR"', script)
+        self.assertLess(script.index('"$CONFIGURED_IMAGE" "$NEXTFLOW_JAR"'), script.index("apptainer pull"))
+
+    def test_hpc_container_prepare_existing_image_retains_registry_for_jar_preparation(self):
+        container = {"image": "$IMG/existing.sif", "pull_mode": "never"}
+        context = {"slice": "bids", "runtime_profile_name": "deepprep", "runtime_profile": {
+            "slurm": {"container": container, "nextflow": {"enabled": True}},
+        }}
+        with self.assertRaisesRegex(SystemExit, "source-image"):
+            _resolve_project_container_prepare_spec(context=context)
+        spec = _resolve_project_container_prepare_spec(context=context, source_image_override="docker://demo:1")
+        self.assertEqual(spec["runtime_image"], "$IMG/existing.sif")
+        self.assertEqual(spec["source_image"], "docker://demo:1")
+        self.assertEqual(spec["nextflow_enabled"], "true")
+
     def test_hpc_container_prepare_renders_login_node_prestage_command(self) -> None:
         context = {
             "slice": "bids",
@@ -3449,10 +3577,15 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         self.assertIn('RUNTIME_IMAGE="$SCRATCH/containers/deepprep/deepprep_25.1.0.sif"', command)
         self.assertIn('IMAGE_SOURCE="docker://pbfslab/deepprep:25.1.0"', command)
         self.assertIn('apptainer pull "$TMP_IMAGE" "$IMAGE_SOURCE"', command)
-        self.assertIn('ls -lh "$RUNTIME_IMAGE"', command)
+        self.assertIn('ls -lh -- "$RUNTIME_IMAGE"', command)
+        self.assertEqual(command.count("os.link("), 2)
+        self.assertNotIn("rm -rf", command)
+        self.assertNotIn("mv ", command)
+        self.assertLess(command.index("NEXTFLOW_JAR="), command.index("Choose distinct cache files"))
+        self.assertLess(command.index("Choose distinct cache files"), command.index("apptainer pull"))
         self.assertEqual(spec["nextflow_home"], "$SCRATCH/deepprep/nextflow")
         self.assertIn('NEXTFLOW_JAR_URL="https://www.nextflow.io/releases/v24.10.3/nextflow-24.10.3-one.jar"', command)
-        self.assertIn('curl -fL --retry 3 --connect-timeout 30 -o "$TMP_NEXTFLOW_JAR" "$NEXTFLOW_JAR_URL"', command)
+        self.assertIn('curl -fL --retry 3 --connect-timeout 30 -o "$TMP_NEXTFLOW_JAR" -- "$NEXTFLOW_JAR_URL"', command)
 
     def test_hpc_parser_accepts_init_command(self) -> None:
         parser = _build_parser()

@@ -14,8 +14,10 @@ import sys
 import tempfile
 from typing import Any, Mapping, Sequence
 
+from research_platform.core import container_runtime as cache
 from research_platform.core.runtime_plan import runtime_plan_unit_ids
 
+from .._container import apptainer_options, docker_command, mount_arguments
 from .selection import (
     build_flat_bids_filter,
     group_runtime_plan_runs,
@@ -137,8 +139,8 @@ def build_batch_runtime_plan(
     resolved_backend = backend or DEFAULT_LOCAL_BACKEND
     image_reference = f"{image_repository}:{image_tag}"
     resolved_container_pull_mode = _normalize_apptainer_pull_mode(container_pull_mode)
-    resolved_container_image_root = _optional_value(container_image_root)
-    resolved_container_image_name = _normalize_image_name(_optional_value(container_image_name))
+    resolved_container_image_root = cache.cache_setting(container_image_root)
+    resolved_container_image_name = cache.image_name(container_image_name)
     runtime_resources = resolve_fmripost_aroma_runtime_resources(resources)
     resolved_tool_options = _normalize_tool_options(tool_options)
     runtime_grouping = str(resolved_tool_options["runtime_grouping"])
@@ -163,6 +165,15 @@ def build_batch_runtime_plan(
     if len(subjects) != len({row["subject_id"] for row in batch_rows}):
         raise ValueError("Use one consistent subject_id spelling per participant in the batch.")
     groups = group_runtime_plan_runs(list(tasks), runtime_grouping=runtime_grouping)
+    derivative_mount = f"/derivatives/{derivative_name}"
+    mounts = mount_arguments([
+        (raw_root_path, "/data", True),
+        (derivative_root_path, derivative_mount, True),
+        (output_data_root, "/out", False),
+        (work_root_path, "/work", False),
+        (filter_root, "/filters", True),
+        (templateflow_root, "/templateflow", False),
+    ], backend=resolved_backend)
     for grouped_runs in groups:
         representative = grouped_runs[0]
         group_task_id = representative.task_id
@@ -193,13 +204,11 @@ def build_batch_runtime_plan(
             backend=resolved_backend,
             image_reference=execution_image_reference,
             env=env,
-            raw_bids_root=raw_root_path,
-            derivative_root=derivative_root_path,
+            mounts=mounts,
             derivative_name=derivative_name,
-            output_root=output_data_root,
+            derivative_mount=derivative_mount,
             work_root=step_work_root,
             filter_path=filter_path,
-            templateflow_home=templateflow_root,
             subject_label=subject_label,
             task_id=_command_task_id({tasks[run] for run in grouped_runs}),
             tool_options=resolved_tool_options,
@@ -445,7 +454,6 @@ def _build_container_prep_step(
             backend=backend,
             runtime_image=str(image_details["runtime_image"]),
             image_source=str(image_details["image_source"]),
-            image_root=str(image_details["image_root"]),
         ),
     ]
     return {
@@ -469,13 +477,11 @@ def _build_container_command(
     backend: str,
     image_reference: str,
     env: Mapping[str, str],
-    raw_bids_root: Path,
-    derivative_root: Path,
+    mounts: Sequence[str],
     derivative_name: str,
-    output_root: Path,
+    derivative_mount: str,
     work_root: Path,
     filter_path: Path,
-    templateflow_home: Path,
     subject_label: str,
     task_id: str | None,
     tool_options: Mapping[str, Any],
@@ -486,7 +492,6 @@ def _build_container_command(
     container_image_root: str | None,
     container_image_name: str | None,
 ) -> list[str]:
-    derivative_mount = f"/derivatives/{derivative_name}"
     container_args = [
         "/data",
         "/out",
@@ -521,16 +526,8 @@ def _build_container_command(
     if bool(tool_options.get("low_mem", False)):
         container_args.append("--low-mem")
 
-    mounts = [
-        (raw_bids_root, "/data", True),
-        (derivative_root, derivative_mount, True),
-        (output_root, "/out", False),
-        (work_root.parent, "/work", False),
-        (filter_path.parent, "/filters", True),
-        (templateflow_home, "/templateflow", False),
-    ]
     if backend == "docker":
-        return _docker_command(image_reference=image_reference, env=env, mounts=mounts, container_args=container_args)
+        return docker_command(image_reference=image_reference, env=env, mounts=mounts, container_args=container_args)
     if backend in {"apptainer", "singularity"}:
         return _apptainer_command(
             backend=backend,
@@ -545,30 +542,12 @@ def _build_container_command(
     raise ValueError(f"Unsupported container backend: {backend}")
 
 
-def _docker_command(
-    *,
-    image_reference: str,
-    env: Mapping[str, str],
-    mounts: Sequence[tuple[Path, str, bool]],
-    container_args: Sequence[str],
-) -> list[str]:
-    command = ["docker", "run", "--rm"]
-    for key, value in env.items():
-        command.extend(["-e", f"{key}={value}"])
-    for host_path, container_path, read_only in mounts:
-        suffix = ":ro" if read_only else ""
-        command.extend(["-v", f"{host_path}:{container_path}{suffix}"])
-    command.append(image_reference)
-    command.extend(container_args)
-    return command
-
-
 def _apptainer_command(
     *,
     backend: str,
     image_reference: str,
     env: Mapping[str, str],
-    mounts: Sequence[tuple[Path, str, bool]],
+    mounts: Sequence[str],
     container_args: Sequence[str],
     pull_mode: str | None,
     image_root: str | None,
@@ -580,16 +559,13 @@ def _apptainer_command(
         image_root=image_root,
         image_name=image_name,
     )
-    shell = _build_apptainer_run_shell(
-        backend=backend,
-        env=env,
-        mounts=mounts,
-        container_args=container_args,
-        runtime_image=image_details["runtime_image"],
-        image_source=image_details["image_source"],
-        image_root=image_details["image_root"],
-        requires_pull=image_details["requires_pull"],
-    )
+    options = apptainer_options(env, mounts)
+    runtime_image = cache.shell_setting(image_details["runtime_image"])
+    shell = "\n".join([
+        "set -euo pipefail",
+        f"RUNTIME_IMAGE={runtime_image}",
+        f'exec {shlex.quote(backend)} run --cleanenv {options} "$RUNTIME_IMAGE" {shlex.join(container_args)}',
+    ])
     return ["bash", "-lc", shell]
 
 
@@ -642,13 +618,13 @@ def _resolve_apptainer_runtime_image(
 ) -> dict[str, Any]:
     image_source = _normalize_apptainer_image_reference(image_reference)
     resolved_pull_mode = _normalize_apptainer_pull_mode(pull_mode)
-    resolved_image_root = _optional_value(image_root) or DEFAULT_APPTAINER_IMAGE_ROOT
-    resolved_image_name = _normalize_image_name(image_name) or _derive_container_image_name(image_source)
+    resolved_image_root = cache.cache_setting(image_root) or DEFAULT_APPTAINER_IMAGE_ROOT
+    resolved_image_name = cache.image_name(image_name) or _derive_container_image_name(image_source)
 
     runtime_image = image_source
     requires_pull = False
     if image_source.startswith("docker://") and resolved_pull_mode == "if_missing":
-        runtime_image = _join_runtime_path(resolved_image_root, resolved_image_name)
+        runtime_image = cache.cache_path(resolved_image_root, resolved_image_name)
         requires_pull = True
 
     return {
@@ -668,12 +644,6 @@ def _normalize_apptainer_image_reference(image_reference: str) -> str:
     return f"docker://{text}"
 
 
-def _normalize_image_name(value: str | None) -> str | None:
-    if value is None:
-        return None
-    return value if value.endswith(".sif") else f"{value}.sif"
-
-
 def _derive_container_image_name(image_reference: str) -> str:
     sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", image_reference.removeprefix("docker://")).strip("-")
     if not sanitized:
@@ -683,97 +653,15 @@ def _derive_container_image_name(image_reference: str) -> str:
     return sanitized
 
 
-def _join_runtime_path(root: str, leaf: str) -> str:
-    return f"{root.rstrip('/')}/{leaf}" if root.rstrip("/") else leaf
-
-
-def _build_apptainer_run_shell(
-    *,
-    backend: str,
-    env: Mapping[str, str],
-    mounts: Sequence[tuple[Path, str, bool]],
-    container_args: Sequence[str],
-    runtime_image: str,
-    image_source: str,
-    image_root: str,
-    requires_pull: bool,
-) -> str:
-    env_part = ""
-    if env:
-        env_part = " --env " + shlex.quote(",".join(f"{key}={env[key]}" for key in sorted(env)))
-    bind_part = "".join(f" --bind {shlex.quote(f'{host_path}:{container_path}')}" for host_path, container_path, _ in mounts)
-    container_args_part = " ".join(shlex.quote(str(part)) for part in container_args)
-    exec_shell = f"exec {shlex.quote(backend)} run --cleanenv{env_part}{bind_part} \"$RUNTIME_IMAGE\" {container_args_part}"
-
-    lines = [
-        "set -euo pipefail",
-        f"RUNTIME_IMAGE={_double_quoted_shell_value(runtime_image)}",
-    ]
-    if not requires_pull:
-        lines.append(exec_shell)
-        return "\n".join(lines)
-
-    lines.extend(
-        [
-            f"IMAGE_ROOT={_double_quoted_shell_value(image_root)}",
-            f"IMAGE_SOURCE={_double_quoted_shell_value(image_source)}",
-            'LOCK_DIR="${RUNTIME_IMAGE}.lock.d"',
-            'TMP_IMAGE="${RUNTIME_IMAGE}.tmp.$$"',
-            'cleanup(){',
-            '  if [ -n "${LOCK_DIR:-}" ]; then',
-            '    rmdir "$LOCK_DIR" 2>/dev/null || true',
-            "  fi",
-            '  if [ -n "${TMP_IMAGE:-}" ] && [ -f "$TMP_IMAGE" ]; then',
-            '    rm -f "$TMP_IMAGE"',
-            "  fi",
-            "}",
-            "trap cleanup EXIT INT TERM",
-            'mkdir -p "$IMAGE_ROOT"',
-            'while ! mkdir "$LOCK_DIR" 2>/dev/null; do',
-            "  sleep 1",
-            "done",
-            'if [ ! -s "$RUNTIME_IMAGE" ]; then',
-            f"  {shlex.quote(backend)} pull \"$TMP_IMAGE\" \"$IMAGE_SOURCE\"",
-            '  mv "$TMP_IMAGE" "$RUNTIME_IMAGE"',
-            "fi",
-            exec_shell,
-        ]
-    )
-    return "\n".join(lines)
-
-
-def _build_apptainer_prep_shell(
-    *,
-    backend: str,
-    runtime_image: str,
-    image_source: str,
-    image_root: str,
-) -> str:
-    lines = [
+def _build_apptainer_prep_shell(*, backend: str, runtime_image: str, image_source: str) -> str:
+    return "\n".join([
         "set -euo pipefail",
         f'export APPTAINER_CACHEDIR="${{APPTAINER_CACHEDIR:-{DEFAULT_APPTAINER_CACHE_DIR}}}"',
         f'export APPTAINER_TMPDIR="${{APPTAINER_TMPDIR:-{DEFAULT_APPTAINER_TMPDIR}}}"',
         'export TMPDIR="${TMPDIR:-$APPTAINER_TMPDIR}"',
-        f"RUNTIME_IMAGE={_double_quoted_shell_value(runtime_image)}",
-        f"IMAGE_SOURCE={_double_quoted_shell_value(image_source)}",
-        f"IMAGE_ROOT={_double_quoted_shell_value(image_root)}",
-        'TMP_IMAGE="${RUNTIME_IMAGE}.tmp.$$"',
-        'mkdir -p "$IMAGE_ROOT" "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR"',
-        'if [ -s "$RUNTIME_IMAGE" ]; then',
-        "  exit 0",
-        "fi",
-        'rm -rf "${RUNTIME_IMAGE}.lock.d"',
-        'rm -f "${RUNTIME_IMAGE}"',
-        'rm -f "${RUNTIME_IMAGE}.tmp."*',
-        f'{shlex.quote(backend)} pull "$TMP_IMAGE" "$IMAGE_SOURCE"',
-        'mv "$TMP_IMAGE" "$RUNTIME_IMAGE"',
-    ]
-    return "\n".join(lines)
-
-
-def _double_quoted_shell_value(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`")
-    return f'"{escaped}"'
+        'mkdir -p -- "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR"',
+        *cache.prepare_image(backend, runtime_image, image_source),
+    ])
 
 
 def _prefixed_entity_label(prefix: str, value: str | None) -> str | None:

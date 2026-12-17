@@ -25,6 +25,19 @@ project supplies a complete executable imaging dataset, and no live-cluster
 validation has been accepted. Adapter presence, a rendered plan, or mocked
 execution evidence does not change that support boundary.
 
+DeepPrep and fMRIPost-AROMA request read-only mounts for raw inputs,
+input derivatives, filters and license files where applicable. Output,
+work and TemplateFlow mounts remain writable. Choose host and container
+paths without `:` for Docker, Apptainer and Singularity. Also avoid `,`
+for Apptainer and Singularity. Rename or relocate ambiguous paths before
+planning. Keep read-only and writable mount trees separate, including
+their aliases. Derivative inputs can sit beneath raw BIDS inputs when
+both mounts are read-only. Put writable outputs outside the raw tree,
+including when the raw tree contains a `derivatives/` directory.
+Inspect the actual mounts on your host, including any implicit
+or nested mounts. See [cache requirements](../../docs/how-to/hpc-setup.md#container-cache-requirements)
+for image and Nextflow preparation.
+
 For [DeepPrep](../../docs/how-to/run-deepprep-on-slurm.md#check-the-execution-scope),
 use one row per participant and task, or per participant for anatomy
 alone. Leave session and acquisition run fields blank. All eligible

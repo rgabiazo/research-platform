@@ -161,10 +161,10 @@ class FslCommonTests(unittest.TestCase):
             )
             headless_env = build_fsl_headless_env({"FSLOUTPUTTYPE": "NIFTI_GZ"})
 
-        self.assertIn('mkdir -p "$IMAGE_ROOT"', shell)
-        self.assertIn('while ! mkdir "$LOCK_DIR" 2>/dev/null; do', shell)
+        self.assertIn("mktemp -d", shell)
+        self.assertNotIn("LOCK_DIR", shell)
         self.assertIn('apptainer pull "$TMP_IMAGE" "$IMAGE_SOURCE"', shell)
-        self.assertIn('mv "$TMP_IMAGE" "$RUNTIME_IMAGE"', shell)
+        self.assertLess(shell.index("os.link("), shell.index("exec apptainer"))
         self.assertIn("exec apptainer exec --cleanenv", shell)
         self.assertIn("--bind /remote/workspace:/remote/workspace", shell)
         self.assertIn("--bind /remote/study:/remote/study", shell)
@@ -175,6 +175,18 @@ class FslCommonTests(unittest.TestCase):
         self.assertEqual(headless_env["BROWSER"], "false")
         self.assertEqual(headless_env["FSL_FEAT_WATCH"], "0")
         self.assertEqual(headless_env["USER"], "demo-user")
+
+    def test_staging_uses_one_direct_filename_and_preserves_the_cache_root(self):
+        for backend in ("apptainer", "singularity"):
+            for name in ("../a", "/a", "a/b", "\nimage", "$IMAGE", ".", ".."):
+                container = FslContainerSpec(True, backend, "docker://demo", "if_missing", name, "/images")
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    build_fsl_container_prepare_shell(backend=backend, container=container)
+            container = FslContainerSpec(True, backend, "docker://demo", "if_missing", "image 1", "/")
+            self.assertEqual(resolve_fsl_container_runtime_image(container)["runtime_image"], "/image 1.sif")
+            shell = build_fsl_container_prepare_shell(backend=backend, container=container)
+            self.assertIn("os.link(", shell)
+            self.assertNotIn(".lock.d", shell)
 
     def test_build_fsl_container_prepare_shell_exports_apptainer_temp_and_cache(self) -> None:
         shell = build_fsl_container_prepare_shell(
@@ -191,7 +203,8 @@ class FslCommonTests(unittest.TestCase):
 
         self.assertIn('export APPTAINER_CACHEDIR="${APPTAINER_CACHEDIR:-${SCRATCH}/apptainer-cache}"', shell)
         self.assertIn('export APPTAINER_TMPDIR="${APPTAINER_TMPDIR:-${SLURM_TMPDIR:-$SCRATCH/apptainer-tmp}}"', shell)
-        self.assertIn('rm -rf "${RUNTIME_IMAGE}.lock.d"', shell)
+        self.assertIn("os.link(", shell)
+        self.assertNotIn("rm -rf", shell)
         self.assertIn('apptainer pull "$TMP_IMAGE" "$IMAGE_SOURCE"', shell)
 
     def test_infer_nvols_and_tr_reads_gzipped_nifti_header_without_fsl_or_nibabel(self) -> None:
