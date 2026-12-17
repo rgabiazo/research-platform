@@ -13,7 +13,10 @@ from research_platform.core.bids_batches import read_runtime_table
 from research_platform.core.config import resolve_env_value
 from research_platform.core.runtime_plan import runtime_plan_units
 
-from .._container import apptainer_options, docker_command, mount_arguments
+from .._container import (
+    apptainer_options, check_apptainer_environment, docker_command, manifest_profile, mount_arguments,
+    profile_environment, profile_key, selected_profile,
+)
 from .._runtime_controls import pending_controls, publish_files, write_preview, write_runtime_plan as write_runtime_plan
 from .._runtime_files import check_preprocessing_outputs, completion_markers, output_path, runtime_directory
 from .scope import option_enabled, resolve_scope, runtime_units as _runtime_units_from_rows
@@ -77,9 +80,9 @@ def build_runtime_plan(
     command_script_path_obj = output_path(command_script_path)
     _check_roles(raw_bids_root, output_root, work_root)
     inputs = inventory(raw_bids_root, scope, units=units)
-    fs_license_file = _resolve_fs_license_file(manifest=manifest, workspace_root=workspace_root_path)
     runtime_resources = _resolve_runtime_resources(manifest.get("resources"))
     runtime_backend = _resolve_runtime_backend(manifest)
+    fs_license_file = _resolve_fs_license_file(manifest=manifest, workspace_root=workspace_root_path)
     container_prep = _build_container_prep_step(
         backend=runtime_backend["backend"],
         image_reference=runtime_backend["image"],
@@ -152,7 +155,7 @@ def build_runtime_plan(
                 "output_dir": str(unit_output_root),
                 "expected_products": _products(key[0], files["bold"], resolved_tool_options),
                 "work_dir": str(unit_work_root),
-                "env": env,
+                "container_env": env,
                 "command": command,
             }
         )
@@ -255,21 +258,23 @@ def _resolve_runtime_resources(resources: Any) -> dict[str, int]:
 
 
 def _resolve_runtime_backend(manifest: Mapping[str, Any]) -> dict[str, Any]:
-    mode = str(manifest.get("execution", {}).get("mode", "local")).strip()
-    runtime_profile = manifest.get("tool", {}).get("runtime_profile", {})
-    config = runtime_profile.get("config", {}) if isinstance(runtime_profile, Mapping) else {}
-    profile_block = config.get("slurm" if mode == "slurm" else "local", {}) if isinstance(config, Mapping) else {}
-    if not isinstance(profile_block, Mapping):
-        profile_block = {}
-    profile = resolve_container_profile(profile_block, mode=mode)
+    config, mode = manifest_profile(manifest)
+    profile, environment = _resolve_profile(selected_profile(config, mode), mode=mode)
     if profile["image"].startswith("docker://") and profile["source_image"] not in (None, profile["image"]):
         raise ValueError("Use the same DeepPrep registry URI for container.image and container.source_image.")
-    profile["environment"] = _resolve_environment(profile_block.get("environment"))
+    profile["environment"] = environment
     return profile
 
 
 def resolve_container_profile(profile_block: Mapping[str, Any], *, mode: str) -> dict[str, Any]:
-    """Use the same DeepPrep image and Nextflow settings for preparation and execution."""
+    """Validate the full profile but omit container assignments from preparation metadata."""
+    profile, _ = _resolve_profile(profile_block, mode=profile_key(mode))
+    return profile
+
+
+def _resolve_profile(profile_block: Mapping[str, Any], *, mode: str) -> tuple[dict[str, Any], dict[str, str]]:
+    if not isinstance(profile_block, Mapping):
+        raise ValueError("DeepPrep runtime profile must be a mapping.")
     container_block = profile_block.get("container", {})
     if not isinstance(container_block, Mapping):
         raise ValueError("DeepPrep container must be a mapping.")
@@ -291,12 +296,13 @@ def resolve_container_profile(profile_block: Mapping[str, Any], *, mode: str) ->
     if name is None:
         name = DEFAULT_APPTAINER_IMAGE_NAME if image == DEFAULT_IMAGE else _derive_container_image_name(image)
     nextflow = _resolve_nextflow_config(profile_block.get("nextflow"), backend=backend)
-    if nextflow["enabled"] == "true":
-        environment = profile_block.get("environment", {})
-        homes = [nextflow["container_home"]]
-        if isinstance(environment, Mapping):
-            homes.extend(v for k, v in environment.items() if str(k).strip() == "NXF_HOME")
-        if any(home != DEFAULT_NEXTFLOW_CONTAINER_HOME for home in homes):
+    environment = _resolve_environment(profile_block.get("environment", {}))
+    if backend != "docker":
+        home = nextflow["container_home"]
+        check_apptainer_environment({"NXF_HOME": home, **environment})
+        if nextflow["enabled"] == "true" and (
+            home != DEFAULT_NEXTFLOW_CONTAINER_HOME or environment.get("NXF_HOME", home) != home
+        ):
             raise ValueError(
                 f"Nextflow staging requires NXF_HOME and nextflow.container_home to use {DEFAULT_NEXTFLOW_CONTAINER_HOME}."
             )
@@ -308,7 +314,7 @@ def resolve_container_profile(profile_block: Mapping[str, Any], *, mode: str) ->
         "image_root": cache.cache_setting(container_block.get("image_root")) or DEFAULT_APPTAINER_IMAGE_ROOT,
         "image_name": name,
         "nextflow": nextflow,
-    }
+    }, environment
 
 
 def _resolve_nextflow_config(value: Any, *, backend: str) -> dict[str, str]:
@@ -332,14 +338,12 @@ def _resolve_nextflow_config(value: Any, *, backend: str) -> dict[str, str]:
 
 
 def _resolve_environment(value: Any) -> dict[str, str]:
-    if not isinstance(value, Mapping):
-        return {}
     environment: dict[str, str] = {}
-    for raw_name, raw_value in value.items():
-        name = str(raw_name).strip()
+    for name, raw_value in profile_environment(value, tool="DeepPrep").items():
         resolved = _resolve_config_text(raw_value)
-        if name and resolved:
-            environment[name] = resolved
+        if not resolved:
+            raise ValueError(f"DeepPrep environment {name} resolved to an empty value.")
+        environment[name] = resolved
     return environment
 
 
@@ -428,7 +432,7 @@ def _build_deepprep_environment(
     )
     if set_home_env:
         env["HOME"] = "/output/WorkDir/home"
-    env.update({str(key): str(value) for key, value in runtime_environment.items() if str(key).strip()})
+    env.update(runtime_environment)
     return env
 
 

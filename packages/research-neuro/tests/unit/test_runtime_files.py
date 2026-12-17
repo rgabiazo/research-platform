@@ -27,9 +27,8 @@ class RuntimeControlTests(unittest.TestCase):
                     write = tool.write_command_script if script else tool.write_runtime_plan
                     self.assertEqual(write(self.plan, path), path)
                     if script:
-                        prefix = "env X='a b' " if tool is feat else ""
                         self.assertEqual(path.read_text(), "#!/usr/bin/env bash\nset -euo pipefail\n\n"
-                                         + prefix + "tool 'two words' 'a'\"'\"'b'\n")
+                                         "env X='a b' tool 'two words' 'a'\"'\"'b'\n")
                     else:
                         self.assertEqual(path.read_text(), json.dumps(self.plan, indent=2) + "\n")
                     self.assertEqual(path.stat().st_mode & 0o777, 0o700 if script else 0o600)
@@ -41,6 +40,21 @@ class RuntimeControlTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             write(self.plan, path)
                         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_preview_keeps_explicit_host_overrides_on_their_own_commands(self):
+        import shlex
+
+        for tool in (deepprep, fmripost_aroma, feat):
+            path = self.root / tool.__name__
+            prep = {"command": ["prepare"], "env": {"EMPTY": "", "OPT": " a'b "}}
+            tool.write_command_script(self.plan | {"container_prep": prep}, path)
+            prep_line, step_line = path.read_text().splitlines()[-2:]
+            self.assertEqual(shlex.split(prep_line), ["env", "EMPTY=", "OPT= a'b ", "prepare"])
+            self.assertEqual(shlex.split(step_line), ["env", "X=a b", "tool", "two words", "a'b"])
+            bad = {"command": ["bad"], "env": {"-i": "x"}}
+            for invalid in ({"steps": [bad]}, {"container_prep": bad}):
+                with self.subTest(tool=tool, invalid=invalid), self.assertRaises(ValueError):
+                    tool.write_command_script(self.plan | invalid, path.with_suffix(".invalid"))
 
     def test_direct_preview_validates_step_and_preparation_commands(self):
         for tool in (deepprep, fmripost_aroma, feat):

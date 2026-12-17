@@ -16,6 +16,7 @@ from ....core.bids_batches import read_runtime_table
 from ....core.manifests import filter_manifest_rows, normalize_filter_values
 from ....core.runtime_plan import execute_runtime_plan as execute_runtime_plan, runtime_plan_units
 from ..._bold import RUN_FIELDS
+from ..._container import manifest_profile
 from ..._runtime_controls import pending_controls, publish_files, write_preview, write_runtime_plan as write_runtime_plan
 from ..._runtime_files import completion_markers, output_path, reserve_targets
 from .models import (
@@ -145,6 +146,7 @@ def build_runtime_plan(
     steps: list[dict[str, Any]] = []
     units: list[dict[str, Any]] = []
     runtime_environment = backend_spec.environment
+    environment_key = "container_env" if backend_spec.container else "env"
     designs: list[tuple[Path, str]] = []
 
     for resolved, timing, (unit_label, out_dir, fsf_path) in zip(resolved_inputs, timings, targets, strict=True):
@@ -222,7 +224,7 @@ def build_runtime_plan(
             "expected_products": _products(model, waves, runtime_environment["FSLOUTPUTTYPE"]),
             "fsf_path": str(fsf_path),
             "command": command,
-            "env": runtime_environment,
+            environment_key: runtime_environment,
             "preflight": preflight_message,
             "backend": backend_spec.execution_backend,
             "bind_roots": bind_roots,
@@ -391,26 +393,12 @@ def _read_batch_rows(
 
 
 def _resolve_feat_runtime_backend(manifest: Mapping[str, Any]) -> FslRuntimeBackendSpec:
-    runtime = manifest.get("tool", {}).get("runtime_profile", {})
-    config = runtime.get("config", {}) if isinstance(runtime, Mapping) else None
-    mode = str(manifest.get("execution", {}).get("mode", "local")).strip()
-    profile = config.get("slurm" if mode == "slurm" else "local", {}) if isinstance(config, Mapping) else None
-    env = profile.get("environment", {}) if isinstance(profile, Mapping) else None
-    if not isinstance(env, Mapping):
-        raise ValueError("FEAT runtime profile environment must be a mapping.")
-    names = set()
-    for key, value in env.items():
-        name = key.strip() if isinstance(key, str) else ""
-        if not re.fullmatch("[a-zA-Z_][a-zA-Z_0-9]*", name) or name in names:
-            raise ValueError(f"Use distinct FEAT environment variable names: {key!r}.")
-        names.add(name)
-        if name == "FSLOUTPUTTYPE" and value not in ("NIFTI", "NIFTI_GZ"):
-            raise ValueError("Set FSLOUTPUTTYPE to NIFTI or NIFTI_GZ.")
+    config, mode = manifest_profile(manifest)
     backend = resolve_fsl_runtime_backend(config, mode=mode)
-    environment = build_fsl_headless_env(backend.environment)
+    environment = build_fsl_headless_env(backend.environment, container=backend.container is not None)
     environment.setdefault("FSLOUTPUTTYPE", "NIFTI_GZ")
-    if backend.container and any("," in value for value in environment.values()):
-        raise ValueError("Avoid commas in container environment names or values. Each --env must set one variable.")
+    if environment["FSLOUTPUTTYPE"] not in ("NIFTI", "NIFTI_GZ"):
+        raise ValueError("Set FSLOUTPUTTYPE to NIFTI or NIFTI_GZ.")
     return replace(backend, environment=environment)
 
 

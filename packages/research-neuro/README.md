@@ -62,6 +62,19 @@ both files byte for byte, including the rendered environment. The files
 must be readable and the preview executable by its owner. The writers
 leave matching files and permissions unchanged.
 
+In new container plans, `step.container_env` records settings already
+passed inside the container through Docker `-e` or Apptainer and
+Singularity `--env`. The preparation and processing commands inherit the
+host environment at launch. Check site variables and shell startup files
+on the execution host. A preview cannot verify their effective values.
+
+Use `env` for host overrides on native FEAT steps or explicit Python
+commands, including preparation. The command preview renders these
+overrides once per command and requires shell variable names. Older
+container plans with `env` still override the host. Generate fresh plans
+and previews before running, and read `container_env` in code that
+inspects container settings.
+
 The adapters stage the preview and JSON beside their destinations, with
 owner-only modes `0700` and `0600` respectively. The filesystem must
 support hard links. They publish the JSON last and attempt to remove

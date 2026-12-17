@@ -6,7 +6,6 @@ from contextlib import ExitStack, suppress
 import json
 import os
 from pathlib import Path
-import re
 import shlex
 import stat
 import tempfile
@@ -14,21 +13,30 @@ from typing import Any, Iterable, Mapping
 
 from research_platform.core.runtime_plan import _checked_step, _is_sequence
 
+from ._container import ENV_NAME
 from ._runtime_files import output_path, reserve_targets, runtime_directory
+
+
+def _preview_command(step: object, field: str) -> str:
+    _, command, env = _checked_step(step, field)
+    if not env:
+        return shlex.join(command)
+    if not all(map(ENV_NAME.fullmatch, env)):
+        raise ValueError(f"Use shell variable names for {field}.env.")
+    assignments = " ".join(f"{name}={shlex.quote(value)}" for name, value in sorted(env.items()))
+    return f"env {assignments} {shlex.join(command)}"
 
 
 def _preview(plan: Mapping[str, Any], tool: str) -> bytes:
     lines = ["#!/usr/bin/env bash", "set -euo pipefail", ""]
     prep = plan.get("container_prep")
-    if isinstance(prep, Mapping) and prep.get("command"):
-        lines.append(shlex.join(map(str, prep["command"])))
-    for step in plan.get("steps", ()):
-        prefix = ""
-        if tool == "feat" and step.get("env"):
-            prefix = "env " + " ".join(
-                f"{name}={shlex.quote(str(value))}" for name, value in sorted(step["env"].items())
-            ) + " "
-        lines.append(prefix + shlex.join(map(str, step["command"])))
+    if prep is not None:
+        lines.append(_preview_command(prep, "container_prep"))
+    steps = plan.get("steps", ())
+    if not _is_sequence(steps):
+        raise ValueError("Runtime plan steps must be a sequence of objects.")
+    for index, step in enumerate(steps):
+        lines.append(_preview_command(step, f"steps[{index}]"))
     if len(lines) == 3:
         label = {"feat": "FEAT runs", "deepprep": "DeepPrep units", "fmripost_aroma": "derivative-backed runs"}
         lines.extend([f"printf 'No {label[tool]} were selected.\\n' >&2", "exit 1"])
@@ -149,14 +157,4 @@ def write_runtime_plan(plan: Mapping[str, Any], plan_path: str | Path) -> Path:
 
 
 def write_preview(plan: Mapping[str, Any], command_script_path: str | Path, tool: str) -> Path:
-    # Direct calls can omit generated unit IDs but still need valid process arguments.
-    if plan.get("container_prep") is not None:
-        _checked_step(plan["container_prep"], "container_prep")
-    steps = plan.get("steps", ())
-    if not _is_sequence(steps):
-        raise ValueError("Runtime plan steps must be a sequence of objects.")
-    for index, step in enumerate(steps):
-        _, _, env = _checked_step(step, f"steps[{index}]")
-        if tool == "feat" and env and any(not re.fullmatch("[a-zA-Z_][a-zA-Z_0-9]*", key) for key in env):
-            raise ValueError(f"Use shell variable names for FEAT steps[{index}].env.")
     return _write_one(plan, "command_script", command_script_path, _preview(plan, tool), 0o700)

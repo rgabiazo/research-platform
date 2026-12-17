@@ -172,6 +172,31 @@ class AcquisitionTests(unittest.TestCase):
                 execute_runtime_plan(plan, cwd=self.raw.parent)
             run.assert_not_called()
 
+    def test_managed_templateflow_and_threads_stay_inside_container(self):
+        from subprocess import CompletedProcess
+        from research_platform.neuro.fmripost_aroma.command import execute_runtime_plan
+
+        self.add("task-A")
+        for backend in ("docker", "apptainer", "singularity"):
+            with self.subTest(backend=backend), patch("subprocess.run") as run, patch("subprocess.Popen"):
+                run.side_effect = lambda args, **kw: CompletedProcess(args, 0)
+                plan = self.plan(
+                    backend=backend, container_image_root="$TEMPLATEFLOW_HOME/images",
+                    command_script_path=self.output / f"{backend}.sh",
+                )
+                preview = write_command_script(plan, plan["command_script"])
+                self.assertNotIn("\nenv ", preview.read_text())
+                self.assertEqual(execute_runtime_plan(plan, cwd=self.raw.parent), 0)
+                self.assertEqual(run.call_count, 1 if backend == "docker" else 2)
+                self.assertTrue(all(call.kwargs["env"] is None for call in run.call_args_list))
+                step, = plan["steps"]
+                self.assertNotIn("env", step)
+                self.assertEqual(step["container_env"]["TEMPLATEFLOW_HOME"], "/templateflow")
+                self.assertIn("TEMPLATEFLOW_HOME=/templateflow", " ".join(step["command"]))
+                if backend != "docker":
+                    for call in run.call_args_list:
+                        self.assertIn("$TEMPLATEFLOW_HOME/images", call.args[0][-1])
+
     def test_direct_execution_keeps_steps_and_environments_checked_before_prep(self):
         import subprocess
         from research_platform.neuro.fmripost_aroma.command import execute_runtime_plan
@@ -632,7 +657,7 @@ class FmripostAromaCommandTests(unittest.TestCase):
             self.assertEqual(docker_command[image_index + 1 : image_index + 4], ["/data", "/out", "participant"])
             self.assertNotIn("--mem", docker_command)
             self.assertTrue(command_script.exists())
-            self.assertEqual(plan["steps"][0]["env"]["OMP_NUM_THREADS"], THREAD_ENVIRONMENT["OMP_NUM_THREADS"])
+            self.assertEqual(plan["steps"][0]["container_env"]["OMP_NUM_THREADS"], THREAD_ENVIRONMENT["OMP_NUM_THREADS"])
 
     def test_build_plan_supports_apptainer_backend(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -917,8 +942,8 @@ class FmripostAromaCommandTests(unittest.TestCase):
             self.assertIn("--nprocs 4", shell)
             self.assertIn("--omp-nthreads 2", shell)
             self.assertNotIn("--mem ", shell)
-            self.assertEqual(plan["steps"][0]["env"]["OMP_NUM_THREADS"], "2")
-            self.assertEqual(plan["steps"][0]["env"]["MKL_NUM_THREADS"], "2")
+            self.assertEqual(plan["steps"][0]["container_env"]["OMP_NUM_THREADS"], "2")
+            self.assertEqual(plan["steps"][0]["container_env"]["MKL_NUM_THREADS"], "2")
 
     def test_build_plan_maps_memory_budget_when_ram_gb_is_present(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

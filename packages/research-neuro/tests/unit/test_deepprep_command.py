@@ -282,6 +282,108 @@ class DeepPrepScopeTests(unittest.TestCase):
                 self.plan()
         self.assertFalse((self.root / "out").exists())
 
+    def test_invalid_runtime_profiles_never_fall_back_to_a_different_backend(self):
+        for mode in ("local", "slurm", "plan", "slrum"):
+            self.manifest["execution"]["mode"] = mode
+            key = "slurm" if mode == "slurm" else "local"
+            profiles = ({},) if mode == "slrum" else ([], {"config": []}, {"config": {key: []}})
+            for index, profile in enumerate(profiles):
+                self.manifest["tool"]["runtime_profile"] = profile
+                with self.subTest(mode=mode, profile=profile), self.assertRaisesRegex(ValueError, "profile|mode"):
+                    self.plan(controls=f"{mode}-{index}")
+        self.assertFalse((self.root / "out").exists())
+
+    def test_preparation_validates_resolved_environment_without_returning_it(self):
+        from unittest.mock import patch
+        from research_platform.neuro.deepprep.command import resolve_container_profile
+
+        with patch("research_platform.core.config.os") as config_os:
+            config_os.environ = {"HOME_IN_IMAGE": "/output/WorkDir/nextflow", "EXTRA": "x,NXF_HOME=/other"}
+            for env in ([], None, {"A": "1", " A ": "2"}, {"BAD KEY": "x"},
+                        {"K": "${EXTRA}"}, {"K": "one,two"}, {"NXF_HOME": "/other"}):
+                with self.subTest(env=env), self.assertRaises(ValueError):
+                    resolve_container_profile({"environment": env}, mode="slurm")
+            settings = {"environment": {"NXF_HOME": "${HOME_IN_IMAGE}", "LABEL": "inside"}}
+            profile = resolve_container_profile(settings, mode="slurm")
+            self.assertNotIn("environment", profile)
+            self.assertNotIn("inside", str(profile))
+            self.manifest["execution"]["mode"] = "slurm"
+            self.manifest["tool"]["runtime_profile"] = {"config": {"slurm": settings}}
+            step, = self.plan()["steps"]
+            self.assertEqual(step["container_env"]["NXF_HOME"], profile["nextflow"]["container_home"])
+        with self.assertRaisesRegex(ValueError, "mode"):
+            resolve_container_profile({}, mode="slrum")
+        with self.assertRaisesRegex(ValueError, "environment"):
+            resolve_container_profile({"nextflow": {"enabled": False, "container_home": "/tmp,OTHER=x"}}, mode="slurm")
+        docker = resolve_container_profile({"environment": {"NXF_HOME": "one,two"}}, mode="plan")
+        self.assertEqual(docker["backend"], "docker")
+
+    def test_managed_container_settings_leave_launcher_environment_alone(self):
+        from subprocess import CompletedProcess
+        from unittest.mock import patch
+        from research_platform.core.runtime_plan import execute_runtime_plan
+
+        for backend in ("docker", "apptainer", "singularity"):
+            values = {"LAB_CACHE": "container dir=x", "SCRATCH": "/inside"}
+            if backend == "docker":
+                values["NXF_HOME"] = "/some,dir"
+            profile = {
+                "execution_backend": backend, "environment": values,
+                "container": {"image_root": "$TMPDIR/images"},
+                "nextflow": {"enabled": True, "host_home": "$NXF_HOME/jars"},
+            }
+            self.manifest["tool"]["runtime_profile"] = {"config": {"local": profile}}
+            with self.subTest(backend=backend), patch("subprocess.run") as run, patch("subprocess.Popen"):
+                run.side_effect = lambda args, **kw: CompletedProcess(args, 0)
+                plan = self.plan(controls=backend)
+                self.assertEqual(execute_runtime_plan(plan, cwd=self.root), 0)
+                self.assertEqual(run.call_count, 1 if backend == "docker" else 2)
+                self.assertTrue(all(call.kwargs["env"] is None for call in run.call_args_list))
+                step, = plan["steps"]
+                self.assertNotIn("env", step)
+                self.assertNotIn("\nenv ", Path(plan["command_script"]).read_text())
+                self.assertEqual(step["container_env"]["TMPDIR"], "/output/WorkDir/tmp")
+                if backend == "docker":
+                    self.assertIn("NXF_HOME=/some,dir", step["command"])
+                    self.assertEqual(step["container_env"]["HOME"], "/output/WorkDir/home")
+                else:
+                    for call in run.call_args_list:
+                        self.assertIn("$TMPDIR/images", call.args[0][-1])
+                        self.assertIn("$NXF_HOME/jars", call.args[0][-1])
+                self.assertIn("LAB_CACHE=container dir=x", " ".join(step["command"]))
+
+    def test_ambiguous_container_environment_prevents_planning(self):
+        for backend in ("docker", "apptainer", "singularity"):
+            invalid = [
+                None, [], "X=yes", {1: "y"}, {"": "x"}, {"a=b": "x"}, {"EX": "1", " EX ": "2"},
+                {"A B": "x"}, {"1A": "x"}, {"K": "x\0"}, {"K": []}, {"K": None}, {"K": " "},
+            ]
+            if backend != "docker":
+                invalid.append({"K": "x,NXF_HOME=/other"})
+            for index, env in enumerate(invalid):
+                profile = {"execution_backend": backend, "environment": env}
+                self.manifest["tool"]["runtime_profile"] = {"config": {"local": profile}}
+                with self.subTest(backend=backend, env=env), self.assertRaises(ValueError):
+                    self.plan(controls=f"{backend}-{index}")
+        self.assertFalse((self.root / "out").exists())
+
+    def test_container_environment_checks_expanded_values_and_unstaged_home(self):
+        from unittest.mock import patch
+
+        profile = {"execution_backend": "apptainer", "nextflow": {"enabled": False}}
+        self.manifest["tool"]["runtime_profile"] = {"config": {"local": profile}}
+        with patch("research_platform.core.config.os") as config_os:
+            config_os.environ = {"SETTING": "two words=ok", "MULTIPLE": "x,NXF_HOME=/other"}
+            for index, value in enumerate(("${MULTIPLE}", "${UNSET}")):
+                profile["environment"] = {"LABEL": value}
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "environment"):
+                    self.plan(controls=f"invalid-{index}")
+            profile["environment"] = {"LABEL": "${SETTING}", "NXF_HOME": "/unstaged", "COUNT": 3}
+            step, = self.plan()["steps"]
+            self.assertEqual(step["container_env"]["LABEL"], "two words=ok")
+            self.assertEqual(step["container_env"]["NXF_HOME"], "/unstaged")
+            self.assertEqual(step["container_env"]["COUNT"], "3")
+
     def test_command_labels_survive_both_backends(self):
         for mode in ("local", "slurm"):
             self.manifest["execution"]["mode"] = mode

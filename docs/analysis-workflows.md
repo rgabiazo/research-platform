@@ -894,7 +894,7 @@ Review them before SLURM execution. A provider-neutral public configuration
 uses explicit environment-owned values such as:
 
 - `container.image: ${RP_FSL_CONTAINER_IMAGE:-docker://vnmd/fsl_6.0.7.4:latest}`
-- `container.image_name: ${RP_FSL_CONTAINER_IMAGE_NAME:-fsl_6.0.7.4.sif}`
+- `container.image_name: fsl_6.0.7.4.sif`
 - `container.image_root: ${RP_REMOTE_CONTAINER_ROOT}`
 
 The scaffold intentionally leaves `compute.tool_profiles.fsl.slurm.modules` and
@@ -1506,14 +1506,19 @@ compute:
           backend: apptainer
           image: ${RP_FSL_CONTAINER_IMAGE:-docker://vnmd/fsl_6.0.7.4:latest}
           pull_mode: if_missing
-          image_name: ${RP_FSL_CONTAINER_IMAGE_NAME:-fsl_6.0.7.4.sif}
+          image_name: fsl_6.0.7.4.sif
           image_root: ${RP_REMOTE_CONTAINER_ROOT}
 ```
 
 Container behavior:
 
 - if `container.image` is a prebuilt `.sif`, FEAT runs it directly
-- if `container.image` is `docker://...` and `pull_mode: if_missing`, the runtime creates `image_root`, acquires a simple lock, pulls once to a temporary `.sif`, atomically renames it, and reuses it on later runs
+- use a literal filename for `container.image_name` and put site variables in `container.image_root`
+- for `docker://...` with `pull_mode: if_missing`, preparation reuses a nonempty
+  regular file at the configured destination and rejects a symlink. If absent,
+  it creates the parent directory as needed, pulls to a private temporary
+  directory alongside the destination and publishes the image with a hard link
+  without overwriting another file. The cache filesystem must support hard links.
 - no separate manual `apptainer pull` step is required in the normal `rp run slurm analysis bids` / `rp run submit analysis bids` flow
 - cluster-specific module loading still belongs in base `compute.slurm.modules` or scaffold-time
   `WORKSPACE.yaml hpc.runtime_defaults`, not in the FEAT tool profile
@@ -1556,10 +1561,13 @@ no derivative. Extra nuisance columns enter the preflight width check,
 but their PEs are outside this minimum. For contrasts also check `design.con`
 and each `stats/copeN` and `stats/varcopeN`. See the
 [FSL output guide](https://fsl.fmrib.ox.ac.uk/fsl/docs/task_fmri/feat/feat_output.html).
-The runtime environment sets `FSLOUTPUTTYPE` to `NIFTI_GZ` (`.nii.gz`)
-by default and also supports `NIFTI` (`.nii`). Use distinct shell variable names.
-Avoid commas in container environment values because the runtime interprets
-them as separators.
+The FSL profile's `environment` applies to the native FEAT process or
+inside the selected container. Use distinct shell variable names with
+nonempty values. `FSLOUTPUTTYPE` defaults to `NIFTI_GZ` (`.nii.gz`) and
+also supports `NIFTI` (`.nii`). For Apptainer or Singularity, set
+`container.enabled` to the YAML boolean `true` without quotes and avoid
+commas in values because they separate assignments. Set variables for
+host image paths in the launch environment.
 
 These are planning checks. Review the actual outputs, logs and diagnostics.
 A file, report or successful process exit alone cannot establish valid completion
@@ -1574,10 +1582,10 @@ creation are metadata-heavy and I/O-heavy. In practice this often looks like a l
 Advanced operator guidance, requiring review against the target site's
 documentation and preserving failed evidence:
 
-- first successful build wins: later FEAT runs reuse the existing `.sif`
-- if a prep job fails, preserve its logs, temporary paths, lock paths, and
-  scheduler evidence for diagnosis; do not delete or adopt them merely to
-  force a rerun
+- check that the cached image matches the intended source. Reuse checks the
+  file type and size but cannot establish image identity.
+- concurrent pulls may race to publish the image. If preparation fails,
+  preserve logs, remaining temporary files and scheduler evidence for diagnosis.
 - if the prep job is still making progress but is close to its walltime limit, increase prep runtime
   before increasing memory
 - use more CPU only as a secondary tuning pass; the bottleneck is often shared-filesystem I/O rather
@@ -1588,7 +1596,8 @@ out-of-band prebuild is a valid workflow. This optional operator example is
 provider-neutral in its placeholders only: choose scheduler resources and make
 Apptainer available using the target site's documented method before running
 it. This direct scheduler/container example is not automatic `rp` behavior and
-has no live-cluster validation.
+has no live-cluster validation. Use it only for a fresh destination with
+no other writers. Match the image reference, root and filename in your profile.
 
 ```bash
 salloc --cpus-per-task=2 --mem=32G --time=02:00:00
@@ -1597,19 +1606,19 @@ salloc --cpus-per-task=2 --mem=32G --time=02:00:00
 TMP_BASE="${SLURM_TMPDIR:-${TMPDIR:-/tmp}}"
 export APPTAINER_CACHEDIR="${APPTAINER_CACHEDIR:-${TMP_BASE%/}/apptainer-cache}"
 export APPTAINER_TMPDIR="${APPTAINER_TMPDIR:-${TMP_BASE%/}/apptainer-tmp}"
-mkdir -p "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR" "$RP_REMOTE_CONTAINER_ROOT/fsl"
-cd "$RP_REMOTE_CONTAINER_ROOT/fsl"
+mkdir -p "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR" "$RP_REMOTE_CONTAINER_ROOT"
+cd "$RP_REMOTE_CONTAINER_ROOT" || exit 1
 command -v apptainer >/dev/null || {
   echo "Make Apptainer available using this site's documented method." >&2
   exit 1
 }
 apptainer pull fsl_6.0.7.4.sif docker://vnmd/fsl_6.0.7.4:latest
-apptainer exec "$RP_REMOTE_CONTAINER_ROOT/fsl/fsl_6.0.7.4.sif" fslversion
+apptainer exec "$RP_REMOTE_CONTAINER_ROOT/fsl_6.0.7.4.sif" fslversion
 ```
 
-That manual warm step is optional. The normal `rp run ...` flow already performs the same container
-prep inside `bids_analysis_container_prep`, but warming the image ahead of time avoids spending FEAT
-run walltime on the first image build.
+The manual pull writes directly to the destination. The normal
+`bids_analysis_container_prep` step can reuse that file, saving the time
+of the first image build during the FEAT run.
 
 Automatic identity binds:
 

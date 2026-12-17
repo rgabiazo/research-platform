@@ -310,7 +310,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
             self.assertFalse(design.exists())
         for env in ([], {"FSLOUTPUTTYPE": ""}, {"FSLOUTPUTTYPE": "NIFTI_PAIR"},
                     {" FSLOUTPUTTYPE": "NIFTI", "FSLOUTPUTTYPE": "NIFTI_GZ"},
-                    {"OTHER FSLOUTPUTTYPE": "NIFTI"},
+                    {"OTHER FSLOUTPUTTYPE": "NIFTI"}, {"EXAMPLE": []}, {"EMPTY": ""},
                     {"OTHER": "1,FSLOUTPUTTYPE=NIFTI"}):
             args, _, design = self.timing_batch()
             args["manifest"]["tool"]["runtime_profile"]["config"]["local"] = {
@@ -321,6 +321,60 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 build_runtime_plan(**args)
             self.assertFalse(design.exists())
 
+    def test_invalid_runtime_profiles_stop_before_feat_preflight(self):
+        for mode, profile in (
+            ("local", []), ("plan", {"config": []}), ("slurm", {"config": {"slurm": []}}), ("slrum", {}),
+        ):
+            args, _, design = self.timing_batch()
+            args["manifest"]["tool"]["runtime_profile"] = profile
+            args["manifest"]["execution"]["mode"] = mode
+            with (
+                self.subTest(mode=mode),
+                mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model") as check,
+            ):
+                with self.assertRaisesRegex(ValueError, "profile|mode"):
+                    build_runtime_plan(**args)
+                check.assert_not_called()
+                self.assertFalse(design.exists())
+
+    def test_managed_feat_environment_targets_only_the_chosen_backend(self):
+        from subprocess import CompletedProcess
+        from research_platform.neuro.fsl.feat.runtime import execute_runtime_plan
+
+        for backend in ("native", "apptainer", "singularity"):
+            args, _, _ = self.timing_batch()
+            profile = {
+                "execution_backend": backend, "environment": {"SCRATCH": "/configured"},
+                "container": {
+                    "enabled": True, "image": "docker://example/fsl:1",
+                    "image_root": "$SCRATCH/images", "pull_mode": "if_missing",
+                },
+            }
+            args["manifest"]["tool"]["runtime_profile"]["config"]["local"] = profile
+            with (
+                self.subTest(backend=backend),
+                mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "ok")),
+                mock.patch("subprocess.run") as run, mock.patch("subprocess.Popen"),
+            ):
+                run.side_effect = lambda args, **kw: CompletedProcess(args, 0)
+                plan = build_runtime_plan(**args)
+                self.assertEqual(execute_runtime_plan(plan, cwd=args["workspace_root"]), 0)
+                step = plan["steps"][0]
+                preview = Path(plan["command_script"]).read_text()
+                if backend == "native":
+                    self.assertNotIn("container_env", step)
+                    self.assertEqual(run.call_args.kwargs["env"]["SCRATCH"], "/configured")
+                    self.assertIn("\nenv ", preview)
+                else:
+                    self.assertEqual(run.call_count, len(plan["steps"]) + 1)
+                    for call in run.call_args_list:
+                        self.assertTrue(call.kwargs["env"] is None)
+                        self.assertIn("$SCRATCH/images", call.args[0][-1])
+                    self.assertNotIn("env", step)
+                    self.assertEqual(step["container_env"]["SCRATCH"], "/configured")
+                    self.assertNotIn("\nenv ", preview)
+                    self.assertEqual(preview.count("SCRATCH=/configured"), len(plan["steps"]))
+
     def test_container_command_uses_the_declared_product_format(self):
         for environment, expected in (({}, "NIFTI_GZ"), ({"FSLOUTPUTTYPE": "NIFTI"}, "NIFTI")):
             args, _, _ = self.timing_batch()
@@ -328,8 +382,9 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 "execution_backend": "apptainer", "environment": environment,
                 "container": {"enabled": True, "image": "/tmp/fsl.sif"},
             }
-            step = build_runtime_plan(**args)["steps"][0]
-            self.assertEqual(step["env"]["FSLOUTPUTTYPE"], expected)
+            with mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "ok")):
+                step = build_runtime_plan(**args)["steps"][0]
+            self.assertEqual(step["container_env"]["FSLOUTPUTTYPE"], expected)
             self.assertEqual(step["command"][-1].count("FSLOUTPUTTYPE="), 1)
             self.assertIn("FSLOUTPUTTYPE=" + expected, step["command"][-1])
             self.assertIn("mask.nii.gz" if expected == "NIFTI_GZ" else "mask.nii", step["expected_products"])
@@ -1146,8 +1201,8 @@ class FeatRuntimeBackendTests(unittest.TestCase):
             f"--bind {workspace_root.resolve()}:{workspace_root.resolve()}",
             step["command"][2],
         )
-        self.assertEqual(step["env"]["BROWSER"], "false")
-        self.assertEqual(step["env"]["FSL_FEAT_WATCH"], "0")
+        self.assertEqual(step["container_env"]["BROWSER"], "false")
+        self.assertEqual(step["container_env"]["FSL_FEAT_WATCH"], "0")
 
     def test_build_runtime_plan_supports_singularity_with_prebuilt_image(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

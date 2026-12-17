@@ -53,6 +53,46 @@ class FslCommonTests(unittest.TestCase):
         self.assertEqual(apptainer.container.pull_mode, "if_missing")
         self.assertTrue(apptainer.container.image_name.endswith(".sif"))
 
+    def test_runtime_profile_mode_and_mapping_are_explicit(self):
+        for mode, config in (("local", []), ("local", {"local": None}), ("slurm", {"slurm": []}), ("slrum", {})):
+            with self.subTest(mode=mode, config=config), self.assertRaisesRegex(ValueError, "profile|mode"):
+                resolve_fsl_runtime_backend(config, mode=mode)
+        native = resolve_fsl_runtime_backend({"local": {"environment": {"ITEM": "x,y"}}}, mode="plan")
+        self.assertEqual(native.environment, {"ITEM": "x,y"})
+
+    def test_container_environment_checked_in_resolver_and_both_command_forms(self):
+        from research_platform.neuro.fsl.common import build_fsl_container_exec_command
+
+        container = FslContainerSpec(enabled=True, backend="apptainer", image="/images/fsl.sif", pull_mode="never")
+        profile = {"execution_backend": "apptainer", "container": {"enabled": True, "image": container.image}}
+        kwargs = {"backend": "apptainer", "bind_roots": [], "command": ["feat", "example.fsf"]}
+        for env in ([], {"A": "1", " A": "2"}, {"K,OTHER": "1"}, {"K": []}, {"K": None},
+                    {"K": " "}, {"K": "x\0"}, {"K": "x,FSLOUTPUTTYPE=NIFTI"}):
+            with self.subTest(env=env, entry="profile"), self.assertRaisesRegex(ValueError, "environment"):
+                resolve_fsl_runtime_backend({"local": profile | {"environment": env}}, mode="local")
+            with self.subTest(env=env, entry="argv"), self.assertRaisesRegex(ValueError, "environment"):
+                build_fsl_container_exec_command(**kwargs, image_reference=container.image, env=env)
+            with self.subTest(env=env, entry="shell"), self.assertRaisesRegex(ValueError, "environment"):
+                build_fsl_container_prepare_and_exec_shell(**kwargs, container=container, env=env)
+        with self.assertRaisesRegex(ValueError, "environment"):
+            resolve_fsl_runtime_backend({"local": profile | {"environment": None}}, mode="local")
+        with (
+            mock.patch("research_platform.neuro.fsl.common._current_process_env", return_value="user,OTHER=x"),
+            self.assertRaisesRegex(ValueError, "environment"),
+        ):
+            build_fsl_container_exec_command(**kwargs, image_reference=container.image, env=None)
+        argv = build_fsl_container_exec_command(**kwargs, image_reference=container.image, env=None)
+        self.assertIn("FSL_FEAT_WATCH=0", argv[argv.index("--env") + 1])
+        shell = build_fsl_container_prepare_and_exec_shell(**kwargs, container=container, env={"K": "a b=c"})
+        self.assertIn("K=a b=c", shell)
+
+    def test_container_enabled_requires_boolean_true(self):
+        for backend in ("apptainer", "singularity"):
+            for enabled in ("false", "true", "off", 1, 1.0, [True], {"value": True}):
+                profile = {"execution_backend": backend, "container": {"enabled": enabled, "image": "demo.sif"}}
+                with self.subTest(backend=backend, enabled=enabled), self.assertRaisesRegex(ValueError, "enabled"):
+                    resolve_fsl_runtime_backend({"local": profile}, mode="local")
+
     def test_resolve_fsl_runtime_backend_rejects_invalid_container_configuration(self) -> None:
         with self.assertRaisesRegex(ValueError, "requires container.enabled=true"):
             resolve_fsl_runtime_backend(

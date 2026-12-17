@@ -224,7 +224,7 @@ def build_batch_runtime_plan(
                 "output_dir": str(output_data_root),
                 "expected_products": _products(grouped_runs, resolved_tool_options["denoising_method"]),
                 "work_dir": str(step_work_root),
-                "env": env,
+                "container_env": env,
                 "command": command,
             }
         )

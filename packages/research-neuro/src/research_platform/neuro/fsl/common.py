@@ -11,6 +11,7 @@ from typing import Any, Mapping, Sequence
 
 from research_platform.utils.text import optional_text as _optional_text
 
+from .._container import check_apptainer_environment, profile_environment, selected_profile
 from .timing import resolve_timing
 
 _PLACEHOLDER_PATTERN = re.compile(r"{([A-Za-z0-9_]+)}")
@@ -121,27 +122,26 @@ def infer_nvols_and_tr(
 
 
 def resolve_fsl_runtime_backend(profile_config: Mapping[str, Any], *, mode: str) -> FslRuntimeBackendSpec:
-    profile_block = profile_config.get("slurm" if mode == "slurm" else "local", {})
-    if not isinstance(profile_block, Mapping):
-        return FslRuntimeBackendSpec(execution_backend="native", environment={})
+    profile_block = selected_profile(profile_config, mode)
 
     execution_backend = _optional_text(profile_block.get("execution_backend")) or "native"
     if execution_backend not in _SUPPORTED_FSL_EXECUTION_BACKENDS:
         supported = ", ".join(sorted(_SUPPORTED_FSL_EXECUTION_BACKENDS))
         raise ValueError(f"Unsupported FSL execution_backend {execution_backend!r}. Expected one of: {supported}.")
 
-    environment = _normalize_environment(profile_block.get("environment"))
+    environment = _normalize_environment(profile_block.get("environment", {}))
     if execution_backend == "native":
         return FslRuntimeBackendSpec(execution_backend=execution_backend, environment=environment)
 
+    check_apptainer_environment(environment)
     container_block = profile_block.get("container", {})
     if not isinstance(container_block, Mapping):
         raise ValueError(f"FSL {mode} runtime backend {execution_backend!r} requires a container mapping.")
 
-    enabled = bool(container_block.get("enabled", False))
-    if not enabled:
+    enabled = container_block.get("enabled")
+    if enabled is not True:
         raise ValueError(
-            f"FSL {mode} runtime backend {execution_backend!r} requires container.enabled=true."
+            f"FSL {mode} runtime backend {execution_backend!r} requires container.enabled=true as an unquoted boolean."
         )
 
     container_backend = _optional_text(container_block.get("backend")) or execution_backend
@@ -185,14 +185,18 @@ def resolve_fsl_runtime_backend(profile_config: Mapping[str, Any], *, mode: str)
     return FslRuntimeBackendSpec(execution_backend=execution_backend, environment=environment, container=container)
 
 
-def build_fsl_headless_env(base_env: Mapping[str, Any] | None = None) -> dict[str, str]:
-    environment = _normalize_environment(base_env)
+def build_fsl_headless_env(
+    base_env: Mapping[str, Any] | None = None, *, container: bool = False,
+) -> dict[str, str]:
+    environment = _normalize_environment({} if base_env is None else base_env)
     for name in _FSL_REQUIRED_CLEANENV_VARIABLES:
         if name in environment:
             continue
         value = _current_process_env(name)
         if value is not None:
             environment[name] = value
+    if container:
+        check_apptainer_environment(environment)
     environment.update(_HEADLESS_FEAT_ENVIRONMENT)
     return environment
 
@@ -283,12 +287,7 @@ def build_fsl_container_exec_command(
     if backend not in _SUPPORTED_FSL_EXECUTION_BACKENDS - {"native"}:
         raise ValueError(f"Unsupported FSL container backend {backend!r}.")
 
-    resolved_env = build_fsl_headless_env(env)
-    exec_command = [backend, "exec", "--cleanenv"]
-    if resolved_env:
-        exec_command.extend(
-            ["--env", ",".join(f"{key}={resolved_env[key]}" for key in sorted(resolved_env))]
-        )
+    exec_command = [backend, "exec", "--cleanenv", "--env", _container_assignments(env)]
     for root in bind_roots:
         exec_command.extend(["--bind", f"{root}:{root}"])
     exec_command.append(image_reference)
@@ -356,13 +355,16 @@ def _resolve_optional_manifest_path(workspace_root: Path, value: Any) -> Path | 
 
 
 def _normalize_environment(value: Any) -> dict[str, str]:
-    if not isinstance(value, Mapping):
-        return {}
-    return {
-        str(name).strip(): str(raw_value).strip()
-        for name, raw_value in value.items()
-        if str(name).strip() and str(raw_value).strip()
-    }
+    environment = profile_environment(value, tool="FSL")
+    output_type = environment.get("FSLOUTPUTTYPE", "")
+    if output_type != output_type.strip():
+        raise ValueError("Set FSLOUTPUTTYPE without outer whitespace.")
+    return {name: text.strip() for name, text in environment.items()}
+
+
+def _container_assignments(env: Mapping[str, Any] | None) -> str:
+    environment = build_fsl_headless_env(env, container=True)
+    return ",".join(f"{name}={value}" for name, value in sorted(environment.items()))
 
 
 def _derive_container_image_name(image_reference: str) -> str:
@@ -390,10 +392,7 @@ def _build_fsl_container_exec_shell(
     env: Mapping[str, Any] | None,
     command: Sequence[str],
 ) -> str:
-    resolved_env = build_fsl_headless_env(env)
-    env_part = ""
-    if resolved_env:
-        env_part = " --env " + shlex.quote(",".join(f"{key}={resolved_env[key]}" for key in sorted(resolved_env)))
+    env_part = " --env " + shlex.quote(_container_assignments(env))
     bind_part = "".join(f" --bind {shlex.quote(f'{root}:{root}')}" for root in bind_roots)
     command_part = " ".join(shlex.quote(str(part)) for part in command)
     return f"exec {shlex.quote(backend)} exec --cleanenv{env_part}{bind_part} {runtime_image_variable} {command_part}"

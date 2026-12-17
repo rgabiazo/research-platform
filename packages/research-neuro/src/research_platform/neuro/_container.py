@@ -1,10 +1,54 @@
-"""Container mounts for preprocessing commands."""
+"""Runtime profiles and container arguments for managed commands."""
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+import re
 import shlex
+from typing import Any
 
 Mount = tuple[Path, str, bool]
+ENV_NAME = re.compile("[a-zA-Z_][a-zA-Z_0-9]*")
+
+
+def manifest_profile(manifest: Mapping[str, Any]) -> tuple[Mapping[str, Any], str]:
+    runtime = manifest.get("tool", {}).get("runtime_profile", {})
+    if not isinstance(runtime, Mapping):
+        raise ValueError("tool.runtime_profile must be a mapping.")
+    return runtime.get("config", {}), manifest.get("execution", {}).get("mode", "local")
+
+
+def profile_key(mode: str) -> str:
+    if mode not in ("plan", "local", "slurm"):
+        raise ValueError("Set execution.mode to plan, local or slurm.")
+    return "slurm" if mode == "slurm" else "local"
+
+
+def selected_profile(config: Mapping[str, Any], mode: str) -> Mapping[str, Any]:
+    key = profile_key(mode)
+    profile = config.get(key, {}) if isinstance(config, Mapping) else None
+    if not isinstance(profile, Mapping):
+        raise ValueError(f"runtime_profile.config and its {key} profile must be mappings.")
+    return profile
+
+
+def profile_environment(value: Any, *, tool: str) -> dict[str, str]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{tool} runtime profile environment must be a mapping.")
+    result = {}
+    for key, raw in value.items():
+        name = key.strip() if isinstance(key, str) else ""
+        if not ENV_NAME.fullmatch(name) or name in result:
+            raise ValueError(f"Use distinct {tool} environment variable names: {key!r}.")
+        text = str(raw) if isinstance(raw, (str, int, float)) else ""
+        if not text.strip() or "\0" in text:
+            raise ValueError(f"Set {tool} environment {name} to a nonempty scalar without null bytes.")
+        result[name] = text
+    return result
+
+
+def check_apptainer_environment(env: Mapping[str, str]) -> None:
+    if any("," in value for value in env.values()):
+        raise ValueError("Avoid commas in Apptainer and Singularity environment values. They separate assignments.")
 
 
 def mount_arguments(mounts: Sequence[Mount], *, backend: str) -> list[str]:
@@ -39,5 +83,6 @@ def docker_command(
 def apptainer_options(env: Mapping[str, str], mounts: Sequence[str]) -> str:
     options = []
     if env:
+        check_apptainer_environment(env)
         options.extend(["--env", ",".join(f"{key}={env[key]}" for key in sorted(env))])
     return shlex.join([*options, *mounts])

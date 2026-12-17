@@ -125,9 +125,16 @@ staging by default. Prepare the jar before launching jobs. Setting
 `nextflow.enabled: false` skips both the preparation download and the
 per-unit copy. Check that your runtime can supply Nextflow in that case.
 
+The DeepPrep profile's `environment` mapping sets variables inside the
+container. Use distinct shell variable names and values that remain
+nonempty after expansion. Apptainer and Singularity treat commas as
+assignment separators, so omit commas from values. Docker accepts
+commas. Set host cache variables in the job environment.
+
 Use a separate `nextflow.host_home` and give `nextflow.version` and
 `nextflow.jar_name` one literal path component each. Leave
-`nextflow.container_home` and `NXF_HOME` at `/output/WorkDir/nextflow`.
+`nextflow.container_home` and the container's `NXF_HOME` at
+`/output/WorkDir/nextflow` when staging the jar.
 Keep shared caches outside the managed unit output tree. Choose matching
 registry sources and site paths on both hosts. With `pull_mode: never`,
 Apptainer and Singularity require a pre-staged image path such as a
