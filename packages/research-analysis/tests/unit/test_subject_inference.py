@@ -66,6 +66,7 @@ def test_one_sample_stats_median_normal_ci_sign_flip_percent_positive_and_loso()
         ],
         subject_column="participant",
         value_column="value",
+        ci_method="normal_approximation",
     )
 
     summary = result.summary_rows[0]
@@ -559,7 +560,7 @@ def test_new_tests_use_neutral_subject_identifiers() -> None:
 ])
 @pytest.mark.parametrize("alternative", ["less", "greater", "two_sided"])
 def test_sign_flips_include_exact_ties_after_centering(values, null, alternative):
-    differences = [Fraction(x) - Fraction(null) for x in values]
+    differences = [Fraction(str(x)) - Fraction(str(null)) for x in values]
     observed = sum(differences)
     totals = [sum(s * d for s, d in zip(signs, differences)) for signs in product((-1, 1), repeat=len(values))]
     hits = sum({
@@ -576,7 +577,7 @@ def test_sign_flips_include_exact_ties_after_centering(values, null, alternative
     json.dumps(result.to_dict(), allow_nan=False)
 
 
-@pytest.mark.parametrize("method", ["normal_approximation", "bootstrap"])
+@pytest.mark.parametrize("method", ["student_t_two_sided", "normal_approximation", "bootstrap"])
 def test_constant_sample_retains_sign_test_only(method):
     result = _values([2.0] * 3, ci_method=method)
     row = result.summary_rows[0]
@@ -588,7 +589,7 @@ def test_constant_sample_retains_sign_test_only(method):
 
 def test_normal_limit_near_one_and_singleton_loso():
     level = math.nextafter(1.0, 0.0)
-    result = _values([-1.0, 1.0], confidence_level=level)
+    result = _values([-1.0, 1.0], confidence_level=level, ci_method="normal_approximation")
     row = result.summary_rows[0]
     assert row.ci_high == -row.ci_low == -NormalDist().inv_cdf((1 - level) / 2)
     assert [(r.mean, r.median, r.sd, r.se) for r in result.loso_rows] == [
@@ -612,11 +613,15 @@ def test_loso_matches_independent_recomputation(values):
 
 
 def test_overflowing_sd_does_not_hide_representable_se():
-    result = _values([1.5e308, -1.5e308, 1.0])
+    values = [1.5e308, -1.5e308, 1.0]
+    result = _values(values, ci_method="normal_approximation")
     retained = result.loso_rows[2]
     assert retained.sd is None and retained.se == 1.5e308
     assert retained.status == "warning"
     assert math.isfinite(result.summary_rows[0].ci_low)
+    default = _values(values).summary_rows[0]
+    assert default.ci_low is default.ci_high is None
+    assert default.t is not None and default.p_value == result.summary_rows[0].p_value
     pair = _values([1.5e308, -1.5e308]).summary_rows[0]
     assert pair.sd is pair.ci_low is pair.ci_high is None
     assert pair.se == 1.5e308 and pair.t == 0.0
@@ -624,7 +629,7 @@ def test_overflowing_sd_does_not_hide_representable_se():
 
 
 def test_tiny_nonzero_mean_is_never_reported_as_zero():
-    result = _values([0.0, math.ulp(0.0)])
+    result = _values([0.0, Fraction.from_float(math.ulp(0.0))])
     assert result.summary_rows[0].mean is None
     assert result.qc_rows
     json.dumps(result.to_dict(), allow_nan=False)
@@ -635,6 +640,7 @@ def test_tiny_nonzero_mean_is_never_reported_as_zero():
     {"bootstrap_iterations": 1, "ci_method": "bootstrap"}, {"bootstrap_iterations": 1.5},
     {"sign_flip_iterations": True}, {"seed": 0.5}, {"confidence_level": float("nan")},
     {"confidence_level": 1e-50}, {"confidence_level": "0.95"}, {"null_value": "1e-500"},
+    {"null_value": "1e-999999999"},
     {"expected_subjects": ["a", " a "]}, {"expected_subjects": [True]},
     {"provenance_rows": [{"key": "seed", "value": 29}]},
     {"fdr_family_columns": ["p_value"]}, {"fdr_family_columns": ["typo"]},
@@ -789,7 +795,7 @@ def test_collapsed_bootstrap_is_unavailable_without_losing_one_sided_test():
 
 def test_exact_repeat_means_do_not_create_a_false_positive():
     u = math.ulp(1.5)
-    rows = [_row(str(i), x) for i in range(18)
+    rows = [_row(str(i), Fraction.from_float(x)) for i in range(18)
             for x in ([1.5 + u] * 2 if i < 6 else [1.5, 1.5 - u])]
     result = _summarize(rows, duplicate_subject_policy="mean", null_value=1.5, fdr_family_columns=())
     row = result.summary_rows[0]
@@ -802,7 +808,10 @@ def test_unequal_repeats_are_exact_for_inference_and_loso():
     u = math.ulp(1.5)
     rows = [_row("a", 1.5 + u), _row("b", 1.5 - u), _row("b", 1.5),
             _row("c", 1.5 - u), _row("c", 1.5), _row("c", 1.5 - u)]
-    result = _summarize(rows, duplicate_subject_policy="mean", null_value=1.5)
+    result = _summarize(
+        [{**row, "value": Fraction.from_float(row["value"])} for row in rows],
+        duplicate_subject_policy="mean", null_value=1.5,
+    )
     row = result.summary_rows[0]
     expected = [Fraction(1), Fraction(-1, 2), Fraction(-2, 3)]
     assert row.t == pytest.approx(float(sum(expected) / 3) / (stdev(expected) / math.sqrt(3)))
@@ -931,3 +940,83 @@ def test_projection_snapshots_mutable_input_and_preserves_missing_keys():
     result = _summarize(rows(), measure_column="name")
     assert result.summary_rows[0].mean == 1.5
     assert result.summary_rows[0].measure == "x"
+
+
+@pytest.mark.parametrize("first, expected", [("0.3", 30), ("0.4", 26)])
+@pytest.mark.parametrize("scale", [1, 10])
+def test_decimal_sign_flip_ties_match_independent_enumeration(first, expected, scale):
+    exact = [scale * Fraction(x) for x in (first, "-0.1", "0.8", "0.4", "0.2", "-0.3", "0.5", "0.6", "0.1")]
+    observed = abs(sum(exact))
+    hits = sum(abs(sum(s * x for s, x in zip(signs, exact))) >= observed
+               for signs in product((-1, 1), repeat=len(exact)))
+    assert hits == expected
+    row = _values(list(map(float, exact))).summary_rows[0]
+    assert (row.signflip_exceedances, row.signflip_draws, row.p_value) == (hits, 512, hits / 512)
+    binary = list(map(Fraction.from_float, map(float, exact)))
+    observed = abs(sum(binary))
+    binary_hits = sum(abs(sum(s * x for s, x in zip(signs, binary))) >= observed
+                      for signs in product((-1, 1), repeat=len(binary)))
+    assert binary_hits == ({"0.3": 26, "0.4": 20}[first] if scale == 1 else expected)
+    assert _values(binary).summary_rows[0].signflip_exceedances == binary_hits
+
+
+def test_default_subject_mean_interval_uses_student_t():
+    result = _values([1, 2, 3, 4, 5], alternative="greater")
+    row = result.summary_rows[0]
+    assert row.ci_method == "student_t_two_sided"
+    assert row.df == 4 and row.confidence_level == 0.95
+    assert (row.ci_low, row.ci_high) == pytest.approx((1.036756838522439, 4.963243161477561), abs=1e-10)
+    assert row.p_value == 1 / 32
+    assert _provenance(result)["ci_method"] == row.ci_method
+    assert _provenance(result)["ci_assumptions"]
+    assert _provenance(result)["signflip_input_policy"] == (
+        "shortest_roundtrip_decimal_for_floats_exact_decimal_and_rational_v1"
+    )
+
+
+def test_exact_decimal_null_and_repeats_are_parsed_before_centering():
+    from decimal import Decimal
+
+    rows = [_row("a", "1.00000000000000000001", null=1.0),
+            _row("a", Decimal("1.00000000000000000003"), null=Decimal("1.00")),
+            _row("b", Fraction("0.99999999999999999999"), null="1"),
+            _row("c", 1.0, null=Fraction(1))]
+    result = _summarize(rows, null_value_column="null", duplicate_subject_policy="mean")
+    row = result.summary_rows[0]
+    assert not result.errors
+    assert row.percent_positive == 100 / 3
+    assert row.signflip_exceedances == 8
+    assert row.sd == pytest.approx(math.sqrt(7 / 3) * 1e-20, rel=1e-15, abs=0)
+
+
+def test_exact_null_is_recoverable_from_result_and_provenance():
+    null = Fraction("1.00000000000000000001")
+    result = _values([1.0, "1.00000000000000000002"], null_value=null)
+    row = result.summary_rows[0]
+    assert row.null_value == 1.0 and row.signflip_exceedances == 4
+    assert Fraction(row.to_tsv_row()["null_value_ratio"]) == null
+    assert Fraction(_provenance(result)["null_value_ratio"]) == null
+    result = _summarize([_row("a", 1, null=null), _row("b", 2, null=str(1))], null_value_column="null")
+    assert "nonconstant_null_value" in _failed_codes(result)
+    qc_row = next(row for row in result.qc_rows if row.code == "nonconstant_null_value")
+    assert list(map(Fraction, qc_row.context["null_value_ratios"])) == [Fraction(1), null]
+
+
+@pytest.mark.parametrize("values", [[-1, 1], [-1, 0, 1]])
+@pytest.mark.parametrize("level", [2**-53, 0.8, 0.99, math.nextafter(1.0, 0.0)])
+def test_student_intervals_match_cauchy_and_df_two_analytic_quantiles(values, level):
+    row = _values(values, confidence_level=level).summary_rows[0]
+    if len(values) == 2:
+        expected = (math.tan(math.pi * level / 2) if level <= 0.5
+                    else 1 / math.tan(math.pi * (1 - level) / 2))
+    else:
+        expected = math.sqrt(2) * level / math.sqrt((1 - level) * (1 + level))
+    assert row.ci_high == pytest.approx(expected * row.se, rel=1e-12, abs=0)
+    assert row.ci_low == -row.ci_high
+
+
+def test_student_interval_with_large_sample_and_nondefault_confidence():
+    row = _values([-1, 1] * 1000, confidence_level=0.9, sign_flip_iterations=5).summary_rows[0]
+    # SciPy 1.18.1 t.isf(0.05, 1999).
+    assert row.ci_high / row.se == pytest.approx(1.6456162481872627, rel=1e-10)
+    assert row.ci_low == -row.ci_high and row.df == 1999

@@ -32,8 +32,8 @@ from research_platform.analysis.mvpa.publication_export import (
 )
 
 
-def _brute_force_signflip_p_two(values: list[float]) -> Fraction:
-    exact_values = [Fraction(*value.as_integer_ratio()) for value in values]
+def _brute_force_signflip_p_two(values: list[float | str]) -> Fraction:
+    exact_values = [Fraction(str(value)) for value in values]
     observed = abs(sum(exact_values, start=Fraction()))
     extreme_count = sum(
         abs(
@@ -121,7 +121,7 @@ def test_monte_carlo_signflip_has_stable_exact_comparison() -> None:
     values = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7] * 4 + [0.8]
 
     # Read one bit per participant directly, including the short final block.
-    weights = [int(Fraction(x) * 2**55) for x in sorted(values)]
+    weights = [int(Fraction(str(x)) * 10) for x in sorted(values)]
     observed = abs(sum(weights))
     rng = random.Random(29)
     count = 0
@@ -196,7 +196,7 @@ def test_student_inference_when_variance_is_unrepresentable(scale: float) -> Non
 def test_nonzero_statistics_cannot_silently_round_to_zero(values: list[float], label: str) -> None:
     config = {"bootstrap": {"enabled": True, "draws": 31, "seed": 4}}
     with pytest.raises(ValueError, match=label):
-        _group_stats(values, config)
+        _group_stats([Fraction.from_float(value) for value in values], config)
 
 
 def test_participant_bootstrap_is_seeded_and_order_invariant() -> None:
@@ -1972,9 +1972,11 @@ def test_reported_student_count_range_checked_before_writes(tmp_path: Path, n: i
                 assert _read_tsv(Path(output["path"]))[0]["N"] == str(n)
 
 
-def _execute_pooled_pairs(tmp_path: Path, pairs: list[tuple[float, float]]) -> tuple[dict, list[dict]]:
+def _execute_pooled_pairs(
+    tmp_path: Path, pairs: list[tuple[float | str, float | str]], *, check_roi: bool = False,
+) -> tuple[dict, list[dict]]:
     config = _config_without_figures()["mvpa_publication_export"]
-    config["tables"]["roi_group_inference"]["enabled"] = False
+    config["tables"]["roi_group_inference"]["enabled"] = check_roi
     config["statistics"]["bootstrap"] = {"enabled": True, "draws": 31, "seed": 61}
     _write_sources(tmp_path)
     for source in ("subject_level_table", "audit_table"):
@@ -1997,6 +1999,15 @@ def _execute_pooled_pairs(tmp_path: Path, pairs: list[tuple[float, float]]) -> t
     assert result["valid"], result["errors"]
     json.dumps(result, allow_nan=False)
     outputs = result["table_families"]["SubjectLevelPhasePooledGroupInference"]["outputs"]
+    manifest = json.loads(Path(outputs["manifest_json"]["path"]).read_text(encoding="utf-8"))
+    assert manifest["signflip_input_policy"] == "shortest_roundtrip_decimal_for_floats_exact_decimal_and_rational_v1"
+    if check_roi:
+        roi = result["table_families"]["SubjectLevelROIGroupInference"]["outputs"]
+        stats_a = next(row for row in _read_tsv(Path(roi["stats_tsv"]["path"])) if row["roi_label"] == "RoiA")
+        roi_a = [row for row in _read_tsv(Path(roi["subject_values_tsv"]["path"])) if row["roi_label"] == "RoiA"]
+        source_a = [value for value, _ in pairs]
+        assert float(stats_a["p_signflip"]) == float(_brute_force_signflip_p_two(source_a))
+        assert sorted(Fraction(row["crossnobis_ratio"]) for row in roi_a) == sorted(Fraction(str(x)) for x in source_a)
     stats = _read_tsv(Path(outputs["stats_tsv"]["path"]))
     values = _read_tsv(Path(outputs["subject_values_tsv"]["path"]))
     encoding, recognition = sorted(stats, key=lambda row: row["phase_id"])
@@ -2011,7 +2022,7 @@ def test_pooled_precision_preserves_signflip_and_fdr(tmp_path: Path) -> None:
     assert int(stats["signflip_exceedances"]) == 14
     assert float(stats["p_signflip"]) == 14 / 256
     assert float(stats["q_FDR"]) == 28 / 256
-    means = sorted((Fraction(a) + Fraction(b)) / 2 for a, b in pairs)
+    means = sorted((Fraction(str(a)) + Fraction(str(b))) / 2 for a, b in pairs)
     sample_variance = sum((x - sum(means) / len(means)) ** 2 for x in means) / (len(means) - 1)
     assert float(stats["variance"]) == float(sample_variance)
     assert sorted(Fraction(row["pooled_mean_ratio"]) for row in values) == means
@@ -2160,3 +2171,17 @@ def test_publication_rejects_ignored_selections_and_bad_inputs(tmp_path: Path, p
         assert not result["valid"] and not result["executed"] and result["errors"]
         assert not (tmp_path / config["outputs"]["path"]).exists()
     loader.assert_not_called()
+
+
+def test_source_tsv_decimal_values_survive_participant_pooling(tmp_path: Path) -> None:
+    pairs = [("0.10000000000000000001", "0.5"), ("-0.3", "0.1"), ("0.7", "0.9"),
+             ("0.3", "0.5"), ("0.1", "0.3"), ("-0.4", "-0.2"), ("0.4", "0.6"),
+             ("0.5", "0.7"), ("0.0", "0.2")]
+    stats, values = _execute_pooled_pairs(tmp_path, pairs, check_roi=True)
+    means = [(Fraction(a) + Fraction(b)) / 2 for a, b in pairs]
+    observed = abs(sum(means))
+    hits = sum(abs(sum(s * x for s, x in zip(signs, means))) >= observed
+               for signs in itertools.product((-1, 1), repeat=len(means)))
+    assert sorted(Fraction(row["pooled_mean_ratio"]) for row in values) == sorted(means)
+    assert int(stats["signflip_exceedances"]) == hits
+    assert float(stats["p_signflip"]) == hits / 512

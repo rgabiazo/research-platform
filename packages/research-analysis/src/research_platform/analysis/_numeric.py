@@ -1,10 +1,45 @@
 """Numeric helpers for comparisons, differences, correlations and FDR."""
 
 from collections.abc import Sequence
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from math import isqrt, lcm, ldexp
+from math import isfinite, isqrt, lcm, ldexp
+from numbers import Integral, Rational, Real
 from sys import float_info
+
+
+INFERENCE_INPUT_POLICY = "shortest_roundtrip_decimal_for_floats_exact_decimal_and_rational_v1"
+
+
+def inference_ratio(value: object) -> Fraction:
+    """Parse inference input, retaining exact precision within the reporting range."""
+    message = "Supply a finite numeric value within the binary64 range."
+    if isinstance(value, bool) or not isinstance(value, (Real, Decimal, str)):
+        raise ValueError(message)
+    try:
+        if isinstance(value, str):
+            value = Decimal(value)
+        number = float(value)
+        if not isfinite(number) or (not number and value != 0):
+            raise ValueError(message)
+    except (InvalidOperation, OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(message) from exc
+    if not number:
+        return Fraction()
+    if isinstance(value, Integral):
+        return Fraction(int(value))
+    if isinstance(value, (Decimal, Rational)):
+        return Fraction(value)
+    # Convert after range validation and before grouping or centering.
+    return Fraction(str(number))
+
+
+def ratio_text(value: Fraction) -> str:
+    """Serialize both exact integers, including high-precision decimal inputs."""
+    try:
+        return str(value)
+    except ValueError:
+        return f"{Decimal(value.numerator):f}/{Decimal(value.denominator):f}"
 
 
 def integer_weights(values: Sequence[float | Fraction]) -> tuple[list[int], int]:

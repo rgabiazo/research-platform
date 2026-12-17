@@ -15,8 +15,9 @@ import random
 from statistics import NormalDist
 from typing import Any
 
-from ._numeric import benjamini_hochberg, integer_weights
+from ._numeric import INFERENCE_INPUT_POLICY, benjamini_hochberg, inference_ratio, integer_weights, ratio_text
 from ._signflip import sign_flip_weights
+from ._student import student_critical
 
 DEFAULT_CONFIDENCE_LEVEL = 0.95
 DEFAULT_EXACT_SIGN_FLIP_MAX_N = 20
@@ -24,7 +25,12 @@ DEFAULT_MONTE_CARLO_SIGN_FLIP_ITERATIONS = 10000
 DEFAULT_BOOTSTRAP_ITERATIONS = 2000
 
 _ALTERNATIVES = frozenset({"two_sided", "greater", "less"})
-_CI_METHODS = frozenset({"normal_approximation", "bootstrap"})
+_STUDENT_METHOD = "student_t_two_sided"
+_CI_ASSUMPTIONS = {
+    _STUDENT_METHOD: "Independent participant means drawn from a normal population with unknown variance.",
+    "normal_approximation": "Independent participant means with an approximately normal sample mean.",
+    "bootstrap": "Independent participant means representative of the sampling population.",
+}
 _DUPLICATE_SUBJECT_POLICIES = frozenset({"fail", "mean"})
 
 
@@ -66,6 +72,7 @@ class SubjectInferenceResultRow:
     signflip_seed: int | None = None
     signflip_draws: int | None = None
     signflip_exceedances: int | None = None
+    null_value_ratio: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "group_label", _optional_label(self.group_label))
@@ -278,8 +285,8 @@ class SubjectInferenceSummaryResult:
 @dataclass(frozen=True)
 class _InputRow:
     subject_id: str
-    value: float
-    null_value: float
+    value: Fraction
+    null_value: Fraction
 
 
 @dataclass
@@ -300,13 +307,13 @@ def summarize_subject_level_inference(
     effect_label_column: str | None = None,
     measure_column: str | None = None,
     measure: str | None = None,
-    null_value: float = 0.0,
+    null_value: float | Decimal | Fraction | str = 0.0,
     null_value_column: str | None = None,
     expected_subjects: Iterable[Any] | None = None,
     duplicate_subject_policy: str = "fail",
     min_n: int = 2,
     confidence_level: float = DEFAULT_CONFIDENCE_LEVEL,
-    ci_method: str = "normal_approximation",
+    ci_method: str = _STUDENT_METHOD,
     bootstrap_iterations: int = DEFAULT_BOOTSTRAP_ITERATIONS,
     alternative: str = "two_sided",
     exact_max_n: int = DEFAULT_EXACT_SIGN_FLIP_MAX_N,
@@ -319,6 +326,11 @@ def summarize_subject_level_inference(
 
     The implementation is intentionally generic: grouping, labels, metadata,
     measures, and multiplicity families are caller-configured table columns.
+
+    Float observations and nulls use their shortest binary64 round-trip decimal
+    strings before averaging. Pass Decimal, decimal text or Fraction to retain
+    explicit precision, including Fraction.from_float for an exact binary float.
+    A float already rounded by upstream arithmetic carries only its current value.
     """
 
     resolved_subject_column = _required_column_name(subject_column, field_name="subject_column")
@@ -359,8 +371,8 @@ def summarize_subject_level_inference(
 
     if not isinstance(duplicate_subject_policy, str) or duplicate_subject_policy not in _DUPLICATE_SUBJECT_POLICIES:
         raise ValueError("duplicate_subject_policy must be 'fail' or 'mean'.")
-    if not isinstance(ci_method, str) or ci_method not in _CI_METHODS:
-        raise ValueError("ci_method must be 'normal_approximation' or 'bootstrap'.")
+    if not isinstance(ci_method, str) or ci_method not in _CI_ASSUMPTIONS:
+        raise ValueError("ci_method must be 'student_t_two_sided', 'normal_approximation', or 'bootstrap'.")
     if not isinstance(alternative, str) or alternative not in _ALTERNATIVES:
         raise ValueError("alternative must be 'two_sided', 'greater', or 'less'.")
     if type(min_n) is not int or min_n < 2:
@@ -376,7 +388,10 @@ def summarize_subject_level_inference(
     if type(seed) is not int:
         raise ValueError("seed must be an integer.")
 
-    default_null_value = _finite_float(null_value, field_name="null_value")
+    try:
+        default_null_value = inference_ratio(null_value)
+    except ValueError as exc:
+        raise ValueError(f"Invalid null_value. {exc}") from exc
     if isinstance(rows, (str, bytes)) or isinstance(rows, Mapping):
         raise ValueError("rows must be an iterable of mapping rows, not a single row or string.")
 
@@ -517,7 +532,7 @@ def _validated_input_row(
     subject_column: str,
     value_column: str,
     group_columns: Sequence[str],
-    null_value: float,
+    null_value: Fraction,
     null_value_column: str | None,
 ) -> tuple[_InputRow | None, dict[str, Any] | None, tuple[SubjectInferenceQcRow, ...]]:
     if not isinstance(row, Mapping):
@@ -589,8 +604,10 @@ def _validated_input_row(
             )
         )
     else:
-        value = _coerce_finite_float(row[value_column])
-        if value is None:
+        try:
+            value = inference_ratio(row[value_column])
+        except ValueError:
+            value = None
             row_qc_rows.append(
                 _qc_row(
                     level="row",
@@ -623,8 +640,9 @@ def _validated_input_row(
                 )
             )
         else:
-            parsed_null_value = _coerce_finite_float(row[null_value_column])
-            if parsed_null_value is None:
+            try:
+                row_null_value = inference_ratio(row[null_value_column])
+            except ValueError:
                 row_qc_rows.append(
                     _qc_row(
                         level="row",
@@ -640,8 +658,6 @@ def _validated_input_row(
                         group_key=group_key,
                     )
                 )
-            else:
-                row_null_value = parsed_null_value
 
     if row_qc_rows:
         return None, group_key if len(group_key) == len(group_columns) else None, tuple(row_qc_rows)
@@ -713,10 +729,11 @@ def _summarize_group(
         qc_rows.append(_qc_row(
             level="group", status="failed", code="nonconstant_null_value", **identity,
             message="Subject-level inference null value column must be finite and constant within each group.",
-            context={"null_values": null_values},
+            context={"null_values": [float(value) for value in null_values],
+                     "null_value_ratios": [ratio_text(value) for value in null_values]},
         ))
 
-    rows_by_subject: dict[str, list[float]] = defaultdict(list)
+    rows_by_subject: dict[str, list[Fraction]] = defaultdict(list)
     for row in bucket.rows:
         rows_by_subject[row.subject_id].append(row.value)
     n = len(rows_by_subject)
@@ -741,7 +758,9 @@ def _summarize_group(
     group_warning_codes = [row.code for row in qc_rows if row.level == "group"]
     if any(row.status == "failed" for row in qc_rows):
         failed = SubjectInferenceResultRow(
-            **identity, metadata=metadata, n=n, null_value=group_null_value,
+            **identity, metadata=metadata, n=n,
+            null_value=float(group_null_value) if group_null_value is not None else None,
+            null_value_ratio=ratio_text(group_null_value) if group_null_value is not None else None,
             status="failed", warnings=_unique(group_warning_codes),
         )
         return tuple(qc_rows), (failed,), (), missingness_rows
@@ -779,7 +798,7 @@ def _summarize_group(
 
 
 def _subject_weights(
-    observations: Sequence[list[float]], null_value: float,
+    observations: Sequence[list[Fraction]], null_value: Fraction,
 ) -> tuple[list[int], int, int]:
     """Represent participant means and the null on a shared integer scale."""
     values = [x for repeats in observations for x in repeats]
@@ -803,8 +822,8 @@ def _subject_weights(
 def _valid_summary_rows(
     bucket: _GroupBucket,
     *,
-    rows_by_subject: Mapping[str, list[float]],
-    null_value: float,
+    rows_by_subject: Mapping[str, list[Fraction]],
+    null_value: Fraction,
     group_label: str | None,
     effect_label: str | None,
     measure: str | None,
@@ -841,18 +860,19 @@ def _valid_summary_rows(
             contrast = Decimal(total - n * null_weight) / (n * denominator)
             t_value = _finite_result(contrast / se)
             effect_size = _finite_result(contrast / sd)
-            if ci_method == "normal_approximation":
-                center = Decimal(total) / (n * denominator)
-                z = -NormalDist().inv_cdf((1 - confidence_level) / 2)
-                margin = Decimal(z) * se
-                ci_low, ci_high = _finite_result(center - margin), _finite_result(center + margin)
-                if mean_value in (ci_low, ci_high):
-                    ci_low = ci_high = None
-            else:
+            if ci_method == "bootstrap":
                 ci_low, ci_high = _bootstrap_mean_ci(
                     weights, denominator, confidence_level=confidence_level,
                     iterations=bootstrap_iterations, seed=seed,
                 )
+            else:
+                center = Decimal(total) / (n * denominator)
+                critical = (student_critical(confidence_level, n - 1) if ci_method == _STUDENT_METHOD
+                            else -NormalDist().inv_cdf((1 - confidence_level) / 2))
+                margin = Decimal(critical) * se
+                ci_low, ci_high = _finite_result(center - margin), _finite_result(center + margin)
+                if mean_value in (ci_low, ci_high):
+                    ci_low = ci_high = None
             if ci_low is None or ci_high is None:
                 ci_low = ci_high = None
             if None in (t_value, effect_size, ci_low, sd_value, se_value, mean_value, median_value):
@@ -863,7 +883,7 @@ def _valid_summary_rows(
 
     loso_rows = _loso_rows(
         subjects, weights, denominator, ordered, total, squares,
-        null_value=null_value,
+        null_value=float(null_value),
         group_label=group_label,
         effect_label=effect_label,
         measure=measure,
@@ -890,7 +910,8 @@ def _valid_summary_rows(
             sd=sd_value,
             se=se_value,
             median=median_value,
-            null_value=null_value,
+            null_value=float(null_value),
+            null_value_ratio=ratio_text(null_value),
             t=t_value,
             df=n - 1,
             p_method="sign_flip",
@@ -903,7 +924,7 @@ def _valid_summary_rows(
             p_alternative=alternative,
             effect_size=effect_size,
             effect_size_type="dz" if effect_size is not None else None,
-            percent_positive=100.0 * sum(1 for difference in differences if difference > 0.0) / n,
+            percent_positive=100.0 * sum(difference > 0 for difference in differences) / n,
             loo_min=min(loso_means) if len(loso_means) == n else None,
             loo_max=max(loso_means) if len(loso_means) == n else None,
             status="ok",
@@ -1170,7 +1191,7 @@ def _provenance_rows(
     value_column: str,
     group_columns: Sequence[str],
     metadata_columns: Sequence[str],
-    null_value: float,
+    null_value: Fraction,
     null_value_column: str | None,
     expected_subject_count: int | None,
     duplicate_subject_policy: str,
@@ -1198,15 +1219,18 @@ def _provenance_rows(
         SubjectInferenceProvenanceRow("value_column", value_column),
         SubjectInferenceProvenanceRow("group_columns", tuple(group_columns)),
         SubjectInferenceProvenanceRow("metadata_columns", tuple(metadata_columns)),
-        SubjectInferenceProvenanceRow("null_value", null_value),
+        SubjectInferenceProvenanceRow("null_value", float(null_value)),
+        SubjectInferenceProvenanceRow("null_value_ratio", ratio_text(null_value)),
         SubjectInferenceProvenanceRow("null_value_column", null_value_column),
         SubjectInferenceProvenanceRow("expected_subject_count", expected_subject_count),
         SubjectInferenceProvenanceRow("duplicate_subject_policy", duplicate_subject_policy),
         SubjectInferenceProvenanceRow("min_n", min_n),
         SubjectInferenceProvenanceRow("confidence_level", confidence_level),
         SubjectInferenceProvenanceRow("ci_method", ci_method),
+        SubjectInferenceProvenanceRow("ci_assumptions", _CI_ASSUMPTIONS[ci_method]),
         SubjectInferenceProvenanceRow("bootstrap_iterations", bootstrap_iterations),
         SubjectInferenceProvenanceRow("p_method", "sign_flip"),
+        SubjectInferenceProvenanceRow("signflip_input_policy", INFERENCE_INPUT_POLICY),
         SubjectInferenceProvenanceRow("alternative", alternative),
         SubjectInferenceProvenanceRow("exact_max_n", exact_max_n),
         SubjectInferenceProvenanceRow("sign_flip_iterations", sign_flip_iterations),
@@ -1392,13 +1416,6 @@ def _summary_sort_token(row: SubjectInferenceResultRow) -> str:
             "group_key": row.group_key,
         }
     )
-
-
-def _finite_float(value: object, *, field_name: str) -> float:
-    parsed = _coerce_finite_float(value)
-    if parsed is None:
-        raise ValueError(f"{field_name} must be a finite numeric value and must not be bool-valued.")
-    return parsed
 
 
 def _coerce_finite_float(value: object) -> float | None:

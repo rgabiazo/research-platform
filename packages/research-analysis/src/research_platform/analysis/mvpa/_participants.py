@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import csv
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 import json
 import math
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Any
 
 from research_platform.utils.text import optional_text
 
+from .._numeric import inference_ratio, ratio_text
 from ._identifiers import cv_identities, entity_label, validated_cv_unit
 from ._inference import checked_mean
 from .contracts import _count, _real_number, _unique_labels
@@ -804,6 +806,7 @@ def participant_values(
     value: str | None = None,
     across: str | None = None,
     levels: set[str] | None = None,
+    exact_values: bool = False,
 ) -> list[dict[str, Any]]:
     """Reduce one cell to one value per person, with equal weights for complete levels."""
     distance_column = value if value is not None else "crossnobis"
@@ -833,7 +836,7 @@ def participant_values(
             errors.append(f"{label} requires a nonempty {column}.")
             return []
         context[column] = rows[0][column]
-    by_person: dict[str, dict[str, float]] = {}
+    by_person: dict[str, dict[str, float | Fraction]] = {}
     for row in rows:
         participant = check_identity(row, label, errors)
         level = optional_text(row.get(across)) if across else ""
@@ -845,7 +848,11 @@ def participant_values(
             unit = f"participant and {across} level" if across else "participant"
             errors.append(f"{label} has duplicate rows. Keep one row per {unit}.")
             return []
-        number = finite_number(row.get(distance_column))
+        raw = row.get(distance_column)
+        try:
+            number = inference_ratio(raw) if exact_values else finite_number(raw)
+        except ValueError:
+            number = None
         if number is None:
             errors.append(f"{label} {distance_column} must be finite numeric. Check or rescale the distances.")
             return []
@@ -854,7 +861,7 @@ def participant_values(
         if value and row.get("context") and row.get("engine_name") == ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1:
             evidence = _evidence(row, "context", label, errors)
             if "crossnobis" in evidence or "run_pair_details" in evidence:
-                _check_counts(dict(row), evidence, label, errors, distance=number)
+                _check_counts(dict(row), evidence, label, errors, distance=float(number))
         values[level] = number
 
     if len(by_person) < 2:
@@ -867,7 +874,11 @@ def participant_values(
     output: list[dict[str, Any]] = []
     for participant, values in by_person.items():
         try:
-            mean = checked_mean(list(values.values())) if across else values[""]
+            if across:
+                mean = checked_mean(list(values.values()))
+                ratio = ratio_text(mean)
+            else:
+                mean, ratio = values[""], ""
         except ValueError as exc:
             errors.append(f"{label} within-participant aggregation failed. {exc}")
             return []
@@ -875,7 +886,7 @@ def participant_values(
             **context,
             "participant_id": participant,
             "crossnobis": mean,
-            "pooled_mean_ratio": str(mean) if across else "",
+            "pooled_mean_ratio": ratio,
             "pooled_across": across or "",
             "pooled_levels": json.dumps(sorted(values)) if across else "",
             "pooled_row_count": len(values),

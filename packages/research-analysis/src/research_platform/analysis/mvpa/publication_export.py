@@ -17,7 +17,7 @@ from typing import Any
 
 from research_platform.utils.text import optional_text as _optional_text
 
-from .._numeric import benjamini_hochberg, integer_weights
+from .._numeric import INFERENCE_INPUT_POLICY, benjamini_hochberg, inference_ratio, integer_weights, ratio_text
 from .._signflip import sign_flip
 from ._export_files import ExportError, publish_outputs
 from ._inference import (
@@ -247,6 +247,7 @@ MANUSCRIPT_ROI_SUBJECT_COLUMNS = (
     "roi_display_label",
     "contrast_id",
     "crossnobis",
+    "crossnobis_ratio",
     "plot_value",
     "x_position",
     "y_position",
@@ -673,10 +674,13 @@ def _roi_group_inference(
     subject_values: list[dict[str, Any]] = []
     for key, group_rows in sorted(groups.items()):
         analysis_variant, family_id, phase_id, roi_label, contrast_id = key
-        participants = participant_values(group_rows, label=f"ROI {key}", errors=result["errors"])
+        participants = participant_values(group_rows, label=f"ROI {key}", errors=result["errors"], exact_values=True)
         if not participants:
             continue
-        subject_values.extend(participants)
+        subject_values.extend(
+            {**row, "crossnobis": float(row["crossnobis"]), "crossnobis_ratio": ratio_text(row["crossnobis"])}
+            for row in participants
+        )
         try:
             stat = _group_stats([row["crossnobis"] for row in participants], stats_config)
         except (ValueError, ArithmeticError, RuntimeError) as exc:
@@ -720,6 +724,7 @@ def _roi_group_inference(
         source_table_relpath=source_table_relpath,
         note="One row per ROI/contrast. The independent unit is participant.",
         rows=result["stats_rows"],
+        extra={"signflip_input_policy": INFERENCE_INPUT_POLICY},
     )
     return result
 
@@ -796,6 +801,7 @@ def _phase_pooled_group_inference(
             memberships.add(membership)
             participants = participant_values(
                 cell, label=f"Group {roi_set_id} {key}", errors=errors, across="roi_label", levels=levels,
+                exact_values=True,
             )
             sources = _group_rows(cell, ("participant_id",))
             for participant in participants:
@@ -861,6 +867,7 @@ def _phase_pooled_group_inference(
         extra={
             "within_participant_aggregation": "mean_across_rois",
             "independent_unit": "participant",
+            "signflip_input_policy": INFERENCE_INPUT_POLICY,
             "native_replacement_for": "EnhancedPhasePooledStatsWithCI-style reporting output",
         },
     )
@@ -1035,7 +1042,7 @@ def _wilcoxon(values: Sequence[Fraction]) -> tuple[float | str, str]:
 
 
 def _group_stats(values: Sequence[float | Fraction], stats_config: Mapping[str, Any]) -> dict[str, Any]:
-    ordered = sorted(map(Fraction, values))
+    ordered = sorted(map(inference_ratio, values))
     n = len(ordered)
     summary = student_summary(ordered, 0.95, test_zero=True)
     sd = summary.pop("sd")

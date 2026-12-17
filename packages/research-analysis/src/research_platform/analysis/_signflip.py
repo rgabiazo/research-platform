@@ -1,12 +1,13 @@
-"""Sign flips of the sum, with exact comparisons for binary floats and rational means."""
+"""Sign flips of the sum with exact comparisons on a common integer scale."""
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from fractions import Fraction
 import random
 
-from ._numeric import integer_weights
+from ._numeric import inference_ratio, integer_weights
 
 
 @dataclass(frozen=True)
@@ -41,16 +42,17 @@ def _exact_count(weights: Sequence[int], observed: int, alternative: str) -> int
 
 
 def sign_flip(
-    values: Sequence[float | Fraction],
+    values: Sequence[float | Decimal | Fraction | str],
     *,
     seed: int,
     alternative: str = "two_sided",
     exact_max_n: int = 28,
     iterations: int = 100_000,
 ) -> SignFlipResult:
+    """Test numeric observations using shortest round-trip decimals for floats."""
     if not values:
         raise ValueError("Supply observations for the sign-flip test.")
-    weights, _ = integer_weights(values)
+    weights, _ = integer_weights([inference_ratio(value) for value in values])
     return sign_flip_weights(
         weights, seed=seed, alternative=alternative, exact_max_n=exact_max_n, iterations=iterations,
     )
