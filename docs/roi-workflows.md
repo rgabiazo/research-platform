@@ -1578,10 +1578,49 @@ write_extraction_table(
 
 ## Percent signal change from fitted images
 
-Use this Python function with an already fitted signed contrast, its
-matched mean signal and an aligned binary ROI. It uses the equal-voxel
-mean of `100 × scaled effect / baseline`. A ratio of regional means or
-an average of run percentages can give different results.
+For a single local ROI, use `rp analysis roi psc` or the Python function
+below with a fitted signed contrast, its matched mean signal and an aligned
+binary mask. Both compute the equal-voxel mean of
+`100 × scaled effect / baseline`. A ratio of regional means or an average of
+run percentages can give different results.
+
+### Standalone command
+
+Install `research-neuro` alongside the CLI. No project, workspace or FSL
+installation is required. Use existing FEAT derivatives when the recorded
+heights are appropriate for the contrast. For the first COPE in a run, supply
+a matching mask and the exact FEAT directory.
+
+```bash
+rp analysis roi psc --level run --mask roi.nii.gz --feat-dir run.feat --cope 1
+```
+
+For other fitted images, replace `--feat-dir run.feat --cope 1` with
+`--estimate coefficient.nii.gz --baseline mean_signal.nii.gz --contrast-id task_minus_rest --scaling height --height 1.5`.
+Use your model's actual height. If the effect is already in signal units,
+use `--scaling signal` and omit `--height`. For fixed effects, use
+`--level fixed-effects` and either FEAT with the applicable `--local-cope`
+or explicit images. Use `--scaling fixed-heights` with `--height` and
+`--mean-run-height` only when both factors apply.
+
+Add `--plan` for a JSON preview with resolved files, scaling, grid and
+deferred checks. It writes nothing. Read the JSON summary on standard
+output and check `status`, `valid_voxel_count` and `mean_psc`. Invalid
+selected values cause failure by default. `--invalid-voxels omit` permits
+partial support. A status of `invalid_voxels` or `no_support` gives a
+diagnostic summary and a nonzero exit code. Invalid arguments, unreadable
+inputs and failed saves give an error on standard error and a nonzero exit
+code. Check the exit code before using a result.
+
+Optionally add `--output results/psc.json` to save a usable result.
+Choose a new local `.json` path outside the selected FEAT folder and clear
+of the input image names, stems and alternate suffixes. Avoid symlinks
+and `..` components. Keep the inputs and parent directories stable.
+Execution can create missing parent directories. It publishes the complete
+file with a hard link, preserving any existing destination. Planning cannot
+confirm write permissions or filesystem support for hard links.
+
+### Python and model assumptions
 
 ```python
 from research_platform.neuro.psc_files import compute_psc_from_files
@@ -1656,9 +1695,10 @@ verified corresponding arrays without coded geometry, use the
 
 Planning reads headers and design metadata. Execution rechecks inputs,
 requires finite mask values of exactly 0 or 1 and returns a dictionary
-with resolved paths, grid, factors, status and counts. Neither mode
-writes files. A selected nonfinite estimate or nonfinite or nonpositive
-baseline withholds the mean by default. Use `invalid_voxels="omit"`
+with resolved paths, grid, factors, status and counts. Pass `output_path`
+to request a new JSON file on successful execution. A selected nonfinite
+estimate or nonfinite or nonpositive baseline withholds the mean by
+default. Use `invalid_voxels="omit"`
 to allow partial support. Only `ok` and `partial` have a mean in percent.
 An empty mask gives `no_support`. Precision and range errors still raise.
 

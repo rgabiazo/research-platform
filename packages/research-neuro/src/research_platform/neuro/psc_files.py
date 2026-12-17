@@ -9,7 +9,9 @@ import zlib
 
 import nibabel as nib
 
+from ._local_files import _require_fresh_output, _require_separate_output, _write_optional_output
 from .fsl._psc import _feat_inputs
+from .fsl.featquery import _FSL_SUFFIXES, _image_stem
 from .nifti import _image_values, _validate_image_grid, _validate_real_image, load_nifti_image
 from .psc import _validate_settings, compute_percent_signal_change
 from .roi_masks import validate_binary_mask
@@ -49,6 +51,19 @@ def _open_image(path: Path) -> Any:
     return image
 
 
+def _check_output(path: str | Path, images: dict[str, Path], feat_dir: str | None) -> Path:
+    target = _path(path, "output_path").absolute()
+    if target.suffix != ".json" or not str(path).endswith(".json"):
+        raise ValueError("Choose a new output file ending in .json.")
+    _require_fresh_output(target)
+    reserved = [Path(feat_dir)] if feat_dir else []
+    for image in images.values():
+        stem = _image_stem(image)
+        reserved.extend(Path(f"{stem}{suffix}") for suffix in ("", *_FSL_SUFFIXES))
+    _require_separate_output(target, reserved)
+    return target
+
+
 def compute_psc_from_files(
     *,
     mask: str | Path,
@@ -64,13 +79,15 @@ def compute_psc_from_files(
     local_cope: int | None = None,
     invalid_voxels: str = "fail",
     plan_only: bool = False,
+    output_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Summarize a fitted contrast in one aligned binary mask without writing files.
+    """Summarize a fitted contrast in one aligned binary mask.
 
     Supply explicit estimate, baseline, contrast_id and scaling, or a FEAT
     directory and source COPE index. Specify the local COPE for renamed or
     multi-contrast fixed-effects designs. Verify model, units, correspondence
     and interpretation independently. Planning reads headers and metadata.
+    Only a usable result can create a requested new local JSON file.
     """
     if type(plan_only) is not bool:
         raise ValueError("plan_only must be a boolean.")
@@ -110,11 +127,15 @@ def compute_psc_from_files(
     _validate_image_grid(signal, roi)
     evidence.update({k: str(v) for k, v in paths.items()})
     evidence.update(shape=list(effect.shape), affine=effect.affine.tolist(), spatial_units=units)
+    output = None
+    if output_path is not None:
+        output = _check_output(output_path, paths, evidence.get("feat_dir"))
+        evidence["output"] = str(output)
     if plan_only:
-        return {
-            **evidence, **settings, "status": "planned",
-            "deferred_checks": ["binary_mask", "voxel_values", "support", "percent_signal_change"],
-        }
+        deferred = ["binary_mask", "voxel_values", "support", "percent_signal_change"]
+        if output is not None:
+            deferred.append("output_creation")
+        return {**evidence, **settings, "status": "planned", "deferred_checks": deferred}
 
     selected = validate_binary_mask(_image_values(roi, label="mask"), allow_empty=True)
     result = compute_percent_signal_change(
@@ -122,4 +143,9 @@ def compute_psc_from_files(
         _image_values(signal, label="baseline", mask=selected),
         **settings,
     )
-    return {**evidence, **result.to_dict()}
+    summary = {**evidence, **result.to_dict()}
+    if result.mean_psc is None:
+        summary.pop("output", None)
+    else:
+        _write_optional_output(summary, output)
+    return summary

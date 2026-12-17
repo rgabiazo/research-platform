@@ -258,6 +258,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
         if args.handler not in (
             _handle_analysis_design_configure_first_level, _handle_analysis_mvpa_smoke_manual_crossnobis,
+            _handle_analysis_roi_psc,
         ) and command_args[:2] not in (
             ["hpc", "setup"], ["hpc", "validate"]
         ):
@@ -594,6 +595,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Initialize, validate, preflight, plan, or explicitly execute local ROI workflows.",
     )
     analysis_roi_subparsers = analysis_roi.add_subparsers(dest="analysis_roi_command", required=True)
+    _add_roi_psc_parser(analysis_roi_subparsers)
     analysis_roi_list = analysis_roi_subparsers.add_parser("list", help="List ROI, transform, and extraction set YAML files.")
     analysis_roi_list.add_argument("--project", default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
     analysis_roi_list.set_defaults(handler=_handle_analysis_roi_list)
@@ -2254,6 +2256,30 @@ def _handle_analysis_design_configure_first_level(args: argparse.Namespace) -> i
         )
     )
     return 0
+
+
+def _handle_analysis_roi_psc(args: argparse.Namespace) -> int:
+    try:
+        from research_platform.neuro.psc_files import compute_psc_from_files
+    except ImportError:
+        print("error: Install research-neuro with NumPy and NiBabel to compute PSC.", file=sys.stderr)
+        return 1
+
+    try:
+        result = compute_psc_from_files(
+            mask=args.mask, level=args.level.replace("-", "_"), contrast_id=args.contrast_id,
+            feat_dir=args.feat_dir, cope=args.cope, local_cope=args.local_cope,
+            estimate=args.estimate, baseline=args.baseline,
+            scaling=args.scaling.replace("-", "_") if args.scaling else None,
+            height=args.height, mean_run_height=args.mean_run_height,
+            invalid_voxels=args.invalid_voxels or "fail", plan_only=args.plan, output_path=args.output,
+        )
+        rendered = json.dumps(result, indent=2, sort_keys=True, allow_nan=False)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"error: {exc} See rp analysis roi psc --help.", file=sys.stderr)
+        return 1
+    print(rendered)
+    return 0 if result["status"] in ("planned", "ok", "partial") else 1
 
 
 def _handle_analysis_roi_list(args: argparse.Namespace) -> int:
@@ -8646,7 +8672,26 @@ def _analysis_roi_extraction_init_next_steps(project_name: str, extraction_name:
 
 
 def _load_analysis_roi_document(path: Path, *, config_label: str, resolve_env: bool = True) -> dict[str, Any]:
-    document = load_yaml(path, resolve_env=resolve_env)
+    label = f"{config_label} file {path.name}"
+    try:
+        document = load_yaml(path, resolve_env=resolve_env)
+    except ConfigurationParseError as exc:
+        raise ConfigurationParseError(f"{label}. {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigurationParseError(f"Save {label} as UTF-8 text.") from exc
+    except OSError as exc:
+        raise ConfigurationParseError(f"Cannot read {label}. Check the file and permissions.") from exc
+    except json.JSONDecodeError as exc:
+        raise ConfigurationParseError(
+            f"Invalid JSON in {label} at line {exc.lineno}. Check quotes, commas and brackets."
+        ) from exc
+    except (ValueError, RecursionError) as exc:
+        line = re.search(r" at line [0-9]+\.$", str(exc))
+        location = line[0] if line else "."
+        raise ConfigurationParseError(
+            f"Invalid configuration in {label}{location} Check mapping separators and two-space indentation. "
+            "For a list of mappings, put the dash on its own line."
+        ) from exc
     if not isinstance(document, dict):
         raise SystemExit(json.dumps({"error": f"{config_label} file {path.name} must contain a mapping."}, indent=2))
     return document
@@ -8867,6 +8912,52 @@ def _first_level_bold_patterns(*, space: str, desc: str) -> list[str]:
         "{derivative_root}/{subject_dir}/{session_dir}/func/{bids_base}" + suffix,
         "{derivative_root}/{subject_dir}/func/{bids_base}" + suffix,
     ]
+
+
+def _psc_index(value: str) -> int:
+    if not re.fullmatch("[1-9][0-9]*", value):
+        raise argparse.ArgumentTypeError("use a positive COPE number without leading zeros")
+    return int(value)
+
+
+def _psc_height(value: str) -> float:
+    if re.fullmatch(r"\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value):
+        height = float(value)
+        if math.isfinite(height) and height > 0:
+            return height
+    raise argparse.ArgumentTypeError("use a finite positive decimal or scientific notation")
+
+
+def _add_roi_psc_parser(commands: Any) -> None:
+    parser = commands.add_parser(
+        "psc", allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
+        help="Compute native percent signal change in one ROI without a project.",
+        description="Native mean voxelwise percent signal change from aligned 3D images.\n"
+                    "Choose FEAT or explicit files. No project or FSL installation is needed.",
+        epilog="Example\n  rp analysis roi psc --level run --mask roi.nii.gz --feat-dir run.feat --cope 1",
+    )
+    parser.add_argument("--mask", action=_RunSelector, required=True, help="Binary NIfTI ROI mask.")
+    parser.add_argument("--level", action=_RunSelector, required=True, choices=("run", "fixed-effects"))
+    parser.add_argument("--contrast-id", action=_RunSelector, help="Analysis label. Required for explicit files.")
+    parser.add_argument("--invalid-voxels", action=_RunSelector, choices=("fail", "omit"),
+                        help="Fail on invalid selected values (default) or omit them.")
+    parser.add_argument("--plan", action="store_true", help="Check headers, settings and paths without writing.")
+    parser.add_argument("--output", action=_RunSelector, help="Save a usable result to a new .json file.")
+    feat = parser.add_argument_group("FEAT files with recorded heights")
+    feat.add_argument("--feat-dir", action=_RunSelector, help="Exact model directory containing design.con.")
+    feat.add_argument("--cope", action=_RunSelector, type=_psc_index, help="Required source contrast number.")
+    feat.add_argument("--local-cope", action=_RunSelector, type=_psc_index,
+                      help="Fixed effects need this index unless the standard folder confirms one contrast.")
+    files = parser.add_argument_group("Explicit files and scaling")
+    files.add_argument("--estimate", action=_RunSelector, help="Signed coefficient or scaled effect image.")
+    files.add_argument("--baseline", action=_RunSelector, help="Matched mean signal image.")
+    files.add_argument("--scaling", action=_RunSelector, choices=("signal", "height", "fixed-heights"),
+                       help="Use signal for an effect already in baseline units. Never supply percentages.")
+    files.add_argument("--height", action=_RunSelector, type=_psc_height,
+                       help="Effective contrast height for height or fixed-heights.")
+    files.add_argument("--mean-run-height", action=_RunSelector, type=_psc_height,
+                       help="Recorded mean lower-level height for fixed-heights only.")
+    parser.set_defaults(handler=_handle_analysis_roi_psc)
 
 
 def _add_roi_path_profile_arg(parser: Any) -> None:

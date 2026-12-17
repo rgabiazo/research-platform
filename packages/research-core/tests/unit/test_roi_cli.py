@@ -27,11 +27,115 @@ sys.path.insert(0, str(BIDS_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(HPC_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(NEURO_PACKAGE_ROOT / "src"))
 
-from research_platform.core.cli import _build_parser, _looks_like_absolute_path_literal, main
+from research_platform.core.cli import _build_parser, _load_analysis_roi_document, _looks_like_absolute_path_literal, main
 from research_platform.core.config import load_yaml, parse_yaml, write_yaml
 
 
 class RoiCliTests(unittest.TestCase):
+    def test_roi_invalid_configuration_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            project = self._write_workspace(root)
+            self._write_roi_configs(project)
+            path = project / "config/analysis/roi_sets/modelA.yaml"
+            for contents, hint in (
+                (b"roi_set:\n  - name: PRIVATE\n    family: mask", "line 3"),
+                (b"roi_set:\n  PRIVATE", "line 2"),
+                (b'{"PRIVATE":', "line 1"),
+                (b"PRIVATE\xff", "UTF-8"),
+                (b"PRIVATE: 1\nPRIVATE: 2", "Duplicate key"),
+            ):
+                with self.subTest(hint=hint):
+                    path.write_bytes(contents)
+                    before = self._workspace_tree_snapshot(root)
+                    message = self._run_cli_exit(
+                        ["analysis", "roi", "build", "modelA", "--execute"], workspace_root=root,
+                    )
+                    self.assertIn("modelA.yaml", message)
+                    self.assertIn(hint, message)
+                    self.assertNotIn("PRIVATE", message)
+                    self.assertEqual(self._workspace_tree_snapshot(root), before)
+
+            with mock.patch("research_platform.core.cli.load_yaml", side_effect=PermissionError("PRIVATE")):
+                with self.assertRaisesRegex(ValueError, "permissions") as caught:
+                    _load_analysis_roi_document(path, config_label="ROI set")
+                self.assertNotIn("PRIVATE", str(caught.exception))
+
+    def test_psc_help_and_missing_dependencies(self) -> None:
+        args = ["analysis", "roi", "psc"]
+        with mock.patch.dict(sys.modules, {"research_platform.neuro.psc_files": None}):
+            help_text = io.StringIO()
+            with redirect_stdout(help_text), self.assertRaises(SystemExit) as exit:
+                main(args + ["--help"])
+            self.assertEqual(exit.exception.code, 0)
+            for text in ("--estimate", "--local-cope", "--invalid-voxels", "rp analysis roi psc", "FSL"):
+                self.assertIn(text, help_text.getvalue())
+            error = io.StringIO()
+            with redirect_stderr(error):
+                code = main(args + ["--mask", "roi.nii", "--level", "run", "--feat-dir", "run.feat", "--cope", "1"])
+            self.assertNotEqual(code, 0)
+            self.assertIn("research-neuro", error.getvalue())
+
+    def test_psc_rejects_ambiguous_flags(self) -> None:
+        args = ["analysis", "roi", "psc", "--mask", "roi.nii", "--level", "run", "--feat-dir", "run.feat"]
+        for extra in (["--cope", "1", "--cope", "2"], ["--cop", "1"], ["--cope", "1_2"],
+                      ["--level", "fixed-effects"], ["--height", "1_2"], ["--height", "1e-900"]):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                main(args + extra)
+            self.assertEqual(error.exception.code, 2)
+
+    @unittest.skipIf(nib is None, "requires nibabel")
+    def test_project_free_psc_known_answer_plan_execution_and_qc(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch("research_platform.core.cli.load_local_hpc_env_defaults", side_effect=AssertionError),
+            mock.patch("research_platform.core.cli.apply_hpc_target_defaults", side_effect=AssertionError),
+            mock.patch("research_platform.core.cli._resolve_project_name", side_effect=AssertionError),
+            mock.patch("research_platform.core.cli.load_workspace_config", side_effect=AssertionError),
+            mock.patch("research_platform.core.cli._build_analysis_roi_project_context", side_effect=AssertionError),
+        ):
+            root = Path(temp).resolve()
+            folder = root / "first level.feat"
+            (folder / "stats").mkdir(parents=True)
+            (folder / "design.con").write_text("/PPheights 1.5")
+            mask, estimate, baseline = root / "roi.nii", folder / "stats/cope1.nii", folder / "mean_func.nii"
+            for path, data in ((mask, [1, 1, 1]), (estimate, [2, -1, 6]), (baseline, [200, 100, 300])):
+                nib.save(_mm_image(np.array(data, dtype=float).reshape(3, 1, 1)), path)
+            output = root / "answer.json"
+            args = ["analysis", "roi", "psc", "--level", "run", "--mask", str(mask)]
+            feat = args + ["--feat-dir", str(folder), "--cope", "1", "--output", str(output)]
+            explicit = args + ["--estimate", str(estimate), "--baseline", str(baseline),
+                               "--contrast-id", "task", "--scaling", "height", "--height", "1.5e0"]
+            code, plan = self._run_cli(feat + ["--plan"], workspace_root=root)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(plan)["status"], "planned")
+            self.assertFalse(output.exists())
+            for route in (explicit, feat):
+                code, text = self._run_cli(route, workspace_root=root)
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(text)["mean_psc"], 1)
+            self.assertEqual(output.read_text(), text)
+            fixed = explicit.copy()
+            fixed[fixed.index("run")] = "fixed-effects"
+            fixed[fixed.index("height")] = "fixed-heights"
+            code, text = self._run_cli(fixed + ["--mean-run-height", "0.5"], workspace_root=root)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(text)["mean_psc"], 0.5)
+            with redirect_stderr(io.StringIO()):
+                self.assertNotEqual(self._run_cli(feat, workspace_root=root)[0], 0)
+                self.assertNotEqual(self._run_cli(explicit + ["--cope", "1"], workspace_root=root)[0], 0)
+            nib.save(_mm_image(np.array([200., 100., 0.]).reshape(3, 1, 1)), baseline)
+            code, text = self._run_cli(explicit, workspace_root=root)
+            self.assertNotEqual(code, 0)
+            self.assertEqual(json.loads(text)["status"], "invalid_voxels")
+            code, text = self._run_cli(explicit + ["--invalid-voxels", "omit"], workspace_root=root)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(text)["mean_psc"], 0)
+            nib.save(_mm_image(np.zeros((3, 1, 1))), mask)
+            code, text = self._run_cli(explicit, workspace_root=root)
+            self.assertNotEqual(code, 0)
+            self.assertEqual(json.loads(text)["status"], "no_support")
+
     def test_roi_transform_literal_path_policy_is_platform_neutral(self) -> None:
         for value in (
             "/srv/research/roi-mask.nii.gz",

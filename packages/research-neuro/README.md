@@ -96,7 +96,10 @@ For aligned NIfTI files and an ROI mask, see
 [percent signal change from fitted images](../../docs/roi-workflows.md#percent-signal-change-from-fitted-images).
 Use `research_platform.neuro.psc_files.compute_psc_from_files` to check the
 grid and declared inputs or read COPE heights from a selected FEAT directory.
-Pass `plan_only=True` to defer voxel checks and calculation.
+Pass `plan_only=True` to defer voxel checks and calculation. The standalone
+`rp analysis roi psc` command uses the same service without a project or FSL.
+Use `--output` (`output_path` in Python) to save a usable result to a new
+local JSON file.
 
 ## Reading FEAT design metadata
 

@@ -2,6 +2,7 @@
 
 import gzip
 import json
+import os
 
 import pytest
 
@@ -369,3 +370,57 @@ def test_plan_rejects_bad_disk_header(inputs, tmp_path, version, suffix, field, 
         target.write(header.binaryblock + b"\0" * 4 + data)
     with pytest.raises(ValueError):
         compute_psc_from_files(**inputs, plan_only=True)
+
+
+def test_fresh_json_output_requires_usable_estimate(inputs, tmp_path):
+    path = tmp_path / "new results/answer.json"
+    plan = compute_psc_from_files(**inputs, output_path=path, plan_only=True)
+    assert plan["output"] == str(path) and not path.parent.exists()
+    assert "output_creation" in plan["deferred_checks"]
+    _image(inputs["baseline"], [200, 100, 0, 0])
+    qc = compute_psc_from_files(**inputs, output_path=path)
+    assert qc["status"] == "invalid_voxels" and not path.parent.exists()
+    good = compute_psc_from_files(**inputs, output_path=path, invalid_voxels="omit")
+    assert json.loads(path.read_text()) == good and good["status"] == "partial"
+    with pytest.raises(ValueError):
+        compute_psc_from_files(**inputs, output_path=path, plan_only=True)
+
+
+def test_output_cannot_redirect_or_occupy_input_locations(tmp_path):
+    args = _feat(tmp_path)
+    folder = args["feat_dir"]
+    alias = tmp_path / "alias"
+    alias.symlink_to(folder)
+    dangling = tmp_path / "new.json"
+    dangling.symlink_to(tmp_path / "absent")
+    for path in (
+        alias / "new.json", folder / "new.json", dangling, tmp_path / "old.txt",
+        tmp_path / "unused/../new.json", args["mask"] / "new.json", tmp_path / "roi.nii.gz/new.json",
+    ):
+        with pytest.raises(ValueError):
+            compute_psc_from_files(**args, output_path=path, plan_only=True)
+    assert not (tmp_path / "absent").exists()
+    assert not (folder / "new.json").exists()
+
+
+def test_output_keeps_dangling_alternate_image_unoccupied(inputs, tmp_path):
+    path = tmp_path / "answer.json"
+    (tmp_path / "mean.nii").symlink_to(path)
+    with pytest.raises(ValueError, match="separate"):
+        compute_psc_from_files(**inputs, output_path=path)
+    assert not path.exists()
+
+
+def test_concurrent_output_is_never_replaced(inputs, tmp_path, monkeypatch):
+    path = tmp_path / "answer.json"
+    before = set(tmp_path.iterdir())
+    link = os.link
+
+    def publish_first(source, target):
+        path.write_text("other")
+        link(source, target)
+
+    monkeypatch.setattr(os, "link", publish_first)
+    with pytest.raises(FileExistsError):
+        compute_psc_from_files(**inputs, output_path=path)
+    assert path.read_text() == "other" and set(tmp_path.iterdir()) == before | {path}

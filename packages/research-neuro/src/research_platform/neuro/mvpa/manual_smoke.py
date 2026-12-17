@@ -5,13 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-import json
 import os
 import re
 import stat
 from string import Formatter
-import tempfile
-import unicodedata
 
 import numpy as np
 
@@ -19,6 +16,11 @@ from research_platform.analysis.mvpa.manual_crossnobis import (
     ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1,
     ManualCrossnobisRun,
     compute_manual_diagonal_crossnobis_v1,
+)
+from research_platform.neuro._local_files import (
+    _require_fresh_output,
+    _require_separate_output,
+    _write_optional_output,
 )
 from research_platform.neuro.fsl.feat.models import count_feat_events
 from research_platform.neuro.fsl.feat.settings import finite_decimal
@@ -387,11 +389,6 @@ def _register_input(
     seen[key] = f"{role} at {path}"
 
 
-def _require_fresh_output(target: Path) -> None:
-    if target.exists() or target.is_symlink() or ".." in target.parts or target.resolve() != target:
-        raise ValueError(f"Choose a new output file with no symlink or '..' components: {target}")
-
-
 def _check_output(path: Path, inputs: list[Path], runs: Mapping[str, Path]) -> Path:
     target = path.absolute()
     _require_fresh_output(target)
@@ -407,30 +404,8 @@ def _check_output(path: Path, inputs: list[Path], runs: Mapping[str, Path]) -> P
                     if entry.is_symlink() and _ESTIMATE_FILE.fullmatch(entry.name):
                         inputs.append(Path(entry.path))
 
-    def key(value: Path) -> Path:
-        # Reserve missing paths even on case- or normalization-insensitive volumes.
-        return Path(unicodedata.normalize("NFC", str(value).casefold()))
-
-    output_key = key(target)
-    for source in inputs:
-        # Protect absent inputs too. Creating output parents can occupy an input path.
-        reserved = key(source.resolve())
-        if output_key.is_relative_to(reserved) or reserved.is_relative_to(output_key):
-            raise ValueError(f"Choose an output path separate from input {source}: {target}")
+    _require_separate_output(target, inputs)
     return target
-
-
-def _write_optional_output(payload: Mapping[str, Any], output_path: Path | None) -> None:
-    if output_path is None:
-        return
-    _require_fresh_output(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    # Publish a complete file without replacing a target created during computation.
-    with tempfile.NamedTemporaryFile(dir=output_path.parent, mode="w", encoding="utf-8") as stream:
-        json.dump(payload, stream, indent=2, sort_keys=True, allow_nan=False)
-        stream.write("\n")
-        stream.flush()
-        os.link(stream.name, output_path)
 
 
 __all__ = ["compute_manual_crossnobis_smoke"]
