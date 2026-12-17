@@ -60,6 +60,12 @@ class DumpYamlTests(unittest.TestCase):
         self.assertEqual(dump_yaml({"m": {}, "l": []}), "m: {}\nl: []\n")
         self.assertEqual(dump_yaml([{}, []]), "- {}\n- []\n")
 
+    def test_empty_mapping_and_brace_text_stay_distinct(self) -> None:
+        document = {"name": "{}", "settings": {}, "items": ["{}", {}]}
+        for reader in (core_config, hpc_yaml):
+            with self.subTest(reader=reader.__name__):
+                self.assertEqual(reader.parse_yaml(dump_yaml(document)), document)
+
 
 class WriteYamlTests(unittest.TestCase):
     def test_creates_parents_and_returns_path(self) -> None:

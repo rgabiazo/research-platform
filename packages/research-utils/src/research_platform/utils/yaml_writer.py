@@ -94,7 +94,7 @@ def _format_scalar(value: Any) -> str:
     text = str(value)
     if not text:
         return '""'
-    if text.lower() in {"true", "false", "null", "~"}:
+    if text.lower() in {"true", "false", "null", "~", "{}"}:
         return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
     if re.fullmatch(r"-?\d+", text) or re.fullmatch(r"-?\d+\.\d+", text):
         return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'

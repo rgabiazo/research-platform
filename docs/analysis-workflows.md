@@ -851,6 +851,30 @@ workflow and provides no BOLD or FEAT execution.
 - `config/analysis/models/task_glm.yaml`
 - `config/analysis/groupings/.gitkeep`
 
+For guided setup, select BIDS in `rp onboard analysis`. Use a direct
+project directory with the exact spelling and case of the project name.
+Choose a different folder for the project and its inputs.
+For projects outside the workspace, set `repos.project_root` in
+`WORKSPACE.yaml` to a direct absolute path without `..`. If setup fails
+partway through, inspect any files it created and retry with a fresh
+project name if needed.
+
+Enter literal paths at prompts and expand shell variables as shown below.
+Use absolute remote paths without `..`. If EVs and confounds share a
+folder, use the same remote destination for both.
+
+Local setup uses workspace runtime defaults without selecting a site.
+Pass `--hpc-target` to `rp project init bids-analysis` to apply defaults
+from a configured target. If the target cannot be loaded, configure it
+or omit the option for local setup. You can add environment placeholders
+to the configuration after setup.
+
+Select the intended site again for later commands. When you supply
+`--hpc-target`, each printed command sets `RESEARCH_HPC_TARGET` for that
+command only. Verify the SSH profile and remote paths before planning
+or submitting. Choosing an SSH profile alone does not select the target’s
+remote paths.
+
 The scaffold keeps runtime/tool setup reusable by referencing:
 
 - `analysis.tools.<tool>.runtime_profile`

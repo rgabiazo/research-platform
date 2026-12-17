@@ -1737,8 +1737,9 @@ class CoreCliTests(unittest.TestCase):
         self.assertIn("Initialized BIDS preprocessing project: project-new-bids", output)
         self.assertIn("Created files", output)
         self.assertIn("project/project-new-bids/config/preprocessing.yaml", output)
-        self.assertIn("rp run submit preprocess bids --project project-new-bids --discover --run-id project-new-bids-submit", output)
-        self.assertIn("rp run submit preprocess bids --project project-new-bids --run-id project-new-bids-submit --execute", output)
+        submit = "rp run submit preprocess bids --project project-new-bids --profile example-profile"
+        self.assertIn(f"{submit} --discover --run-id project-new-bids-submit", output)
+        self.assertIn(f"{submit} --run-id project-new-bids-submit --execute", output)
         self.assertEqual(batch_text, "subject_id\tsession_id\ttask_id\trun_id\n")
         self.assertEqual(bundle["dataset"]["dataset"]["remote_bids_root"], "/remote/studies/demo")
         self.assertEqual(

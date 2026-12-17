@@ -258,13 +258,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
         if args.handler not in (
             _handle_analysis_design_configure_first_level, _handle_analysis_mvpa_smoke_manual_crossnobis,
-            _handle_analysis_roi_psc,
+            _handle_analysis_roi_psc, _handle_project_init_bids_preprocess, _handle_project_init_bids_analysis,
         ) and command_args[:2] not in (
-            ["hpc", "setup"], ["hpc", "validate"]
+            ["hpc", "setup"], ["hpc", "validate"], ["onboard", "analysis"], ["onboard", "preprocess"],
         ):
-            with suppress(WorkspaceRootNotFoundError):
-                load_local_hpc_env_defaults()
-                apply_hpc_target_defaults(project_name=None)
+            _load_default_hpc_settings()
         return getattr(args, "handler")(args)
     except (WorkspaceRootNotFoundError, ProjectOverlayNotFoundError) as exc:
         raise SystemExit(str(exc)) from exc
@@ -276,6 +274,12 @@ def main(argv: list[str] | None = None) -> int:
         _TabularStatusPersistenceError,
     ) as exc:
         raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
+
+
+def _load_default_hpc_settings() -> None:
+    with suppress(WorkspaceRootNotFoundError):
+        load_local_hpc_env_defaults()
+        apply_hpc_target_defaults(project_name=None)
 
 
 def _literal_project_init_name(argv: list[str]) -> str | None:
@@ -316,25 +320,26 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     project_init_targets = project_init.add_subparsers(dest="project_init_target", required=True)
     project_init_bids = project_init_targets.add_parser(
-        "bids-preprocess",
+        "bids-preprocess", allow_abbrev=False,
         help="Scaffold an adapter-driven BIDS preprocessing project.",
     )
-    project_init_bids.add_argument("--project", required=True, help="Project overlay name to create.")
-    project_init_bids.add_argument("--study-root", required=True, help="Local raw BIDS dataset root.")
-    project_init_bids.add_argument(
+    add_preprocess_option = partial(project_init_bids.add_argument, action=_RunSelector)
+    add_preprocess_option("--project", required=True, help="Project overlay name to create.")
+    add_preprocess_option("--study-root", required=True, help="Local raw BIDS dataset root.")
+    add_preprocess_option(
         "--derivative-root",
         default=None,
         help="Local input derivative root. Required for derivative-backed tools.",
     )
-    project_init_bids.add_argument(
+    add_preprocess_option(
         "--tool",
         required=True,
         choices=registered_bids_tools(),
         help="Configured BIDS preprocessing tool.",
     )
-    project_init_bids.add_argument("--task-id", default=None, help="Optional default task selector.")
-    project_init_bids.add_argument("--remote-study-root", default=None, help="Optional remote raw BIDS dataset root.")
-    project_init_bids.add_argument(
+    add_preprocess_option("--task-id", default=None, help="Optional default task selector.")
+    add_preprocess_option("--remote-study-root", default=None, help="Optional remote raw BIDS dataset root.")
+    add_preprocess_option(
         "--remote-derivative-root",
         default=None,
         help="Optional remote input derivative root for derivative-backed tools.",
@@ -1387,41 +1392,48 @@ def _handle_onboard_menu(args: argparse.Namespace) -> int:
     return 0
 
 
+def _prompt_bids_project(workflow: str) -> argparse.Namespace:
+    preprocess = workflow == "preprocess"
+    if preprocess:
+        tools = registered_bids_tools()
+        tool = _prompt_choice("Preprocessing tool", tools, default=tools[0])
+        needs_derivative = load_registered_bids_tool_adapter(tool).requires_input_derivative()
+    else:
+        needs_derivative = True
+
+    project = input("Project name: ")
+    study = input("Local BIDS root: ")
+    derivative = input("Local derivative root: " if needs_derivative else "Local derivative root (optional): ")
+    if not preprocess:
+        tools = registered_bids_analysis_tools()
+        tool = _prompt_choice("Analysis tool", tools, default=tools[0])
+    return argparse.Namespace(
+        project=project,
+        study_root=study,
+        derivative_root=derivative if needs_derivative else derivative or None,
+        tool=tool,
+        task_id=input("Default task id (optional): ") or None,
+        remote_study_root=input("Remote BIDS root (optional): ") or None,
+        remote_derivative_root=input("Remote derivative root (optional): ") or None,
+    )
+
+
 def _handle_onboard_workflow(args: argparse.Namespace) -> int:
     workflow = get_workflow(args.onboard_workflow)
-    if workflow.name == "preprocess":
-        subtype = _prompt_choice("Preprocess subtype", workflow.subtypes, default="bids")
-        if subtype != "bids":
-            raise SystemExit(f"Unsupported preprocess subtype: {subtype}")
-        tool = _prompt_choice("Preprocessing tool", registered_bids_tools(), default=registered_bids_tools()[0])
-        adapter = load_registered_bids_tool_adapter(tool)
-        return _handle_project_init_bids_preprocess(
-            argparse.Namespace(
-                project=_prompt_required("Project name"),
-                study_root=_prompt_required("Local BIDS root"),
-                derivative_root=_prompt_required("Local derivative root")
-                if adapter.requires_input_derivative()
-                else _prompt_optional("Local derivative root"),
-                tool=tool,
-                task_id=_prompt_optional("Default task id"),
-                remote_study_root=_prompt_optional("Remote BIDS root"),
-                remote_derivative_root=_prompt_optional("Remote derivative root"),
-            )
-        )
-    if workflow.name == "analysis":
-        subtype = _prompt_choice("Analysis subtype", workflow.subtypes, default="bids")
+    if workflow.name in {"preprocess", "analysis"}:
+        try:
+            subtype = _prompt_choice(f"{workflow.name.title()} subtype", workflow.subtypes, default="bids")
+            if subtype == "bids":
+                project = _prompt_bids_project(workflow.name)
+        except EOFError:
+            raise SystemExit("Input ended during onboarding. Restart rp onboard to complete setup.") from None
         if subtype == "bids":
-            return _handle_project_init_bids_analysis(
-                argparse.Namespace(
-                    project=_prompt_required("Project name"),
-                    study_root=_prompt_required("Local BIDS root"),
-                    derivative_root=_prompt_required("Local derivative root"),
-                    tool=_prompt_choice("Analysis tool", registered_bids_analysis_tools(), default=registered_bids_analysis_tools()[0]),
-                    task_id=_prompt_optional("Default task id"),
-                    remote_study_root=_prompt_optional("Remote BIDS root"),
-                    remote_derivative_root=_prompt_optional("Remote derivative root"),
-                )
-            )
+            if workflow.name == "preprocess":
+                return _handle_project_init_bids_preprocess(project)
+            return _handle_project_init_bids_analysis(project)
+        _load_default_hpc_settings()
+        if workflow.name == "preprocess":
+            raise SystemExit(f"Unsupported preprocess subtype: {subtype}")
         if subtype == "tabular":
             return _handle_onboard_tabular_analysis()
         return _handle_onboard_custom(project_note=f"Guided analysis overlay ({subtype}).")
@@ -2144,7 +2156,7 @@ def _publish_analysis_file(
         _finish_model_link(path, scratch, current)
 
 
-def _analysis_config_path(root: Path, workspace: dict[str, Any], project: str) -> Path:
+def _direct_project_path(root: Path, workspace: dict[str, Any], project: str) -> Path:
     # Retain the lexical path so that a linked projects directory is visible.
     repos = workspace.get("repos", {})
     if not isinstance(repos, dict):
@@ -2158,7 +2170,11 @@ def _analysis_config_path(root: Path, workspace: dict[str, Any], project: str) -
         raise SystemExit("Cannot expand WORKSPACE.yaml repos.project_root. Check the configured path.") from exc
     project_path = root / projects / _validate_project_init_name(project)
     _require_exact_analysis_name(project_path)
-    return project_path / "config" / "analysis.yaml"
+    return project_path
+
+
+def _analysis_config_path(root: Path, workspace: dict[str, Any], project: str) -> Path:
+    return _direct_project_path(root, workspace, project) / "config" / "analysis.yaml"
 
 
 def _handle_analysis_design_configure_first_level(args: argparse.Namespace) -> int:
@@ -8831,7 +8847,7 @@ def _analysis_auxiliary_roots(args: argparse.Namespace) -> dict[str, str | None]
 
 def _check_analysis_design(
     adapter: Any, analysis: dict[str, Any], workspace_root: Path, project_root: Path,
-    *, workspace: dict[str, Any], dataset: dict[str, Any],
+    *, workspace: dict[str, Any], dataset: dict[str, Any], initializing: bool = False,
 ) -> None:
     stage = analysis["stages"]["first_level"]
     validate_analysis_stage(adapter, analysis, stage)
@@ -8839,6 +8855,30 @@ def _check_analysis_design(
         analysis, workspace_root=workspace_root, project_root=project_root,
     )
     roots.extend(analysis_inline_root_declarations(analysis["inputs"], workspace_root))
+    roots.extend(_bids_dataset_roots(workspace_root, workspace, dataset))
+    if initializing:
+        _identify_bids_root_aliases(roots)
+    _, conflicts = merge_declared_data_roots([], roots, conflict_label="Analysis input roots")
+    if errors or conflicts:
+        raise ValueError(" ".join([*errors, *conflicts]))
+
+
+def _identify_bids_root_aliases(roots: list[dict[str, Any]]) -> None:
+    # Compare existing folders by identity for the conflict check only.
+    paths = {}
+    for root in roots:
+        if root["exists"]:
+            try:
+                info = root["path"].stat()
+            except OSError as exc:
+                raise SystemExit(f"Cannot check the {root['label']} directory.") from exc
+            root["path"] = paths.setdefault((info.st_dev, info.st_ino), root["path"])
+
+
+def _bids_dataset_roots(
+    workspace_root: Path, workspace: dict[str, Any], dataset: dict[str, Any],
+) -> list[dict[str, Any]]:
+    roots = []
     # An editor may have only the analysis document and a partial dataset declaration.
     bundle = {"workspace": workspace, "dataset": dataset}
     data = dataset.get("dataset", {}) if isinstance(dataset, dict) else None
@@ -8857,9 +8897,7 @@ def _check_analysis_design(
         roots.append(build_data_root_spec(
             "input-derivative-root", resolve_bids_input_derivative_root(bundle, root=workspace_root), remote_root=remote,
         ))
-    _, conflicts = merge_declared_data_roots([], roots, conflict_label="Analysis input roots")
-    if errors or conflicts:
-        raise ValueError(" ".join([*errors, *conflicts]))
+    return roots
 
 
 def _configure_first_level_stage(
@@ -11396,34 +11434,87 @@ def _merge_analysis_runtime_profile_compute(compute: dict[str, Any], runtime_pro
     return merged_compute
 
 
+def _check_bids_literal(value: str, label: str) -> None:
+    if not value or value != value.strip() or not value.isprintable():
+        raise SystemExit(f"{label} requires a nonempty, printable value without outer whitespace.")
+    if "${" in value:
+        raise SystemExit(f"Supply a literal value for {label}. Expand environment variables before setup.")
+
+
+def _bids_init_project_path(root: Path, workspace: dict[str, Any], project: str) -> Path:
+    _check_bids_literal(project, "--project")
+    try:
+        path = _direct_project_path(root, workspace, project)
+        if ".." in path.parts:
+            raise SystemExit(
+                "Set WORKSPACE.yaml repos.project_root without '..'. "
+                "Use a direct absolute path for a projects directory outside the workspace."
+            )
+        with suppress(FileNotFoundError):
+            if any(path.iterdir()):
+                raise SystemExit(f"Project path already exists and is not empty: {path}")
+        return path
+    except NotADirectoryError:
+        raise SystemExit("Use a directory for the project and its parent folders.") from None
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Check the project path. {exc}") from exc
+
+
+def _bids_init_roots(args: argparse.Namespace, project: Path) -> dict[str, str]:
+    roots = {}
+    for name in ("study_root", "derivative_root", "events_root", "confounds_root"):
+        local = getattr(args, name, None)
+        label = name.replace("_", "-")
+        if local is not None:
+            _check_bids_literal(local, f"--{label}")
+            try:
+                resolved = _validate_existing_local_directory(local, label=f"--{label}")
+                if project.exists() and project.samefile(resolved):
+                    raise SystemExit(f"Choose a different folder for the project and --{label}.")
+            except (OSError, RuntimeError) as exc:
+                raise SystemExit(f"Cannot resolve --{label}. Check the local directory.") from exc
+            _check_bids_literal(str(resolved), f"--{label}")
+            roots[name] = str(resolved)
+        remote = getattr(args, f"remote_{name}", None)
+        if remote is not None:
+            _check_bids_literal(remote, f"--remote-{label}")
+            if ".." in PurePosixPath(remote).parts:
+                raise SystemExit(f"Supply --remote-{label} without '..' components.")
+            resolved_remote = _validate_remote_posix_root(remote, label=f"--remote-{label}")
+            _check_bids_literal(resolved_remote, f"--remote-{label}")
+            roots[f"remote_{name}"] = resolved_remote
+    return roots
+
+
+def _bids_init_dataset(project: str, roots: dict[str, str], defaults: dict[str, Any]) -> dict[str, Any]:
+    dataset = {"primary": project, "bids_root": roots["study_root"]}
+    if defaults.get("input_derivative") is not None:
+        dataset["input_derivative"] = str(defaults["input_derivative"])
+    if "derivative_root" in roots:
+        dataset["input_derivative_root"] = roots["derivative_root"]
+    if "remote_study_root" in roots:
+        dataset["remote_bids_root"] = roots["remote_study_root"]
+    if "remote_derivative_root" in roots:
+        dataset["remote_input_derivative_root"] = roots["remote_derivative_root"]
+    return {"dataset": dataset}
+
+
 def _scaffold_bids_preprocess_project(args: argparse.Namespace) -> dict[str, Any]:
     resolved_root = workspace_root()
     workspace = load_workspace_config(resolved_root)
-    project_name = _validate_project_init_name(args.project)
-    projects_root = project_path(resolved_root, workspace, "__project_root__").parent.resolve()
-    project_root_path = (projects_root / project_name).resolve()
-    try:
-        project_root_path.relative_to(projects_root)
-    except ValueError as exc:
-        raise SystemExit(f"Project name must resolve within {projects_root}.") from exc
-    if project_root_path.exists() and any(project_root_path.iterdir()):
-        raise SystemExit(f"Project path already exists and is not empty: {project_root_path}")
-
+    project_root_path = _bids_init_project_path(resolved_root, workspace, args.project)
+    project_name = project_root_path.name
     adapter = load_registered_bids_tool_adapter(args.tool)
     adapter_ref = resolve_bids_tool_adapter_ref(args.tool)
-    study_root = _validate_existing_local_directory(args.study_root, label="--study-root")
-    derivative_root: Path | None = None
-    if adapter.requires_input_derivative():
-        if _normalize_optional_cli_value(args.derivative_root) is None:
-            raise SystemExit("--derivative-root is required for derivative-backed BIDS preprocessing tools.")
-        derivative_root = _validate_existing_local_directory(args.derivative_root, label="--derivative-root")
-    elif _normalize_optional_cli_value(args.derivative_root) is not None:
-        derivative_root = _validate_existing_local_directory(args.derivative_root, label="--derivative-root")
+    roots = _bids_init_roots(args, project_root_path)
+    if adapter.requires_input_derivative() and "derivative_root" not in roots:
+        raise SystemExit("--derivative-root is required for derivative-backed BIDS preprocessing tools.")
+    bids_batches.preprocessing_selection({}, {"task_id": args.task_id}, {})
     defaults = adapter.scaffold_project_defaults(
         project_name=project_name,
-        study_root=str(study_root),
-        derivative_root=str(derivative_root) if derivative_root is not None else None,
-        task_id=_normalize_optional_cli_value(args.task_id),
+        study_root=roots["study_root"],
+        derivative_root=roots.get("derivative_root"),
+        task_id=args.task_id,
     )
     runtime_default = resolve_workspace_hpc_runtime_default(workspace)
     if runtime_default is not None:
@@ -11440,22 +11531,12 @@ def _scaffold_bids_preprocess_project(args: argparse.Namespace) -> dict[str, Any
         "compute_profile": "local",
         "notes": f"Scaffolded BIDS preprocessing overlay for {args.tool}.",
     }
-    dataset_config = {
-        "dataset": {
-            "primary": project_name,
-            "bids_root": str(study_root),
-        }
-    }
-    if defaults.get("input_derivative") is not None:
-        dataset_config["dataset"]["input_derivative"] = str(defaults["input_derivative"])
-    if derivative_root is not None:
-        dataset_config["dataset"]["input_derivative_root"] = str(derivative_root)
-    remote_study_root = _validate_remote_posix_root(args.remote_study_root, label="--remote-study-root")
-    remote_derivative_root = _validate_remote_posix_root(args.remote_derivative_root, label="--remote-derivative-root")
-    if remote_study_root is not None:
-        dataset_config["dataset"]["remote_bids_root"] = remote_study_root
-    if remote_derivative_root is not None:
-        dataset_config["dataset"]["remote_input_derivative_root"] = remote_derivative_root
+    dataset_config = _bids_init_dataset(project_name, roots, defaults)
+    inputs = _bids_dataset_roots(resolved_root, workspace, dataset_config)
+    _identify_bids_root_aliases(inputs)
+    _, conflicts = merge_declared_data_roots([], inputs)
+    if conflicts:
+        raise SystemExit(" ".join(conflicts))
 
     compute_config = {"compute": dict(defaults.get("compute", {}))}
     preprocessing_config = {
@@ -11503,36 +11584,44 @@ def _scaffold_bids_preprocess_project(args: argparse.Namespace) -> dict[str, Any
 
 def _scaffold_bids_analysis_project(args: argparse.Namespace) -> dict[str, Any]:
     resolved_root = workspace_root()
-    workspace = load_workspace_config(resolved_root)
-    project_name = _validate_project_init_name(args.project)
-    target_default = None
-    hpc_target = _normalize_optional_cli_value(getattr(args, "hpc_target", None))
+    hpc_target = getattr(args, "hpc_target", None)
+    target_error = "Cannot load the requested HPC target. Check its configuration or omit --hpc-target for local setup."
     if hpc_target is not None:
-        target_default = apply_hpc_target_defaults(project_name=project_name, target_name=hpc_target, root=resolved_root)
-    projects_root = project_path(resolved_root, workspace, "__project_root__").parent.resolve()
-    project_root_path = (projects_root / project_name).resolve()
-    try:
-        project_root_path.relative_to(projects_root)
-    except ValueError as exc:
-        raise SystemExit(f"Project name must resolve within {projects_root}.") from exc
-    if project_root_path.exists() and any(project_root_path.iterdir()):
-        raise SystemExit(f"Project path already exists and is not empty: {project_root_path}")
-
+        _check_bids_literal(hpc_target, "--hpc-target")
+        try:
+            load_local_hpc_env_defaults(resolved_root)
+        except (OSError, ValueError):
+            raise SystemExit(target_error) from None
+    workspace = load_workspace_config(resolved_root)
+    project_root_path = _bids_init_project_path(resolved_root, workspace, args.project)
+    project_name = project_root_path.name
+    target_default = None
     adapter = load_registered_bids_analysis_tool_adapter(args.tool)
     adapter_ref = resolve_bids_analysis_tool_adapter_ref(args.tool)
-    study_root = _validate_existing_local_directory(args.study_root, label="--study-root")
-    derivative_root = _validate_existing_local_directory(args.derivative_root, label="--derivative-root")
-    roots = _analysis_auxiliary_roots(args)
+    roots = _bids_init_roots(args, project_root_path)
+    bids_batches.analysis_selection({}, {"task_id": args.task_id}, {})
+    if hpc_target is not None:
+        try:
+            target_default = apply_hpc_target_defaults(
+                project_name=project_name, target_name=hpc_target, root=resolved_root,
+            )
+        except (OSError, ValueError):
+            raise SystemExit(target_error) from None
+        if target_default is None:
+            raise SystemExit(target_error)
     try:
         defaults = adapter.scaffold_project_defaults(
             project_name=project_name,
-            study_root=str(study_root),
-            derivative_root=str(derivative_root),
-            task_id=_normalize_optional_cli_value(args.task_id),
-            template=_normalize_optional_cli_value(getattr(args, "template", None)),
-            **roots,
+            study_root=roots["study_root"],
+            derivative_root=roots["derivative_root"],
+            task_id=args.task_id,
+            template=getattr(args, "template", None),
+            events_root=roots.get("events_root"),
+            confounds_root=roots.get("confounds_root"),
+            remote_events_root=roots.get("remote_events_root"),
+            remote_confounds_root=roots.get("remote_confounds_root"),
         )
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
     runtime_default = resolve_workspace_hpc_runtime_default(workspace)
     if runtime_default is not None:
@@ -11548,20 +11637,7 @@ def _scaffold_bids_analysis_project(args: argparse.Namespace) -> dict[str, Any]:
         "compute_profile": "local",
         "notes": f"Scaffolded BIDS analysis overlay for {args.tool}.",
     }
-    dataset_config = {
-        "dataset": {
-            "primary": project_name,
-            "bids_root": str(study_root),
-            "input_derivative": str(defaults["input_derivative"]),
-            "input_derivative_root": str(derivative_root),
-        }
-    }
-    remote_study_root = _validate_remote_posix_root(args.remote_study_root, label="--remote-study-root")
-    remote_derivative_root = _validate_remote_posix_root(args.remote_derivative_root, label="--remote-derivative-root")
-    if remote_study_root is not None:
-        dataset_config["dataset"]["remote_bids_root"] = remote_study_root
-    if remote_derivative_root is not None:
-        dataset_config["dataset"]["remote_input_derivative_root"] = remote_derivative_root
+    dataset_config = _bids_init_dataset(project_name, roots, defaults)
 
     compute_config = {"compute": dict(defaults.get("compute", {}))}
     analysis_config = {
@@ -11607,7 +11683,7 @@ def _scaffold_bids_analysis_project(args: argparse.Namespace) -> dict[str, Any]:
     try:
         _check_analysis_design(
             adapter, analysis_config["analysis"], resolved_root, project_root_path,
-            workspace=workspace, dataset=dataset_config,
+            workspace=workspace, dataset=dataset_config, initializing=True,
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
@@ -15291,8 +15367,18 @@ def _validate_remote_posix_root(value: str | None, *, label: str) -> str | None:
     return str(path)
 
 
+def _bids_command_options(project: str) -> tuple[str, str]:
+    separator = "=" if project.startswith("-") else " "
+    try:
+        run_id = validate_run_id(f"{project}-submit")
+    except RunLifecycleError:
+        run_id = "example-submit"
+    return f"--project{separator}{shlex.quote(project)}", shlex.quote(run_id)
+
+
 def _render_project_init_summary(payload: dict[str, Any]) -> list[str]:
     project_name = str(payload["project_name"])
+    project, run_id = _bids_command_options(project_name)
     created_files = [str(path) for path in payload["created_files"]]
     lines = [
         f"Initialized BIDS preprocessing project: {project_name}",
@@ -15306,12 +15392,14 @@ def _render_project_init_summary(payload: dict[str, Any]) -> list[str]:
         [
             "",
             "Next commands",
-            f"- rp config validate --project {project_name}",
-            f"- rp hpc sync data --project {project_name} --profile <profile>",
-            f"- rp run submit preprocess bids --project {project_name} --discover --run-id {project_name}-submit",
+            "- Choose a unique run ID and use it for the plan and execution.",
+            f"- rp config validate {project}",
+            "- Replace example-profile with the same SSH profile in every command.",
+            f"- rp hpc sync data {project} --profile example-profile",
+            f"- rp run submit preprocess bids {project} --profile example-profile --discover --run-id {run_id}",
             "- Review the rendered sync and submission plans before authorizing remote changes.",
-            f"- rp hpc sync data --project {project_name} --profile <profile> --execute",
-            f"- rp run submit preprocess bids --project {project_name} --run-id {project_name}-submit --execute",
+            f"- rp hpc sync data {project} --profile example-profile --execute",
+            f"- rp run submit preprocess bids {project} --profile example-profile --run-id {run_id} --execute",
         ]
     )
     return lines
@@ -15319,6 +15407,7 @@ def _render_project_init_summary(payload: dict[str, Any]) -> list[str]:
 
 def _render_analysis_project_init_summary(payload: dict[str, Any]) -> list[str]:
     project_name = str(payload["project_name"])
+    project, run_id = _bids_command_options(project_name)
     created_files = [str(path) for path in payload["created_files"]]
     lines = [
         f"Initialized BIDS analysis project: {project_name}",
@@ -15329,19 +15418,26 @@ def _render_analysis_project_init_summary(payload: dict[str, Any]) -> list[str]:
         lines.append(f"Template: {payload['template']}")
     if payload.get("template_reason") is not None:
         lines.append(f"Template reason: {payload['template_reason']}")
+    command = "rp"
     if payload.get("hpc_target") is not None:
-        lines.append(f"HPC target: {payload['hpc_target']}")
+        command = f"RESEARCH_HPC_TARGET={shlex.quote(payload['hpc_target'])} rp"
+        lines.extend([
+            "Setup used the requested target's defaults. Select the site again for later commands.",
+            "Each example sets RESEARCH_HPC_TARGET for that command only.",
+            "Check the SSH profile and remote paths before planning or submitting.",
+        ])
     lines.extend(["", "Created files"])
     lines.extend(f"- {to_workspace_relative(path, workspace_root())}" for path in created_files)
     lines.extend(
         [
             "",
             "Next commands",
-            f"- rp config validate --project {project_name}",
-            f"- rp batch discover analysis bids --project {project_name} --stage first_level",
-            f"- rp run submit analysis bids --project {project_name} --stage first_level --discover --run-id {project_name}-submit",
+            "- Choose a unique run ID and use it for the plan and execution.",
+            f"- {command} config validate {project}",
+            f"- {command} batch discover analysis bids {project} --stage first_level",
+            f"- {command} run submit analysis bids {project} --stage first_level --discover --run-id {run_id}",
             "- Review the rendered submission plan before authorizing remote changes.",
-            f"- rp run submit analysis bids --project {project_name} --stage first_level --run-id {project_name}-submit --execute",
+            f"- {command} run submit analysis bids {project} --stage first_level --run-id {run_id} --execute",
         ]
     )
     return lines

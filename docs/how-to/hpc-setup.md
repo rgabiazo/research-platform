@@ -279,6 +279,23 @@ establish that the files exist.
 
 ### Beginner onboarding example
 
+For guided setup, run `rp onboard preprocess` and choose BIDS. Type the
+actual directory names at the prompts. In the shell, quote paths with
+spaces or `#` and supply each option once. Use an existing local directory
+(`.` selects the current one) and absolute remote paths without `..`.
+Give the same local folder one remote destination.
+
+Choose a new project name or the exact name of an empty directory.
+Use a project folder separate from each input directory. Avoid symbolic
+links and `..` in `repos.project_root` in `WORKSPACE.yaml`. For projects
+outside the workspace, use a direct absolute path. If setup stops
+partway through, inspect any files it created and choose a fresh project
+name for the retry if needed.
+
+BIDS setup preserves task labels such as `01`. Omit the task or leave the prompt empty to
+skip this default. For a path that should vary by environment, put
+`${NAME}` in the project configuration after setup.
+
 ```bash
 env PATH="/tmp/research-platform-venv/bin:$PATH" \
     RESEARCH_PLATFORM_ROOT="$PWD" \

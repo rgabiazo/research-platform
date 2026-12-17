@@ -74,7 +74,11 @@ local-default helper; it is not the beginner entry point.
 
 ## Scaffold and configure the project
 
-Create a raw-BIDS DeepPrep project when one does not already exist:
+Create a raw-BIDS DeepPrep project when one does not already exist.
+Use an existing local directory and an absolute remote path without
+`..`. Set `TASK` to a BIDS task label (letters, digits or `+`, optionally
+prefixed by `task-`). To leave the task open, omit `--task-id` and its value
+during setup. Set `TASK` before using the later discovery and run commands.
 
 ```bash
 rp project init bids-preprocess \
