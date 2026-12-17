@@ -1131,6 +1131,8 @@ class HpcCliTests(unittest.TestCase):
         plan_run_mock.assert_not_called()
         self.assertEqual(report["subpath"], "outputs/fmripost_aroma")
         self.assertEqual(report["remote_source"], "remote/workspace/artifacts/runs/unit-pull/outputs/fmripost_aroma")
+        marker = destination.with_name(".fmripost_aroma.rp-pull")
+        self.assertEqual(execute_report["local_files_written"], [str(marker), str(destination)])
         self.assertEqual(report["destination"], str(destination.resolve()))
         self.assertTrue(report["progress"])
         self.assertIn("--progress", report["pull_command"])

@@ -193,8 +193,7 @@ def _handle_run_manifest_command(args: argparse.Namespace) -> dict[str, Any]:
             if args.execute:
                 report["execution"] = execute_pull_plan(report)
                 report["returncode"] = report["execution"]["returncode"]
-                if report["execution"]["ok"]:
-                    report["local_files_written"] = [report["execution"]["published"]]
+                report["local_files_written"] = report["execution"]["local_files_written"]
             return report
         if args.command == "bootstrap":
             report = build_bootstrap_execution_plan(

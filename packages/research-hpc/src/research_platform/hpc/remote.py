@@ -580,7 +580,10 @@ def _pull_paths(plan: dict) -> tuple[Path, Path, list[str]]:
         or command[-2:] != [endpoint, f"{destination}/"]
     ):
         raise ValueError("The pull plan changed. Generate a fresh plan before executing.")
-    _absolute_destination(source, "pull source")
+    # Historical manifests can name a directory relative to the SSH login directory.
+    if source.startswith("-") or source == ".":
+        raise ValueError("Choose a literal remote run directory for the pull.")
+    _absolute_destination(source if source.startswith("/") else "/" + source, "pull source")
     return root, destination, command.copy()
 
 
@@ -601,9 +604,11 @@ def _check_pull_tree(tree: Path, incoming: Path, target: tuple[int, int]) -> Non
 def execute_pull_plan(plan: dict[str, Any]) -> dict[str, Any]:
     """Publish a fresh directory after one transfer in a cooperative workspace."""
     executed = []
+    written: list[str] = []
+    evidence: dict[str, Any] = {"commands": executed, "local_files_written": written}
 
     def failure(message: str, code: int = 1) -> dict:
-        return {"ok": False, "returncode": code, "error": message, "commands": executed}
+        return {"ok": False, "returncode": code, "error": message, **evidence}
 
     try:
         root, destination, command = _pull_paths(plan)
@@ -633,8 +638,12 @@ def execute_pull_plan(plan: dict[str, Any]) -> dict[str, Any]:
                 _check_pull_tree(tree, incoming, target)
                 # Keep this sibling outside the retrieved content. A later nested
                 # destination must not silently extend an earlier export.
-                _pull_marker(root).mkdir(mode=0o700)
+                marker = _pull_marker(root)
+                marker.mkdir(mode=0o700)
+                evidence["reservation"] = str(marker)
+                written.append(str(marker))
                 _publish_pull(tree, root, identity)
+                written.append(str(root))
     except FileExistsError:
         return failure("Pull destination or its claim already exists. Check for an active or interrupted pull.")
     except KeyboardInterrupt:
@@ -642,8 +651,8 @@ def execute_pull_plan(plan: dict[str, Any]) -> dict[str, Any]:
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
         return failure(f"Could not complete pull. Check the destination before retrying. {exc}")
     return {
-        "ok": True, "returncode": 0, "commands": executed, "published": str(destination),
-        "reservation": str(_pull_marker(root)), "remote_completeness": "unverified",
+        "ok": True, "returncode": 0, "published": str(destination), "remote_completeness": "unverified",
+        **evidence,
     }
 
 

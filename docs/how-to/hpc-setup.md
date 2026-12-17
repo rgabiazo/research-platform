@@ -817,7 +817,9 @@ only in private staging. After a successful transfer and local file checks,
 it publishes the new tree. Plan output leaves run records untouched. Use
 the CLI to execute so the transfer goes through private staging. Use a
 canonical absolute remote run path and a literal subpath without wildcards.
-Keep the [sibling reservation](hpc-troubleshooting.md#pull-outputs)
+For older manifests with a relative run path, verify the SSH login directory
+and target before retrieval. The execution report lists the local paths
+created, including any reservation left after a publication failure. Keep the [sibling reservation](hpc-troubleshooting.md#pull-outputs)
 beside the retrieved tree. Choose a fresh destination for each later pull.
 
 Clearly labeled fMRIPost-AROMA example:

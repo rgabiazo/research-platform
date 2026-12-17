@@ -210,8 +210,8 @@ def test_pull_refuses_redirected_tree(tmp_path, monkeypatch, swap):
     assert not root.exists()
 
 
-@pytest.mark.parametrize("source", ["relative/run", "/remote/*", "/remote/../other"])
-def test_pull_requires_a_literal_absolute_source(tmp_path, monkeypatch, source):
+@pytest.mark.parametrize("source", ["-option", ".", "relative/*", "/remote/*", "/remote/../other"])
+def test_pull_requires_a_literal_source(tmp_path, monkeypatch, source):
     plan = build_pull_plan(
         workspace_root=tmp_path, run_root=tmp_path / "run", status={}, exclude_file=None,
         manifest={"run_id": "run", "hpc": {"ssh_host": "host", "remote_run_root": source}},
@@ -237,3 +237,22 @@ def test_native_publication_refuses_an_empty_racing_destination_or_missing_backe
     with pytest.raises(ValueError, match="no-replace"):
         _publish_pull(source, tmp_path / "other", _directory(tmp_path))
     assert (source / "result").read_text() == "new"
+
+
+def test_pull_reports_its_reservation_after_publication_failure(tmp_path, monkeypatch):
+    def transfer(argv, **kwargs):
+        (Path(argv[-1]) / "result").write_text("complete")
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", transfer)
+    monkeypatch.setattr("ctypes.CDLL", lambda *args, **kwargs: object())
+    destination = tmp_path / "export"
+    plan = pull_plan(tmp_path, destination)
+    result = execute_pull_plan(plan)
+    assert not result["ok"]
+    marker = tmp_path / ".export.rp-pull"
+    assert marker.is_dir()
+    assert result["reservation"] == str(marker)
+    assert result["local_files_written"] == [str(marker)]
+    assert not destination.exists()
+    assert not execute_pull_plan(plan)["ok"]

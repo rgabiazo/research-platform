@@ -4728,8 +4728,7 @@ def _handle_hpc_pull(args: argparse.Namespace) -> int:
     if getattr(args, "execute", False):
         execution = execute_pull_plan(report)
         report["execution"] = execution
-        if execution["ok"]:
-            report["local_files_written"] = [execution["published"]]
+        report["local_files_written"] = execution["local_files_written"]
 
     print(json.dumps(report, indent=2))
     return int(report.get("execution", {}).get("returncode", 0))
