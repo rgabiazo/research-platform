@@ -52,6 +52,46 @@ single stable high-level Python SDK.
 this package. It does not make an experimental adapter supported merely by
 exposing a command or configuration schema.
 
+## Percent signal change in Python
+
+For an already fitted contrast, use aligned arrays and a positive signal
+baseline from the same model. Record the contrast direction, baseline
+definition and source of each scale factor. The caller verifies these
+assumptions. This calculation does not fit models or combine runs.
+
+```python
+from research_platform.neuro.psc import compute_percent_signal_change
+
+result = compute_percent_signal_change(
+    [2, -1, 6], [200, 100, 300],
+    contrast_id="task_minus_rest", level="run", scaling="height", height=1.5,
+)
+assert result.mean_psc == 1.0
+```
+
+Use `level="run"` or `"fixed_effects"`. Choose `scaling="signal"` for an
+effect already in baseline units, or `"height"` for a coefficient requiring
+one positive effective contrast height. Only use `"fixed_heights"` when a
+compatible fixed-effects coefficient requires both the fixed `height` and
+the recorded `mean_run_height`. Never rescale an existing percentage.
+
+The calculation divides each scaled effect by its own baseline, multiplies
+by 100 and averages eligible voxels equally. The example gives 1.5%, −1.5%
+and 3%. Under the recorded-height convention, interpretation depends on
+design scaling and event timing. An isolated trial may require a different
+contrast. Generic ROI means remain in map units. FSL Featquery is separate.
+
+Supply unmasked, equal-shaped real arrays of at most 64 bits and an optional
+same-shaped binary `mask`. Selected integers must lie within ±`2^53`.
+Zero and negative estimates are valid. A nonfinite estimate or nonpositive
+or nonfinite baseline withholds the entire result (`invalid_voxels`) by
+default. Explicit `invalid_voxels="omit"` allows `partial` results.
+Check `result.to_dict()` for status and counts. Reasons can overlap.
+Only `ok` and `partial` have a mean. An empty selection or no eligible
+voxels after omission gives `no_support`. Unavailable locations in
+`result.voxel_psc` are NaN. Overflow and nonzero results rounded to zero
+raise an error even with omission enabled.
+
 ## Reading FEAT design metadata
 
 Use `parse_fsl_design_ev_titles` and `map_conditions_to_pe_numbers` from
