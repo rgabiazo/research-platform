@@ -353,8 +353,15 @@ derivatives.
 
 The default `hpc/pulled` tree can be used once, including for a focused pull
 to a nested subpath. Use `--destination` for later pulls. Choose a fresh path
-outside the run and all earlier pull trees. If a pull is interrupted, inspect
-the destination parent for a sibling `.<destination-name>.claim` and
+outside the run and all earlier pull trees. Use a trusted, stable local
+parent directory. Each publication leaves an empty sibling directory
+`.<destination-name>.rp-pull` to protect against later nested pulls. Keep
+it beside the tree. For default pulls this is `.pulled.rp-pull`. Older or
+moved exports may lack this protection. An interruption after reservation
+can leave that marker without a published result. Inspect the destination
+and preserve the marker while reconciling any uncertain publication.
+
+After interruption also inspect the parent for `.<destination-name>.claim` and
 temporary `.rp-pull-*` directories. Preserve the incomplete material and
 verify that no transfer is active before recovering it. Choose a fresh
 destination after resolving the remote source, and start a new pull instead

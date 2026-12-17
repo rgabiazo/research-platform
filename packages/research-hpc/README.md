@@ -469,7 +469,8 @@ to use merge-oriented `rsync -az` only in private staging. On success it
 checks the downloaded tree and publishes to a fresh local destination.
 The default `hpc/pulled` tree is single-use, including a retrieval to a
 subpath. For another pull, specify a fresh `--destination` outside the run
-and prior pull trees.
+and prior pull trees. Keep the empty sibling `.<destination-name>.rp-pull`
+with each export to prevent later pulls into that tree.
 
 A successful pull does not prove that the scheduler job succeeded or attest
 an end-to-end digest. Verify terminal state separately, use a stable remote

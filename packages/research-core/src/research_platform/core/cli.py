@@ -1051,7 +1051,8 @@ def _build_parser() -> argparse.ArgumentParser:
             _handle_hpc_pull,
             "Plan retrieval or publish to a fresh destination with --execute.",
             "Print a retrieval plan. With --execute, use merge-oriented rsync -az in a fresh private directory "
-            "and publish the checked transfer to an unused local destination. This does not prove scheduler success, "
+            "and publish the checked transfer to an unused local destination. The first default pull reserves "
+            "all of hpc/pulled, including subpaths. Keep its sibling .pulled.rp-pull. This does not prove scheduler success, "
             "atomically publish a complete result from a changing source, attest digests, or guarantee interrupted-transfer recovery.",
         ),
         (

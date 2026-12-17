@@ -662,8 +662,12 @@ and output evidence and deciding against any further submission for that run.
 The execute forms of `rp hpc sync workspace`, `rp hpc sync project` and
 `rp hpc sync data` use the same reservation with a unique `sync-<id>` child
 and release it after a successful sync. Use dedicated, disjoint workspaces
-for parallel runs. Coordinate any external roots shared by those workspaces
-separately. Manual commands, notebooks and other clients can still change
+for parallel runs. Use the same canonical directory for provisioning
+and execution. Keep shared stage transfers inside that workspace. Provision
+external inputs separately. Do not overlap workspaces or alias their paths
+through links or mounts. A data sync checks for existing reservations above
+an external destination, but cannot lock another site's readers or writers.
+Coordinate all use of external roots separately. Manual commands, notebooks and other clients can still change
 shared files. Keep the inputs stable until every reader has finished.
 
 The run transfer lists the reviewed manifest and SLURM script, plus
@@ -811,7 +815,10 @@ With `--subpath` and no `--destination`, the files appear at that subpath
 inside a fresh `hpc/pulled` tree. The command uses merge-oriented `rsync -az`
 only in private staging. After a successful transfer and local file checks,
 it publishes the new tree. Plan output leaves run records untouched. Use
-the CLI to execute so the transfer goes through private staging.
+the CLI to execute so the transfer goes through private staging. Use a
+canonical absolute remote run path and a literal subpath without wildcards.
+Keep the [sibling reservation](hpc-troubleshooting.md#pull-outputs)
+beside the retrieved tree. Choose a fresh destination for each later pull.
 
 Clearly labeled fMRIPost-AROMA example:
 

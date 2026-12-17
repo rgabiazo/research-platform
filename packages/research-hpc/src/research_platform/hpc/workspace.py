@@ -24,6 +24,18 @@ def acquire(owner: PurePosixPath) -> str:
     )
 
 
+def _check_external_writers(workspace: str, actions: list[dict]) -> str:
+    # A data sync may target an external root below another reserved workspace.
+    # These observations complement, but cannot replace, coordination across sites.
+    guarded = set()
+    for action in actions:
+        path = PurePosixPath(action.get("destination_path", workspace))
+        if path.is_relative_to(workspace):
+            continue
+        guarded.update(reservation(str(parent)) for parent in (path, *path.parents))
+    return "".join(f"test ! -e {shlex.quote(str(path))} && " for path in sorted(guarded))
+
+
 def run_sync(workspace: str, actions: list[dict], transfer: Callable[[list[dict]], int]) -> int:
     """Hold the same reservation as staged jobs through the last sync transfer."""
     if not actions:
@@ -31,7 +43,8 @@ def run_sync(workspace: str, actions: list[dict], transfer: Callable[[list[dict]
     owner = reservation(workspace) / f"sync-{uuid4().hex}"
     first, *rest = actions
     *ssh, prepare = first["mkdir_command"]
-    claim = [*ssh, f"{acquire(owner)} && {prepare}"]
+    checks = _check_external_writers(workspace, actions)
+    claim = [*ssh, f"{checks}{acquire(owner)} && {prepare}"]
     release = [*ssh, f"rmdir {shlex.quote(str(owner))} && rmdir {shlex.quote(str(owner.parent))}"]
     code = transfer([first | {"mkdir_command": claim}, *rest])
     if not code:

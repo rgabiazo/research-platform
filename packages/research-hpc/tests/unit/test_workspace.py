@@ -67,5 +67,28 @@ def test_sync_releases_only_its_own_successful_reservation(tmp_path):
     owner, = claim.iterdir()
     assert run_sync(shared, actions, transfer) != 0
     assert owner.exists()
+    external = [actions[0] | {"destination_path": str(tmp_path / "shared/data")}]
+    assert run_sync(str(tmp_path / "another"), external, transfer) != 0
+    assert owner.exists()
     assert run_sync(str(tmp_path / "other"), actions, lambda entries: transfer(entries) or 23) == 23
     assert _prepare(_plan(tmp_path, "two", "other")) != 0
+
+
+def test_stage_cannot_write_outside_the_reserved_workspace(tmp_path, monkeypatch):
+    source = tmp_path / "code"
+    source.mkdir()
+    plan = _plan(tmp_path, "one")
+    target = str(tmp_path / "another/packages")
+    push = plan["push_commands"][1]
+    push["destination"] = target
+    push["command"][-1] = f"example-hpc:{target}/"
+    plan["prepare_commands"][0][-1] = plan["prepare_commands"][0][-1].replace(str(tmp_path / "shared/packages"), target)
+    calls = []
+
+    def success(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", success)
+    assert not remote.execute_stage_plan(plan)["ok"]
+    assert not calls

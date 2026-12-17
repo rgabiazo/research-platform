@@ -83,6 +83,8 @@ def _check_destinations(roots: dict, entries: list[dict]) -> None:
         if not directory.is_relative_to(run):
             raise ValueError(f"Set {field} to use the remote run directory {run} or one of its subdirectories.")
     workspace = roots.get("provision_workspace_root") or roots.get("remote_workspace_root", "")
+    if workspace and roots.get("remote_workspace_root") not in (None, "", workspace):
+        raise ValueError("Provision and execution must use the same remote workspace.")
     if workspace and run.is_relative_to(reservation(workspace)):
         raise ValueError("Choose a remote run outside the workspace reservation.")
     for entry in entries:
@@ -91,7 +93,9 @@ def _check_destinations(roots: dict, entries: list[dict]) -> None:
             raise ValueError("A shared transfer needs a nonempty remote destination. Check the provision plan.")
         effective = _resolve_remote_destination_path(remote_workspace_root=workspace, destination=destination)
         target = _absolute_destination(effective, "transfer destination")
-        if workspace and (target.is_relative_to(reservation(workspace)) or reservation(workspace).is_relative_to(target)):
+        if not workspace or not target.is_relative_to(workspace):
+            raise ValueError("Stage transfers must stay within the reserved workspace. Provision external inputs separately.")
+        if target.is_relative_to(reservation(workspace)) or reservation(workspace).is_relative_to(target):
             raise ValueError("A transfer would overwrite the workspace reservation. Choose separate roots.")
         if target.is_relative_to(run) or run.is_relative_to(target):
             raise ValueError(f"Shared transfer {target} overlaps remote run {run}. Choose separate roots and replan.")
@@ -453,6 +457,15 @@ def execute_stage_plan(plan: dict[str, Any]) -> dict[str, Any]:
                 return failure("Incomplete remote run preparation. Replan with a fresh ID.")
             if steps[0]["command"][-1] != _prepare_run_command(roots, pushes[1:]):
                 return failure("The remote reservation changed. Review a fresh plan.")
+            target = plan["connection"]["target"]
+            if len(steps[0]["command"]) < 3 or steps[0]["command"][-2] != target:
+                return failure("The stage target changed. Review a fresh plan.")
+            workspace = roots.get("provision_workspace_root") or roots.get("remote_workspace_root", "")
+            for push in pushes:
+                destination = PurePosixPath(workspace) / push["destination"]
+                suffix = "/" if push["kind"] == "directory" else ""
+                if push["command"][-1] != f"{target}:{destination}{suffix}":
+                    return failure("The transfer destination changed. Review a fresh plan.")
             run_step = len(plan["prepare_commands"])
             for entry in steps[run_step + 1:]:
                 _check_shared_push(entry)
@@ -507,65 +520,106 @@ def _check_pulled_files(path: Path) -> None:
 
 
 def _publish_pull(source: Path, destination: Path, identity: tuple[int, int]) -> None:
-    """Require the same native no-replace operation as other HPC publications."""
+    """Fail closed when the host cannot rename a directory without replacing another."""
     import ctypes
-    from .safety.publication import PublicationCapabilityError, _load_native_backend
+    import sys
 
+    if sys.platform.startswith("linux"):
+        symbol, flag = "renameat2", 1  # RENAME_NOREPLACE
+    elif sys.platform == "darwin":
+        symbol, flag = "renameatx_np", 4  # RENAME_EXCL
+    else:
+        raise ValueError("Pull requires native no-replace rename support on Linux or macOS.")
     try:
-        backend = _load_native_backend()
-    except PublicationCapabilityError as exc:
+        rename = getattr(ctypes.CDLL(None, use_errno=True), symbol)
+    except (OSError, AttributeError) as exc:
         raise ValueError("Pull requires native no-replace rename support.") from exc
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
     parent = destination.parent
     fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
         if (info.st_dev, info.st_ino) != identity:
             raise ValueError("Pull destination parent changed.")
-        if backend.function(fd, os.fsencode(source.relative_to(parent)), fd, os.fsencode(destination.name), backend.flag):
+        if rename(fd, os.fsencode(source.relative_to(parent)), fd, os.fsencode(destination.name), flag):
             code = ctypes.get_errno()
             raise OSError(code, os.strerror(code), destination)
     finally:
         os.close(fd)
 
 
+def _pull_marker(path: Path) -> Path:
+    return path.with_name(f".{path.name}.rp-pull")
+
+
+def _check_pull_location(root: Path) -> None:
+    if os.path.lexists(root) or os.path.lexists(_pull_marker(root)):
+        raise ValueError(f"Pull destination already exists or is reserved: {root}. Choose a fresh --destination.")
+    if root.parent.resolve() != root.parent:
+        raise ValueError("Pull destination parent is redirected. Choose a real directory.")
+    for parent in root.parents:
+        if parent.name and any(
+            os.path.lexists(parent.with_name(f".{parent.name}.{suffix}")) for suffix in ("claim", "rp-pull")
+        ):
+            raise ValueError("Choose a fresh --destination outside existing or active pulls and run claims.")
+
+
+def _pull_paths(plan: dict) -> tuple[Path, Path, list[str]]:
+    destination = Path(plan["destination"])
+    root = Path(plan["publication_root"])
+    command = plan["pull_command"]
+    source = plan["remote_source"]
+    endpoint = f"{plan['connection']['target']}:{source.rstrip('/')}/"
+    if (
+        plan.get("pull_identity") != _pull_identity(plan)
+        or not destination.is_absolute() or not destination.name or ".." in destination.parts
+        or not root.name or not destination.is_relative_to(root)
+        or str(destination) != plan["pull_dir"]
+        or not isinstance(command, list) or command[:2] != ["rsync", "-az"]
+        or command[-2:] != [endpoint, f"{destination}/"]
+    ):
+        raise ValueError("The pull plan changed. Generate a fresh plan before executing.")
+    _absolute_destination(source, "pull source")
+    return root, destination, command.copy()
+
+
+def _check_pull_tree(tree: Path, incoming: Path, target: tuple[int, int]) -> None:
+    # A focused pull must publish just the selected subtree and its real parents.
+    child = incoming
+    while child != tree:
+        parent = child.parent
+        _directory(parent)
+        if list(parent.iterdir()) != [child]:
+            raise ValueError("Unexpected content outside the selected transfer.")
+        child = parent
+    if _directory(incoming) != target:
+        raise ValueError("The temporary pull directory changed before publication.")
+    _check_pulled_files(incoming)
+
+
 def execute_pull_plan(plan: dict[str, Any]) -> dict[str, Any]:
-    """Publish a fresh directory after one complete transfer in a cooperative workspace."""
+    """Publish a fresh directory after one transfer in a cooperative workspace."""
     executed = []
 
     def failure(message: str, code: int = 1) -> dict:
         return {"ok": False, "returncode": code, "error": message, "commands": executed}
 
     try:
-        destination = Path(plan["destination"])
-        root = Path(plan["publication_root"])
-        command = plan["pull_command"]
-        endpoint = f"{plan['connection']['target']}:{plan['remote_source'].rstrip('/')}/"
-        if (
-            plan.get("pull_identity") != _pull_identity(plan)
-            or not destination.is_absolute() or not destination.name or ".." in destination.parts
-            or not root.name or not destination.is_relative_to(root)
-            or str(destination) != plan["pull_dir"]
-            or not isinstance(command, list) or command[:2] != ["rsync", "-az"]
-            or command[-2:] != [endpoint, f"{destination}/"]
-        ):
-            return failure("The pull plan changed. Generate a fresh plan before executing.")
-
-        existed = f"Pull destination already exists: {root}. Choose a fresh --destination."
-        if os.path.lexists(root):
-            return failure(existed)
+        root, destination, command = _pull_paths(plan)
+        _check_pull_location(root)
         parent = root.parent
-        if parent.resolve() != parent:
-            return failure(f"Pull destination parent is redirected: {parent}. Choose a real directory.")
         parent.mkdir(parents=True, exist_ok=True)
         identity = _directory(parent)
         with _run_claim(root) as check_claim:
-            if os.path.lexists(root):
-                return failure(existed)
+            _check_pull_location(root)
             with tempfile.TemporaryDirectory(prefix=".rp-pull-", dir=parent) as scratch:
                 tree = Path(scratch) / "contents"
                 incoming = tree / destination.relative_to(root)
                 incoming.mkdir(mode=0o700, parents=True)
                 target = _directory(incoming)
+                if incoming.resolve(strict=True) != incoming or _directory(parent) != identity:
+                    return failure("The pull destination changed before transfer.")
                 issued = [*command[:-1], f"{incoming}/"]
                 result = _run_command(issued, scope=plan["pull_scope"], label="pull", verify_args=True)
                 executed.append(result)
@@ -574,14 +628,12 @@ def execute_pull_plan(plan: dict[str, Any]) -> dict[str, Any]:
                     return failure("Could not verify the rsync result. Check the transfer output before retrying.")
                 if code != 0:
                     return failure("Pull transfer failed. Inspect the rsync output and remote source before retrying.", code)
-                if _directory(incoming) != target:
-                    return failure("The temporary pull directory changed before publication.")
-                _check_pulled_files(incoming)
-                if parent.resolve(strict=True) != parent or _directory(parent) != identity:
-                    return failure("The pull destination parent changed before publication.")
+                _check_pull_location(root)
                 check_claim()
-                if os.path.lexists(root):
-                    return failure(existed)
+                _check_pull_tree(tree, incoming, target)
+                # Keep this sibling outside the retrieved content. A later nested
+                # destination must not silently extend an earlier export.
+                _pull_marker(root).mkdir(mode=0o700)
                 _publish_pull(tree, root, identity)
     except FileExistsError:
         return failure("Pull destination or its claim already exists. Check for an active or interrupted pull.")
@@ -591,7 +643,7 @@ def execute_pull_plan(plan: dict[str, Any]) -> dict[str, Any]:
         return failure(f"Could not complete pull. Check the destination before retrying. {exc}")
     return {
         "ok": True, "returncode": 0, "commands": executed, "published": str(destination),
-        "remote_completeness": "unverified",
+        "reservation": str(_pull_marker(root)), "remote_completeness": "unverified",
     }
 
 

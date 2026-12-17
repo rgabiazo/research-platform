@@ -175,3 +175,65 @@ def test_nested_subpath_publishes_as_a_single_tree(tmp_path, monkeypatch):
     result = execute_pull_plan(plan)
     assert result["ok"] and result["remote_completeness"] == "unverified"
     assert (tmp_path / "run/hpc/pulled/logs/tool/log").read_bytes() == b"new"
+
+
+def test_explicit_pull_cannot_extend_a_prior_export(tmp_path, monkeypatch):
+    def transfer(argv, **kwargs):
+        (Path(argv[-1]) / "file").write_text("data")
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", transfer)
+    root = tmp_path / "export"
+    assert execute_pull_plan(pull_plan(tmp_path, root))["ok"]
+    assert not execute_pull_plan(pull_plan(tmp_path, root / "new" / "subset"))["ok"]
+    assert not (root / "new").exists()
+
+
+@pytest.mark.parametrize("swap", ["ancestor", "parent"])
+def test_pull_refuses_redirected_tree(tmp_path, monkeypatch, swap):
+    plan = build_pull_plan(
+        workspace_root=tmp_path, run_root=tmp_path / "run", status={}, exclude_file=None, subpath="logs/tool",
+        manifest={"run_id": "run", "hpc": {"ssh_host": "host", "remote_run_root": "/remote/run"}},
+    )["report"]
+    root = Path(plan["publication_root"])
+
+    def transfer(argv, **kwargs):
+        target = Path(argv[-1])
+        (target / "file").write_text("data")
+        path = target.parent if swap == "ancestor" else root.parent
+        moved = path.rename(tmp_path / "moved")
+        path.symlink_to(moved, target_is_directory=True)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", transfer)
+    assert not execute_pull_plan(plan)["ok"]
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("source", ["relative/run", "/remote/*", "/remote/../other"])
+def test_pull_requires_a_literal_absolute_source(tmp_path, monkeypatch, source):
+    plan = build_pull_plan(
+        workspace_root=tmp_path, run_root=tmp_path / "run", status={}, exclude_file=None,
+        manifest={"run_id": "run", "hpc": {"ssh_host": "host", "remote_run_root": source}},
+    )["report"]
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("Unexpected transfer"))
+    assert not execute_pull_plan(plan)["ok"]
+
+
+def test_native_publication_refuses_an_empty_racing_destination_or_missing_backend(tmp_path, monkeypatch):
+    from research_platform.hpc.remote import _directory, _publish_pull
+
+    source = tmp_path / "incoming"
+    source.mkdir()
+    (source / "result").write_text("new")
+    destination = tmp_path / "export"
+    destination.mkdir()
+    previous = _directory(destination)
+    with pytest.raises(FileExistsError):
+        _publish_pull(source, destination, _directory(tmp_path))
+    assert _directory(destination) == previous
+    assert not list(destination.iterdir())
+    monkeypatch.setattr("ctypes.CDLL", lambda *args, **kwargs: object())
+    with pytest.raises(ValueError, match="no-replace"):
+        _publish_pull(source, tmp_path / "other", _directory(tmp_path))
+    assert (source / "result").read_text() == "new"
