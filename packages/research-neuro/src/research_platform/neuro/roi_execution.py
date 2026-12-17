@@ -1010,9 +1010,7 @@ def _stage_loso_job(
     ]
     from research_platform.neuro.roi_loso import _can_reuse_group_map
 
-    if _can_reuse_group_map(final_zstat, final_sidecar, str(job["cache_key"]), bool(job.get("cache_reuse"))) and all(
-        source.is_file() and not source.is_symlink() for source, _candidate in generated_pairs
-    ):
+    if _can_reuse_group_map(job):
         for source, candidate in cache_pairs:
             candidate.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, candidate)
@@ -1797,8 +1795,13 @@ def _validate_staged_build_outputs(
         except Exception as exc:
             raise RoiRuntimeOutputError("ROI build produced or used an invalid LOSO group mask.") from exc
         if isinstance(generated, Mapping):
+            from research_platform.neuro.roi_loso import _mask_digests
+
+            mask_sidecar = transaction.candidate_path(Path(str(generated["sidecar_path"])))
+            if group_evidence.get("generated_mask_sha256") != _mask_digests(group_mask_path, mask_sidecar):
+                raise RoiRuntimeOutputError("Generated mask or sidecar differs from the fitted group map record.")
             _validate_runtime_json_sidecar(
-                transaction.candidate_path(Path(str(generated["sidecar_path"]))),
+                mask_sidecar,
                 label="LOSO generated group-mask sidecar",
                 portable=True,
             )

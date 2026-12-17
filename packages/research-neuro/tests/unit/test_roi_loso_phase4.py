@@ -981,6 +981,132 @@ class RoiLosoPhase4Tests(unittest.TestCase):
                 self.assertEqual(runner.call_count, 3)
 
     @unittest.skipIf(nib is None or np is None, "numpy and nibabel are needed")
+    def test_memory_cache_requires_current_training_data(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            context = _context(root)
+            document = _loso_document(two_rois=True)
+            _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
+            first, second = plan_roi_build(document, context=context).actions
+            rois = load_loso_roi_set_config(document).rois
+            cache = {}
+            with mock.patch("research_platform.neuro.fsl.flame._subprocess_runner", return_value=_fake_flame1):
+                execute_loso_build_action(first, rois[0], context=context, cache_state=cache)
+                job = first.metadata["loso_group_job"]
+                nib.save(_image(np.full((5, 5, 5), 6.0)), job["training_inputs"][0]["cope_path"])
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    execute_loso_build_action(second, rois[1], context=context, cache_state=cache)
+                self.assertFalse(second.mask_path.exists())
+
+    @unittest.skipIf(nib is None or np is None, "numpy and nibabel are needed")
+    def test_generated_mask_and_provenance_must_match_the_cached_fit(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            context = _context(root)
+            document = _loso_document(two_rois=True)
+            document["roi_set"]["runtime"] = {"existing_output": "replace"}
+            document["roi_set"]["group_mask"] = {
+                "strategy": "fixed_effects_mask_intersection", "root_ref": "artifacts_root",
+                "path": "generated-masks/{heldout_subject_dir}/{contrast_desc}_mask.nii.gz",
+            }
+            _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
+            runner = mock.Mock(side_effect=_fake_flame1)
+            with (
+                mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_loso_fsl_tool),
+                mock.patch("research_platform.neuro.fsl.flame._subprocess_runner", return_value=runner),
+            ):
+                first, second = run_roi_build(document, context=context).actions
+                job = first.metadata["loso_group_job"]
+                generated = job["generated_group_mask"]
+                mask = Path(generated["mask_path"])
+                sidecar = Path(generated["sidecar_path"])
+                original = (mask.read_bytes(), sidecar.read_bytes())
+                rois = load_loso_roi_set_config(document).rois
+                for change in ("mask", "provenance"):
+                    with self.subTest(change=change):
+                        runner.reset_mock()
+                        cache = {}
+                        first.mask_path.unlink()
+                        first.sidecar_path.unlink()
+                        execute_loso_build_action(first, rois[0], context=context, cache_state=cache)
+                        runner.assert_not_called()
+                        if change == "mask":
+                            altered = nib.load(mask).get_fdata()
+                            altered[2, 2, 2] = 0
+                            nib.save(_image(altered), mask)
+                        else:
+                            sidecar.write_text("{}")
+                        for state in (cache, {}):
+                            with self.assertRaises(ValueError):
+                                execute_loso_build_action(second, rois[1], context=context, cache_state=state)
+                        run_roi_build(document, context=context)
+                        self.assertEqual(runner.call_count, 3)
+                        self.assertEqual((mask.read_bytes(), sidecar.read_bytes()), original)
+
+    @unittest.skipIf(nib is None or np is None, "numpy and nibabel are needed")
+    def test_fit_support_limits_peak_search_independently_of_final_coverage(self):
+        for policy, background in (("intersection", 0), ("none", 0), ("none", 9), ("none", None)):
+            with self.subTest(policy=policy, background=background), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                context = _context(root)
+                document = _loso_document()
+                document["roi_set"]["rois"][0]["mask_intersection_policy"] = policy
+                _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
+                group = plan_loso_group_map_jobs(document, context=context)[0].group_mask_path
+                support = np.zeros((5, 5, 5), dtype=np.uint8)
+                support[0, 0, 0] = 1
+                if background is not None:
+                    support[1:3, 2, 2] = 1
+                nib.save(_image(support), group)
+
+                def runner(command):
+                    _fake_flame1(command)
+                    if command[0] != "fslmerge":
+                        values = np.full((5, 5, 5), background or 0, dtype=np.float32)
+                        values[1, 2, 2] = -1
+                        values[2, 2, 2] = -2
+                        nib.save(_image(values), _fake_zstat_path(command))
+
+                with (
+                    mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_loso_fsl_tool),
+                    mock.patch("research_platform.neuro.fsl.flame._subprocess_runner", return_value=runner),
+                ):
+                    if background is None:
+                        with self.assertRaisesRegex(ValueError, "peak search domain"):
+                            run_roi_build(document, context=context)
+                        continue
+                    action = run_roi_build(document, context=context).actions[0]
+                    info = json.loads(action.sidecar_path.read_text())
+                    self.assertEqual(info["selected_peak_z"], -1)
+                    self.assertEqual(info["searched_voxel_count"], 2)
+                    self.assertEqual(info["selected_peak_voxel"], [1, 2, 2])
+                    # The held-out mask excludes the fitted peak only at final intersection.
+                    self.assertEqual(nib.load(action.mask_path).get_fdata()[1, 2, 2], int(policy == "none"))
+
+    @unittest.skipIf(nib is None or np is None, "numpy and nibabel are needed")
+    def test_flame_rejects_reversed_participant_order_before_fit(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            base = _direct_flame1_plan(root)
+            extra = [root / "cope2.nii.gz", root / "varcope2.nii.gz"]
+            for path in extra:
+                nib.save(_image(np.full((5, 5, 5), 2.0)), path)
+            plan = build_flame1_command_plan(
+                cope_inputs=[*base.cope_inputs, extra[0]], varcope_inputs=[*base.varcope_inputs, extra[1]],
+                mask_path=base.mask_path, work_dir=base.work_dir, output_zstat_path=base.output_zstat_path,
+            )
+
+            def reverse(command):
+                volumes = [nib.load(path).get_fdata() for path in reversed(command[3:])]
+                nib.save(_image(np.stack(volumes, axis=3)), command[2])
+
+            runner = mock.Mock(side_effect=reverse)
+            with self.assertRaises(ValueError):
+                execute_flame1_command_plan(plan, runner=runner)
+            self.assertEqual(runner.call_count, 1)
+            self.assertFalse(plan.output_zstat_path.exists())
+
+    @unittest.skipIf(nib is None or np is None, "numpy and nibabel are needed")
     def test_direct_loso_rechecks_planned_sources_before_dispatch(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -989,7 +1115,7 @@ class RoiLosoPhase4Tests(unittest.TestCase):
             _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
             action = plan_roi_build(document, context=context).actions[0]
             job = action.metadata["loso_group_job"]
-            Path(job["training_inputs"][0]["cope_path"]).touch()
+            Path(job["training_inputs"][0]["cope_path"]).write_bytes(b"changed")
             with mock.patch("research_platform.neuro.fsl.flame._subprocess_runner", return_value=_fake_flame1) as runner:
                 with self.assertRaisesRegex(ValueError, "changed"):
                     execute_loso_build_action(action, load_loso_roi_set_config(document).rois[0], context=context)
@@ -1676,12 +1802,14 @@ class RoiLosoPhase4Tests(unittest.TestCase):
             root = Path(tmpdir)
             output_root = Path("/home/alice/example/artifacts/roi-derivatives")
             zstat_path = output_root / "loso_groupmaps" / "loso_demo" / "group" / "func" / "task-memory_desc-CondA_heldout-sub001_zstat.nii.gz"
-            action = _mock_loso_action(root, output_root=output_root, zstat_path=zstat_path)
-            recorded = dict(action.metadata["loso_group_job"])
-            zstat_path = root / "zstat.nii.gz"
-            zstat_path.write_bytes(b"synthetic")
-            action.metadata["loso_group_job"]["zstat_path"] = str(zstat_path)
-            from research_platform.neuro.roi_loso import _path_fingerprint
+            _write_fixed_effects_tree(root, subjects=("001", "002", "003"))
+            action = plan_roi_build(_loso_document(), context=_context(root)).actions[0]
+            job = action.metadata["loso_group_job"]
+            recorded = dict(job, output_root=str(output_root), zstat_path=str(zstat_path))
+            Path(job["zstat_path"]).parent.mkdir(parents=True, exist_ok=True)
+            Path(job["zstat_path"]).write_bytes(b"synthetic")
+            Path(job["sidecar_path"]).write_text("{}")
+            from research_platform.neuro.roi_loso import _group_revision
             action.metadata["roi_parameters"]["allow_below_threshold_fallback"] = "false"
             context = RoiExecutionContext(
                 workspace_root=root,
@@ -1748,7 +1876,7 @@ class RoiLosoPhase4Tests(unittest.TestCase):
                     action,
                     RoiDefinition(label="SeedA", family="loso_group_map", backend="fsl_flame1"),
                     context=context,
-                    cache_state={"abc123": {"revision": _path_fingerprint(zstat_path)}},
+                    cache_state={job["cache_key"]: {"revision": _group_revision(job)}},
                     provenance_job=recorded,
                 )
 
@@ -1939,47 +2067,6 @@ def _image(data: np.ndarray) -> object:
     image = nib.Nifti1Image(np.asarray(data), np.eye(4))
     image.header.set_xyzt_units("mm")
     return image
-
-
-def _mock_loso_action(root: Path, *, output_root: Path, zstat_path: Path) -> object:
-    from research_platform.neuro.roi_execution import RoiBuildAction
-
-    return RoiBuildAction(
-        roi_label="SeedA",
-        family="loso_group_map",
-        backend="fsl_flame1",
-        mask_path=root / "out" / "sub-001_task-memory_space-MNI_label-SeedA_desc-CondA_mask.nii.gz",
-        sidecar_path=root / "out" / "sub-001_task-memory_space-MNI_label-SeedA_desc-CondA_mask.json",
-        input_paths={},
-        metadata={
-            "desc": "CondA",
-            "roi_parameters": {
-                "seed_coordinate": [2, 2, 2],
-                "search_radius_mm": 2,
-                "sphere_radius_mm": 1.01,
-                "z_threshold": 3.1,
-            },
-            "mask_intersection_policy": "none",
-            "loso_group_job": {
-                "roi_set": "loso_demo",
-                "heldout_subject": "001",
-                "session_id": None,
-                "task_id": "memory",
-                "model": "ModelA",
-                "contrast": {"contrast_id": "CondA", "cope_number": "1"},
-                "training_inputs": [{"subject_id": "002"}, {"subject_id": "003"}],
-                "group_mask_path": str(output_root / "group_mask.nii.gz"),
-                "zstat_path": str(zstat_path),
-                "sidecar_path": str(output_root / "zstat.json"),
-                "work_dir": str(output_root / ".cache"),
-                "output_root": str(output_root),
-                "input_root": str(output_root),
-                "cache_key": "abc123",
-                "cache_reuse": True,
-                "backend_config": {},
-            },
-        },
-    )
 
 
 if __name__ == "__main__":

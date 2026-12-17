@@ -827,8 +827,9 @@ and still report missing subject fixed-effects masks as required inputs.
 A new fit writes a binary mask and JSON sidecar per target and contrast.
 With cache reuse enabled, the managed runtime stages existing results for
 reuse only when the group zstat, generated mask and both JSON sidecars
-are present as regular files without symlinks. The `existing_output`
-policy still applies.
+are present as regular files without symlinks. The generated mask and its
+sidecar must match the SHA-256 digests recorded with the fit. The
+`existing_output` policy still applies.
 
 Plan without running FSL or writing masks:
 
@@ -874,10 +875,15 @@ Use a unique generated mask and zstat destination for each job. Check labels,
 registration and statistical independence yourself. Copies and mislabeled
 images can pass these checks.
 
-Peak selection first searches for a local maximum inside the configured sphere
-around `seed_coordinate` using `z_threshold`. If no voxel reaches the threshold
+Peak selection searches for a local maximum within both the fitted group
+mask and the configured sphere around `seed_coordinate` using `z_threshold`.
+The search fails if they have no voxels in common. Held-out and additional
+coverage masks apply only to the final sphere. If no voxel reaches the threshold
 and `allow_below_threshold_fallback` is true, the strongest searched voxel is
 used and the sidecar records `fallback_status: below_threshold_fallback`.
+The fitted mask limits both searches even when final coverage is disabled.
+If an earlier search included background outside this mask, rebuild the
+ROIs and dependent measurements. Peaks and search counts can change.
 
 The final sphere mask is intersected with the configured group mask, the
 held-out subject's fixed-effects mask, and any optional coverage masks when

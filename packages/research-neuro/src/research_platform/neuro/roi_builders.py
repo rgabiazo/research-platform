@@ -196,6 +196,7 @@ def build_loso_group_map_roi(
     desc: str | None = None,
     allow_below_threshold_fallback: bool = False,
     exploratory_z_threshold: float | None = None,
+    search_mask_image: Any | None = None,
     coverage_masks: Mapping[str, Any] | None = None,
     min_voxels_warn: int | None = None,
     min_voxels_fail: int | None = None,
@@ -207,6 +208,7 @@ def build_loso_group_map_roi(
     peak = select_peak_from_map(
         zstat_image,
         threshold=z_threshold,
+        search_mask_image=search_mask_image,
         seed_xyz_mm=seed_xyz_mm,
         search_radius_mm=search_radius_mm,
         allow_below_threshold_fallback=allow_below_threshold_fallback,

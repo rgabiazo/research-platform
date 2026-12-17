@@ -12,8 +12,10 @@ The coordinated Python distributions use
 
 - FLAME1 now requires fresh product paths and checks merged images and the
   fitted map before publication. Recompute uncertain earlier fits and their
-  dependent results. LOSO disk caches need a matching map digest. Linked
-  ROI extraction warns about identifiable selection-file reuse.
+  dependent results. LOSO disk caches require matching digests for the
+  map and any generated mask and its sidecar. LOSO peak selection excludes
+  background outside the fitted mask. Rebuild affected ROIs and downstream
+  measurements. Linked ROI extraction warns about identifiable selection-file reuse.
 - Pulls require a fresh destination. Previews print their plan without
   changing scheduler status. Staging reserves the configured remote
   workspace through job completion. Review [manual release and uncertain

@@ -419,6 +419,27 @@ def _verify_group_inputs(job: Mapping[str, Any]) -> None:
         raise ValueError("LOSO inputs changed after planning. Review a fresh plan.")
 
 
+def _group_revision(job: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
+    paths = [job["zstat_path"], job["sidecar_path"]]
+    generated = job.get("generated_group_mask")
+    if generated:
+        paths.extend((generated["mask_path"], generated["sidecar_path"]))
+    return tuple(_path_fingerprint(path) for path in paths)
+
+
+def _mask_digests(mask: Path, sidecar: Path) -> dict[str, str]:
+    _validate_staged_file(mask)
+    _validate_staged_file(sidecar)
+    return {"mask": file_sha256(mask), "sidecar": file_sha256(sidecar)}
+
+
+def _generated_digests(job: Mapping[str, Any]) -> dict[str, str] | None:
+    generated = job.get("generated_group_mask")
+    if generated:
+        return _mask_digests(Path(generated["mask_path"]), Path(generated["sidecar_path"]))
+    return None
+
+
 def execute_loso_build_action(
     action: Any,
     roi: RoiDefinition,
@@ -443,15 +464,13 @@ def execute_loso_build_action(
     cache = cache_state if cache_state is not None else {}
     zstat_path = Path(str(job["zstat_path"]))
     sidecar_path = Path(str(job["sidecar_path"]))
+    _verify_group_inputs(job)
     if cache_key in cache:
-        if cache[cache_key].get("revision") != _path_fingerprint(zstat_path, image=True):
+        if cache[cache_key].get("revision") != _group_revision(job):
             raise ValueError("The in-memory LOSO cache no longer identifies the same group map.")
         cache_status = "reused_in_memory"
     else:
-        _verify_group_inputs(job)
-        cache_status = "reused_existing" if _can_reuse_group_map(
-            zstat_path, sidecar_path, cache_key, bool(job["cache_reuse"]),
-        ) else None
+        cache_status = "reused_existing" if _can_reuse_group_map(job) else None
 
     if cache_status is None:
         _require_fresh_output(sidecar_path)
@@ -462,6 +481,7 @@ def execute_loso_build_action(
                 root_refs=getattr(context, "root_refs", {}),
                 provenance_job=recorded_job,
             )
+        mask_digests = _generated_digests(job)
         command_plan = flame.build_flame1_command_plan(
             cope_inputs=[item["cope_path"] for item in job["training_inputs"]],
             varcope_inputs=[item["varcope_path"] for item in job["training_inputs"]],
@@ -480,8 +500,11 @@ def execute_loso_build_action(
         )
         flame.execute_flame1_command_plan(command_plan)
         _verify_group_inputs(job)
+        if mask_digests != _generated_digests(job):
+            raise ValueError("Generated group mask or its provenance changed during fitting.")
         _write_group_map_sidecar(
             recorded_job,
+            generated_mask_sha256=mask_digests,
             output_path=sidecar_path,
             zstat_sha256=file_sha256(zstat_path),
             command_plan=recorded_command_plan.to_dict(),
@@ -492,11 +515,12 @@ def execute_loso_build_action(
     zstat_image = load_nifti_image(zstat_path)
     if cache_key not in cache:
         cache[cache_key] = {
-            "zstat_path": str(zstat_path), "status": cache_status, "revision": _path_fingerprint(zstat_path, image=True),
+            "zstat_path": str(zstat_path), "status": cache_status, "revision": _group_revision(job),
         }
+    group_mask = load_nifti_image(job["group_mask_path"])
     coverage_masks: dict[str, Any] = {}
     if policy == "intersection":
-        coverage_masks["group"] = load_nifti_image(job["group_mask_path"])
+        coverage_masks["group"] = group_mask
         heldout = job.get("heldout_input")
         if not isinstance(heldout, Mapping):
             raise ValueError("LOSO ROI execution requires a held-out subject fixed-effects mask.")
@@ -528,6 +552,7 @@ def execute_loso_build_action(
     provenance = {key: value for key, value in provenance.items() if value is not None}
     return build_loso_group_map_roi(
         zstat_image=zstat_image,
+        search_mask_image=group_mask,
         roi_label=action.roi_label,
         desc=_optional_text(action.metadata.get("desc")),
         output_mask_path=action.mask_path,
@@ -1069,6 +1094,7 @@ def _write_group_map_sidecar(
     *,
     output_path: str | Path | None = None,
     zstat_sha256: str,
+    generated_mask_sha256: Mapping[str, str] | None,
     command_plan: Mapping[str, Any],
     cache_status: str,
     root_refs: Mapping[str, str | Path] | None = None,
@@ -1090,6 +1116,7 @@ def _write_group_map_sidecar(
             "training_subjects": [f"sub-{item['subject_id']}" for item in job["training_inputs"]],
             "zstat_path": job["zstat_path"],
             "zstat_sha256": zstat_sha256,
+            "generated_mask_sha256": generated_mask_sha256,
             "command_plan": command_plan,
         },
         env_roots=_sidecar_env_roots(job),
@@ -1103,16 +1130,19 @@ def _write_group_map_sidecar(
     return sidecar_path
 
 
-def _can_reuse_group_map(zstat_path: Path, sidecar_path: Path, cache_key: str, reuse: bool) -> bool:
-    if not reuse:
+def _can_reuse_group_map(job: Mapping[str, Any]) -> bool:
+    if not job.get("cache_reuse"):
         return False
+    zstat_path = Path(job["zstat_path"])
+    sidecar_path = Path(job["sidecar_path"])
     try:
         _validate_staged_file(zstat_path)
         _validate_staged_file(sidecar_path)
         payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
         return (
             isinstance(payload, Mapping)
-            and payload.get("cache_key") == cache_key
+            and payload.get("cache_key") == job["cache_key"]
+            and payload.get("generated_mask_sha256") == _generated_digests(job)
             and isinstance(payload.get("zstat_sha256"), str)
             and file_sha256(zstat_path) == payload["zstat_sha256"]
         )
