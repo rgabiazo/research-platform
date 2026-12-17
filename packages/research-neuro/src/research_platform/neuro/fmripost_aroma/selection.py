@@ -113,7 +113,7 @@ def selected_runs(
     return result
 
 
-def verify_raw_inputs(root: Path, derivative_root: Path, steps: Sequence[Mapping[str, Any]]) -> None:
+def verify_raw_inputs(root: Path, derivative_root: Path, steps: Sequence[Mapping[str, Any]]) -> set[Path]:
     queries = []
     derivatives = {}
     for step in steps:
@@ -125,6 +125,7 @@ def verify_raw_inputs(root: Path, derivative_root: Path, steps: Sequence[Mapping
             info = Path(run["source_file"]).stat()
             derivatives[info.st_dev, info.st_ino] = run["source_file"]
     groups = inventory(root, queries, derivative_root=derivative_root)
+    inputs = set(map(Path, derivatives.values()))
     for step, matched in zip(steps, groups, strict=True):
         expected = {DerivativeRun(**run).identity: run["source_file"] for run in step["matched_runs"]}
         actual = {run.identity: run.source_file for run in matched}
@@ -136,10 +137,12 @@ def verify_raw_inputs(root: Path, derivative_root: Path, steps: Sequence[Mapping
                 f"filter {step['bids_filter']}. Missing raw counterparts for {missing}, extra raw matches {extra}."
             )
         for path in actual.values():
+            inputs.add(Path(path))
             info = Path(path).stat()
             alias = derivatives.get((info.st_dev, info.st_ino))
             if alias:
                 raise ValueError(f"Use distinct raw and derivative BOLD files: {path}, {alias}")
+    return inputs
 
 
 def expected_remote_input_files(

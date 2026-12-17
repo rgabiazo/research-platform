@@ -167,8 +167,12 @@ python pipelines/analysis-bids/scripts/run_bids_analysis.py \
 ```
 
 Check [event timing and confound rows](../analysis-workflows.md#event-timing-and-confound-rows)
-against the retained volumes in each run. The planner validates inputs
-even for runs skipped because prior results appear complete.
+against the retained volumes in each run. Use a new run ID if a target
+`.feat` already exists, including an empty or apparently complete directory.
+Keep `overwrite.results: false`. The optional `overwrite.design: true`
+allows a changed `.fsf` only. Review the
+[minimum planned outputs](../analysis-workflows.md#bids-first-level-feat)
+and check the actual images and logs separately.
 
 For newly rendered designs, the planner runs `feat_model` in a temporary
 directory if available on the planning host. It supplies the design and

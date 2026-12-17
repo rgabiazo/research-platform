@@ -8,6 +8,7 @@ from typing import Any
 from research_platform.core.bids_batches import read_runtime_table
 from research_platform.utils.text import optional_text as _optional_text
 
+from .._runtime_files import completion_markers
 from .command import (
     DEFAULT_APPTAINER_IMAGE_ROOT,
     DEFAULT_APPTAINER_PULL_MODE,
@@ -16,6 +17,7 @@ from .command import (
     DEFAULT_IMAGE_TAG,
     DEFAULT_LOCAL_BACKEND,
     build_batch_runtime_plan,
+    denoising_method,
     write_command_script,
     write_runtime_plan,
 )
@@ -31,7 +33,6 @@ _ALLOWED_TOOL_OPTIONS = frozenset(
         "runtime_grouping",
     }
 )
-_ALLOWED_DENOISING_METHODS = frozenset({"aggr", "nonaggr", "orthaggr"})
 _ALLOWED_RUNTIME_GROUPINGS = frozenset({"compatible", "row"})
 
 
@@ -90,12 +91,10 @@ class FmripostAromaAdapter:
                 errors.append(
                     f"Unsupported preprocessing.tool_options for {self.tool_name()}: {', '.join(str(name) for name in unknown)}."
                 )
-            denoising_method = _optional_text(tool_options.get("denoising_method"))
-            if denoising_method and denoising_method not in _ALLOWED_DENOISING_METHODS:
-                allowed_methods = ", ".join(sorted(_ALLOWED_DENOISING_METHODS))
-                errors.append(
-                    f"preprocessing.tool_options.denoising_method must be one of: {allowed_methods}."
-                )
+            try:
+                denoising_method(tool_options.get("denoising_method"))
+            except ValueError as exc:
+                errors.append(str(exc))
             runtime_grouping = _optional_text(tool_options.get("runtime_grouping"))
             if runtime_grouping and runtime_grouping not in _ALLOWED_RUNTIME_GROUPINGS:
                 allowed_groupings = ", ".join(sorted(_ALLOWED_RUNTIME_GROUPINGS))
@@ -246,6 +245,8 @@ class FmripostAromaAdapter:
             derivative_root=_resolve_manifest_path(workspace_root_path, manifest["dataset"]["derivative_root"]),
             derivative_name=str(manifest["dataset"]["derivative_name"]),
             batch_rows=list(batch.rows),
+            batch_path=batch_path,
+            completion_markers=tuple(completion_markers(manifest, workspace_root)),
             output_root=Path(workspace_root) / manifest["execution"]["output_dir"],
             work_root=Path(workspace_root) / manifest["execution"]["work_dir"],
             plan_path=plan_path,

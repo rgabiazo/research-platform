@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import re
 import shlex
+import stat
+import tempfile
 from typing import Any, Mapping
 
 from research_platform.utils.text import optional_text as _optional_text
@@ -15,17 +18,17 @@ from ....core.bids_batches import read_runtime_table
 from ....core.manifests import filter_manifest_rows, normalize_filter_values
 from ....core.runtime_plan import execute_runtime_plan as execute_runtime_plan, runtime_plan_units
 from ..._bold import RUN_FIELDS
+from ..._runtime_files import completion_markers, output_path, reserve_targets
 from .models import (
+    FeatFirstLevelModel,
     FeatFirstLevelPlan,
-    feat_results_complete,
     inspect_ev_files,
     load_model_spec,
     preflight_feat_model,
     render_first_level_fsf,
     validated_confound_width,
-    write_text_file,
 )
-from .selection import _file_key, resolve_first_level_inputs
+from .selection import resolve_first_level_inputs
 from .settings import design_settings, empty_ev_policy, validate_volume_count
 from ..timing import resolve_timing
 from ..common import (
@@ -58,6 +61,13 @@ def build_runtime_plan(
     model = load_model_spec(analysis_block.get("model_ref"), analysis_block.get("model"))
     output_config = dict(stage_config.get("outputs", {}))
     output_desc = _resolve_output_desc(output_config.get("desc"))
+    overwrite = stage_config.get("overwrite", {})
+    if not isinstance(overwrite, Mapping) or any(
+        not isinstance(overwrite.get(key, False), bool) for key in ("design", "results")
+    ):
+        raise ValueError("FEAT overwrite.design and overwrite.results must be booleans.")
+    if overwrite.get("results"):
+        raise ValueError("Set overwrite.results to false and choose a fresh .feat destination.")
 
     batch_path = Path(workspace_root) / manifest["batch"]["path"]
     batch_rows = _read_batch_rows(batch_path, manifest, stage_config)
@@ -74,12 +84,14 @@ def build_runtime_plan(
         workspace_root=workspace_root,
     )
 
-    output_root = _resolve_manifest_path(workspace_root, manifest["execution"]["output_dir"])
+    output_root = output_path(Path(workspace_root) / manifest["execution"]["output_dir"])
     metadata = manifest.get("tool", {}).get("runtime_metadata", {})
     output_data_dirname = metadata.get("output_data_dirname") or "fsl_feat"
-    output_data_root = (output_root / output_data_dirname).resolve()
-    fsf_root = (output_root / "fsf").resolve()
-    unit_marker_root = (output_root / "runtime-plan-markers" / "feat").resolve()
+    if Path(output_data_dirname).is_absolute():
+        raise ValueError("Use a relative FEAT output_data_dirname.")
+    output_data_root = output_root / output_data_dirname
+    fsf_root = output_root / "fsf"
+    unit_marker_root = output_root / "runtime-plan-markers" / "feat"
     targets = []
     inputs = {batch_path}
     for resolved in resolved_inputs:
@@ -89,28 +101,23 @@ def build_runtime_plan(
             inputs.add(resolved["confounds_path"])
         stem = _feat_output_stem(resolved["bids_base"], output_desc=output_desc)
         parent = _feat_output_parent(row=resolved["row"], entities=resolved["entities"])
-        out_dir = (output_data_root / parent / f"{stem}.feat").resolve()
-        fsf_path = (fsf_root / parent / f"{stem}.fsf").resolve()
+        out_dir = output_data_root / parent / f"{stem}.feat"
+        fsf_path = fsf_root / parent / f"{stem}.fsf"
         targets.append((_sanitize_unit_id(stem), out_dir, fsf_path))
 
     # The workflow writes its preparation marker even when no image pull is needed.
     files = [Path(plan_path), Path(command_script_path), unit_marker_root / "_container-ready.txt"]
-    markers = set()
-    if metadata.get("completion_marker_filename"):
-        markers.add((output_root / metadata["completion_marker_filename"]).resolve())
-    completion = manifest.get("outputs", {}).get("completion_marker")
-    if completion:
-        markers.add(_resolve_manifest_path(workspace_root, completion))
-    files.extend(markers)
+    files.extend(completion_markers(manifest, workspace_root))
     for label, _, fsf_path in targets:
         files.extend((fsf_path, unit_marker_root / f"{label}.txt"))
-    outputs = _reserve_targets(
+    outputs = reserve_targets(
         files=files,
         results=[out_dir for _, out_dir, _ in targets],
         roots=[output_data_root, fsf_root, unit_marker_root],
     )
 
     outputs.check_inputs(inputs)
+    prior_designs = {path: _design_stat(path) for _, _, path in targets}
     timings = [
         resolve_timing(
             resolved["bold_path"],
@@ -138,9 +145,8 @@ def build_runtime_plan(
     execution_backend_spec = _execution_backend_spec(backend_spec, container_prep=container_prep)
     steps: list[dict[str, Any]] = []
     units: list[dict[str, Any]] = []
-    runtime_environment = build_fsl_headless_env(backend_spec.environment)
+    runtime_environment = backend_spec.environment
     designs: list[tuple[Path, str]] = []
-    overwrite_results = bool(stage_config.get("overwrite", {}).get("results", False))
 
     for resolved, timing, (unit_label, out_dir, fsf_path) in zip(resolved_inputs, timings, targets, strict=True):
         nvols, tr = timing.nvols, timing.tr_seconds
@@ -174,28 +180,17 @@ def build_runtime_plan(
         except ValueError as exc:
             raise ValueError(f"Invalid confounds for {plan.bids_base}: {exc}") from exc
 
-        if feat_results_complete(out_dir) and not overwrite_results:
-            skipped_rows.append(
-                {
-                    "subject_id": plan.row.get("subject_id", ""),
-                    "session_id": plan.row.get("session_id", ""),
-                    "task_id": plan.row.get("task_id", ""),
-                    "run_id": plan.row.get("run_id", ""),
-                    "reason": f"Existing FEAT outputs already look complete: {out_dir}",
-                }
-            )
-            continue
-
+        waves = model.real_ev_count(empty_evs)
         fsf_text = render_first_level_fsf(
             model=model,
             plan=plan,
             tr=tr,
             npts=nvols,
-            settings=settings | {"overwrite_design": bool(stage_config.get("overwrite", {}).get("design", False))},
+            settings=settings,
         )
         preflight_ok, preflight_message = preflight_feat_model(
             fsf_path, fsf_text=fsf_text, confounds_path=plan.confounds_path, expected_points=retained,
-            expected_waves=model.real_ev_count(empty_evs) + confound_columns,
+            expected_waves=waves + confound_columns,
         )
         if not preflight_ok:
             raise ValueError(f"FEAT preflight failed for {plan.bids_base}: {preflight_message}")
@@ -225,6 +220,7 @@ def build_runtime_plan(
                 if any(contrast.weights[index] for index in empty_columns)
             ],
             "output_dir": str(out_dir),
+            "expected_products": _products(model, waves, runtime_environment["FSLOUTPUTTYPE"]),
             "fsf_path": str(fsf_path),
             "command": command,
             "env": runtime_environment,
@@ -257,8 +253,8 @@ def build_runtime_plan(
     plan = {
         "tool": "feat",
         "stage": stage_name,
-        "plan_path": str(Path(plan_path).resolve()),
-        "command_script": str(Path(command_script_path).resolve()),
+        "plan_path": str(output_path(plan_path)),
+        "command_script": str(output_path(command_script_path)),
         "output_root": str(output_root),
         "output_data_root": str(output_data_root),
         "container_prep": container_prep,
@@ -267,61 +263,90 @@ def build_runtime_plan(
         "skipped_rows": skipped_rows,
     }
     runtime_plan_units(plan, require_generated=True)
-    # A later input or host preflight failure must leave earlier designs untouched.
+    pending = _pending_designs(designs, prior_designs, overwrite=overwrite.get("design", False))
     output_data_root.mkdir(parents=True, exist_ok=True)
     fsf_root.mkdir(parents=True, exist_ok=True)
     unit_marker_root.mkdir(parents=True, exist_ok=True)
     for _, out_dir, _ in targets:
         out_dir.parent.mkdir(parents=True, exist_ok=True)
-    for fsf_path, fsf_text in designs:
-        write_text_file(fsf_path, fsf_text)
+    for path, data, prior in pending:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+            staged = Path(scratch) / path.name
+            staged.write_bytes(data)
+            if prior is None:
+                if not staged.stat().st_mode & stat.S_IRUSR:
+                    raise ValueError(f"New FEAT design needs owner read permission: {path}. Check your umask.")
+                os.link(staged, path)
+            else:
+                staged.chmod(prior.st_mode & 0o600)
+                _check_design(path, prior)
+                staged.replace(path)
     write_runtime_plan(plan, plan_path)
     write_command_script(plan, command_script_path)
     return plan
 
 
-@dataclass(frozen=True)
-class _OutputPaths:
-    occupied: set[str]
-    identities: set[tuple[int, int]]
-    directories: set[str]
-
-    def check_inputs(self, paths: set[Path]) -> None:
-        for path in paths:
-            key = str(path).casefold()
-            if key in self.occupied or key in self.directories or _file_key(path) in self.identities:
-                raise ValueError(f"FEAT input collision: {path}. Choose distinct inputs and output targets.")
-            if any(str(parent).casefold() in self.occupied for parent in path.parents):
-                raise ValueError(f"FEAT directory collision: {path}. Keep inputs outside results.")
+def _products(model: FeatFirstLevelModel, waves: int, output_type: str) -> list[str]:
+    suffix = ".nii.gz" if output_type == "NIFTI_GZ" else ".nii"
+    design = ["design.fsf", "design.mat"]
+    images = ["mask", "filtered_func_data", "stats/sigmasquareds"]
+    images.extend(f"stats/pe{i}" for i in range(1, waves + 1))
+    if model.contrasts:
+        design.append("design.con")
+        for i in range(1, len(model.contrasts) + 1):
+            images.extend((f"stats/cope{i}", f"stats/varcope{i}"))
+    return design + [name + suffix for name in images]
 
 
-def _reserve_targets(*, files: list[Path], results: list[Path], roots: list[Path]) -> _OutputPaths:
-    """Reserve each output file and complete .feat tree before creating directories."""
-    occupied = set()
-    identities = set()
-    directories = set(roots)
-    for paths, is_result in ((files, False), (results, True)):
-        for target in paths:
-            path = target.resolve()
-            identity = None
-            if path.exists():
-                if not (path.is_dir() if is_result else path.is_file()):
-                    raise ValueError(f"FEAT output type collision: {path}. Check output files and directories.")
-                identity = _file_key(path)
-            key = str(path).casefold()
-            if key in occupied or identity in identities:
-                raise ValueError(f"FEAT output path collision: {path}. Choose distinct inputs and output targets.")
-            occupied.add(key)
-            if identity is not None:
-                identities.add(identity)
-            directories.update(path.parents)
+def _design_stat(path: Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
 
-    for root in roots:
-        directories.update(root.parents)
-    for directory in directories:
-        if str(directory).casefold() in occupied or (directory.exists() and not directory.is_dir()):
-            raise ValueError(f"FEAT directory collision: {directory}. Choose separate files and output directories.")
-    return _OutputPaths(occupied, identities, {str(path).casefold() for path in directories})
+
+def _check_design(path: Path, prior: os.stat_result | None) -> None:
+    # Reading an unchanged FSF can update its access time.
+    def revision(info: os.stat_result | None) -> tuple[int, ...] | None:
+        if info is None:
+            return None
+        return (
+            info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+        )
+
+    if revision(_design_stat(path)) != revision(prior):
+        raise ValueError(f"FEAT design changed during planning: {path}. Replan.")
+
+
+def _pending_designs(
+    designs: list[tuple[Path, str]], prior: Mapping[Path, os.stat_result | None], *, overwrite: bool,
+):
+    pending = []
+    for path, text in designs:
+        data = text.encode()
+        info = prior[path]
+        _check_design(path, info)
+        if info is None:
+            pending.append((path, data, None))
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"FEAT design collision: use a regular, unlinked file at {path}.")
+        owned = info.st_uid == os.geteuid()
+        if owned and not info.st_mode & stat.S_IRUSR:
+            raise ValueError(f"FEAT design needs owner read permission: {path}. Use a fresh directory.")
+        try:
+            if info.st_size == len(data) and path.read_bytes() == data:
+                continue
+        except PermissionError as exc:
+            raise ValueError(f"Cannot read FEAT design: {path}. Check its permissions.") from exc
+        if not overwrite:
+            raise ValueError(f"Design differs at {path}. Use a fresh directory or set overwrite.design to true.")
+        if not owned:
+            raise ValueError(f"Cannot replace another owner's FEAT design: {path}. Use a fresh directory.")
+        pending.append((path, data, info))
+    return pending
 
 
 def write_runtime_plan(plan: Mapping[str, Any], plan_path: str | Path) -> Path:
@@ -391,30 +416,28 @@ def _read_batch_rows(
     return rows
 
 
-def _runtime_environment(manifest: Mapping[str, Any]) -> dict[str, str]:
-    tool = manifest.get("tool", {})
-    runtime_profile = tool.get("runtime_profile", {})
-    config = runtime_profile.get("config", {}) if isinstance(runtime_profile, dict) else {}
+def _resolve_feat_runtime_backend(manifest: Mapping[str, Any]) -> FslRuntimeBackendSpec:
+    runtime = manifest.get("tool", {}).get("runtime_profile", {})
+    config = runtime.get("config", {}) if isinstance(runtime, Mapping) else None
     mode = str(manifest.get("execution", {}).get("mode", "local")).strip()
-    profile_block = config.get("slurm" if mode == "slurm" else "local", {})
-    if not isinstance(profile_block, dict):
-        return {}
-    environment = profile_block.get("environment")
-    if not isinstance(environment, dict):
-        return {}
-    return {
-        str(name).strip(): str(value).strip()
-        for name, value in environment.items()
-        if str(name).strip() and str(value).strip()
-    }
-
-
-def _resolve_feat_runtime_backend(manifest: Mapping[str, Any]):
-    tool = manifest.get("tool", {})
-    runtime_profile = tool.get("runtime_profile", {})
-    config = runtime_profile.get("config", {}) if isinstance(runtime_profile, dict) else {}
-    mode = str(manifest.get("execution", {}).get("mode", "local")).strip()
-    return resolve_fsl_runtime_backend(config if isinstance(config, Mapping) else {}, mode=mode)
+    profile = config.get("slurm" if mode == "slurm" else "local", {}) if isinstance(config, Mapping) else None
+    env = profile.get("environment", {}) if isinstance(profile, Mapping) else None
+    if not isinstance(env, Mapping):
+        raise ValueError("FEAT runtime profile environment must be a mapping.")
+    names = set()
+    for key, value in env.items():
+        name = key.strip() if isinstance(key, str) else ""
+        if not re.fullmatch("[a-zA-Z_][a-zA-Z_0-9]*", name) or name in names:
+            raise ValueError(f"Use distinct FEAT environment variable names: {key!r}.")
+        names.add(name)
+        if name == "FSLOUTPUTTYPE" and value not in ("NIFTI", "NIFTI_GZ"):
+            raise ValueError("Set FSLOUTPUTTYPE to NIFTI or NIFTI_GZ.")
+    backend = resolve_fsl_runtime_backend(config, mode=mode)
+    environment = build_fsl_headless_env(backend.environment)
+    environment.setdefault("FSLOUTPUTTYPE", "NIFTI_GZ")
+    if backend.container and any("," in value for value in environment.values()):
+        raise ValueError("Avoid commas in container environment names or values. Each --env must set one variable.")
+    return replace(backend, environment=environment)
 
 
 def _build_feat_runtime_command(

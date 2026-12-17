@@ -41,6 +41,49 @@ class DeepPrepScopeTests(unittest.TestCase):
             command_script_path=self.root / "commands.sh",
         )
 
+    def test_minimum_products_follow_selected_space_and_mode(self):
+        stem = "BOLD/sub-001/func/sub-001_task-A+B"
+        coreg = stem + "_from-boldref_to-T1w_mode-image_desc-coreg_xfm.txt"
+        anatomy = ["Recon/sub-001/" + name for name in ("mri/T1.mgz", "mri/aparc+aseg.mgz", "surf/lh.white", "surf/rh.white")]
+        for options, suffix in (
+            ({}, "_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"),
+            ({"bold_volume_space": "None"}, "_from-orig_to-boldref_mode-image_desc-hmc_xfm.txt"),
+            ({"bold_cifti": True, "bold_volume_res": 2}, "_space-MNI152NLin6Asym_res-02_desc-preproc_bold.nii.gz"),
+        ):
+            self.manifest["tool"]["options"] = options
+            plan = self.plan()
+            self.assertEqual(plan["steps"], plan["units"][0]["steps"])
+            self.assertCountEqual(plan["steps"][0]["expected_products"], anatomy + [coreg, stem + suffix])
+            argv = plan["steps"][0]["command"]
+            self.assertEqual(argv[argv.index("--bold_volume_res") + 1], "02" if options.get("bold_cifti") else "2")
+        self.manifest["tool"]["options"] = {"anat_only": True}
+        self.assertCountEqual(self.plan("001\t\t\t\n")["steps"][0]["expected_products"], anatomy)
+
+    def test_minimum_products_reject_unsupported_resolution_and_cifti_overrides(self):
+        for options in (
+            *({"bold_volume_res": val} for val in (True, 0, "1e2", 2.0, "1.5", 2**63)),
+            {"bold_cifti": True, "bold_surface_spaces": "fsnative"},
+            {"bold_cifti": True, "bold_volume_space": "None"},
+            {"bold_cifti": True, "bold_volume_res": "01"},
+        ):
+            self.manifest["tool"]["options"] = options
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.plan()
+        self.assertFalse((self.root / "out").exists())
+
+    def test_minimum_products_reject_existing_recon_and_linked_bold(self):
+        out = self.root / "out/deepprep_units/sub-001-A+B"
+        existing = out / "Recon/sub-001/mri/T1.mgz"
+        existing.parent.mkdir(parents=True)
+        existing.touch()
+        with self.assertRaisesRegex(ValueError, "T1.mgz"):
+            self.plan()
+        existing.unlink()
+        (out / "BOLD").symlink_to(self.root)
+        with self.assertRaisesRegex(ValueError, "BOLD"):
+            self.plan()
+        self.assertFalse((self.root / "plan.json").exists())
+
     def test_mounts_home_and_nextflow_keep_literal_paths(self):
         output = "out # $trial 'a' \"b\""
         self.manifest["execution"]["output_dir"] = output
@@ -299,7 +342,9 @@ class DeepPrepScopeTests(unittest.TestCase):
             for name in names:
                 path = recon / folder / (name + ".mgz" if folder == "mri" else name)
                 path.write_bytes(b"x")
-        self.assertEqual(len(self.plan()["steps"][0]["inputs"]["recon"]), 14)
+        step, = self.plan()["steps"]
+        self.assertEqual(len(step["inputs"]["recon"]), 14)
+        self.assertTrue(all(p.startswith("BOLD/") for p in step["expected_products"]))
         path.write_bytes(b"")
         with self.assertRaisesRegex(ValueError, "Recon"):
             self.plan()

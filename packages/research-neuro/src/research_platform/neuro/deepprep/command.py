@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import shlex
 import stat
-import sys
 from typing import Any, Mapping, Sequence
 
 from research_platform.core import container_runtime as cache
@@ -16,6 +15,7 @@ from research_platform.core.config import resolve_env_value
 from research_platform.core.runtime_plan import runtime_plan_units
 
 from .._container import apptainer_options, docker_command, mount_arguments
+from .._runtime_files import check_preprocessing_outputs, completion_markers, output_path, runtime_directory
 from .scope import option_enabled, resolve_scope, runtime_units as _runtime_units_from_rows
 from .selection import inventory
 
@@ -54,7 +54,7 @@ def build_runtime_plan(
     plan_path: str | Path,
     command_script_path: str | Path,
 ) -> dict[str, Any]:
-    workspace_root_path = Path(workspace_root).resolve()
+    workspace_root_path = Path(workspace_root).absolute()
     tool = manifest.get("tool", {})
     if not isinstance(tool, Mapping):
         raise ValueError("DeepPrep tool must be a mapping.")
@@ -67,14 +67,14 @@ def build_runtime_plan(
     units = _runtime_units_from_rows(list(batch.rows), scope=scope, output=tool.get("output", {}))
     resolved_tool_options = _normalize_tool_options(options)
     execution = manifest["execution"]
-    output_root = _directory(workspace_root_path / execution["output_dir"])
-    work_root = _directory(workspace_root_path / execution["work_dir"])
+    output_root = runtime_directory(workspace_root_path / execution["output_dir"])
+    work_root = runtime_directory(workspace_root_path / execution["work_dir"])
     raw_bids_root = _resolve_manifest_path(workspace_root_path, manifest["dataset"]["root"])
     data_name = output_data_name(tool.get("runtime_metadata", {}))
-    output_data_root = _directory(output_root / data_name)
-    unit_marker_root = _directory(output_root / "runtime-plan-markers" / "deepprep")
-    plan_path_obj = Path(plan_path).resolve()
-    command_script_path_obj = Path(command_script_path).resolve()
+    output_data_root = output_root / data_name
+    unit_marker_root = output_root / "runtime-plan-markers" / "deepprep"
+    plan_path_obj = output_path(plan_path)
+    command_script_path_obj = output_path(command_script_path)
     _check_roles(raw_bids_root, output_root, work_root)
     inputs = inventory(raw_bids_root, scope, units=units)
     fs_license_file = _resolve_fs_license_file(manifest=manifest, workspace_root=workspace_root_path)
@@ -100,10 +100,11 @@ def build_runtime_plan(
 
     steps: list[dict[str, Any]] = []
     directories = [unit_marker_root]
+    protected = {batch_path, fs_license_file}
     for unit in units:
         unit_id = unit["unit_id"]
-        unit_output_root = _directory(output_data_root / unit_id)
-        unit_work_root = _directory(work_root / unit_id)
+        unit_output_root = runtime_directory(output_data_root / unit_id)
+        unit_work_root = work_root / unit_id
         key = (unit["subject_label"], unit["task_label"] or "")
         files = inputs.get(key)
         if not files:
@@ -111,10 +112,11 @@ def build_runtime_plan(
             raise ValueError(f"Missing DeepPrep {required} .nii.gz inputs for {key} under {raw_bids_root}. Rediscover.")
         if scope.bold_only:
             files["recon"] = _recon_files(unit_output_root, key[0])
+        for paths in files.values():
+            protected.update(paths)
         directories.append(unit_work_root)
-        scratch = _directory(unit_output_root / "WorkDir")
         for child in ("home", "nextflow", "nextflow-work", "tmp"):
-            directories.append(_directory(scratch / child))
+            directories.append(unit_output_root / "WorkDir" / child)
         env = _build_deepprep_environment(
             threads=runtime_resources["cpus"],
             runtime_environment=runtime_backend["environment"],
@@ -148,6 +150,7 @@ def build_runtime_plan(
                 "row_count": len(unit["rows"]),
                 "rows": unit["rows"],
                 "output_dir": str(unit_output_root),
+                "expected_products": _products(key[0], files["bold"], resolved_tool_options),
                 "work_dir": str(unit_work_root),
                 "env": env,
                 "command": command,
@@ -155,12 +158,6 @@ def build_runtime_plan(
         )
 
     units = _build_plan_units(steps, marker_root=unit_marker_root)
-    markers = [unit["marker_path"] for unit in units]
-    if container_prep:
-        markers.append(container_prep["marker_path"])
-    for path in map(Path, markers):
-        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
-            raise ValueError(f"Use a regular, unlinked DeepPrep marker: {path}")
     plan = {
         "tool": "deepprep",
         "scope": scope.description,
@@ -189,11 +186,30 @@ def build_runtime_plan(
         "skipped_rows": [],
     }
     runtime_plan_units(plan, require_generated=True)
+    check_preprocessing_outputs(
+        plan, files=completion_markers(manifest, workspace_root), roots=directories, inputs=protected,
+    )
     for directory in directories:
         directory.mkdir(parents=True, exist_ok=True)
     write_runtime_plan(plan, plan_path_obj)
     write_command_script(plan, command_script_path_obj)
     return plan
+
+
+def _products(subject: str, bold: Sequence[Path], options: Mapping[str, Any]) -> list[str]:
+    products = []
+    if not options["bold_only"]:
+        for name in ("mri/T1.mgz", "mri/aparc+aseg.mgz", "surf/lh.white", "surf/rh.white"):
+            products.append(f"Recon/sub-{subject}/{name}")
+    space = options["bold_volume_space"]
+    for image in bold:
+        stem = f"BOLD/sub-{subject}/func/{image.name.removesuffix('_bold.nii.gz')}"
+        products.append(f"{stem}_from-boldref_to-T1w_mode-image_desc-coreg_xfm.txt")
+        if space == "None":
+            products.append(f"{stem}_from-orig_to-boldref_mode-image_desc-hmc_xfm.txt")
+        else:
+            products.append(f"{stem}_space-{space}_res-{options['bold_volume_res']}_desc-preproc_bold.nii.gz")
+    return products
 
 
 def write_runtime_plan(plan: Mapping[str, Any], plan_path: str | Path) -> Path:
@@ -357,6 +373,8 @@ def _resolve_config_text(value: Any) -> str | None:
 
 def _normalize_tool_options(value: Any) -> dict[str, Any]:
     payload = value if isinstance(value, Mapping) else {}
+    cifti = option_enabled(payload.get("bold_cifti"))
+    resolution = str(payload.get("bold_volume_res", 2)).lstrip("0")
     return {
         "bold_task_type": _optional_value(payload.get("bold_task_type")),
         "anat_only": option_enabled(payload.get("anat_only")),
@@ -364,10 +382,10 @@ def _normalize_tool_options(value: Any) -> dict[str, Any]:
         "bold_sdc": option_enabled(payload.get("bold_sdc"), default=True),
         "bold_confounds": option_enabled(payload.get("bold_confounds"), default=True),
         "bold_skip_frame": str(payload.get("bold_skip_frame", payload.get("bold_skip_frames", 0))).lstrip("0") or "0",
-        "bold_cifti": option_enabled(payload.get("bold_cifti")),
+        "bold_cifti": cifti,
         "bold_surface_spaces": _optional_value(payload.get("bold_surface_spaces")) or "fsaverage6",
         "bold_volume_space": _optional_value(payload.get("bold_volume_space")) or "MNI152NLin6Asym",
-        "bold_volume_res": _optional_value(payload.get("bold_volume_res")) or "02",
+        "bold_volume_res": "02" if cifti and not option_enabled(payload.get("anat_only")) else resolution,
         "skip_bids_validation": option_enabled(payload.get("skip_bids_validation"), default=True),
         "ignore_error": option_enabled(payload.get("ignore_error")),
         "resume": option_enabled(payload.get("resume"), default=True),
@@ -383,20 +401,6 @@ def output_data_name(metadata: Mapping) -> str:
             or name.casefold() in {".", "..", "runtime-plan-markers"}):
         raise ValueError("Choose a simple output_data_dirname separate from runtime-plan-markers.")
     return name
-
-
-def _directory(path: Path) -> Path:
-    resolved = path.resolve()
-    # macOS exposes its system temporary trees through top-level links.
-    system_alias = (
-        sys.platform == "darwin" and len(path.parts) > 2 and path.parts[1] in {"tmp", "var"}
-        and resolved == Path(path.anchor, "private", *path.parts[1:])
-    )
-    if ".." in path.parts or (resolved != path and not system_alias):
-        raise ValueError(f"Choose DeepPrep directories without symlinks or '..': {path}")
-    if any(p.exists() and not p.is_dir() for p in (path, *path.parents)):
-        raise ValueError(f"DeepPrep needs a directory: {path}")
-    return resolved
 
 
 def _check_roles(*roots: Path) -> None:
@@ -415,7 +419,7 @@ def _recon_files(output: Path, subject: str) -> list[Path]:
         "surf": [f"{side}.{name}" for side in ("lh", "rh") for name in ("pial", "white")],
         "label": [f"{side}.{name}" for side in ("lh", "rh") for name in ("cortex.label", "aparc.annot")],
     }.items():
-        path = _directory(root / folder)
+        path = runtime_directory(root / folder)
         for name in names:
             file = path / name
             try:
@@ -580,7 +584,7 @@ def _nextflow_runtime_paths(*, nextflow: Mapping[str, str], unit_output_root: Pa
     jar_name = nextflow.get("jar_name") or f"nextflow-{version}-one.jar"
     host_home = nextflow.get("host_home") or DEFAULT_NEXTFLOW_HOST_HOME
     source = cache.nextflow_jar(host_home, version, jar_name)
-    target_dir = _directory(unit_output_root / "WorkDir" / "nextflow" / "framework" / version)
+    target_dir = runtime_directory(unit_output_root / "WorkDir" / "nextflow" / "framework" / version)
     return {"jar_source": source, "jar_target": str(target_dir / jar_name)}
 
 

@@ -22,6 +22,22 @@ steps. If an older plan lacks a `unit_id` on any top-level workflow step
 or fails these checks, build a fresh plan in a new run and review it
 against the intended inputs.
 
+Review each step's `expected_products`, a minimum list of filenames
+relative to its `output_dir`. Runtime planning requires fresh product
+paths and real parent directories. If a target exists, preserve it and
+use a fresh run ID. The plan does not verify the products after execution.
+Check the actual files and diagnostics. Presence, reports or a successful
+process exit alone cannot establish valid completion or scientific correctness.
+
+For fMRIPost-AROMA 0.0.12, check `_desc-aroma_metrics.tsv` for **every**
+matched run, even when a single invocation covers several runs.
+Product names use the matched `sub`, `ses`, `task`, `acq`, `dir` and `run`
+labels in that order, omitting absent labels and retaining run padding.
+Omit `denoising_method` for metrics alone. A single `aggr`, `nonaggr`
+(scaffold default) or `orthaggr` also requires the corresponding
+`_space-MNI152NLin6Asym_res-2_desc-<method>Denoised_bold.nii.gz`.
+Distinct products can share the same subject and session directories.
+
 The runners can skip container preparation when a preparation marker
 exists. Check the image, expected derivatives and reports separately.
 Process exit checks cannot establish whether an earlier marker is current.
@@ -52,6 +68,21 @@ For [DeepPrep](../../docs/how-to/run-deepprep-on-slurm.md#check-the-execution-sc
 use one row per participant and task, or per participant for anatomy
 alone. Leave session and acquisition run fields blank. All eligible
 sessions and runs on the execution host are in scope.
+
+DeepPrep 25.1.0 anatomy and combined plans list `mri/T1.mgz`,
+`mri/aparc+aseg.mgz`, `surf/lh.white` and `surf/rh.white` under
+`Recon/sub-<id>`. In `bold_only` mode the existing reconstruction is
+an input. Each functional series needs a coregistration transform and
+a preprocessed template volume under `BOLD/sub-<id>/func`. For
+`bold_volume_space: "None"`, look for the motion transform instead
+of that volume. Optional confounds, surfaces and CIFTI files need separate review.
+
+For functional `bold_cifti: true`, set `bold_surface_spaces: fsaverage6`
+(change any `fsnative` setting), `bold_volume_space: MNI152NLin6Asym`
+and `bold_volume_res: 2`. DeepPrep uses `res-02` there. Other functional
+plans send unpadded decimal indices such as `2` for `res-2`.
+Use a positive integer below 2^63. Confirm the index exists for your
+template and inspect image dimensions separately.
 
 See the [capability matrix](../../docs/capabilities.md), the
 [HPC setup guide](../../docs/how-to/hpc-setup.md), and

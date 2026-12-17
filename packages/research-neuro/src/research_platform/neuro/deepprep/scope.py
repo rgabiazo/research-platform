@@ -44,11 +44,22 @@ def validate_tool_options(tool_options: Mapping[str, Any]) -> list[str]:
     if volume_space and volume_space not in _ALLOWED_VOLUME_SPACES:
         allowed = ", ".join(sorted(_ALLOWED_VOLUME_SPACES))
         errors.append(f"preprocessing.tool_options.bold_volume_space must be one of: {allowed}.")
-    for name in ("device", "bold_volume_res"):
-        if name in tool_options:
-            value = tool_options[name]
-            if type(value) not in (str, int, float) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:,\-]*", str(value)):
-                errors.append(f"DeepPrep {name} must be a single value.")
+    if "device" in tool_options:
+        value = tool_options["device"]
+        if type(value) not in (str, int, float) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:,\-]*", str(value)):
+            errors.append("DeepPrep device must be a single value.")
+    # Nextflow may convert larger digit strings to floating point.
+    raw_resolution = tool_options.get("bold_volume_res", 2)
+    resolution = str(raw_resolution).lstrip("0") if type(raw_resolution) in (str, int) else ""
+    if not re.fullmatch("[1-9][0-9]{0,18}", resolution) or int(resolution) >= 2**63:
+        errors.append("DeepPrep bold_volume_res must be a positive decimal index below 2^63.")
+    if option_enabled(tool_options.get("bold_cifti")) and not option_enabled(tool_options.get("anat_only")):
+        if (surface_spaces not in (None, "fsaverage6") or volume_space not in (None, "MNI152NLin6Asym")
+                or resolution != "2"):
+            errors.append(
+                "DeepPrep bold_cifti requires bold_surface_spaces fsaverage6, bold_volume_space MNI152NLin6Asym "
+                "and bold_volume_res 2. Set those values or disable bold_cifti."
+            )
     counts = set()
     for name in ("bold_skip_frame", "bold_skip_frames"):
         if name in tool_options:

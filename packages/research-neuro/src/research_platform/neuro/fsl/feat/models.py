@@ -246,7 +246,7 @@ def render_first_level_fsf(
             "set fmri(init_initial_highres) \"\"",
             "set fmri(init_highres) \"\"",
             "set fmri(init_standard) \"\"",
-            f"set fmri(overwrite_yn) {1 if settings.get('overwrite_design') else 0}",
+            "set fmri(overwrite_yn) 0",
             "",
         ]
     )

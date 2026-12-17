@@ -1536,6 +1536,35 @@ selected batch rows. For example, a first-level run writes:
 
 When a run has no session label, omit the `ses-*` segment rather than creating an empty directory.
 
+Choose a **fresh result destination** for every active FEAT run. Even
+an empty or apparently complete `.feat` directory blocks runtime planning.
+Keep `overwrite.results: false`. Use a new run ID to preserve previous
+results. An identical generated `.fsf` can stay in place. To revise a
+different design at the same location, explicitly set `overwrite.design: true`
+in the stage and review the new file. Both switches take YAML booleans
+and default to false. Keep generated files unlinked and use stable directories
+with one writer. To replace a design, you must own it and have owner
+read permission. The replacement keeps only the owner's existing
+read and write permission bits.
+Design updates always leave `fmri(overwrite_yn)` off.
+
+Each step lists minimum `expected_products` relative to its `.feat`
+directory. Look for `design.fsf`, `design.mat`, `mask`, `filtered_func_data`,
+`stats/sigmasquareds` and one `stats/peN` per real modeled EV. Active
+temporal derivatives count separately. An empty EV retained as zero has
+no derivative. Extra nuisance columns enter the preflight width check,
+but their PEs are outside this minimum. For contrasts also check `design.con`
+and each `stats/copeN` and `stats/varcopeN`. See the
+[FSL output guide](https://fsl.fmrib.ox.ac.uk/fsl/docs/task_fmri/feat/feat_output.html).
+The runtime environment sets `FSLOUTPUTTYPE` to `NIFTI_GZ` (`.nii.gz`)
+by default and also supports `NIFTI` (`.nii`). Use distinct shell variable names.
+Avoid commas in container environment values because the runtime interprets
+them as separators.
+
+These are planning checks. Review the actual outputs, logs and diagnostics.
+A file, report or successful process exit alone cannot establish valid completion
+or scientific correctness.
+
 #### Container troubleshooting
 
 On shared HPC filesystems, the one-time Apptainer build can still feel slow because unpacking and SIF

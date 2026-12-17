@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import shlex
 import stat
-import sys
 import tempfile
 from typing import Any, Mapping, Sequence
 
@@ -17,6 +16,8 @@ from research_platform.core import container_runtime as cache
 from research_platform.core.runtime_plan import execute_runtime_plan as execute_runtime_plan, runtime_plan_units
 
 from .._container import apptainer_options, docker_command, mount_arguments
+from .._runtime_files import check_preprocessing_outputs, output_path, runtime_directory
+from .inventory import DerivativeRun
 from .selection import (
     build_flat_bids_filter,
     group_runtime_plan_runs,
@@ -85,19 +86,9 @@ def resolve_fmripost_aroma_runtime_resources(resources: Mapping[str, Any] | None
 
 
 def _runtime_root(value: str | Path, inputs: tuple[Path, Path]) -> Path:
-    path = Path(value).absolute()
-    resolved = path.resolve()
-    # macOS exposes its system temporary trees through top-level links.
-    system_alias = (
-        sys.platform == "darwin" and len(path.parts) > 2 and path.parts[1] in {"tmp", "var"}
-        and resolved == Path(path.anchor, "private", *path.parts[1:])
-    )
-    if ".." in path.parts or (path != resolved and not system_alias):
-        raise ValueError(f"Choose output and work directories without symlinks or '..': {path}")
+    resolved = runtime_directory(value)
     if resolved in inputs or (resolved.exists() and any(p.exists() and resolved.samefile(p) for p in inputs)):
-        raise ValueError(f"Keep output and work directories distinct from the BIDS and derivative roots: {path}")
-    if any(parent.exists() and not parent.is_dir() for parent in (resolved, *resolved.parents)):
-        raise ValueError(f"Choose a directory for the output or work root: {path}")
+        raise ValueError(f"Keep output and work directories distinct from the BIDS and derivative roots: {resolved}")
     return resolved
 
 
@@ -121,14 +112,16 @@ def build_batch_runtime_plan(
     container_pull_mode: str | None = None,
     container_image_root: str | None = None,
     container_image_name: str | None = None,
+    batch_path: Path | None = None,
+    completion_markers: Sequence[Path] = (),
 ) -> dict[str, Any]:
     raw_root_path = Path(raw_bids_root).resolve()
     derivative_root_path = Path(derivative_root).resolve()
     inputs = (raw_root_path, derivative_root_path)
     output_root_path = _runtime_root(output_root, inputs)
     work_root_path = _runtime_root(work_root, inputs)
-    plan_path_obj = Path(plan_path).resolve()
-    command_script_path_obj = Path(command_script_path).resolve()
+    plan_path_obj = output_path(plan_path)
+    command_script_path_obj = output_path(command_script_path)
     templateflow_root = _resolve_templateflow_home(plan_path_obj, templateflow_home)
     filter_root = output_root_path / "bids-filters"
     output_data_root = output_root_path / "fmripost_aroma"
@@ -230,6 +223,7 @@ def build_batch_runtime_plan(
                 "bids_filter": filter_payload,
                 "bids_filter_file": str(filter_path),
                 "output_dir": str(output_data_root),
+                "expected_products": _products(grouped_runs, resolved_tool_options["denoising_method"]),
                 "work_dir": str(step_work_root),
                 "env": env,
                 "command": command,
@@ -265,32 +259,42 @@ def build_batch_runtime_plan(
         "skipped_rows": [],
     }
     runtime_plan_units(plan, require_generated=True)
-    verify_raw_inputs(raw_root_path, derivative_root_path, selected_steps)
-    directories = [output_data_root, unit_marker_root.parent, unit_marker_root]
+    protected = verify_raw_inputs(raw_root_path, derivative_root_path, selected_steps)
+    if batch_path is not None:
+        protected.add(batch_path)
+    directories = [output_data_root, unit_marker_root, templateflow_root]
     directories.extend(Path(step["work_dir"]) for step in selected_steps)
+    filters = [Path(step["bids_filter_file"]) for step in selected_steps]
+    check_preprocessing_outputs(
+        plan, files=[*filters, *completion_markers], roots=directories, inputs=protected,
+    )
+    pending = _pending_filters(selected_steps)
     for directory in directories:
-        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
-            raise ValueError(f"Choose real runtime directories without symlinks: {directory}")
-    pending = _pending_filters(selected_steps, filter_root, plan_path_obj, command_script_path_obj)
-    for directory in (*directories, templateflow_root):
         directory.mkdir(parents=True, exist_ok=True)
     _publish_filters(filter_root, pending)
     return plan
 
 
-def _pending_filters(
-    steps: Sequence[Mapping[str, Any]], root: Path, plan: Path, script: Path,
-) -> dict[Path, bytes]:
-    if root.is_symlink() or (root.exists() and not root.is_dir()):
-        raise ValueError(f"Choose a regular bids-filters directory without symlinks: {root}")
-    reserved = {str(path).casefold() for path in (plan, script)}
+def _products(runs: Sequence[DerivativeRun], method: str | None) -> list[str]:
+    products = []
+    for run in runs:
+        subject = f"sub-{run.subject_id}"
+        session = _prefixed_entity_label("ses", run.session_id)
+        stem = _run_label(
+            subject_id=subject, session_id=session, task_id=run.task_id,
+            acquisition=run.acquisition, direction=run.direction, run_id=run.run_id,
+        )
+        base = Path(subject, session or "", "func", stem).as_posix()
+        products.append(f"{base}_desc-aroma_metrics.tsv")
+        if method:
+            products.append(f"{base}_space-MNI152NLin6Asym_res-2_desc-{method}Denoised_bold.nii.gz")
+    return products
+
+
+def _pending_filters(steps: Sequence[Mapping[str, Any]]) -> dict[Path, bytes]:
     pending = {}
     for step in steps:
         path = Path(step["bids_filter_file"])
-        key = str(path).casefold()
-        if key in reserved:
-            raise ValueError(f"Conflicting BIDS filter destination: {path}")
-        reserved.add(key)
         payload = step["bids_filter"]
         rendered = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode()
         try:
@@ -360,8 +364,8 @@ def write_command_script(plan: Mapping[str, Any], command_script_path: str | Pat
 
 def _resolve_templateflow_home(plan_path: Path, override: str | Path | None) -> Path:
     if override is not None and str(override).strip():
-        return Path(override).expanduser().resolve()
-    return (plan_path.parents[3] / "templateflow").resolve()
+        return output_path(Path(override).expanduser())
+    return plan_path.parents[3] / "templateflow"
 
 
 def _run_label(
@@ -552,14 +556,22 @@ def _apptainer_command(
     return ["bash", "-lc", shell]
 
 
+def denoising_method(value: Any) -> str | None:
+    if value is not None and value not in ("aggr", "nonaggr", "orthaggr"):
+        raise ValueError("preprocessing.tool_options.denoising_method must be one of: aggr, nonaggr, orthaggr.")
+    return value
+
+
 def _normalize_tool_options(tool_options: Mapping[str, Any] | None) -> dict[str, Any]:
+    if tool_options is not None and not isinstance(tool_options, Mapping):
+        raise ValueError("fMRIPost-AROMA tool_options must be a mapping.")
     payload = tool_options or {}
     runtime_grouping = _optional_value(payload.get("runtime_grouping")) or "compatible"
     if runtime_grouping not in _SUPPORTED_RUNTIME_GROUPINGS:
         allowed_groupings = ", ".join(sorted(_SUPPORTED_RUNTIME_GROUPINGS))
         raise ValueError(f"preprocessing.tool_options.runtime_grouping must be one of: {allowed_groupings}.")
     return {
-        "denoising_method": _optional_value(payload.get("denoising_method")),
+        "denoising_method": denoising_method(payload.get("denoising_method")),
         "melodic_dimensionality": _optional_value(payload.get("melodic_dimensionality")),
         "melodic_seed": _optional_value(payload.get("melodic_seed")),
         "dummy_scans": _optional_value(payload.get("dummy_scans")),

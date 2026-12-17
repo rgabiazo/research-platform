@@ -53,6 +53,55 @@ class AcquisitionTests(unittest.TestCase):
     def plan(self, **kwargs):
         return build_batch_runtime_plan(**(self.options | kwargs))
 
+    def test_minimum_products_follow_each_grouped_run_and_method(self):
+        stems = []
+        for run in ("01", "02"):
+            labels = f"task-A_acq-fast_dir-AP_run-{run}"
+            self.add(labels)
+            stems.append("sub-A/func/sub-A_" + labels)
+        metrics = [stem + "_desc-aroma_metrics.tsv" for stem in stems]
+        self.assertCountEqual(self.plan()["steps"][0]["expected_products"], metrics)
+        for method in ("nonaggr", "aggr", "orthaggr"):
+            plan = self.plan(tool_options={"denoising_method": method})
+            bolds = [f"{stem}_space-MNI152NLin6Asym_res-2_desc-{method}Denoised_bold.nii.gz" for stem in stems]
+            self.assertCountEqual(plan["units"][0]["steps"][0]["expected_products"], metrics + bolds)
+
+    def test_aroma_products_use_template_order_and_padded_run_labels(self):
+        products = []
+        for run in ("01", "02"):
+            self.add(f"ses-S_dir-AP_task-A_run-{run}_acq-fast", parent="sub-A/ses-S/func")
+            stem = f"sub-A/ses-S/func/sub-A_ses-S_task-A_acq-fast_dir-AP_run-{run}"
+            products.extend((
+                stem + "_desc-aroma_metrics.tsv",
+                stem + "_space-MNI152NLin6Asym_res-2_desc-aggrDenoised_bold.nii.gz",
+            ))
+        options = {"denoising_method": "aggr"}
+        step, = self.plan(tool_options=options)["steps"]
+        self.assertCountEqual(step["expected_products"], products)
+        stale = Path(step["output_dir"]) / products[-1]
+        stale.parent.mkdir(parents=True)
+        stale.touch()
+        with self.assertRaisesRegex(ValueError, "run-02"):
+            self.plan(tool_options=options)
+
+    def test_minimum_products_reject_bad_method_and_late_collision_before_filters(self):
+        self.add("task-A_run-01")
+        self.add("task-A_run-02")
+        for method in (False, "aggr nonaggr", ["aggr"], ""):
+            with self.subTest(method=method), self.assertRaisesRegex(ValueError, "denoising_method"):
+                self.plan(tool_options={"denoising_method": method})
+        target = self.output / "fmripost_aroma/sub-A/func/sub-A_task-A_run-02_desc-aroma_metrics.tsv"
+        for control in (target, target.with_name(target.name.upper()), target.parent, target / "child",
+                        self.output / "../other", self.raw / "sub-A/func/sub-A_task-A_run-02_bold.nii"):
+            with self.subTest(control=control), self.assertRaises(ValueError):
+                self.plan(plan_path=control)
+        self.assertFalse(self.output.exists())
+        target.parent.mkdir(parents=True)
+        target.touch()
+        with self.assertRaisesRegex(ValueError, "metrics.tsv"):
+            self.plan(tool_options={"runtime_grouping": "row"})
+        self.assertFalse(self.filters.exists())
+
     def test_direct_execution_requires_all_subject_steps_in_order(self):
         from research_platform.neuro.fmripost_aroma.command import execute_runtime_plan
 

@@ -14,6 +14,12 @@ Before execution, each FEAT unit must match its steps, count and planned
 marker path. If any unit is inconsistent, build a fresh plan in a new
 run and review it against the intended inputs.
 
+Each step declares `expected_products` relative to its `.feat` directory.
+Runtime planning requires that directory to be absent. Keep
+`overwrite.results: false`. Use a fresh run ID for existing results.
+An identical unlinked `.fsf` may be reused. Updating a different design
+requires `overwrite.design: true`. Neither setting permits replacing results.
+
 The runner can skip container preparation when a preparation marker
 exists. Check the actual image and expected FEAT outputs separately.
 Process exit checks cannot establish whether an earlier marker is current.

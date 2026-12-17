@@ -94,6 +94,188 @@ class FeatRuntimeBackendTests(unittest.TestCase):
         args = dict(manifest=manifest, workspace_root=str(root), plan_path=str(plan), command_script_path=str(script))
         return args, sidecar, design
 
+    def test_minimum_products_and_design_updates(self):
+        args, _, design = self.timing_batch()
+        stage = args["manifest"]["analysis"]["stage_config"]
+        plan = build_runtime_plan(**args)
+        step = plan["steps"][0]
+        self.assertEqual(step, plan["units"][0]["steps"][0])
+        self.assertEqual(step["env"]["FSLOUTPUTTYPE"], "NIFTI_GZ")
+        expected = ["mask", "filtered_func_data", "stats/sigmasquareds", "stats/cope1", "stats/varcope1"]
+        expected.extend(f"stats/pe{i}" for i in range(1, 6))
+        self.assertCountEqual(step["expected_products"],
+                              ["design.fsf", "design.mat", "design.con"] + [f"{stem}.nii.gz" for stem in expected])
+        build_runtime_plan(**args)
+        stage["settings"]["smooth_mm"] = 3
+        original = design.read_bytes()
+        with self.assertRaisesRegex(ValueError, "overwrite.design"):
+            build_runtime_plan(**args)
+        self.assertEqual(design.read_bytes(), original)
+        stage["overwrite"]["design"] = True
+        profile = args["manifest"]["tool"]["runtime_profile"]["config"]
+        profile["local"] = {"environment": {"FSLOUTPUTTYPE": "NIFTI", "EXAMPLE": "a,b"}}
+        step = build_runtime_plan(**args)["steps"][0]
+        self.assertIn("stats/pe5.nii", step["expected_products"])
+        self.assertIn("set fmri(overwrite_yn) 0\n", design.read_text())
+        self.assertNotEqual(design.read_bytes(), original)
+
+    def test_changed_design_restricts_permissions(self):
+        args, _, design = self.timing_batch()
+        design.parent.mkdir(parents=True)
+        stage = args["manifest"]["analysis"]["stage_config"]
+        stage["overwrite"]["design"] = True
+        design.write_text("old")
+        with mock.patch("os.geteuid", return_value=design.stat().st_uid + 1), self.assertRaisesRegex(ValueError, "owner"):
+            build_runtime_plan(**args)
+        self.assertEqual(design.read_text(), "old")
+        for mode in (0o400, 0o600, 0o640, 0o444):
+            with self.subTest(mode=mode):
+                design.write_text("old")
+                design.chmod(mode)
+                build_runtime_plan(**args)
+                self.assertEqual(design.stat().st_mode & 0o7777, mode & 0o600)
+                design.unlink()
+
+    def test_unreadable_later_design_blocks_all_updates(self):
+        for mode in (0, 0o200, 0o040):
+            with self.subTest(mode=mode):
+                args, _, first = self.timing_batch()
+                first.parent.mkdir(parents=True)
+                second = first.with_name(first.name.replace("01.fsf", "02.fsf"))
+                second.write_text("previous")
+                second.chmod(mode)
+                args["manifest"]["analysis"]["stage_config"]["overwrite"]["design"] = True
+                with self.assertRaisesRegex(ValueError, "read"):
+                    build_runtime_plan(**args)
+                self.assertFalse(first.exists())
+                self.assertFalse(Path(args["plan_path"]).exists())
+                second.chmod(0o600)
+                self.assertEqual(second.read_text(), "previous")
+
+    def test_identical_design_must_remain_readable(self):
+        args, _, design = self.timing_batch()
+        build_runtime_plan(**args)
+        design.chmod(0o200)
+        with self.assertRaisesRegex(ValueError, "read"):
+            build_runtime_plan(**args)
+
+    def test_unreadable_new_design_is_not_published(self):
+        args, _, design = self.timing_batch()
+        write = Path.write_bytes
+
+        def restricted_write(path, data):
+            write(path, data)
+            path.chmod(0o200)
+
+        with mock.patch.object(Path, "write_bytes", restricted_write), self.assertRaisesRegex(ValueError, "read"):
+            build_runtime_plan(**args)
+        self.assertFalse(design.exists())
+        self.assertFalse(Path(args["plan_path"]).exists())
+
+    def test_changed_design_rechecks_edits_and_permissions_before_replacement(self):
+        for change in ("host", "content", "permissions"):
+            args, _, design = self.timing_batch()
+            design.parent.mkdir(parents=True)
+            design.write_text("old")
+            design.chmod(0o600)
+            args["manifest"]["analysis"]["stage_config"]["overwrite"]["design"] = True
+            write = Path.write_bytes
+
+            def host(*args, **kwargs):
+                if change == "host":
+                    design.write_text("new")
+                return True, "checked"
+
+            def stage(path, data):
+                if change == "content":
+                    design.write_text("new")
+                if change == "permissions":
+                    design.chmod(0o400)
+                return write(path, data)
+
+            with (
+                self.subTest(change=change),
+                mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", side_effect=host),
+                mock.patch.object(Path, "write_bytes", stage),
+            ):
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    build_runtime_plan(**args)
+                self.assertEqual(design.read_text(), "old" if change == "permissions" else "new")
+                self.assertFalse(Path(args["plan_path"]).exists())
+
+    def test_existing_result_or_linked_design_blocks_every_design(self):
+        for kind in ("complete", "empty", "hardlink", "symlink", "linked-parent"):
+            args, _, design = self.timing_batch()
+            second = design.with_name(design.name.replace("01.fsf", "02.fsf"))
+            unrelated = design.parents[3] / "unrelated"
+            unrelated.parent.mkdir(parents=True)
+            unrelated.write_text("preserve")
+            if kind in ("complete", "empty"):
+                result = design.parents[3] / "fsl_feat/sub-001/ses-01" / second.with_suffix(".feat").name
+                result.mkdir(parents=True)
+                if kind == "complete":
+                    (result / "design.fsf").touch()
+                    (result / "filtered_func_data.nii.gz").touch()
+            elif kind == "linked-parent":
+                second.parent.parent.mkdir(parents=True)
+                second.parent.symlink_to(unrelated.parent)
+            else:
+                second.parent.mkdir(parents=True)
+                (second.hardlink_to if kind == "hardlink" else second.symlink_to)(unrelated)
+            args["manifest"]["analysis"]["stage_config"]["overwrite"]["design"] = True
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                build_runtime_plan(**args)
+            self.assertEqual(unrelated.read_text(), "preserve")
+            self.assertFalse(design.exists())
+
+    def test_design_creation_cannot_replace_a_late_competitor(self):
+        import os
+
+        args, _, design = self.timing_batch()
+        link = os.link
+
+        def compete(source, target):
+            design.write_text("someone else")
+            link(source, target)
+
+        with mock.patch("os.link", side_effect=compete), self.assertRaises(FileExistsError):
+            build_runtime_plan(**args)
+        self.assertEqual(design.read_text(), "someone else")
+        self.assertFalse(Path(args["plan_path"]).exists())
+
+    def test_reject_ambiguous_output_settings_before_design(self):
+        for overwrite in (None, {"design": "false"}, {"results": 0}, {"results": True}):
+            args, _, design = self.timing_batch()
+            args["manifest"]["analysis"]["stage_config"]["overwrite"] = overwrite
+            with self.subTest(overwrite=overwrite), self.assertRaisesRegex(ValueError, "overwrite"):
+                build_runtime_plan(**args)
+            self.assertFalse(design.exists())
+        for env in ([], {"FSLOUTPUTTYPE": ""}, {"FSLOUTPUTTYPE": "NIFTI_PAIR"},
+                    {" FSLOUTPUTTYPE": "NIFTI", "FSLOUTPUTTYPE": "NIFTI_GZ"},
+                    {"OTHER FSLOUTPUTTYPE": "NIFTI"},
+                    {"OTHER": "1,FSLOUTPUTTYPE=NIFTI"}):
+            args, _, design = self.timing_batch()
+            args["manifest"]["tool"]["runtime_profile"]["config"]["local"] = {
+                "execution_backend": "apptainer", "environment": env,
+                "container": {"enabled": True, "image": "/tmp/fsl.sif"},
+            }
+            with self.subTest(env=env), self.assertRaisesRegex(ValueError, "environment|FSLOUTPUTTYPE"):
+                build_runtime_plan(**args)
+            self.assertFalse(design.exists())
+
+    def test_container_command_uses_the_declared_product_format(self):
+        for environment, expected in (({}, "NIFTI_GZ"), ({"FSLOUTPUTTYPE": "NIFTI"}, "NIFTI")):
+            args, _, _ = self.timing_batch()
+            args["manifest"]["tool"]["runtime_profile"]["config"]["local"] = {
+                "execution_backend": "apptainer", "environment": environment,
+                "container": {"enabled": True, "image": "/tmp/fsl.sif"},
+            }
+            step = build_runtime_plan(**args)["steps"][0]
+            self.assertEqual(step["env"]["FSLOUTPUTTYPE"], expected)
+            self.assertEqual(step["command"][-1].count("FSLOUTPUTTYPE="), 1)
+            self.assertIn("FSLOUTPUTTYPE=" + expected, step["command"][-1])
+            self.assertIn("mask.nii.gz" if expected == "NIFTI_GZ" else "mask.nii", step["expected_products"])
+
     def test_numeric_files_validate_all_rows_and_preserve_signed_values(self):
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "test.txt"
         for token in ("-1.25e+2", "+.1", "-0e-999", "5e-324", "1.", "1.7976931348623157e308"):
@@ -265,7 +447,11 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                             build_runtime_plan(**args)
                         self.assertFalse(design.exists())
                     else:
-                        self.assertEqual(len(build_runtime_plan(**args)["steps"]), 2)
+                        steps = build_runtime_plan(**args)["steps"]
+                        self.assertEqual(len(steps), 2)
+                        for step in steps:
+                            pes = [name for name in step["expected_products"] if name.startswith("stats/pe")]
+                            self.assertEqual(len(pes), expected - nuisance)
                         self.assertIn(f"set fmri(evs_real) {expected - nuisance}\n", design.read_text())
 
     def test_host_preflight_requires_fresh_rectangular_matrix(self):
@@ -432,6 +618,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
         self.assertEqual(second["timing"]["tr_seconds"], 1.25)
         self.assertIn("set fmri(tr) 1.25\n", Path(second["fsf_path"]).read_text())
         sidecar.write_text('{"RepetitionTime": 1.75}')
+        args["manifest"]["analysis"]["stage_config"]["overwrite"]["design"] = True
         args["manifest"]["analysis"]["stage_config"]["settings"]["tr"] = 2.0
         result = build_runtime_plan(**args)
         timing = result["steps"][1]["timing"]
@@ -515,6 +702,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
 
         args, _, design = self.timing_batch()
         stage = args["manifest"]["analysis"]["stage_config"]
+        stage["overwrite"]["design"] = True
         for mode in (0, 1, 2, 5):
             stage["settings"] = FeatAnalysisAdapter().configure_first_level_settings(
                 settings={
