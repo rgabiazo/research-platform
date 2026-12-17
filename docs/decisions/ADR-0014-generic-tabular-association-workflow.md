@@ -180,6 +180,24 @@ factorial completeness, independence or estimability. See the
 
 ## Association eligibility
 
+Workflow, method, role, family, correction and policy aliases must agree
+after parsing supported shorthand. A scalar variable ID names one variable.
+The method and its metadata share the same recognized estimator options.
+Competing declarations fail during parsing. A supported declaration can
+still request an unavailable estimator. The pair plan records this as
+`deferred` and execution withholds the estimate to avoid substituting a
+different model, such as a pooled correlation for a grouped one.
+This applies even when the option normally describes another method.
+Workflow validation errors block executable pair plans and correction
+before any method or family is selected for adjustment. A warning
+alone does not prevent adjustment of supplied results.
+
+Active transformation and standardization policies defer only computed
+pairs that use a targeted measurement, including adjustment covariates.
+Unspecified or unresolved targets can affect every pair. This check applies
+to estimation and leaves external model results and repeated design
+metadata available without fitting.
+
 Correlation and adjusted analyses share one load and validation pass
 per source in each call. Workflow errors prevent successful estimates.
 Observation key errors apply to the source. Measurement errors apply

@@ -203,8 +203,11 @@ def test_invalid_workflows_do_not_emit_successful_correlations(problem):
         doc["families"].append({"family_id": "extra", "method_ids": ["pearson-alpha"]})
     else:
         doc["methods"][0]["outcome_ids"] *= 2
+    plan = plan_tabular_association_correlations(doc)
+    assert not plan.valid and not any(pair["executable"] for pair in plan.pair_plan_rows)
     result = run_tabular_association_correlations(doc, source_rows_by_id={"source-alpha": _clean_rows()})
     assert not result.valid and result.errors
+    assert not any(pair["executable"] for pair in result.pair_plan_rows)
     assert all(row["status"] == "error" and row["statistic_value"] is None for row in result.result_rows)
 
 
@@ -349,6 +352,94 @@ def test_custom_key_does_not_replace_the_required_legacy_subject_column():
     result = run_tabular_association_correlations(doc, **args)
     assert result.computation_qc_rows[0]["code"] == "missing_observation_key"
     assert result.result_rows[0]["statistic_value"] is None
+
+
+@pytest.mark.parametrize("field,value", [
+    ("method_name", "spearman"), ("correlation", "spearman"), ("id", "other"),
+    ("outcome_id", "outcome-beta"), ("predictors", ["predictor-beta"]),
+    ("family", "another"), ("predictor_id", " predictor-alpha"),
+])
+def test_method_alias_conflicts_block_planning_and_estimation(field, value):
+    doc = _workflow_doc()
+    doc["methods"][0][field] = value
+    plan = plan_tabular_association_correlations(doc)
+    result = run_tabular_association_correlations(doc, source_rows_by_id={"source-alpha": _clean_rows()})
+    assert not plan.valid and not plan.pair_plan_rows and field in str(plan.errors)
+    assert not result.valid and not result.result_rows and field in str(result.errors)
+
+
+@pytest.mark.parametrize("key", ["rank", "partial_spearman", "spearman", "robust_se", "cluster", "glm"])
+def test_pearson_cannot_ignore_adjusted_model_directives(key):
+    doc = _workflow_doc()
+    options = {key: "participant-id" if key == "cluster" else True}
+    for placement in (options, {"metadata": options}):
+        trial = dict(doc, methods=[{**doc["methods"][0], **placement}])
+        plan = plan_tabular_association_correlations(trial)
+        result = run_tabular_association_correlations(trial, source_rows_by_id={"source-alpha": _clean_rows()})
+        assert not plan.pair_plan_rows[0]["executable"] and key in str(plan.pair_plan_rows[0]["warnings"])
+        assert result.result_rows[0]["status"] == "deferred"
+        assert result.result_rows[0]["statistic_value"] is None
+
+
+def test_native_spearman_and_inactive_flags_keep_the_declared_estimator():
+    doc = _workflow_doc()
+    doc["methods"][0].update(method="spearman", rank=True, spearman=True, robust_se=False)
+    result = run_tabular_association_correlations(doc, source_rows_by_id={"source-alpha": _clean_rows()})
+    assert result.result_rows[0]["statistic_value"] == pytest.approx(1)
+
+
+def test_grouping_must_not_be_ignored_or_masked_by_metadata():
+    rows = [
+        {"participant-id": str(i), "predictor-alpha": x, "outcome-alpha": y, "group-alpha": i // 3}
+        for i, (x, y) in enumerate(zip([0, 1, 2, 4, 5, 6], [10, 8, 7, 14, 12, 11]))
+    ]
+    doc = _workflow_doc()
+    method = doc["methods"][0]
+    method.update(method_name="PEARSON", outcome_id="outcome-alpha", metadata={"group_by": False})
+    result = run_tabular_association_correlations(doc, source_rows_by_id={"source-alpha": rows})
+    assert result.result_rows[0]["statistic_value"] == pytest.approx(18 / math.sqrt(2800 / 3))
+    # Each group's association is negative despite a positive pooled estimate.
+    method["group_by"] = "group-alpha"
+    for metadata in ({"group_by": False}, {}, {"group_by": "group-alpha"}):
+        method["metadata"] = metadata
+        plan = plan_tabular_association_correlations(doc)
+        result = run_tabular_association_correlations(doc, source_rows_by_id={"source-alpha": rows[::-1]})
+        if metadata.get("group_by") is False:
+            assert not plan.valid and "group_by" in str(plan.errors)
+            assert not result.valid and not result.result_rows
+        else:
+            assert not plan.pair_plan_rows[0]["executable"]
+            assert result.result_rows[0]["status"] == "deferred"
+            assert result.result_rows[0]["statistic_value"] is None
+
+
+@pytest.mark.parametrize("key", [
+    "group_by", "stratification_ids", "random_intercepts", "grouping_factors", "cluster_terms",
+    "repeated_factors", "cluster_ids", "factor_column",
+])
+@pytest.mark.parametrize("label", ["0", "no"])
+def test_grouping_labels_are_not_boolean_flags(key, label):
+    doc = _workflow_doc()
+    doc["groupings"][0]["variable_id"] = label
+    doc["methods"][0][key] = label
+    for metadata in ({}, {key: [label]}):
+        doc["methods"][0]["metadata"] = metadata
+        plan = plan_tabular_association_correlations(doc)
+        assert plan.pair_plan_rows[0]["deferred"]
+
+
+@pytest.mark.parametrize("targets", ["predictor-alpha", [], ["unknown"]])
+def test_transformations_defer_affected_or_unresolved_pairs(targets):
+    doc = _workflow_doc()
+    doc["methods"][0]["predictor_ids"].append("predictor-beta")
+    doc["transformation_policy"] = {"method": "log", "variable_ids": targets}
+    workflow = tabular_associations.parse_tabular_association_workflow_document(doc)
+    plan = plan_tabular_association_correlations(workflow)
+    result = run_tabular_association_correlations(workflow, source_rows_by_id={"source-alpha": _clean_rows()})
+    assert not plan.pair_plan_rows[0]["executable"]
+    assert "transformation" in str(plan.pair_plan_rows[0]["warnings"])
+    assert result.result_rows[0]["statistic_value"] is None
+    assert (result.result_rows[1]["statistic_value"] is not None) == (targets == "predictor-alpha")
 
 
 def _clean_rows() -> list[dict[str, object]]:

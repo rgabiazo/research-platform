@@ -152,6 +152,128 @@ def test_adjusted_qc_rejects_invalid_custom_key_regardless_of_duplicate_policy()
     assert not result.valid
 
 
+@pytest.mark.parametrize("index,key,value", [
+    (0, "partial_spearman", True), (0, "group_by", "group-alpha"),
+    (1, "model_type", "logistic"), (1, "model_family", "binomial"),
+    (1, "link_function", "logit"), (1, "random_intercepts", ["group-alpha"]),
+    (1, "random_slopes", ["group-alpha"]), (0, "formula_like", "y ~ x + (1|group)"),
+    (0, "formula", "y ~ x + (1|group)"), (1, "model_formula", "y ~ x + (1|group)"),
+    (1, "cluster_column", "group-alpha"), (0, "repeated_factor_columns", ["group-alpha"]),
+    (0, "fixed_effect_terms", "none"), (1, "between_subject_factors", "false"),
+    (1, "interactions", True), (1, "robust_se", True),
+])
+def test_unsupported_directives_apply_equally_in_metadata_and_at_method_level(index, key, value):
+    method = _methods()[index]
+    for options in ({key: value}, {"metadata": {key: value}}, {key: value, "metadata": {key: value}}):
+        doc = _workflow_doc(methods=[{**method, **options}])
+        plan = plan_tabular_association_adjusted(doc)
+        result = run_tabular_association_adjusted(doc, source_rows_by_id={"source-alpha": _regression_rows()})
+        assert not plan.pair_plan_rows[0]["executable"]
+        assert result.result_rows[0]["status"] == "deferred"
+        assert result.result_rows[0]["statistic_value"] is None
+    inactive = "ols" if key == "model_type" else False
+    for direct, nested in ((inactive, value), (value, inactive)):
+        doc = _workflow_doc(methods=[{**method, key: direct, "metadata": {key: nested}}])
+        plan = plan_tabular_association_adjusted(doc)
+        result = run_tabular_association_adjusted(doc, source_rows_by_id={"source-alpha": _regression_rows()})
+        assert not plan.valid and key in str(plan.errors)
+        assert not result.valid and not result.result_rows
+
+
+def test_method_family_selects_correction_but_metadata_family_selects_model():
+    method = _methods()[1]
+    method["family"] = method.pop("family_id")
+    doc = _workflow_doc(methods=[method])
+    for metadata in ({"model_label": "A"}, {"family": "gaussian", "link_function": "identity"}):
+        method["metadata"] = metadata
+        result = run_tabular_association_adjusted(doc, source_rows_by_id={"source-alpha": _regression_rows()})
+        assert result.result_rows[0]["family_id"] == "family-alpha"
+        assert result.result_rows[0]["statistic_value"] == pytest.approx(2)
+    method["metadata"] = {"family": "binomial"}
+    workflow = tabular_associations.parse_tabular_association_workflow_document(doc)
+    plan = plan_tabular_association_adjusted(workflow)
+    result = run_tabular_association_adjusted(workflow, source_rows_by_id={"source-alpha": _regression_rows()})
+    assert plan.pair_plan_rows[0]["deferred"]
+    assert result.result_rows[0]["statistic_value"] is None
+
+
+def test_regression_must_not_use_the_pooled_slope_when_adjustment_requested():
+    rows = [
+        {"participant-id": str(i), "predictor-alpha": x, "outcome-alpha": y, "covariate-alpha": i // 3}
+        for i, (x, y) in enumerate(zip([0, 1, 2, 4, 5, 6], [10, 8, 7, 14, 12, 11]))
+    ]
+    method = _methods()[1]
+    args = {"source_rows_by_id": {"source-alpha": rows}}
+    adjusted = run_tabular_association_adjusted(_workflow_doc(methods=[method]), **args)
+    assert adjusted.result_rows[0]["statistic_value"] == pytest.approx(-1.5)
+    method.pop("covariate_ids")
+    pooled = run_tabular_association_adjusted(_workflow_doc(methods=[method]), **args)
+    assert pooled.result_rows[0]["statistic_value"] == pytest.approx(18 / 28)
+    options = {"adjustment_ids": ["covariate-alpha"]}
+    for placement in (options, {"metadata": options}):
+        doc = _workflow_doc(methods=[{**method, **placement}])
+        plan = plan_tabular_association_adjusted(doc)
+        result = run_tabular_association_adjusted(doc, **args)
+        assert not plan.pair_plan_rows[0]["executable"]
+        assert result.result_rows[0]["statistic_value"] is None
+        assert "adjustment_ids" in str(result.result_rows[0]["warnings"])
+    method.update(covariate_ids=["covariate-alpha"], adjustment_ids=["covariate-beta"])
+    result = run_tabular_association_adjusted(_workflow_doc(methods=[method]), **args)
+    assert result.result_rows[0]["statistic_value"] is None
+
+
+def test_duplicate_methods_are_not_executable_in_adjusted_plans():
+    plan = plan_tabular_association_adjusted(_workflow_doc(methods=_methods() * 2))
+    assert not plan.valid and not any(pair["executable"] for pair in plan.pair_plan_rows)
+
+
+def test_compatible_partial_and_linear_regression_options_remain_executable():
+    doc = _workflow_doc()
+    doc["methods"][0].update(partial=True)
+    doc["methods"][1].update(
+        model_type="ols", metadata={"model_type": "linear"}, adjusted=True, adjustment_ids="covariate-alpha"
+    )
+    result = run_tabular_association_adjusted(doc, source_rows_by_id={"source-alpha": _regression_rows()})
+    assert len(result.result_rows) == 2 and all(row["statistic_value"] is not None for row in result.result_rows)
+
+
+def test_nested_covariates_cannot_contradict_or_replace_model_variables():
+    method = _methods()[1]
+    method["metadata"] = {"covariates": "covariate-beta"}
+    doc = _workflow_doc(methods=[method])
+    result = run_tabular_association_adjusted(doc, source_rows_by_id={"source-alpha": _regression_rows()})
+    assert not result.valid and "covariate" in str(result.errors)
+    method["metadata"]["covariates"] = "covariate-alpha"
+    result = run_tabular_association_adjusted(doc, source_rows_by_id={"source-alpha": _regression_rows()})
+    assert result.result_rows[0]["statistic_value"] == pytest.approx(2)
+    method.pop("covariate_ids")
+    assert plan_tabular_association_adjusted(doc).pair_plan_rows[0]["deferred"]
+
+
+def test_nested_grouping_ids_defer_adjusted_models():
+    doc = _workflow_doc()
+    for method in doc["methods"]:
+        method["metadata"] = {"grouping_ids": "group-alpha"}
+    plan = plan_tabular_association_adjusted(doc)
+    assert all(pair["deferred"] for pair in plan.pair_plan_rows)
+
+
+@pytest.mark.parametrize("target", ["outcome-alpha", "covariate-alpha", "covariate-beta"])
+def test_scaling_applies_only_to_active_model_variables(target):
+    doc = _workflow_doc()
+    doc["methods"][1].update(model_type="OLS", metadata={"model_type": "ols", "label": "A"})
+    doc["scaling_policy"] = {"method": "z_score", "variable_ids": target}
+    workflow = tabular_associations.parse_tabular_association_workflow_document(doc)
+    plan = plan_tabular_association_adjusted(workflow)
+    result = run_tabular_association_adjusted(workflow, source_rows_by_id={"source-alpha": _regression_rows()})
+    assert len(result.result_rows) == 2
+    for pair, row in zip(plan.pair_plan_rows, result.result_rows):
+        assert pair["executable"] == (target == "covariate-beta")
+        assert (row["statistic_value"] is not None) == pair["executable"]
+        if not pair["executable"]:
+            assert "standardization" in str(pair["warnings"])
+
+
 def _partial_rows() -> list[dict[str, object]]:
     return [
         {"participant-id": "participant-a", "outcome-alpha": "12", "predictor-alpha": "-4", "covariate-alpha": "0"},

@@ -103,6 +103,73 @@ def _workflow_doc(
     }
 
 
+@pytest.mark.parametrize("section,alias,value", [
+    ("families", "id", "family-beta"), ("families", "method_id", "method-beta"),
+    ("multiple_testing", "id", "family-beta"), ("multiple_testing", "correction", "none"),
+])
+def test_competing_family_declarations_block_correction(section, alias, value):
+    doc = _workflow_doc()
+    doc[section][0][alias] = value
+    rows = [
+        {"pair_id": name, "method_id": "method-alpha", "family_id": "family-alpha", "p_value": p}
+        for name, p in (("A", 0.01), ("B", 0.8))
+    ]
+    plan = plan_tabular_association_multiplicity(doc)
+    result = run_tabular_association_multiplicity(doc, result_rows=rows)
+    assert not plan.valid and alias in str(plan.errors)
+    assert not result.valid and not result.result_rows
+
+
+@pytest.mark.parametrize("section,code", [
+    ("multiple_testing", "duplicate_multiple_testing_family_id"),
+    ("methods", "duplicate_method_id"),
+    ("families", "duplicate_family_id"),
+    ("member", "unknown_family_method"),
+])
+def test_invalid_workflow_cannot_plan_or_adjust_any_family(section, code):
+    doc = _workflow_doc()
+    if section == "member":
+        doc["families"][0]["method_ids"].append("absent")
+    else:
+        duplicate = dict(doc[section][0])
+        if section == "multiple_testing":
+            duplicate["method"] = "none"
+        doc[section].append(duplicate)
+    rows = [{"pair_id": "A", "method_id": "method-alpha", "family_id": "family-alpha", "p_value": 0.01}]
+    for _ in range(2):
+        plan = plan_tabular_association_multiplicity(doc)
+        result = run_tabular_association_multiplicity(doc, result_rows=rows)
+        for payload in (plan, result):
+            assert not payload.valid and code in {row["code"] for row in payload.workflow_validation_rows}
+            assert not any(row["executable"] for row in payload.family_plan_rows)
+        assert not result.result_rows
+        assert _provenance(result.to_dict())["adjusted_row_count"] == 0
+        if section != "member":
+            doc[section].reverse()
+
+
+def test_workflow_testing_aliases_compare_bh_meaning_while_retaining_spelling():
+    doc = _workflow_doc()
+    doc["fdr_families"] = [
+        {"family_id": "family-alpha", "correction": "fdr_bh"},
+        {"family_id": "family-beta", "correction": "benjamini_hochberg"},
+    ]
+    plan = plan_tabular_association_multiplicity(doc)
+    assert plan.valid, plan.errors
+    assert [row["multiple_testing_method"] for row in plan.family_plan_rows] == ["benjamini_hochberg", "fdr_bh"]
+    doc["fdr_families"][0]["correction"] = "none"
+    assert not plan_tabular_association_multiplicity(doc).valid
+
+
+def test_testing_only_families_remain_usable_with_workflow_warnings():
+    doc = _workflow_doc(families=[])
+    doc["methods"] = []
+    rows = [{"pair_id": "A", "family_id": "family-alpha", "p_value": 0.01}]
+    result = run_tabular_association_multiplicity(doc, result_rows=rows)
+    assert result.valid and result.warnings
+    assert result.result_rows[0]["q_value"] == 0.01
+
+
 def _provenance(payload: dict[str, object]) -> dict[str, object]:
     return {str(row["key"]): row["value"] for row in payload["provenance_rows"]}  # type: ignore[index]
 

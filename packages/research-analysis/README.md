@@ -804,6 +804,46 @@ unobserved levels or model estimability. The checker fits no model.
 
 ### Checking association results
 
+Use exact, unpadded text IDs for workflows, variables, methods and
+families. A display `name` can differ from `workflow_id`. Keep one
+declaration for each setting or make its aliases agree. For example,
+`method: pearson` and `method_name: SPEARMAN` conflict. A single
+`predictor_id: score` agrees with `predictor_ids: [score]`. The same
+rule applies to outcomes, covariates, groupings and family members.
+Check keyed declarations against their inner IDs and use one
+correction declaration per family. The spellings `fdr_bh` and
+`benjamini_hochberg` agree across aliases. Duplicate definitions,
+conflicting aliases and unknown family members stop correction.
+Resolve errors in `workflow_validation_rows` before retrying.
+
+Declare model variables on the method itself. Supported spellings for
+covariates are `covariate_ids`, `covariates` and `covariate_id`.
+Without an explicit adjustment request, partial correlation uses all
+declared covariates and regression uses none. Use `covariate_ids` to
+select the intended adjustment set. A standalone `adjustment_ids`
+request defers the estimate.
+
+Recognized modifiers such as `group_by`, `partial_spearman` and
+`model_type` can appear on the method or in its `metadata`. Conflicting
+copies invalidate the workflow. Grouped correlations, partial rank
+correlations and logistic regressions are unsupported. Even a valid
+workflow can contain deferred pairs. Check `pair_plan_rows` for
+`deferred` and read each pair's warnings before running.
+
+On a method, `family` names the correction family. Inside method
+`metadata`, `family` is an alias for `model_family`. A binomial
+family or a formula supplied as `formula`, `model_formula` or
+`formula_like` defers ordinary regression. Use text for design
+labels. For example, `"false"` names a factor or group even when a
+boolean `false` would disable an option.
+
+Transformation and standardization policies describe intended processing.
+An active policy such as `transformation_policy: {method: log, variable_ids: score}`
+defers estimates using `score` as outcome, predictor or covariate. An
+empty target list or unknown ID defers every computed pair. Check the IDs
+or supply preprocessed inputs and disable the corresponding policy with
+`method: none`. Externally supplied model results remain supplied estimates.
+
 Correlations use complete finite rows for each outcome and predictor
 pair. Partial correlations and regressions also require the covariates
 in that model. Listwise exclusion applies within the model. Different

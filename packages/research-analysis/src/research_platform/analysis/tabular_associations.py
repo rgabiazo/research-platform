@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal, InvalidOperation, localcontext
 import math
@@ -345,8 +345,8 @@ class AssociationVariableSpec:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "variable_id", _non_empty_text(self.variable_id, field_name="variable_id"))
-        object.__setattr__(self, "source_id", _non_empty_text(self.source_id, field_name="source_id"))
+        _declared_name(self.variable_id, "variable_id")
+        _declared_name(self.source_id, "source_id")
         object.__setattr__(self, "column_name", _declared_name(self.column_name, "column_name"))
         object.__setattr__(self, "role", _non_empty_text(self.role, field_name="role"))
         object.__setattr__(self, "label", _optional_text(self.label))
@@ -511,16 +511,8 @@ class StandardizationPolicy:
             supported=SUPPORTED_STANDARDIZATION_METHODS,
         )
         object.__setattr__(self, "method", method)
-        object.__setattr__(
-            self,
-            "variable_ids",
-            tuple(_non_empty_text(variable_id, field_name="variable_ids") for variable_id in self.variable_ids),
-        )
-        object.__setattr__(
-            self,
-            "group_by",
-            tuple(_non_empty_text(grouping_id, field_name="group_by") for grouping_id in self.group_by),
-        )
+        object.__setattr__(self, "variable_ids", _policy_names(self.variable_ids, "variable_ids"))
+        object.__setattr__(self, "group_by", _policy_names(self.group_by, "group_by"))
         object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
 
     def to_dict(self) -> dict[str, Any]:
@@ -542,11 +534,7 @@ class TransformationPolicy:
             supported=SUPPORTED_TRANSFORMATION_METHODS,
         )
         object.__setattr__(self, "method", method)
-        object.__setattr__(
-            self,
-            "variable_ids",
-            tuple(_non_empty_text(variable_id, field_name="variable_ids") for variable_id in self.variable_ids),
-        )
+        object.__setattr__(self, "variable_ids", _policy_names(self.variable_ids, "variable_ids"))
         object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
 
     def to_dict(self) -> dict[str, Any]:
@@ -573,24 +561,28 @@ class AssociationMethodSpec:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "method_id", _non_empty_text(self.method_id, field_name="method_id"))
+        _declared_name(self.method_id, "method_id")
         method_name = _normalized_choice(
             self.method_name,
             field_name="association method",
             supported=SUPPORTED_ASSOCIATION_METHODS,
         )
         object.__setattr__(self, "method_name", method_name)
-        object.__setattr__(self, "outcome_ids", _text_tuple(self.outcome_ids, field_name="outcome_ids"))
-        object.__setattr__(self, "predictor_ids", _text_tuple(self.predictor_ids, field_name="predictor_ids"))
-        object.__setattr__(self, "covariate_ids", _text_tuple(self.covariate_ids, field_name="covariate_ids"))
-        object.__setattr__(self, "grouping_ids", _text_tuple(self.grouping_ids, field_name="grouping_ids"))
-        object.__setattr__(self, "family_id", _optional_text(self.family_id))
+        for key in ("outcome_ids", "predictor_ids", "covariate_ids", "grouping_ids"):
+            object.__setattr__(self, key, _policy_names(getattr(self, key), key))
+        if self.family_id is not None:
+            _declared_name(self.family_id, "family_id")
         object.__setattr__(self, "output_id", _optional_text(self.output_id))
         if not self.planned_only or self.executable:
             raise ValueError("AssociationMethodSpec is schema-only and must remain planned-only/non-executable.")
         object.__setattr__(self, "planned_only", True)
         object.__setattr__(self, "executable", False)
         object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
+        for ids, keys in ((self.covariate_ids, _COVARIATE_KEYS), (self.grouping_ids, _GROUPING_ROLE_KEYS)):
+            if ids:
+                for key in keys:
+                    if key in self.metadata and _modifier_value(key, self.metadata[key]) != list(ids):
+                        raise ValueError(f"Method {keys[0]} conflicts with metadata.{key}.")
 
     def is_deferred(self) -> bool:
         return self.method_name in DEFERRED_ASSOCIATION_METHODS
@@ -1205,8 +1197,8 @@ class AssociationFamilySpec:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "family_id", _non_empty_text(self.family_id, field_name="family_id"))
-        object.__setattr__(self, "method_ids", _text_tuple(self.method_ids, field_name="method_ids"))
+        _declared_name(self.family_id, "family_id")
+        object.__setattr__(self, "method_ids", _policy_names(self.method_ids, "method_ids"))
         object.__setattr__(self, "description", _optional_text(self.description))
         object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
 
@@ -1224,7 +1216,7 @@ class MultipleTestingSpec:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "family_id", _non_empty_text(self.family_id, field_name="family_id"))
+        _declared_name(self.family_id, "family_id")
         method = _normalized_choice(
             self.method,
             field_name="multiple-testing method",
@@ -1375,7 +1367,7 @@ class TabularAssociationWorkflowSpec:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "workflow_id", _non_empty_text(self.workflow_id, field_name="workflow_id"))
+        _declared_name(self.workflow_id, "workflow_id")
         object.__setattr__(self, "name", _optional_text(self.name) or self.workflow_id)
         object.__setattr__(self, "description", _optional_text(self.description))
         object.__setattr__(self, "sources", tuple(_coerce_source_spec(source) for source in self.sources))
@@ -4932,7 +4924,7 @@ def parse_tabular_association_workflow_document(
 
     workflow = _coerce_workflow_spec(document)
     rows = _validate_workflow(workflow)
-    errors = [row.message for row in rows if row.status == "error"]
+    errors = _validation_errors(rows)
     if errors:
         raise ValueError("; ".join(errors))
     return workflow
@@ -5333,7 +5325,7 @@ def plan_tabular_association_correlations(
         )
 
     workflow_validation_rows = _validate_workflow(workflow)
-    pair_plan_rows = _correlation_pair_plan_rows(workflow)
+    pair_plan_rows = _correlation_pair_plan_rows(workflow, _validation_errors(workflow_validation_rows))
     method_summary_rows = _correlation_method_summary_rows(
         workflow,
         pair_plan_rows=pair_plan_rows,
@@ -5427,7 +5419,7 @@ def run_tabular_association_correlations(
         )
 
     workflow_validation_rows = _validate_workflow(workflow)
-    pair_plan_rows = _correlation_pair_plan_rows(workflow)
+    pair_plan_rows = _correlation_pair_plan_rows(workflow, _validation_errors(workflow_validation_rows))
     qc_mode = "supplied" if qc_result is not None else "run_inline"
 
     loaded_by_id, source_inventory_rows, source_load_rows, input_qc_summary_rows = _association_inputs(
@@ -5541,7 +5533,7 @@ def plan_tabular_association_adjusted(
         )
 
     workflow_validation_rows = _validate_workflow(workflow)
-    pair_plan_rows = _adjusted_pair_plan_rows(workflow)
+    pair_plan_rows = _adjusted_pair_plan_rows(workflow, _validation_errors(workflow_validation_rows))
     method_summary_rows = _adjusted_method_summary_rows(
         workflow,
         pair_plan_rows=pair_plan_rows,
@@ -5637,7 +5629,7 @@ def run_tabular_association_adjusted(
         )
 
     workflow_validation_rows = _validate_workflow(workflow)
-    pair_plan_rows = _adjusted_pair_plan_rows(workflow)
+    pair_plan_rows = _adjusted_pair_plan_rows(workflow, _validation_errors(workflow_validation_rows))
     qc_mode = "supplied" if qc_result is not None else "run_inline"
 
     loaded_by_id, source_inventory_rows, source_load_rows, input_qc_summary_rows = _association_inputs(
@@ -6162,7 +6154,7 @@ def plan_tabular_association_multiplicity(
         )
 
     workflow_validation_rows = _validate_workflow(workflow)
-    family_plan_rows = _multiplicity_family_plan_rows(workflow)
+    family_plan_rows = () if _validation_errors(workflow_validation_rows) else _multiplicity_family_plan_rows(workflow)
     qc_rows = _multiplicity_plan_qc_rows(workflow, family_plan_rows)
     method_summary_rows = _multiplicity_method_summary_rows(
         workflow,
@@ -6236,20 +6228,24 @@ def run_tabular_association_multiplicity(
             field_name="p-value policy",
             supported=SUPPORTED_P_VALUE_POLICIES,
         )
-        supplied_rows = _coerce_association_result_rows(result_rows)
-        context = _multiplicity_family_context(workflow)
-        row_infos = tuple(
-            _multiplicity_row_info(
-                workflow=workflow,
-                row=row,
-                input_row_index=input_row_index,
-                p_value_field=p_value_field,
-                p_value_policy=p_value_policy,
-                context=context,
+        workflow_id = workflow.workflow_id
+        workflow_validation_rows = _validate_workflow(workflow)
+        errors = _validation_errors(workflow_validation_rows)
+        if not errors:
+            supplied_rows = _coerce_association_result_rows(result_rows)
+            context = _multiplicity_family_context(workflow)
+            row_infos = tuple(
+                _multiplicity_row_info(
+                    workflow=workflow,
+                    row=row,
+                    input_row_index=input_row_index,
+                    p_value_field=p_value_field,
+                    p_value_policy=p_value_policy,
+                    context=context,
+                )
+                for input_row_index, row in enumerate(supplied_rows)
             )
-            for input_row_index, row in enumerate(supplied_rows)
-        )
-        _association_index(row_infos, "result_rows", require_id=False)
+            _association_index(row_infos, "result_rows", require_id=False)
     except (TypeError, ValueError) as exc:
         workflow_id = _best_effort_qc_workflow_id(document)
         error_row = AssociationValidationRow(
@@ -6259,6 +6255,10 @@ def run_tabular_association_multiplicity(
             message=str(exc),
             location=exc.rowset if isinstance(exc, _AssociationMismatch) else "workflow",
         )
+        workflow_validation_rows = (error_row,)
+        errors = (str(exc),)
+        p_value_field, p_value_policy = "p_value", "warn"
+    if errors:
         return TabularAssociationMultiplicityResult(
             schema_version=SCHEMA_VERSION,
             workflow_id=workflow_id,
@@ -6268,11 +6268,11 @@ def run_tabular_association_multiplicity(
             will_write=False,
             output_written=False,
             status="error",
-            p_value_field="p_value",
-            p_value_policy="warn",
-            warnings=(),
-            errors=(str(exc),),
-            workflow_validation_rows=(error_row,),
+            p_value_field=p_value_field,
+            p_value_policy=p_value_policy,
+            warnings=tuple(row.message for row in workflow_validation_rows if row.status == "warning"),
+            errors=errors,
+            workflow_validation_rows=workflow_validation_rows,
             family_plan_rows=(),
             input_rows=(),
             result_rows=(),
@@ -6287,7 +6287,6 @@ def run_tabular_association_multiplicity(
             ),
         )
 
-    workflow_validation_rows = _validate_workflow(workflow)
     family_plan_rows = _multiplicity_family_plan_rows(workflow)
     family_counts = _multiplicity_family_counts(row_infos)
     q_values_by_index = _benjamini_hochberg_q_values_by_index(row_infos, family_plan_rows)
@@ -9591,6 +9590,13 @@ def _repeated_measures_columns_for_source(
     }
 
 
+_FACTOR_COLUMN_KEYS = (
+    "repeated_factor_columns", "repeated_factor_column", "factor_columns", "factor_column",
+    "within_subject_factor_columns", "within_subject_factors",
+)
+_CLUSTER_COLUMN_KEYS = ("cluster_columns", "cluster_column", "cluster", "clusters", "cluster_ids")
+
+
 def _repeated_measures_factor_columns(
     *,
     method: AssociationMethodSpec,
@@ -9600,30 +9606,14 @@ def _repeated_measures_factor_columns(
     factor_columns: list[str] = []
     if timepoint_column:
         factor_columns.append(timepoint_column)
-    factor_columns.extend(
-        _metadata_text_values(
-            method.metadata,
-            repeated_metadata,
-            keys=(
-                "repeated_factor_columns",
-                "repeated_factor_column",
-                "factor_columns",
-                "factor_column",
-                "within_subject_factor_columns",
-                "within_subject_factors",
-            ),
-        )
-    )
+    factor_columns.extend(_metadata_text_values(method.metadata, repeated_metadata, keys=_FACTOR_COLUMN_KEYS))
     return _unique_texts(factor_columns)
 
 
 def _cluster_columns(
     method: AssociationMethodSpec, repeated_metadata: Mapping[str, Any], design: ModelDesignMetadataSpec,
 ) -> tuple[str, ...]:
-    columns = _metadata_text_values(
-        method.metadata, repeated_metadata,
-        keys=("cluster_columns", "cluster_column", "cluster", "clusters", "cluster_ids"),
-    )
+    columns = _metadata_text_values(method.metadata, repeated_metadata, keys=_CLUSTER_COLUMN_KEYS)
     return _unique_texts((*columns, *(term.column_name for term in design.cluster_terms if term.column_name)))
 
 
@@ -10250,23 +10240,15 @@ def _last_present_metadata_value(sources: Sequence[Mapping[str, Any]], *keys: st
     return value
 
 
+_DESIGN_ALIASES = (
+    "model_design_id", "design_id", "formula", "model_formula",
+    "variable_ids", "variables", "variable_id", "factor_ids", "factors", "factor_id",
+)
+
+
 def _model_design_extra_metadata(sources: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
     metadata: dict[str, Any] = {}
-    known = set(_REPEATED_MEASURES_METADATA_KEYS) | {
-        "model_design_id",
-        "design_id",
-        "id",
-        "formula",
-        "model_formula",
-        "family",
-        "link",
-        "variable_ids",
-        "variables",
-        "variable_id",
-        "factor_ids",
-        "factors",
-        "factor_id",
-    }
+    known = {*_REPEATED_MEASURES_METADATA_KEYS, *_DESIGN_ALIASES, "id", "family", "link"}
     for source in sources:
         if isinstance(source.get("metadata"), Mapping):
             metadata.update(_json_safe_mapping(source["metadata"]))
@@ -11457,29 +11439,74 @@ def _adjusted_method_count(workflow: TabularAssociationWorkflowSpec) -> int:
     return len(_adjusted_methods(workflow))
 
 
-def _adjusted_pair_plan_rows(workflow: TabularAssociationWorkflowSpec) -> tuple[AdjustedAssociationPairPlanRow, ...]:
+def _preprocessing_targets(workflow: TabularAssociationWorkflowSpec) -> dict[str, set[str]]:
+    """An absent or unresolvable target list may affect every computed pair."""
+    declared = {
+        item.variable_id
+        for group in (workflow.outcomes, workflow.predictors, workflow.covariates, workflow.groupings)
+        for item in group
+    }
+    targets = {}
+    for name, policy in (
+        ("transformation", workflow.transformation_policy),
+        ("standardization", workflow.standardization_policy),
+    ):
+        if policy.method != "none":
+            ids = set(policy.variable_ids)
+            targets[f"{name}_deferred"] = ids if ids and ids <= declared else declared
+    return targets
+
+
+def _pair_deferrals(
+    method: AssociationMethodSpec,
+    method_deferrals: Mapping[str, str],
+    targets: Mapping[str, set[str]],
+    source_id: str | None,
+    outcome: AssociationVariableSpec,
+    predictor: AssociationVariableSpec,
+    covariates: Sequence[AssociationVariableSpec] = (),
+) -> dict[str, str]:
+    reasons = {}
+    if source_id is None:
+        kind = "correlation" if method.method_name in {METHOD_PEARSON, METHOD_SPEARMAN} else "adjusted_association"
+        reasons[f"cross_source_{kind}_deferred"] = (
+            f"The model for {outcome.variable_id!r} and {predictor.variable_id!r} requires an unsupported join."
+        )
+    if method.method_name == METHOD_PARTIAL_CORRELATION and not covariates:
+        reasons["missing_partial_covariates"] = f"Method {method.method_id!r} requires at least one covariate."
+    reasons.update(method_deferrals)
+    if targets:
+        active = {outcome.variable_id, predictor.variable_id, *(item.variable_id for item in covariates)}
+        for code, ids in targets.items():
+            if active & ids:
+                reasons[code] = (
+                    "The declared preprocessing may affect this estimate and is not implemented. "
+                    "Check variable_ids or provide preprocessed inputs with the policy disabled."
+                )
+    return reasons
+
+
+def _adjusted_pair_plan_rows(
+    workflow: TabularAssociationWorkflowSpec, errors: tuple[str, ...]
+) -> tuple[AdjustedAssociationPairPlanRow, ...]:
     outcome_by_id = {outcome.variable_id: outcome for outcome in workflow.outcomes}
     predictor_by_id = {predictor.variable_id: predictor for predictor in workflow.predictors}
     covariate_by_id = {covariate.variable_id: covariate for covariate in workflow.covariates}
     rows: list[AdjustedAssociationPairPlanRow] = []
+    targets = _preprocessing_targets(workflow)
     for method in _adjusted_methods(workflow):
         outcomes = _resolved_method_variables(method.outcome_ids, tuple(workflow.outcomes), outcome_by_id)
         predictors = _resolved_method_variables(method.predictor_ids, tuple(workflow.predictors), predictor_by_id)
         covariates = _adjusted_method_covariates(method, workflow, covariate_by_id)
-        method_deferred_codes = _adjusted_method_deferred_codes(method)
+        method_deferrals = _method_deferrals(method)
         for outcome in outcomes:
             for predictor in predictors:
-                deferred_codes: list[str] = []
                 source_ids = {outcome.source_id, predictor.source_id, *(covariate.source_id for covariate in covariates)}
-                if len(source_ids) != 1:
-                    deferred_codes.append("cross_source_adjusted_association_deferred")
-                if method.method_name == METHOD_PARTIAL_CORRELATION and not covariates:
-                    deferred_codes.append("missing_partial_covariates")
-                deferred_codes.extend(method_deferred_codes)
-                deferred = bool(deferred_codes)
-                code = deferred_codes[0] if deferred else "adjusted_association_pair_planned"
-                warnings = tuple(_adjusted_deferred_message(code, method, outcome, predictor) for code in deferred_codes)
                 source_id = next(iter(source_ids)) if len(source_ids) == 1 else None
+                reasons = _pair_deferrals(
+                    method, method_deferrals, targets, source_id, outcome, predictor, covariates
+                )
+                deferred = bool(reasons)
                 rows.append(
                     AdjustedAssociationPairPlanRow(
                         workflow_id=workflow.workflow_id,
@@ -11499,12 +11526,12 @@ def _adjusted_pair_plan_rows(workflow: TabularAssociationWorkflowSpec) -> tuple[
                         covariate_source_ids=tuple(covariate.source_id for covariate in covariates),
                         covariate_columns=tuple(covariate.column_name for covariate in covariates),
                         covariate_count=len(covariates),
-                        executable=not deferred,
+                        executable=not deferred and not errors,
                         deferred=deferred,
-                        status="deferred" if deferred else "planned",
-                        code=code,
-                        warnings=warnings,
-                        errors=(),
+                        status="error" if errors else ("deferred" if deferred else "planned"),
+                        code="invalid_workflow" if errors else next(iter(reasons), "adjusted_association_pair_planned"),
+                        warnings=tuple(f"{code}: {reason}" for code, reason in reasons.items()),
+                        errors=errors,
                     )
                 )
     return tuple(rows)
@@ -11526,79 +11553,127 @@ def _adjusted_method_kind(method: AssociationMethodSpec) -> str:
     return method.method_name
 
 
-def _adjusted_method_deferred_codes(method: AssociationMethodSpec) -> tuple[str, ...]:
-    codes: list[str] = []
+_GROUPING_ROLE_KEYS = ("grouping_ids", "groupings", "grouping_id")
+_GROUPING_KEYS = ("grouping", "group_by", *_GROUPING_ROLE_KEYS)
+_STRATIFICATION_KEYS = ("stratification", "stratify", "strata", "stratification_ids")
+_REPEATED_KEYS = ("repeated", "repeated_measures", "repeated_measures_ids")
+_MIXED_KEYS = ("mixed", "mixed_model", "random_effects")
+_COVARIATE_KEYS = ("covariate_ids", "covariates", "covariate_id")
+_CORRELATION_MODIFIERS = (
+    ("partial_correlation_deferred", ("partial", "partial_correlation")),
+    ("adjusted_correlation_deferred", ("adjusted", "adjustment", "adjustment_ids")),
+    ("covariate_adjusted_correlation_deferred", _COVARIATE_KEYS),
+    ("grouped_correlation_deferred", _GROUPING_KEYS),
+    ("stratified_correlation_deferred", _STRATIFICATION_KEYS),
+    ("repeated_measures_correlation_deferred", _REPEATED_KEYS),
+    ("mixed_model_correlation_deferred", _MIXED_KEYS),
+)
+_ADJUSTED_MODIFIERS = (
+    ("grouped_adjusted_association_deferred", _GROUPING_KEYS),
+    ("rank_adjusted_association_deferred", ("rank", "spearman", "rank_adjusted", "partial_spearman")),
+    ("stratified_adjusted_association_deferred", _STRATIFICATION_KEYS),
+    ("repeated_measures_adjusted_association_deferred", _REPEATED_KEYS),
+    ("mixed_model_adjusted_association_deferred", _MIXED_KEYS),
+    ("generalized_linear_model_deferred", ("glm", "generalized_linear_model", "link")),
+    ("interaction_model_deferred", ("interaction", "interactions", "interaction_terms")),
+    ("mediation_model_deferred", ("mediation", "mediator", "mediators")),
+    ("moderation_model_deferred", ("moderation", "moderator", "moderators")),
+    ("categorical_encoding_deferred", ("categorical_encoding", "dummy_encoding", "one_hot", "contrasts")),
+    ("nonlinear_model_deferred", ("nonlinear", "non_linear", "spline", "polynomial")),
+    ("machine_learning_model_deferred", ("machine_learning", "ml", "estimator")),
+    ("robust_or_clustered_uncertainty_deferred", ("robust", "robust_se", "clustered_se", "cluster", "clusters")),
+)
+_METHOD_OPTIONS = {
+    key for _, keys in (*_CORRELATION_MODIFIERS, *_ADJUSTED_MODIFIERS) for key in keys
+} | set(_REPEATED_MEASURES_METADATA_KEYS) | {"model_type"}
+_DESIGN_OPTIONS = (*_REPEATED_MEASURES_METADATA_KEYS, *_DESIGN_ALIASES, *_FACTOR_COLUMN_KEYS, *_CLUSTER_COLUMN_KEYS)
+_ESTIMATOR_OPTIONS = _METHOD_OPTIONS.union(_DESIGN_OPTIONS)
+# Concrete variable references stay on the spec. Do not turn covariates into
+# unsupported metadata on a model which implements covariate adjustment.
+_ROLE_KEYS = {*_COVARIATE_KEYS, *_GROUPING_ROLE_KEYS}
+
+
+def _modifier_value(key: str, value: Any) -> Any:
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if key == "model_type" and normalized in ("linear", "ordinary_least_squares"):
+            return "ols"
+        if key in {"model_type", "model_family", "family", "link_function", "link"}:
+            return normalized
+        if key.endswith("_ids") or key in _DESIGN_OPTIONS or key in (
+            *_GROUPING_KEYS, *_STRATIFICATION_KEYS, *_COVARIATE_KEYS,
+        ):
+            # A grouping label like "0" or "no" is not a disabled flag.
+            return [value] if value.strip() else []
+        if normalized in {"", "0", "false", "no", "none", "null"}:
+            return False
+    return value
+
+
+def _method_metadata(mapping: Mapping[str, Any], method_name: str) -> dict[str, Any]:
+    metadata = dict(_as_metadata(mapping.get("metadata", {})))
+    # Top-level family identifies a correction family. Only metadata.family
+    # describes the model. Keep repeated-model declarations on their own parser.
+    keys = _METHOD_OPTIONS if method_name in DEFERRED_ASSOCIATION_METHODS else _ESTIMATOR_OPTIONS
+    for key in sorted(keys.intersection(mapping) - _ROLE_KEYS):
+        direct = _json_safe(mapping[key])
+        if key in metadata and _modifier_value(key, metadata[key]) != _modifier_value(key, direct):
+            raise ValueError(f"Method {key} conflicts with metadata.{key}.")
+        metadata[key] = direct
+    return metadata
+
+
+def _method_deferrals(method: AssociationMethodSpec) -> dict[str, str]:
+    correlation = method.method_name in {METHOD_PEARSON, METHOD_SPEARMAN}
+    checks = _CORRELATION_MODIFIERS if correlation else _ADJUSTED_MODIFIERS
+    options = {
+        key: _modifier_value(key, value) for key, value in method.metadata.items()
+        if key in _ESTIMATOR_OPTIONS or key == "family"
+    }
+    if correlation and method.covariate_ids:
+        options["covariate_ids"] = method.covariate_ids
     if method.grouping_ids:
-        codes.append("grouped_adjusted_association_deferred")
-    metadata_checks = (
-        ("rank_adjusted_association_deferred", ("rank", "spearman", "rank_adjusted", "partial_spearman")),
-        ("stratified_adjusted_association_deferred", ("stratification", "stratify", "strata", "stratification_ids")),
-        ("repeated_measures_adjusted_association_deferred", ("repeated", "repeated_measures", "repeated_measures_ids")),
-        ("mixed_model_adjusted_association_deferred", ("mixed", "mixed_model", "random_effects")),
-        ("generalized_linear_model_deferred", ("glm", "generalized_linear_model", "link")),
-        ("interaction_model_deferred", ("interaction", "interactions", "interaction_terms")),
-        ("mediation_model_deferred", ("mediation", "mediator", "mediators")),
-        ("moderation_model_deferred", ("moderation", "moderator", "moderators")),
-        ("categorical_encoding_deferred", ("categorical_encoding", "dummy_encoding", "one_hot", "contrasts")),
-        ("nonlinear_model_deferred", ("nonlinear", "non_linear", "spline", "polynomial")),
-        ("machine_learning_model_deferred", ("machine_learning", "ml", "estimator")),
-        ("robust_or_clustered_uncertainty_deferred", ("robust", "robust_se", "clustered_se", "cluster", "clusters")),
-    )
-    for code, keys in metadata_checks:
-        if code in codes:
-            continue
-        if any(_metadata_truthy(method.metadata.get(key)) for key in keys):
-            codes.append(code)
-    model_type = method.metadata.get("model_type")
-    if method.method_name == METHOD_REGRESSION and isinstance(model_type, str):
-        normalized = model_type.strip().lower()
-        if normalized and normalized not in {"ols", "linear", "ordinary_least_squares"}:
-            codes.append("unsupported_regression_model_deferred")
-    return tuple(codes)
-
-
-def _adjusted_deferred_message(
-    code: str,
-    method: AssociationMethodSpec,
-    outcome: AssociationVariableSpec,
-    predictor: AssociationVariableSpec,
-) -> str:
-    if code == "cross_source_adjusted_association_deferred":
-        return (
-            f"{code}: outcome {outcome.variable_id!r}, predictor {predictor.variable_id!r}, "
-            "or covariates come from different sources; general joins are not implemented."
+        options["grouping_ids"] = method.grouping_ids
+    # Consume only options the declared estimator actually implements.
+    if method.method_name == METHOD_SPEARMAN:
+        for key in ("spearman", "rank"):
+            if options.get(key) is True:
+                options.pop(key)
+    if method.method_name == METHOD_PARTIAL_CORRELATION:
+        for key in ("partial", "partial_correlation"):
+            if options.get(key) is True:
+                options.pop(key)
+    if method.method_name == METHOD_REGRESSION:
+        if options.get("model_type") == "ols":
+            options.pop("model_type")
+        for key in ("family", "model_family"):
+            if options.get(key) in ("normal", "gaussian"):
+                options.pop(key)
+        if options.get("link_function") == "identity":
+            options.pop("link_function")
+    reasons = {}
+    for code, keys in (
+        *checks,
+        ("unsupported_regression_model_deferred", ("model_type",)),
+        ("model_design_deferred", (*_DESIGN_OPTIONS, "family")),
+    ):
+        active = [key for key in keys if options.pop(key, None)]
+        if active:
+            reasons[code] = f"Method {method.method_id!r} does not support {', '.join(active)}."
+    if not correlation:
+        for key in _COVARIATE_KEYS:
+            if options.pop(key, None) and not method.covariate_ids:
+                reasons["undeclared_covariates_deferred"] = f"Declare covariate_ids on method {method.method_id!r}."
+        if method.covariate_ids and options.get("adjustment_ids") == list(method.covariate_ids):
+            options.pop("adjustment_ids")
+        if method.covariate_ids and options.get("adjusted") is True:
+            options.pop("adjusted")
+    remaining = sorted(key for key, value in options.items() if value)
+    if remaining:
+        reasons["unsupported_method_options_deferred"] = (
+            f"Method {method.method_id!r} does not support {', '.join(remaining)}."
         )
-    if code == "missing_partial_covariates":
-        return f"{code}: partial association method {method.method_id!r} requires at least one covariate."
-    if code == "grouped_adjusted_association_deferred":
-        return f"{code}: method {method.method_id!r} declares grouping behavior."
-    if code == "rank_adjusted_association_deferred":
-        return f"{code}: method {method.method_id!r} declares rank or partial-Spearman behavior."
-    if code == "stratified_adjusted_association_deferred":
-        return f"{code}: method {method.method_id!r} declares stratified behavior."
-    if code == "repeated_measures_adjusted_association_deferred":
-        return f"{code}: method {method.method_id!r} declares repeated-measures behavior."
-    if code == "mixed_model_adjusted_association_deferred":
-        return f"{code}: method {method.method_id!r} declares mixed-model behavior."
-    if code == "generalized_linear_model_deferred":
-        return f"{code}: method {method.method_id!r} declares generalized-linear-model behavior."
-    if code == "interaction_model_deferred":
-        return f"{code}: method {method.method_id!r} declares interaction behavior."
-    if code == "mediation_model_deferred":
-        return f"{code}: method {method.method_id!r} declares mediation behavior."
-    if code == "moderation_model_deferred":
-        return f"{code}: method {method.method_id!r} declares moderation behavior."
-    if code == "categorical_encoding_deferred":
-        return f"{code}: method {method.method_id!r} declares categorical encoding behavior."
-    if code == "nonlinear_model_deferred":
-        return f"{code}: method {method.method_id!r} declares non-linear behavior."
-    if code == "machine_learning_model_deferred":
-        return f"{code}: method {method.method_id!r} declares machine-learning behavior."
-    if code == "robust_or_clustered_uncertainty_deferred":
-        return f"{code}: method {method.method_id!r} declares robust or clustered uncertainty behavior."
-    if code == "unsupported_regression_model_deferred":
-        return f"{code}: method {method.method_id!r} declares a non-OLS regression model."
-    return f"{code}: method {method.method_id!r} declares unsupported adjusted/regression behavior."
+    return reasons
 
 
 def _adjusted_pair_id(
@@ -12315,24 +12390,24 @@ def _correlation_method_count(workflow: TabularAssociationWorkflowSpec) -> int:
     return len(_correlation_methods(workflow))
 
 
-def _correlation_pair_plan_rows(workflow: TabularAssociationWorkflowSpec) -> tuple[AssociationPairPlanRow, ...]:
+def _correlation_pair_plan_rows(
+    workflow: TabularAssociationWorkflowSpec, errors: tuple[str, ...]
+) -> tuple[AssociationPairPlanRow, ...]:
     outcome_by_id = {outcome.variable_id: outcome for outcome in workflow.outcomes}
     predictor_by_id = {predictor.variable_id: predictor for predictor in workflow.predictors}
     rows: list[AssociationPairPlanRow] = []
+    targets = _preprocessing_targets(workflow)
     for method in _correlation_methods(workflow):
         outcomes = _resolved_method_variables(method.outcome_ids, tuple(workflow.outcomes), outcome_by_id)
         predictors = _resolved_method_variables(method.predictor_ids, tuple(workflow.predictors), predictor_by_id)
-        method_deferred_codes = _correlation_method_deferred_codes(method)
+        method_deferrals = _method_deferrals(method)
         for outcome in outcomes:
             for predictor in predictors:
-                deferred_codes: list[str] = []
-                if outcome.source_id != predictor.source_id:
-                    deferred_codes.append("cross_source_correlation_deferred")
-                deferred_codes.extend(method_deferred_codes)
-                deferred = bool(deferred_codes)
-                code = deferred_codes[0] if deferred else "correlation_pair_planned"
-                warnings = tuple(_correlation_deferred_message(code, method, outcome, predictor) for code in deferred_codes)
                 source_id = outcome.source_id if outcome.source_id == predictor.source_id else None
+                reasons = _pair_deferrals(
+                    method, method_deferrals, targets, source_id, outcome, predictor
+                )
+                deferred = bool(reasons)
                 rows.append(
                     AssociationPairPlanRow(
                         workflow_id=workflow.workflow_id,
@@ -12348,12 +12423,12 @@ def _correlation_pair_plan_rows(workflow: TabularAssociationWorkflowSpec) -> tup
                         predictor_id=predictor.variable_id,
                         predictor_source_id=predictor.source_id,
                         predictor_column=predictor.column_name,
-                        executable=not deferred,
+                        executable=not deferred and not errors,
                         deferred=deferred,
-                        status="deferred" if deferred else "planned",
-                        code=code,
-                        warnings=warnings,
-                        errors=(),
+                        status="error" if errors else ("deferred" if deferred else "planned"),
+                        code="invalid_workflow" if errors else next(iter(reasons), "correlation_pair_planned"),
+                        warnings=tuple(f"{code}: {reason}" for code, reason in reasons.items()),
+                        errors=errors,
                     )
                 )
     return tuple(rows)
@@ -12367,67 +12442,6 @@ def _resolved_method_variables(
     if not requested_ids:
         return tuple(default_variables)
     return tuple(variable_by_id[variable_id] for variable_id in requested_ids if variable_id in variable_by_id)
-
-
-def _correlation_method_deferred_codes(method: AssociationMethodSpec) -> tuple[str, ...]:
-    codes: list[str] = []
-    if method.covariate_ids:
-        codes.append("covariate_adjusted_correlation_deferred")
-    if method.grouping_ids:
-        codes.append("grouped_correlation_deferred")
-    metadata_checks = (
-        ("partial_correlation_deferred", ("partial", "partial_correlation")),
-        ("adjusted_correlation_deferred", ("adjusted", "adjustment", "adjustment_ids")),
-        ("covariate_adjusted_correlation_deferred", ("covariates", "covariate_ids")),
-        ("grouped_correlation_deferred", ("grouping", "groupings", "group_by", "grouping_ids")),
-        ("stratified_correlation_deferred", ("stratification", "stratify", "strata", "stratification_ids")),
-        ("repeated_measures_correlation_deferred", ("repeated", "repeated_measures", "repeated_measures_ids")),
-        ("mixed_model_correlation_deferred", ("mixed", "mixed_model", "random_effects")),
-    )
-    for code, keys in metadata_checks:
-        if code in codes:
-            continue
-        if any(_metadata_truthy(method.metadata.get(key)) for key in keys):
-            codes.append(code)
-    return tuple(codes)
-
-
-def _metadata_truthy(value: Any) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return value.strip().lower() not in {"", "0", "false", "no", "none", "null"}
-    if isinstance(value, (Sequence, Mapping)) and not isinstance(value, (str, bytes)):
-        return bool(value)
-    return bool(value)
-
-
-def _correlation_deferred_message(
-    code: str,
-    method: AssociationMethodSpec,
-    outcome: AssociationVariableSpec,
-    predictor: AssociationVariableSpec,
-) -> str:
-    if code == "cross_source_correlation_deferred":
-        return (
-            f"{code}: outcome {outcome.variable_id!r} and predictor {predictor.variable_id!r} "
-            "come from different sources; general joins are not implemented."
-        )
-    if code == "covariate_adjusted_correlation_deferred":
-        return f"{code}: method {method.method_id!r} declares covariate-adjusted behavior."
-    if code == "grouped_correlation_deferred":
-        return f"{code}: method {method.method_id!r} declares grouping behavior."
-    if code == "stratified_correlation_deferred":
-        return f"{code}: method {method.method_id!r} declares stratified behavior."
-    if code == "partial_correlation_deferred":
-        return f"{code}: method {method.method_id!r} declares partial-correlation behavior."
-    if code == "repeated_measures_correlation_deferred":
-        return f"{code}: method {method.method_id!r} declares repeated-measures behavior."
-    if code == "mixed_model_correlation_deferred":
-        return f"{code}: method {method.method_id!r} declares mixed-model behavior."
-    return f"{code}: method {method.method_id!r} declares unsupported correlation behavior."
 
 
 def _correlation_pair_id(
@@ -13138,11 +13152,38 @@ def _unique_texts(values: Sequence[str]) -> tuple[str, ...]:
     return tuple(result)
 
 
+def _aliases(
+    mapping: Mapping[str, Any], *keys: str, parse: Callable, default: Any = None, compare: Callable | None = None
+) -> Any:
+    """Compare declarations after resolving their supported shorthand forms."""
+    values = [parse(mapping[key]) for key in keys if mapping.get(key) is not None]
+    normalized = [compare(value) for value in values] if compare and len(values) > 1 else values
+    if any(value != normalized[0] for value in normalized[1:]):
+        raise ValueError(f"Conflicting declarations for {', '.join(keys)}.")
+    return values[0] if values else default
+
+
+def _testing_declarations(specs: Sequence[MultipleTestingSpec]) -> tuple:
+    return tuple((spec.family_id, _multiplicity_correction_method(spec.method), spec.metadata) for spec in specs)
+
+
 def _coerce_workflow_spec(document: Mapping[str, Any] | TabularAssociationWorkflowSpec) -> TabularAssociationWorkflowSpec:
     if isinstance(document, TabularAssociationWorkflowSpec):
         return document
     mapping = _as_mapping(document, field_name="workflow document")
-    workflow_id = _first_present(mapping, "workflow_id", "id", default=_first_present(mapping, "name", default=""))
+
+    def policy(spec_type: type, *keys: str) -> Any:
+        return _aliases(mapping, *keys, parse=lambda value: _policy_from_mapping(value, spec_type))
+
+    def declarations(key: str, alias: str, id_field: str, parse: Callable) -> tuple:
+        return _aliases(
+            mapping, key, alias,
+            parse=lambda value: tuple(parse(item) for item in _mapping_or_sequence_items(value, id_field)),
+            default=(),
+            compare=_testing_declarations if key == "multiple_testing" else None,
+        )
+
+    workflow_id = _declared_reference(mapping, "workflow_id", "id") or mapping.get("name", "")
     sources = tuple(_source_from_mapping(item) for item in _mapping_or_sequence_items(mapping.get("sources", ()), "source_id"))
     outcomes = tuple(_variable_from_mapping(item, OutcomeSpec) for item in _mapping_or_sequence_items(mapping.get("outcomes", ()), "variable_id"))
     predictors = tuple(
@@ -13180,32 +13221,14 @@ def _coerce_workflow_spec(document: Mapping[str, Any] | TabularAssociationWorkfl
         covariates=covariates,
         groupings=groupings,
         repeated_measures=repeated_measures,
-        missing_data_policy=_policy_from_mapping(
-            _first_present(mapping, "missing_data_policy", "missing_data"),
-            MissingDataPolicy,
-        ),
-        duplicate_subject_policy=_policy_from_mapping(
-            _first_present(mapping, "duplicate_subject_policy", "duplicate_subjects"),
-            DuplicateSubjectPolicy,
-        ),
-        nonfinite_policy=_policy_from_mapping(_first_present(mapping, "nonfinite_policy", "non_finite_policy"), NonFinitePolicy),
-        standardization_policy=_policy_from_mapping(
-            _first_present(mapping, "standardization_policy", "scaling_policy"),
-            StandardizationPolicy,
-        ),
-        transformation_policy=_policy_from_mapping(_first_present(mapping, "transformation_policy"), TransformationPolicy),
-        methods=tuple(
-            _method_from_mapping(item)
-            for item in _mapping_or_sequence_items(_first_present(mapping, "methods", "association_methods", default=()), "method_id")
-        ),
-        families=tuple(
-            _family_from_mapping(item)
-            for item in _mapping_or_sequence_items(_first_present(mapping, "families", "association_families", default=()), "family_id")
-        ),
-        multiple_testing=tuple(
-            _multiple_testing_from_mapping(item)
-            for item in _mapping_or_sequence_items(_first_present(mapping, "multiple_testing", "fdr_families", default=()), "family_id")
-        ),
+        missing_data_policy=policy(MissingDataPolicy, "missing_data_policy", "missing_data"),
+        duplicate_subject_policy=policy(DuplicateSubjectPolicy, "duplicate_subject_policy", "duplicate_subjects"),
+        nonfinite_policy=policy(NonFinitePolicy, "nonfinite_policy", "non_finite_policy"),
+        standardization_policy=policy(StandardizationPolicy, "standardization_policy", "scaling_policy"),
+        transformation_policy=policy(TransformationPolicy, "transformation_policy"),
+        methods=declarations("methods", "association_methods", "method_id", _method_from_mapping),
+        families=declarations("families", "association_families", "family_id", _family_from_mapping),
+        multiple_testing=declarations("multiple_testing", "fdr_families", "family_id", _multiple_testing_from_mapping),
         outputs=tuple(
             _output_from_mapping(item)
             for item in _mapping_or_sequence_items(_first_present(mapping, "outputs", "planned_outputs", default=()), "output_id")
@@ -13214,6 +13237,10 @@ def _coerce_workflow_spec(document: Mapping[str, Any] | TabularAssociationWorkfl
         backend=_first_present(mapping, "backend", default=BACKEND_RECORDS),
         metadata=_as_metadata(mapping.get("metadata", {})),
     )
+
+
+def _validation_errors(rows: Sequence[AssociationValidationRow]) -> tuple[str, ...]:
+    return tuple(row.message for row in rows if row.status == "error")
 
 
 def _validate_workflow(workflow: TabularAssociationWorkflowSpec) -> tuple[AssociationValidationRow, ...]:
@@ -15565,7 +15592,7 @@ def _qc_provenance_rows_for_error(workflow_id: str) -> tuple[TabularAssociationQ
     )
 
 
-def _column_reference(mapping: Mapping[str, Any], *keys: str, outer: Mapping[str, Any] | None = None) -> str | None:
+def _declared_reference(mapping: Mapping[str, Any], *keys: str, outer: Mapping[str, Any] | None = None) -> str | None:
     names = {
         _declared_name(source[key], key)
         for source in (mapping, outer) if source is not None
@@ -15578,9 +15605,9 @@ def _column_reference(mapping: Mapping[str, Any], *keys: str, outer: Mapping[str
 
 def _identifier_columns(mapping: Mapping[str, Any], outer: Mapping[str, Any] | None = None) -> dict[str, Any]:
     return {
-        "subject_id_column": _column_reference(mapping, "subject_id_column", "subject_column", outer=outer),
-        "session_column": _column_reference(mapping, "session_column", "session_id_column", outer=outer),
-        "timepoint_column": _column_reference(mapping, "timepoint_column", "time_column", outer=outer),
+        "subject_id_column": _declared_reference(mapping, "subject_id_column", "subject_column", outer=outer),
+        "session_column": _declared_reference(mapping, "session_column", "session_id_column", outer=outer),
+        "timepoint_column": _declared_reference(mapping, "timepoint_column", "time_column", outer=outer),
     }
 
 
@@ -15627,7 +15654,7 @@ def _coerce_column_spec(value: Mapping[str, Any] | ColumnSpec | str) -> ColumnSp
         return ColumnSpec(column_name=value)
     mapping = _as_mapping(value, field_name="column")
     return ColumnSpec(
-        column_name=_column_reference(mapping, "column_name", "name", "column") or "",
+        column_name=_declared_reference(mapping, "column_name", "name", "column") or "",
         value_type=_first_present(mapping, "value_type", "type", "data_type", default="unspecified"),
         role=_first_present(mapping, "role"),
         required=mapping.get("required", True),
@@ -15637,10 +15664,10 @@ def _coerce_column_spec(value: Mapping[str, Any] | ColumnSpec | str) -> ColumnSp
 
 def _variable_from_mapping(value: Mapping[str, Any], spec_type: type[AssociationVariableSpec]) -> AssociationVariableSpec:
     mapping = _as_mapping(value, field_name="variable")
-    column_name = _column_reference(mapping, "column_name", "column") or ""
+    column_name = _declared_reference(mapping, "column_name", "column") or ""
     return spec_type(
-        variable_id=_source_setting(mapping, "variable_id", "id") or column_name,
-        source_id=_source_setting(mapping, "source_id", "source") or "",
+        variable_id=_declared_reference(mapping, "variable_id", "id") or column_name,
+        source_id=_declared_reference(mapping, "source_id", "source") or "",
         column_name=column_name,
         label=_first_present(mapping, "label", "name"),
         metadata=_as_metadata(mapping.get("metadata", {})),
@@ -15663,41 +15690,29 @@ def _repeated_measures_from_mapping(value: Mapping[str, Any]) -> RepeatedMeasure
     )
 
 
+def _declared_ids(mapping: Mapping[str, Any], *keys: str) -> tuple[str, ...]:
+    return _aliases(mapping, *keys, parse=lambda value: _policy_names(value, keys[0]), default=())
+
+
 def _method_from_mapping(value: Mapping[str, Any]) -> AssociationMethodSpec:
     mapping = _as_mapping(value, field_name="method")
     if _truthy_forbidden_execution(mapping):
         raise ValueError("Association method declarations must remain planned-only and non-executable.")
-    method_name = _first_present(mapping, "method_name", "method", default=_first_present(mapping, "correlation", default=""))
-    normalized = _normalized_choice(method_name, field_name="association method", supported=SUPPORTED_ASSOCIATION_METHODS)
-    metadata = dict(_as_metadata(mapping.get("metadata", {})))
-    for deferred_key in (
-        "partial",
-        "adjusted",
-        "adjustment",
-        "adjustment_ids",
-        "stratification",
-        "stratify",
-        "strata",
-        "stratification_ids",
-        "repeated",
-        "repeated_measures",
-        "repeated_measures_ids",
-        "mixed",
-        "mixed_model",
-        "random_effects",
-        *_REPEATED_MEASURES_METADATA_KEYS,
-    ):
-        if deferred_key in mapping and deferred_key not in metadata:
-            metadata[deferred_key] = _json_safe(mapping[deferred_key])
+    normalized = _aliases(
+        mapping, "method_name", "method", "correlation",
+        parse=lambda name: _normalized_choice(name, field_name="association method", supported=SUPPORTED_ASSOCIATION_METHODS),
+        default="",
+    )
+    metadata = _method_metadata(mapping, normalized)
     kwargs = {
-        "method_id": _first_present(mapping, "method_id", "id", default=""),
+        "method_id": _declared_reference(mapping, "method_id", "id") or "",
         "method_name": normalized,
-        "outcome_ids": _sequence_from_mapping(mapping, "outcome_ids", "outcomes", "outcome_id"),
-        "predictor_ids": _sequence_from_mapping(mapping, "predictor_ids", "predictors", "predictor_id"),
-        "covariate_ids": _sequence_from_mapping(mapping, "covariate_ids", "covariates", "covariate_id"),
-        "grouping_ids": _sequence_from_mapping(mapping, "grouping_ids", "groupings", "grouping_id"),
-        "family_id": _first_present(mapping, "family_id", "family"),
-        "output_id": _first_present(mapping, "output_id", "output"),
+        "outcome_ids": _declared_ids(mapping, "outcome_ids", "outcomes", "outcome_id"),
+        "predictor_ids": _declared_ids(mapping, "predictor_ids", "predictors", "predictor_id"),
+        "covariate_ids": _declared_ids(mapping, *_COVARIATE_KEYS),
+        "grouping_ids": _declared_ids(mapping, *_GROUPING_ROLE_KEYS),
+        "family_id": _declared_reference(mapping, "family_id", "family"),
+        "output_id": _declared_reference(mapping, "output_id", "output"),
         "metadata": metadata,
     }
     if normalized in {METHOD_PEARSON, METHOD_SPEARMAN}:
@@ -15715,8 +15730,8 @@ def _method_from_mapping(value: Mapping[str, Any]) -> AssociationMethodSpec:
 def _family_from_mapping(value: Mapping[str, Any]) -> AssociationFamilySpec:
     mapping = _as_mapping(value, field_name="family")
     return AssociationFamilySpec(
-        family_id=_first_present(mapping, "family_id", "id", default=""),
-        method_ids=_sequence_from_mapping(mapping, "method_ids", "methods", "method_id"),
+        family_id=_declared_reference(mapping, "family_id", "id") or "",
+        method_ids=_declared_ids(mapping, "method_ids", "methods", "method_id"),
         description=_first_present(mapping, "description"),
         metadata=_as_metadata(mapping.get("metadata", {})),
     )
@@ -15726,9 +15741,15 @@ def _multiple_testing_from_mapping(value: Mapping[str, Any]) -> MultipleTestingS
     mapping = _as_mapping(value, field_name="multiple_testing")
     if _truthy_forbidden_execution(mapping):
         raise ValueError("Multiple-testing declarations must remain planned-only.")
+    method = _aliases(
+        mapping, "method", "correction",
+        parse=lambda name: _normalized_choice(name, field_name="multiple-testing method", supported=SUPPORTED_MULTIPLE_TESTING_METHODS),
+        compare=_multiplicity_correction_method,
+        default="benjamini_hochberg",
+    )
     return MultipleTestingSpec(
-        family_id=_first_present(mapping, "family_id", "id", default=""),
-        method=_first_present(mapping, "method", "correction", default="benjamini_hochberg"),
+        family_id=_declared_reference(mapping, "family_id", "id") or "",
+        method=method,
         metadata=_as_metadata(mapping.get("metadata", {})),
     )
 
@@ -15854,8 +15875,8 @@ def _mapping_or_sequence_items(value: Any, id_field: str) -> tuple[Mapping[str, 
         items: list[Mapping[str, Any]] = []
         for key, item in value.items():
             item_mapping = dict(_as_mapping(item, field_name=id_field))
-            if id_field == "variable_id" and item_mapping.get(id_field, key) != key:
-                raise ValueError(f"Variable key {key!r} conflicts with variable_id.")
+            if id_field in {"variable_id", "method_id", "family_id"} and item_mapping.get(id_field, key) != key:
+                raise ValueError(f"Declaration key {key!r} conflicts with {id_field}.")
             item_mapping.setdefault(id_field, key)
             items.append(item_mapping)
         return tuple(items)

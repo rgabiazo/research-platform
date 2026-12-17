@@ -300,7 +300,13 @@ def test_normalized_rows_are_multiplicity_compatible_without_contract_q_values()
         ]
     ).to_dict()
     rows = contract["model_result_rows"]
-    multiplicity = run_tabular_association_multiplicity(_workflow_doc(), result_rows=rows).to_dict()  # type: ignore[arg-type]
+    doc = _workflow_doc()
+    doc.update(transformation_policy="log", scaling_policy="z_score")
+    multiplicity = run_tabular_association_multiplicity(doc, result_rows=rows).to_dict()
+    doc["methods"][0]["method_name"] = "mixed_model"
+    doc["methods"][0]["method"] = "pearson"
+    conflict = run_tabular_association_multiplicity(doc, result_rows=rows)
+    assert not conflict.valid and not conflict.result_rows
 
     assert [row["q_value"] for row in rows] == [None, None]  # type: ignore[index]
     assert [row["p_value"] for row in rows] == [0.01, 0.04]  # type: ignore[index]
