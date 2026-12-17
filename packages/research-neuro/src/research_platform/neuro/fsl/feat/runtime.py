@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import replace
-import json
 import os
 from pathlib import Path
 import re
-import shlex
 import stat
 import tempfile
 from typing import Any, Mapping
@@ -18,6 +16,7 @@ from ....core.bids_batches import read_runtime_table
 from ....core.manifests import filter_manifest_rows, normalize_filter_values
 from ....core.runtime_plan import execute_runtime_plan as execute_runtime_plan, runtime_plan_units
 from ..._bold import RUN_FIELDS
+from ..._runtime_controls import pending_controls, publish_files, write_preview, write_runtime_plan as write_runtime_plan
 from ..._runtime_files import completion_markers, output_path, reserve_targets
 from .models import (
     FeatFirstLevelModel,
@@ -264,6 +263,9 @@ def build_runtime_plan(
     }
     runtime_plan_units(plan, require_generated=True)
     pending = _pending_designs(designs, prior_designs, overwrite=overwrite.get("design", False))
+    controls = pending_controls(plan)
+    if pending and not controls:
+        raise ValueError("Existing controls require unchanged FEAT designs. Use fresh plan and command script paths.")
     output_data_root.mkdir(parents=True, exist_ok=True)
     fsf_root.mkdir(parents=True, exist_ok=True)
     unit_marker_root.mkdir(parents=True, exist_ok=True)
@@ -282,8 +284,7 @@ def build_runtime_plan(
                 staged.chmod(prior.st_mode & 0o600)
                 _check_design(path, prior)
                 staged.replace(path)
-    write_runtime_plan(plan, plan_path)
-    write_command_script(plan, command_script_path)
+    publish_files(controls)
     return plan
 
 
@@ -349,35 +350,8 @@ def _pending_designs(
     return pending
 
 
-def write_runtime_plan(plan: Mapping[str, Any], plan_path: str | Path) -> Path:
-    path = Path(plan_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
-    return path
-
-
 def write_command_script(plan: Mapping[str, Any], command_script_path: str | Path) -> Path:
-    path = Path(command_script_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lines = ["#!/usr/bin/env bash", "set -euo pipefail", ""]
-    container_prep = plan.get("container_prep")
-    if isinstance(container_prep, Mapping):
-        prep_command = container_prep.get("command")
-        if isinstance(prep_command, list):
-            lines.append(" ".join(shlex.quote(str(part)) for part in prep_command))
-    for step in plan.get("steps", []):
-        env_block = ""
-        if isinstance(step.get("env"), dict) and step["env"]:
-            env_block = "env " + " ".join(
-                f"{name}={shlex.quote(str(value))}" for name, value in sorted(step["env"].items())
-            ) + " "
-        lines.append(env_block + " ".join(shlex.quote(part) for part in step["command"]))
-    if len(lines) == 3:
-        lines.append("printf 'No FEAT runs were selected.\\n' >&2")
-        lines.append("exit 1")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    path.chmod(0o755)
-    return path
+    return write_preview(plan, command_script_path, "feat")
 
 
 def _resolve_manifest_path(workspace_root: str | Path, value: Any) -> Path:

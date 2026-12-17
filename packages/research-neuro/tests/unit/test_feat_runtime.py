@@ -94,6 +94,64 @@ class FeatRuntimeBackendTests(unittest.TestCase):
         args = dict(manifest=manifest, workspace_root=str(root), plan_path=str(plan), command_script_path=str(script))
         return args, sidecar, design
 
+    @staticmethod
+    def fresh_controls(args, label):
+        return args | {
+            "plan_path": str(Path(args["plan_path"]).with_name(f"{label}.json")),
+            "command_script_path": str(Path(args["command_script_path"]).with_name(f"{label}.sh")),
+        }
+
+    def test_control_conflict_blocks_explicit_design_update(self):
+        args, _, design = self.timing_batch()
+        build_runtime_plan(**args)
+        saved = design.read_bytes()
+        stage = args["manifest"]["analysis"]["stage_config"]
+        stage["settings"]["smooth_mm"] = 3
+        stage["overwrite"]["design"] = True
+        with self.assertRaisesRegex(ValueError, "fresh"):
+            build_runtime_plan(**args)
+        self.assertEqual(design.read_bytes(), saved)
+        stage["settings"]["smooth_mm"] = 5.0
+        args["manifest"]["analysis"]["model"]["contrasts"][0]["name"] = "renamed"
+        with self.assertRaisesRegex(ValueError, "fresh"):
+            build_runtime_plan(**args)
+        self.assertEqual(design.read_bytes(), saved)
+
+    def test_control_repeat_rejects_missing_design(self):
+        args, _, design = self.timing_batch()
+        build_runtime_plan(**args)
+        design.unlink()
+        with self.assertRaisesRegex(ValueError, "fresh"):
+            build_runtime_plan(**args)
+        self.assertFalse(design.exists())
+
+    def test_control_second_write_failure_preserves_any_competing_preview(self):
+        import os
+
+        link = os.link
+        for replace in (False, True):
+            args, _, _ = self.timing_batch()
+            preview = Path(args["command_script_path"])
+            plan = Path(args["plan_path"])
+
+            def publish(source, target):
+                if target == plan:
+                    self.assertTrue(preview.exists())
+                    if replace:
+                        preview.unlink()
+                        preview.write_text("other")
+                    raise OSError("publish failed")
+                link(source, target)
+
+            with self.subTest(replace=replace):
+                with mock.patch("os.link", side_effect=publish), self.assertRaisesRegex(OSError, "publish failed"):
+                    build_runtime_plan(**args)
+                self.assertFalse(plan.exists())
+                if replace:
+                    self.assertEqual(preview.read_text(), "other")
+                else:
+                    self.assertFalse(preview.exists())
+
     def test_minimum_products_and_design_updates(self):
         args, _, design = self.timing_batch()
         stage = args["manifest"]["analysis"]["stage_config"]
@@ -114,7 +172,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
         stage["overwrite"]["design"] = True
         profile = args["manifest"]["tool"]["runtime_profile"]["config"]
         profile["local"] = {"environment": {"FSLOUTPUTTYPE": "NIFTI", "EXAMPLE": "a,b"}}
-        step = build_runtime_plan(**args)["steps"][0]
+        step = build_runtime_plan(**self.fresh_controls(args, "uncompressed"))["steps"][0]
         self.assertIn("stats/pe5.nii", step["expected_products"])
         self.assertIn("set fmri(overwrite_yn) 0\n", design.read_text())
         self.assertNotEqual(design.read_bytes(), original)
@@ -132,7 +190,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 design.write_text("old")
                 design.chmod(mode)
-                build_runtime_plan(**args)
+                build_runtime_plan(**self.fresh_controls(args, mode))
                 self.assertEqual(design.stat().st_mode & 0o7777, mode & 0o600)
                 design.unlink()
 
@@ -620,7 +678,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
         sidecar.write_text('{"RepetitionTime": 1.75}')
         args["manifest"]["analysis"]["stage_config"]["overwrite"]["design"] = True
         args["manifest"]["analysis"]["stage_config"]["settings"]["tr"] = 2.0
-        result = build_runtime_plan(**args)
+        result = build_runtime_plan(**self.fresh_controls(args, "tr-override"))
         timing = result["steps"][1]["timing"]
         self.assertEqual(timing["source"], "override")
         self.assertEqual(timing["tr_seconds"], 2.0)
@@ -712,7 +770,7 @@ class FeatRuntimeBackendTests(unittest.TestCase):
                 },
                 changes={"bet": 0, "smooth_mm": "0"} if mode else {"bet": 0},
             )
-            published = build_runtime_plan(**args)["steps"][0]["settings"]
+            published = build_runtime_plan(**self.fresh_controls(args, mode))["steps"][0]["settings"]
             self.assertEqual((published["tr"], published["slice_timing"], published["bet"]), (1, mode, 0))
             expected = {
                 "st": mode, "ndelete": 3, "paradigm_hp": 20.0, "smooth": 0.0,

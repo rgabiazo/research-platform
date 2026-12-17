@@ -52,6 +52,30 @@ single stable high-level Python SDK.
 this package. It does not make an experimental adapter supported merely by
 exposing a command or configuration schema.
 
+## Runtime plan and command preview
+
+The FEAT, DeepPrep and fMRIPost-AROMA adapters check both paths before
+creating designs, filters or controls. Choose separate fresh paths with
+stable, unlinked parents. Keep them outside input files, result trees,
+markers and other generated files. Use one writer. A repeat must match
+both files byte for byte, including the rendered environment. The files
+must be readable and the preview executable by its owner. The writers
+leave matching files and permissions unchanged.
+
+The adapters stage the preview and JSON beside their destinations, with
+owner-only modes `0700` and `0600` respectively. The filesystem must
+support hard links. They publish the JSON last and attempt to remove
+their own new links if interrupted. The two links are separate operations.
+A crash or I/O failure may leave support files or incomplete controls.
+Preserve them for diagnosis and choose a fresh run if an exact repeat
+is unavailable. A matching pair alone cannot prove the inputs or results.
+
+For Python callers, `build_batch_runtime_plan` for fMRIPost-AROMA normally
+prepares filters and returns the plan without writing the pair.
+`write_runtime_plan` and `write_command_script` each publish one file
+independently. Use the declared paths when present. These helpers can
+check only the roles supplied in the plan.
+
 ## Percent signal change in Python
 
 For an already fitted contrast, use aligned arrays and a positive signal

@@ -18,8 +18,6 @@ from .command import (
     DEFAULT_LOCAL_BACKEND,
     build_batch_runtime_plan,
     denoising_method,
-    write_command_script,
-    write_runtime_plan,
 )
 from .selection import discover_batch_rows, expected_remote_input_files, expected_remote_input_pairs
 
@@ -240,13 +238,14 @@ class FmripostAromaAdapter:
             or os.environ.get("TEMPLATEFLOW_HOME")
         )
 
-        plan = build_batch_runtime_plan(
+        return build_batch_runtime_plan(
             raw_bids_root=_resolve_manifest_path(workspace_root_path, manifest["dataset"]["root"]),
             derivative_root=_resolve_manifest_path(workspace_root_path, manifest["dataset"]["derivative_root"]),
             derivative_name=str(manifest["dataset"]["derivative_name"]),
             batch_rows=list(batch.rows),
             batch_path=batch_path,
             completion_markers=tuple(completion_markers(manifest, workspace_root)),
+            _publish_controls=True,
             output_root=Path(workspace_root) / manifest["execution"]["output_dir"],
             work_root=Path(workspace_root) / manifest["execution"]["work_dir"],
             plan_path=plan_path,
@@ -262,9 +261,6 @@ class FmripostAromaAdapter:
             container_image_root=container_image_root,
             container_image_name=os.environ.get("RP_FMRIPOST_AROMA_IMAGE_NAME"),
         )
-        write_runtime_plan(plan, plan_path)
-        write_command_script(plan, command_script_path)
-        return plan
 
     def sync_entries(
         self,

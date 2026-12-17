@@ -34,12 +34,53 @@ class DeepPrepScopeTests(unittest.TestCase):
             "tool": {"inputs": {"fs_license_file": "example"}, "options": {}},
         }
 
-    def plan(self, rows="001\t\tA+B\t\n"):
+    def plan(self, rows="001\t\tA+B\t\n", *, controls=""):
         (self.root / "batch.tsv").write_text("subject_id\tsession_id\ttask_id\trun_id\n" + rows)
+        directory = self.root / controls
         return build_runtime_plan(
-            manifest=self.manifest, workspace_root=self.root, plan_path=self.root / "plan.json",
-            command_script_path=self.root / "commands.sh",
+            manifest=self.manifest, workspace_root=self.root, plan_path=directory / "plan.json",
+            command_script_path=directory / "commands.sh",
         )
+
+    def test_control_conflict_precedes_work_directories_and_plan(self):
+        script = self.root / "commands.sh"
+        script.write_text("previous")
+        with self.assertRaises(ValueError):
+            self.plan()
+        self.assertEqual(script.read_text(), "previous")
+        for name in ("out", "work", "plan.json"):
+            self.assertFalse((self.root / name).exists())
+
+    def test_control_exact_repeat_preserves_both_files_and_refuses_orphan(self):
+        plan = self.plan()
+        files = [Path(plan[name]) for name in ("plan_path", "command_script")]
+        revision = [path.stat().st_ctime_ns for path in files]
+        self.assertEqual(self.plan(), plan)
+        self.assertEqual([path.stat().st_ctime_ns for path in files], revision)
+        files[1].unlink()
+        with self.assertRaisesRegex(ValueError, "fresh"):
+            self.plan()
+        self.assertEqual(files[0].stat().st_ctime_ns, revision[0])
+        self.assertFalse(files[1].exists())
+
+    def test_control_interruption_after_plan_link_removes_both_new_controls(self):
+        import os
+        from unittest.mock import patch
+
+        link = os.link
+        plan = self.root / "plan.json"
+        script = self.root / "commands.sh"
+
+        def interrupt(source, target):
+            link(source, target)
+            if target == plan:
+                self.assertTrue(script.is_file())
+                raise KeyboardInterrupt
+
+        with patch("os.link", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.plan()
+        self.assertFalse(script.exists())
+        self.assertFalse(plan.exists())
 
     def test_minimum_products_follow_selected_space_and_mode(self):
         stem = "BOLD/sub-001/func/sub-001_task-A+B"
@@ -51,7 +92,7 @@ class DeepPrepScopeTests(unittest.TestCase):
             ({"bold_cifti": True, "bold_volume_res": 2}, "_space-MNI152NLin6Asym_res-02_desc-preproc_bold.nii.gz"),
         ):
             self.manifest["tool"]["options"] = options
-            plan = self.plan()
+            plan = self.plan(controls=suffix)
             self.assertEqual(plan["steps"], plan["units"][0]["steps"])
             self.assertCountEqual(plan["steps"][0]["expected_products"], anatomy + [coreg, stem + suffix])
             argv = plan["steps"][0]["command"]
@@ -92,7 +133,7 @@ class DeepPrepScopeTests(unittest.TestCase):
             with self.subTest(backend=backend):
                 profile = {"execution_backend": backend}
                 self.manifest["tool"]["runtime_profile"] = {"config": {"local": profile}}
-                plan = self.plan()
+                plan = self.plan(controls=backend)
                 step, = plan["steps"]
                 argv = step["command"]
                 flag = "-v"
@@ -205,7 +246,7 @@ class DeepPrepScopeTests(unittest.TestCase):
             }
             self.manifest["tool"]["runtime_profile"] = {"config": {"local": profile}}
             with self.subTest(enabled=enabled):
-                plan = self.plan()
+                plan = self.plan(controls=f"nextflow-{enabled}")
                 self.assertIsNone(plan["container_prep"])
                 shell = plan["steps"][0]["command"][-1]
                 self.assertIn(plan["output_data_root"], shell)
@@ -244,7 +285,7 @@ class DeepPrepScopeTests(unittest.TestCase):
     def test_command_labels_survive_both_backends(self):
         for mode in ("local", "slurm"):
             self.manifest["execution"]["mode"] = mode
-            step, = self.plan()["steps"]
+            step, = self.plan(controls=mode)["steps"]
             argv = step["command"]
             if mode == "slurm":
                 argv = shlex.split(argv[-1])
@@ -257,7 +298,7 @@ class DeepPrepScopeTests(unittest.TestCase):
         for mode in ("local", "slurm"):
             self.manifest["execution"]["mode"] = mode
             self.manifest["tool"]["options"] = {"bold_confounds": "0", "bold_skip_frame": 0}
-            command = self.plan()["steps"][0]["command"]
+            command = self.plan(controls=mode)["steps"][0]["command"]
             argv = shlex.split(command[-1]) if mode == "slurm" else command
             self.assertIn("--bold_sdc", argv)
             for option, value in (("--bold_confounds", "false"), ("--bold_skip_frame", "0")):
@@ -326,7 +367,7 @@ class DeepPrepScopeTests(unittest.TestCase):
         tool = self.manifest["tool"]
         tool["options"] = {"anat_only": True, "bold_sdc": "off"}
         tool["output"] = {"unit_dir_template": "{subject_id}-{task_id}"}
-        step, = self.plan("001\t\t\t\n")["steps"]
+        step, = self.plan("001\t\t\t\n", controls="anatomy")["steps"]
         self.assertEqual(step["unit_id"], "sub-001")
         self.assertEqual(step["command"][step["command"].index("--bold_sdc") + 1], "false")
         self.assertNotIn("--bold_task_type", step["command"])

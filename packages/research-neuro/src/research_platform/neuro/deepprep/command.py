@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import re
 import shlex
@@ -15,6 +14,7 @@ from research_platform.core.config import resolve_env_value
 from research_platform.core.runtime_plan import runtime_plan_units
 
 from .._container import apptainer_options, docker_command, mount_arguments
+from .._runtime_controls import pending_controls, publish_files, write_preview, write_runtime_plan as write_runtime_plan
 from .._runtime_files import check_preprocessing_outputs, completion_markers, output_path, runtime_directory
 from .scope import option_enabled, resolve_scope, runtime_units as _runtime_units_from_rows
 from .selection import inventory
@@ -189,10 +189,10 @@ def build_runtime_plan(
     check_preprocessing_outputs(
         plan, files=completion_markers(manifest, workspace_root), roots=directories, inputs=protected,
     )
+    controls = pending_controls(plan)
     for directory in directories:
         directory.mkdir(parents=True, exist_ok=True)
-    write_runtime_plan(plan, plan_path_obj)
-    write_command_script(plan, command_script_path_obj)
+    publish_files(controls)
     return plan
 
 
@@ -212,32 +212,8 @@ def _products(subject: str, bold: Sequence[Path], options: Mapping[str, Any]) ->
     return products
 
 
-def write_runtime_plan(plan: Mapping[str, Any], plan_path: str | Path) -> Path:
-    path = Path(plan_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
-    return path
-
-
 def write_command_script(plan: Mapping[str, Any], command_script_path: str | Path) -> Path:
-    path = Path(command_script_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lines = ["#!/usr/bin/env bash", "set -euo pipefail", ""]
-    container_prep = plan.get("container_prep")
-    if isinstance(container_prep, Mapping):
-        prep_command = container_prep.get("command")
-        if isinstance(prep_command, Sequence) and not isinstance(prep_command, (str, bytes)):
-            lines.append(" ".join(shlex.quote(str(part)) for part in prep_command))
-    for step in plan.get("steps", []):
-        command = step.get("command", []) if isinstance(step, Mapping) else []
-        if isinstance(command, Sequence) and not isinstance(command, (str, bytes)):
-            lines.append(" ".join(shlex.quote(str(part)) for part in command))
-    if len(lines) == 3:
-        lines.append("printf 'No DeepPrep units were selected.\\n' >&2")
-        lines.append("exit 1")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    path.chmod(0o755)
-    return path
+    return write_preview(plan, command_script_path, "deepprep")
 
 
 def _resolve_manifest_path(workspace_root: Path, value: Any) -> Path:

@@ -18,7 +18,16 @@ Each step declares `expected_products` relative to its `.feat` directory.
 Runtime planning requires that directory to be absent. Keep
 `overwrite.results: false`. Use a fresh run ID for existing results.
 An identical unlinked `.fsf` may be reused. Updating a different design
-requires `overwrite.design: true`. Neither setting permits replacing results.
+requires `overwrite.design: true` and fresh plan and preview paths. Retire
+any earlier plan referencing the same design before updating it. Neither
+setting permits replacing results.
+
+When the FEAT adapter builds a plan again, it requires byte-for-byte
+matches for the existing JSON plan, command preview and designs. The
+runner loads a saved plan without repeating those checks. Use a new
+run ID if any of these files has changed or is missing.
+See [runtime plan and command preview](../../packages/research-neuro/README.md#runtime-plan-and-command-preview)
+for file permissions and recovery limits.
 
 The runner can skip container preparation when a preparation marker
 exists. Check the actual image and expected FEAT outputs separately.

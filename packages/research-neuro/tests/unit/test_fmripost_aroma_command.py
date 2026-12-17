@@ -53,6 +53,62 @@ class AcquisitionTests(unittest.TestCase):
     def plan(self, **kwargs):
         return build_batch_runtime_plan(**(self.options | kwargs))
 
+    def test_direct_planning_skips_unused_rendering_and_still_rejects_orphans(self):
+        self.add("task-A")
+        with (
+            patch("research_platform.neuro._runtime_controls._json", side_effect=AssertionError),
+            patch("research_platform.neuro._runtime_controls._preview", side_effect=AssertionError),
+        ):
+            plan = self.plan()
+        self.assertTrue(Path(plan["steps"][0]["bids_filter_file"]).exists())
+        write_runtime_plan(plan, self.options["plan_path"])
+        with self.assertRaisesRegex(ValueError, "fresh"):
+            self.plan()
+
+    def test_control_conflict_precedes_filter_publication(self):
+        self.add("task-A")
+        self.output.mkdir()
+        self.options["command_script_path"].write_text("previous")
+        with self.assertRaises(ValueError):
+            self.plan()
+        self.assertFalse(self.filters.exists())
+
+    def test_control_competing_plan_blocks_managed_pair(self):
+        from research_platform.neuro.fmripost_aroma.adapter import FmripostAromaAdapter
+
+        self.add("task-A")
+        root = self.raw.parent
+        (root / "batch.tsv").write_text("subject_id\tsession_id\nsub-A\t\n")
+        manifest = {
+            "batch": {"path": "batch.tsv"},
+            "dataset": {"root": "raw", "derivative_root": str(self.der), "derivative_name": "fmriprep"},
+            "execution": {"mode": "local", "output_dir": "outputs", "work_dir": "work"},
+        }
+        link = os.link
+        plan = self.options["plan_path"]
+        script = self.options["command_script_path"]
+
+        def publish(source, target):
+            if target == plan:
+                plan.write_text("other")
+            link(source, target)
+
+        build = FmripostAromaAdapter().build_runtime_plan
+        args = dict(manifest=manifest, workspace_root=str(root), plan_path=str(plan), command_script_path=str(script))
+        with patch("os.link", side_effect=publish), self.assertRaises(FileExistsError):
+            build(**args)
+        self.assertEqual(plan.read_text(), "other")
+        self.assertFalse(script.exists())
+        self.assertFalse(list(self.filters.iterdir()))
+
+        plan.unlink()
+        step, = build(**args)["steps"]
+        missing = Path(step["bids_filter_file"])
+        missing.unlink()
+        with self.assertRaisesRegex(ValueError, "fresh"):
+            build(**args)
+        self.assertFalse(missing.exists())
+
     def test_minimum_products_follow_each_grouped_run_and_method(self):
         stems = []
         for run in ("01", "02"):

@@ -22,6 +22,17 @@ steps. If an older plan lacks a `unit_id` on any top-level workflow step
 or fails these checks, build a fresh plan in a new run and review it
 against the intended inputs.
 
+Choose fresh JSON plan and command preview paths. When an adapter builds
+a plan again, it requires byte-for-byte matches for the existing pair.
+Each referenced fMRIPost-AROMA BIDS filter must be a regular file with
+one link and match the generated JSON exactly. The adapter accepts the
+current sorted key order and the earlier insertion order.
+
+The runners load saved plans without repeating these checks. If a
+control or filter is missing or differs, preserve the old evidence and
+choose a new run ID. See [runtime plan and command preview](../../packages/research-neuro/README.md#runtime-plan-and-command-preview)
+for file permissions and recovery limits.
+
 Review each step's `expected_products`, a minimum list of filenames
 relative to its `output_dir`. Runtime planning requires fresh product
 paths and real parent directories. If a target exists, preserve it and

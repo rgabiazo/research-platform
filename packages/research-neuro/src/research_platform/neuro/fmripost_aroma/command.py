@@ -2,20 +2,18 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
 import json
-import os
 from pathlib import Path
 import re
 import shlex
 import stat
-import tempfile
 from typing import Any, Mapping, Sequence
 
 from research_platform.core import container_runtime as cache
 from research_platform.core.runtime_plan import execute_runtime_plan as execute_runtime_plan, runtime_plan_units
 
 from .._container import apptainer_options, docker_command, mount_arguments
+from .._runtime_controls import pending_controls, publish_files, write_preview, write_runtime_plan as write_runtime_plan
 from .._runtime_files import check_preprocessing_outputs, output_path, runtime_directory
 from .inventory import DerivativeRun
 from .selection import (
@@ -114,6 +112,7 @@ def build_batch_runtime_plan(
     container_image_name: str | None = None,
     batch_path: Path | None = None,
     completion_markers: Sequence[Path] = (),
+    _publish_controls: bool = False,
 ) -> dict[str, Any]:
     raw_root_path = Path(raw_bids_root).resolve()
     derivative_root_path = Path(derivative_root).resolve()
@@ -269,9 +268,15 @@ def build_batch_runtime_plan(
         plan, files=[*filters, *completion_markers], roots=directories, inputs=protected,
     )
     pending = _pending_filters(selected_steps)
+    if _publish_controls or plan_path_obj.exists() or command_script_path_obj.exists():
+        controls = pending_controls(plan)
+        if pending and not controls:
+            raise ValueError("A BIDS filter is missing from an existing plan. Use fresh plan and command script paths.")
+        if _publish_controls:
+            pending.update(controls)
     for directory in directories:
         directory.mkdir(parents=True, exist_ok=True)
-    _publish_filters(filter_root, pending)
+    publish_files(pending)
     return plan
 
 
@@ -291,7 +296,7 @@ def _products(runs: Sequence[DerivativeRun], method: str | None) -> list[str]:
     return products
 
 
-def _pending_filters(steps: Sequence[Mapping[str, Any]]) -> dict[Path, bytes]:
+def _pending_filters(steps: Sequence[Mapping[str, Any]]) -> dict[Path, tuple[bytes, int]]:
     pending = {}
     for step in steps:
         path = Path(step["bids_filter_file"])
@@ -300,7 +305,7 @@ def _pending_filters(steps: Sequence[Mapping[str, Any]]) -> dict[Path, bytes]:
         try:
             info = path.lstat()
         except FileNotFoundError:
-            pending[path] = rendered
+            pending[path] = (rendered, 0o600)
             continue
         # Accept exact bytes from this writer or the previous insertion-order writer.
         if (
@@ -312,54 +317,8 @@ def _pending_filters(steps: Sequence[Mapping[str, Any]]) -> dict[Path, bytes]:
     return pending
 
 
-def _publish_filters(root: Path, pending: Mapping[Path, bytes]) -> None:
-    if not pending:
-        return
-    root.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=root) as scratch:
-        staged = {path: Path(scratch) / path.name for path in pending}
-        for path, source in staged.items():
-            source.write_bytes(pending[path])
-            source.chmod(0o600)
-        # The private links identify our files even if a link call is interrupted.
-        try:
-            for path, source in staged.items():
-                os.link(source, path)
-            for path, source in staged.items():
-                if not os.path.samestat(source.lstat(), path.lstat()):
-                    raise ValueError(f"Filter changed during publication. Check the output directory: {path}")
-        except BaseException:
-            for path, source in staged.items():
-                with suppress(FileNotFoundError):
-                    if os.path.samestat(source.lstat(), path.lstat()):
-                        path.unlink()
-            raise
-
-
-def write_runtime_plan(plan: Mapping[str, Any], plan_path: str | Path) -> Path:
-    path = Path(plan_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
-    return path
-
-
 def write_command_script(plan: Mapping[str, Any], command_script_path: str | Path) -> Path:
-    path = Path(command_script_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lines = ["#!/usr/bin/env bash", "set -euo pipefail", ""]
-    container_prep = plan.get("container_prep")
-    if isinstance(container_prep, Mapping):
-        prep_command = container_prep.get("command")
-        if isinstance(prep_command, Sequence):
-            lines.append(" ".join(shlex.quote(str(part)) for part in prep_command))
-    for step in plan.get("steps", []):
-        lines.append(" ".join(shlex.quote(part) for part in step["command"]))
-    if len(lines) == 3:
-        lines.append("printf 'No derivative-backed runs were selected.\\n' >&2")
-        lines.append("exit 1")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    path.chmod(0o755)
-    return path
+    return write_preview(plan, command_script_path, "fmripost_aroma")
 
 
 def _resolve_templateflow_home(plan_path: Path, override: str | Path | None) -> Path:
