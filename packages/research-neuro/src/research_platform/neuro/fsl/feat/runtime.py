@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -223,6 +224,7 @@ def build_runtime_plan(
             "output_dir": str(out_dir),
             "expected_products": _products(model, waves, runtime_environment["FSLOUTPUTTYPE"]),
             "fsf_path": str(fsf_path),
+            "unit_control": {"path": str(fsf_path), "sha256": sha256(fsf_text.encode()).hexdigest()},
             "command": command,
             environment_key: runtime_environment,
             "preflight": preflight_message,

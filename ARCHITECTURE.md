@@ -228,8 +228,11 @@ publication.
 The extension mechanisms are adapters and configuration: BIDS tool adapters for
 preprocessing and analysis tools, MVPA pattern-source adapters, ROI build and
 extraction backends, and HPC target and profile entries. A new tool is added by
-implementing an adapter contract, and a new cluster by adding a target entry,
-not by editing orchestration code.
+implementing an adapter contract and a new cluster by adding a target entry.
+Managed BIDS runners require registration in the corresponding Core tool
+registry. They verify the manifest's adapter reference before loading the
+registered implementation. Neuro supplies command and unit control digests.
+Core binds the published plan to the run on the execution host.
 
 No cloud execution backend, arbitrary backend interchangeability, or arbitrary
 third-party plugin system is currently supported.

@@ -7,7 +7,7 @@
 
 This directory provides generic BIDS analysis orchestration. The current
 implemented path is first-level FSL FEAT: the pipeline loads a reviewed run
-manifest, asks the configured adapter to build a runtime plan, fans out plan
+manifest, asks the registered adapter to build a runtime plan, fans out plan
 units, and aggregates completion markers.
 
 Before execution, each FEAT unit must match its steps, count and planned
@@ -17,15 +17,23 @@ run and review it against the intended inputs.
 Each step declares `expected_products` relative to its `.feat` directory.
 Runtime planning requires that directory to be absent. Keep
 `overwrite.results: false`. Use a fresh run ID for existing results.
-An identical unlinked `.fsf` may be reused. Updating a different design
+In direct adapter calls, an identical unlinked `.fsf` may be reused. Updating a different design
 requires `overwrite.design: true` and fresh plan and preview paths. Retire
 any earlier plan referencing the same design before updating it. Neither
 setting permits replacing results.
 
-When the FEAT adapter builds a plan again, it requires byte-for-byte
-matches for the existing JSON plan, command preview and designs. The
-runner loads a saved plan without repeating those checks. Use a new
-run ID if any of these files has changed or is missing.
+Start the managed runner with empty `outputs/`. It records
+`runtime-review.json` beside the run manifest and checks the batch,
+JSON plan, executable command preview and selected designs before use
+and before writing success markers. Dry runs permit only `--plan-only`.
+Even on a dry run, this action can write the plan, preview, designs and
+review without running FEAT or writing a success marker. Leave
+`--aggregate-only` to Snakemake, which supplies the unit dependencies.
+Invoked directly, it can write a completion marker without running units
+or checking their success.
+
+Keep the review and controls together. Preserve incomplete or older
+runs and choose a fresh run ID for changes.
 See [runtime plan and command preview](../../packages/research-neuro/README.md#runtime-plan-and-command-preview)
 for file permissions and recovery limits.
 

@@ -1365,9 +1365,8 @@ With no active selectors, the plan uses the original project TSV. In either
 case `batch.source_sha256` covers the bytes of the TSV named by `batch.path`.
 FEAT checks this digest and the row count before building its runtime plan.
 Replan under a new workflow run ID after any batch edit, including row
-reordering. Older manifests check each value only when present. A row count
-alone cannot detect substitutions or reordering. Replan runs without a
-digest to bind the TSV. The digest excludes images, timings and confounds.
+reordering. Managed runs require both values. The digest excludes images,
+timings and confounds.
 
 For `rp batch discover analysis bids` and `rp hpc verify data`, use `--run-id`
 for the BIDS run label. In a project with both workflows, use
@@ -1544,7 +1543,12 @@ When a run has no session label, omit the `ses-*` segment rather than creating a
 Choose a **fresh result destination** for every active FEAT run. Even
 an empty or apparently complete `.feat` directory blocks runtime planning.
 Keep `overwrite.results: false`. Use a new run ID to preserve previous
-results. An identical generated `.fsf` can stay in place. To revise a
+results. Start the managed workflow with empty `outputs/`. It saves
+`runtime-review.json` beside the manifest. Keep it with the plan, executable
+command preview and designs. If any are missing or changed, preserve the
+old run and replan with a new ID.
+
+In direct adapter calls an identical generated `.fsf` can stay in place. To revise a
 different design at the same location, explicitly set `overwrite.design: true`
 in the stage and review the new file. Both switches take YAML booleans
 and default to false. Keep generated files unlinked and use stable directories

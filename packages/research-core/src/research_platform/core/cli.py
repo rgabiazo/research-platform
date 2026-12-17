@@ -135,6 +135,7 @@ from .hpc_projects import (
     selected_sync_entries,
 )
 from . import bids_batches, bids_run, manifests, notebook_submit, remote_run
+from .bids_run import _snakemake_core_args as _snakemake_core_args, _snakemake_resource_args as _snakemake_resource_args
 from .manifests import filter_manifest_rows, normalize_filter_values
 from .paths import dataset_path, ensure_dir, pipeline_path, project_path, run_path, to_workspace_relative, workspace_paths
 from .publish_back import build_publish_back_plan, build_publish_back_scaffold
@@ -12154,9 +12155,6 @@ def _plan_bids_run(
     if selectors:
         context = _render_filtered_bids_batch(context, run_root_path, rows, selectors)
     profile_name = context["preprocessing"]["local_profile"] if mode in {"plan", "local"} else context["preprocessing"]["slurm_profile"]
-    profile_path = context["pipeline_root"] / "profiles" / profile_name
-    snakefile_path = context["pipeline_root"] / "workflow" / "Snakefile"
-    pipeline_defaults_path = context["pipeline_root"] / "config" / "defaults.yaml"
     runtime_metadata = _resolve_bids_runtime_metadata(context=context, output_dir=output_dir)
     selection = _single_value_bids_selectors(selectors)
     bids_filter_root = output_dir / "bids-filters"
@@ -12174,35 +12172,14 @@ def _plan_bids_run(
     resources = _resolve_run_resources(context=context, workload=_run_resource_workload_key("preprocess", "bids"), mode=mode)
     batch = _manifest_batch_block(context, slurm_run_paths=slurm_run_paths)
 
-    command = [
-        "snakemake",
-        "--snakefile",
-        to_workspace_relative(snakefile_path, context["workspace_root"]),
-        "--directory",
-        work_dir_value,
-        "--configfile",
-        to_workspace_relative(pipeline_defaults_path, context["workspace_root"]),
-        "--profile",
-        to_workspace_relative(profile_path, context["workspace_root"]),
-        "--config",
-        f"run_manifest={manifest_path_value}",
-        f"batch_manifest={batch['path']}",
-        f"dataset_root={execution_paths['dataset_root']}",
-        f"input_derivative_root={execution_paths['input_derivative_root']}",
-        f"run_output_root={output_dir_value}",
-        f"tool={context['preprocessing']['tool']}",
-    ]
-    command.extend(_snakemake_core_args(resources=resources))
-    command.extend(
-        _snakemake_resource_args(
-            rule_name=runtime_metadata.get("execution_rule_name", runtime_metadata["rule_name"]),
-            resources=resources,
-            slurm_time=context.get("compute", {}).get("slurm", {}).get("time"),
-        )
+    command = bids_run.workflow_command(
+        pipeline=to_workspace_relative(context["pipeline_root"], context["workspace_root"]),
+        profile=profile_name, metadata=runtime_metadata, work=work_dir_value, output=output_dir_value,
+        manifest=manifest_path_value, batch=batch["path"], dataset=execution_paths["dataset_root"],
+        derivative=execution_paths["input_derivative_root"], tool=context["preprocessing"]["tool"],
+        resources=resources, dry=args.dry_run or mode == "plan",
+        slurm_time=context.get("compute", {}).get("slurm", {}).get("time"),
     )
-    if args.dry_run or mode == "plan":
-        command.append("--dry-run")
-    command.extend(["--", runtime_metadata["workflow_target"]])
 
     manifest: dict[str, Any] = {
         "run_id": run_id,
@@ -12305,9 +12282,6 @@ def _plan_bids_analysis_run(
     if any(selection.values()):
         context = _render_filtered_bids_batch(context, run_root_path, selected_rows, selection)
     profile_name = context["analysis"]["local_profile"] if mode in {"plan", "local"} else context["analysis"]["slurm_profile"]
-    profile_path = context["pipeline_root"] / "profiles" / profile_name
-    snakefile_path = context["pipeline_root"] / "workflow" / "Snakefile"
-    pipeline_defaults_path = context["pipeline_root"] / "config" / "defaults.yaml"
     runtime_metadata = _resolve_bids_runtime_metadata(context=context, output_dir=output_dir)
     execution_paths = _resolve_bids_execution_paths(context=context, mode=mode)
     slurm_run_paths = _resolve_slurm_run_paths(context=context, run_id=run_id) if mode == "slurm" else None
@@ -12322,35 +12296,14 @@ def _plan_bids_analysis_run(
     resources = _resolve_run_resources(context=context, workload=_run_resource_workload_key("analysis", "bids"), mode=mode)
     batch = _manifest_batch_block(context, slurm_run_paths=slurm_run_paths)
 
-    command = [
-        "snakemake",
-        "--snakefile",
-        to_workspace_relative(snakefile_path, context["workspace_root"]),
-        "--directory",
-        work_dir_value,
-        "--configfile",
-        to_workspace_relative(pipeline_defaults_path, context["workspace_root"]),
-        "--profile",
-        to_workspace_relative(profile_path, context["workspace_root"]),
-        "--config",
-        f"run_manifest={manifest_path_value}",
-        f"batch_manifest={batch['path']}",
-        f"dataset_root={execution_paths['dataset_root']}",
-        f"input_derivative_root={execution_paths['input_derivative_root']}",
-        f"run_output_root={output_dir_value}",
-        f"tool={context['analysis_tool_name']}",
-    ]
-    command.extend(_snakemake_core_args(resources=resources))
-    command.extend(
-        _snakemake_resource_args(
-            rule_name=runtime_metadata.get("execution_rule_name", runtime_metadata["rule_name"]),
-            resources=resources,
-            slurm_time=context.get("compute", {}).get("slurm", {}).get("time"),
-        )
+    command = bids_run.workflow_command(
+        pipeline=to_workspace_relative(context["pipeline_root"], context["workspace_root"]),
+        profile=profile_name, metadata=runtime_metadata, work=work_dir_value, output=output_dir_value,
+        manifest=manifest_path_value, batch=batch["path"], dataset=execution_paths["dataset_root"],
+        derivative=execution_paths["input_derivative_root"], tool=context["analysis_tool_name"],
+        resources=resources, dry=args.dry_run or mode == "plan",
+        slurm_time=context.get("compute", {}).get("slurm", {}).get("time"),
     )
-    if args.dry_run or mode == "plan":
-        command.append("--dry-run")
-    command.extend(["--", runtime_metadata["workflow_target"]])
 
     manifest: dict[str, Any] = {
         "run_id": run_id,
@@ -15114,71 +15067,6 @@ def _run_resource_workload_key(action: str, target: str) -> str:
         ("evaluate", "model"): "tabular_evaluate_model",
     }
     return mapping[(action, target)]
-
-
-def _snakemake_resource_args(*, rule_name: str, resources: dict[str, Any], slurm_time: Any = None) -> list[str]:
-    mem_mb = int(resources["ram_gb"]) * 1024
-    threads = int(resources.get("threads", resources["cpus"]))
-    cpus_per_task = int(resources["cpus"])
-    resource_args = [
-        "--set-threads",
-        f"{rule_name}={threads}",
-        "--set-resources",
-        f"{rule_name}:mem_mb={mem_mb}",
-        f"{rule_name}:cpus_per_task={cpus_per_task}",
-    ]
-    runtime_value = _slurm_time_to_snakemake_runtime(slurm_time)
-    if runtime_value is not None:
-        resource_args.append(f"{rule_name}:runtime={runtime_value}")
-    return resource_args
-
-
-def _snakemake_core_args(*, resources: dict[str, Any]) -> list[str]:
-    threads = int(resources.get("threads", resources["cpus"]))
-    n_jobs = int(resources.get("n_jobs", 1))
-    return ["--cores", str(max(1, threads * n_jobs))]
-
-
-def _slurm_time_to_snakemake_runtime(value: Any) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-
-    days = 0
-    time_text = text
-    if "-" in time_text:
-        day_text, time_text = time_text.split("-", 1)
-        if not re.fullmatch(r"\d+", day_text):
-            return None
-        days = int(day_text)
-
-    hours = 0
-    minutes = 0
-    seconds = 0
-    parts = time_text.split(":")
-    if len(parts) == 3 and all(re.fullmatch(r"\d+", part) for part in parts):
-        hours, minutes, seconds = (int(part) for part in parts)
-    elif len(parts) == 2 and all(re.fullmatch(r"\d+", part) for part in parts):
-        hours, minutes = (int(part) for part in parts)
-    elif len(parts) == 1 and re.fullmatch(r"\d+", parts[0]):
-        minutes = int(parts[0])
-    else:
-        return None
-
-    duration_parts: list[str] = []
-    if days:
-        duration_parts.append(f"{days}d")
-    if hours:
-        duration_parts.append(f"{hours}h")
-    if minutes:
-        duration_parts.append(f"{minutes}m")
-    if seconds:
-        duration_parts.append(f"{seconds}s")
-    if not duration_parts:
-        duration_parts.append("1m")
-    return "".join(duration_parts)
 
 
 def _resolve_reference_path(workspace_root: Path, value: str) -> Path:

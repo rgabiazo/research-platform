@@ -125,6 +125,32 @@ class FeatRuntimeBackendTests(unittest.TestCase):
             build_runtime_plan(**args)
         self.assertFalse(design.exists())
 
+    def test_control_digest_comes_from_rendered_fsf_before_publication(self):
+        import os
+
+        args, _, design = self.timing_batch()
+        link = os.link
+        expected = {}
+
+        def change_after_publication(source, target):
+            link(source, target)
+            if target == Path(args["plan_path"]):
+                expected["sha256"] = sha256(design.read_bytes()).hexdigest()
+                design.write_bytes(b"changed")
+
+        with (
+            mock.patch("os.link", side_effect=change_after_publication),
+            mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "ok")),
+            mock.patch("subprocess.run", side_effect=AssertionError),
+            mock.patch("subprocess.Popen", side_effect=AssertionError),
+        ):
+            plan = build_runtime_plan(**args)
+        control = plan["steps"][0]["unit_control"]
+        self.assertEqual(control, {"path": str(design), "sha256": expected["sha256"]})
+        self.assertNotEqual(control["sha256"], sha256(design.read_bytes()).hexdigest())
+        script = Path(args["command_script_path"])
+        self.assertEqual(plan["command_script_sha256"], sha256(script.read_bytes()).hexdigest())
+
     def test_control_second_write_failure_preserves_any_competing_preview(self):
         import os
 

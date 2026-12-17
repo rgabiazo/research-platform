@@ -1,8 +1,10 @@
-"""Review the BIDS-specific inputs and options of a SLURM run."""
+"""Build BIDS workflow commands and review SLURM run inputs."""
 
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
+import re
+from typing import Any
 
 from research_platform.hpc.remote import resolve_remote_run_root
 
@@ -11,6 +13,90 @@ from .paths import project_path
 from .remote_run import _check_directory
 from .run_lifecycle import RunLifecycleError
 from .tool_adapters import load_registered_bids_tool_adapter, registered_bids_tools
+
+
+def workflow_command(
+    *, pipeline: str, profile: str, metadata: dict, work: str, output: str, manifest: str, batch: str,
+    dataset: str, derivative: str, tool: str, resources: dict, dry: bool, slurm_time: Any = None,
+) -> list[str]:
+    """Build the Snakemake argv shared by planning and runtime verification."""
+    rule = metadata.get("execution_rule_name", metadata["rule_name"])
+    return [
+        "snakemake", "--snakefile", f"{pipeline}/workflow/Snakefile",
+        "--directory", work, "--configfile", f"{pipeline}/config/defaults.yaml",
+        "--profile", f"{pipeline}/profiles/{profile}", "--config",
+        f"run_manifest={manifest}", f"batch_manifest={batch}", f"dataset_root={dataset}",
+        f"input_derivative_root={derivative}", f"run_output_root={output}", f"tool={tool}",
+        *_snakemake_core_args(resources=resources),
+        *_snakemake_resource_args(rule_name=rule, resources=resources, slurm_time=slurm_time),
+        *(["--dry-run"] if dry else []), "--", metadata["workflow_target"],
+    ]
+
+
+def _snakemake_resource_args(*, rule_name: str, resources: dict[str, Any], slurm_time: Any = None) -> list[str]:
+    mem_mb = int(resources["ram_gb"]) * 1024
+    threads = int(resources.get("threads", resources["cpus"]))
+    cpus_per_task = int(resources["cpus"])
+    resource_args = [
+        "--set-threads",
+        f"{rule_name}={threads}",
+        "--set-resources",
+        f"{rule_name}:mem_mb={mem_mb}",
+        f"{rule_name}:cpus_per_task={cpus_per_task}",
+    ]
+    runtime_value = _slurm_time_to_snakemake_runtime(slurm_time)
+    if runtime_value is not None:
+        resource_args.append(f"{rule_name}:runtime={runtime_value}")
+    return resource_args
+
+
+def _snakemake_core_args(*, resources: dict[str, Any]) -> list[str]:
+    threads = int(resources.get("threads", resources["cpus"]))
+    n_jobs = int(resources.get("n_jobs", 1))
+    return ["--cores", str(max(1, threads * n_jobs))]
+
+
+def _slurm_time_to_snakemake_runtime(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+
+    days = 0
+    time_text = text
+    if "-" in time_text:
+        day_text, time_text = time_text.split("-", 1)
+        if not re.fullmatch(r"\d+", day_text):
+            return None
+        days = int(day_text)
+
+    hours = 0
+    minutes = 0
+    seconds = 0
+    parts = time_text.split(":")
+    if len(parts) == 3 and all(re.fullmatch(r"\d+", part) for part in parts):
+        hours, minutes, seconds = (int(part) for part in parts)
+    elif len(parts) == 2 and all(re.fullmatch(r"\d+", part) for part in parts):
+        hours, minutes = (int(part) for part in parts)
+    elif len(parts) == 1 and re.fullmatch(r"\d+", parts[0]):
+        minutes = int(parts[0])
+    else:
+        return None
+
+    duration_parts: list[str] = []
+    if days:
+        duration_parts.append(f"{days}d")
+    if hours:
+        duration_parts.append(f"{hours}h")
+    if minutes:
+        duration_parts.append(f"{minutes}m")
+    if seconds:
+        duration_parts.append(f"{seconds}s")
+    if not duration_parts:
+        duration_parts.append("1m")
+    return "".join(duration_parts)
+
 
 
 def check_scope(adapter, rows, selectors, tool, *, filters=None) -> str | None:

@@ -215,18 +215,18 @@ def _directory(path: Path, *, create: bool, allow_legacy: bool = False) -> Itera
         os.close(directory)
 
 
-def _read_file(directory: int, name: str) -> tuple[os.stat_result, bytes]:
+def _read_file(directory: int, name: str, *, label: str = "BIDS batch") -> tuple[os.stat_result, bytes]:
     entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
     if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
-        raise BatchError("Expected a regular BIDS batch file with no symbolic or extra hard links.")
+        raise BatchError(f"Expected a regular {label} file with no symbolic or extra hard links.")
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as handle:
         if not os.path.samestat(entry, os.fstat(fd)):
-            raise BatchError("BIDS batch changed while opening.")
+            raise BatchError(f"{label} changed while opening.")
         data = handle.read()
         current = os.stat(name, dir_fd=directory, follow_symlinks=False)
         if not os.path.samestat(entry, current) or entry.st_ctime_ns != current.st_ctime_ns or current.st_nlink != 1:
-            raise BatchError("BIDS batch changed while reading.")
+            raise BatchError(f"{label} changed while reading.")
         return current, data
 
 

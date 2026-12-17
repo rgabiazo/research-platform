@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -221,6 +222,7 @@ def build_batch_runtime_plan(
                 "matched_runs": [run.to_dict() for run in grouped_runs],
                 "bids_filter": filter_payload,
                 "bids_filter_file": str(filter_path),
+                "unit_control": {"path": str(filter_path), "sha256": sha256(_filter_bytes(filter_payload)).hexdigest()},
                 "output_dir": str(output_data_root),
                 "expected_products": _products(grouped_runs, resolved_tool_options["denoising_method"]),
                 "work_dir": str(step_work_root),
@@ -269,7 +271,7 @@ def build_batch_runtime_plan(
     )
     pending = _pending_filters(selected_steps)
     if _publish_controls or plan_path_obj.exists() or command_script_path_obj.exists():
-        controls = pending_controls(plan)
+        controls = pending_controls(plan, bind_preview=_publish_controls)
         if pending and not controls:
             raise ValueError("A BIDS filter is missing from an existing plan. Use fresh plan and command script paths.")
         if _publish_controls:
@@ -296,12 +298,16 @@ def _products(runs: Sequence[DerivativeRun], method: str | None) -> list[str]:
     return products
 
 
+def _filter_bytes(payload: Mapping[str, Any]) -> bytes:
+    return (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode()
+
+
 def _pending_filters(steps: Sequence[Mapping[str, Any]]) -> dict[Path, tuple[bytes, int]]:
     pending = {}
     for step in steps:
         path = Path(step["bids_filter_file"])
         payload = step["bids_filter"]
-        rendered = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode()
+        rendered = _filter_bytes(payload)
         try:
             info = path.lstat()
         except FileNotFoundError:

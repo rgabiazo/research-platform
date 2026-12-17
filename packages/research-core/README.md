@@ -145,6 +145,26 @@ steps. Marker paths must match the tool and unit under
 unit selection. These checks establish internal consistency only. Review
 the plan against the intended manifest and inputs before use.
 
+Managed BIDS pipeline scripts also require a registered adapter, the
+run manifest, the batch it names and an empty `outputs/` at first use.
+Run SLURM plans in the projected workspace with the staged `submit.sbatch`.
+For a remote run outside the workspace, supply its exact `--plan-path`
+to `--plan-only`. Dry runs permit only `--plan-only`.
+
+The first invocation creates `runtime-review.json` beside the manifest.
+Even on a dry run, `--plan-only` can write that review, the plan, command
+preview and tool files such as designs or filters. It launches no workflow
+commands and writes no success marker. Leave `--aggregate-only` to
+Snakemake, which supplies the dependencies. Invoked directly, it can
+write a completion marker without running units or checking their success.
+
+Subsequent invocations check the manifest, batch digest, plan, executable
+preview and selected unit controls. Planning and aggregation check all
+units. Leave files unlinked. For missing, changed or older controls,
+preserve the run and plan with a fresh ID. These checks assume a trusted
+initial run, stable directories and one writer. They do not verify image
+or input data identity, marker freshness or scientific outputs.
+
 Core checks the full sequence of commands and explicit environment overrides
 for each call to `execute_runtime_plan_steps` before starting a process.
 Each command inherits the process environment at launch. Execution stops
@@ -160,8 +180,9 @@ The bounded contracts are exercised by:
 - [`test_tabular_output_transaction.py`](tests/unit/test_tabular_output_transaction.py);
 - [`test_tabular_transaction_review_regressions.py`](tests/unit/test_tabular_transaction_review_regressions.py);
 - [`test_cli.py`](tests/unit/test_cli.py);
-- [`test_runtime_plan.py`](tests/unit/test_runtime_plan.py) and
-  [`test_runtime_plan_identity.py`](tests/unit/test_runtime_plan_identity.py).
+- [`test_runtime_plan.py`](tests/unit/test_runtime_plan.py),
+  [`test_runtime_plan_identity.py`](tests/unit/test_runtime_plan_identity.py) and
+  [`test_runtime_runner.py`](tests/unit/test_runtime_runner.py).
 
 ## Limitations
 

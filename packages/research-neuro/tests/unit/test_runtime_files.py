@@ -134,3 +134,21 @@ class RuntimeControlTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 deepprep.write_runtime_plan(plan, self.root / path)
         self.assertFalse(list(self.root.iterdir()))
+
+    def test_aroma_direct_plan_and_preview_remain_reusable(self):
+        raw = self.root / "raw"
+        derivative = self.root / "derivative"
+        for root, suffix in ((raw, ""), (derivative, "_space-MNI152NLin6Asym_res-2_desc-preproc")):
+            folder = root / "sub-A/func"
+            folder.mkdir(parents=True)
+            (folder / f"sub-A_task-rest{suffix}_bold.nii.gz").touch()
+        settings = dict(
+            raw_bids_root=raw, derivative_root=derivative, derivative_name="fmriprep",
+            batch_rows=[{"subject_id": "sub-A"}], output_root=self.root / "outputs",
+            work_root=self.root / "work", templateflow_home=self.root / "templates",
+            plan_path=self.root / "plan.json", command_script_path=self.root / "run.sh",
+        )
+        plan = fmripost_aroma.build_batch_runtime_plan(**settings)
+        fmripost_aroma.write_runtime_plan(plan, settings["plan_path"])
+        fmripost_aroma.write_command_script(plan, settings["command_script_path"])
+        self.assertEqual(fmripost_aroma.build_batch_runtime_plan(**settings), plan)

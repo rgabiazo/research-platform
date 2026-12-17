@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, suppress
-import json
+from hashlib import sha256
 import os
 from pathlib import Path
 import shlex
@@ -11,7 +11,7 @@ import stat
 import tempfile
 from typing import Any, Iterable, Mapping
 
-from research_platform.core.runtime_plan import _checked_step, _is_sequence
+from research_platform.core.runtime_plan import _checked_step, _is_sequence, _runtime_plan_bytes as _json
 
 from ._container import ENV_NAME
 from ._runtime_files import output_path, reserve_targets, runtime_directory
@@ -43,10 +43,6 @@ def _preview(plan: Mapping[str, Any], tool: str) -> bytes:
     return ("\n".join(lines) + "\n").encode()
 
 
-def _json(plan: Mapping[str, Any]) -> bytes:
-    return (json.dumps(plan, indent=2) + "\n").encode()
-
-
 def _matches(path: Path, data: bytes, mode: int) -> bool:
     try:
         info = path.lstat()
@@ -64,11 +60,14 @@ def _matches(path: Path, data: bytes, mode: int) -> bool:
     return True
 
 
-def pending_controls(plan: Mapping[str, Any]) -> dict[Path, tuple[bytes, int]]:
+def pending_controls(plan: dict[str, Any], *, bind_preview: bool = True) -> dict[Path, tuple[bytes, int]]:
     """Called after the builder has reserved both paths against every input and output."""
     script = Path(plan["command_script"])
     path = Path(plan["plan_path"])
-    controls = {script: (_preview(plan, plan["tool"]), 0o700), path: (_json(plan), 0o600)}
+    preview = _preview(plan, plan["tool"])
+    if bind_preview:
+        plan["command_script_sha256"] = sha256(preview).hexdigest()
+    controls = {script: (preview, 0o700), path: (_json(plan), 0o600)}
     present = [_matches(dest, *content) for dest, content in controls.items()]
     if all(present):
         return {}

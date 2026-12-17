@@ -14,11 +14,19 @@ import unicodedata
 
 
 def load_runtime_plan(path: str | Path) -> dict[str, Any]:
+    return _parse_runtime_plan(Path(path).read_bytes())
+
+
+def _runtime_plan_bytes(plan: Mapping[str, Any]) -> bytes:
+    return (json.dumps(plan, indent=2, allow_nan=False) + "\n").encode()
+
+
+def _parse_runtime_plan(raw: bytes) -> dict[str, Any]:
     from .config import _configuration_float, _unique_json_mapping
 
     try:
         plan = json.loads(
-            Path(path).read_text(encoding="utf-8"),
+            raw.decode("utf-8"),
             object_pairs_hook=_unique_json_mapping,
             parse_float=_configuration_float,
             parse_constant=_configuration_float,
@@ -298,6 +306,7 @@ def write_runtime_plan_marker(
     unit_id: str | None = None,
     step_count: int | None = None,
     unit_count: int | None = None,
+    exclusive: bool = False,
 ) -> Path:
     marker_path = Path(path)
     marker_path.parent.mkdir(parents=True, exist_ok=True)
@@ -308,7 +317,8 @@ def write_runtime_plan_marker(
         lines.append(f"steps={step_count}")
     if unit_count is not None:
         lines.append(f"units={unit_count}")
-    marker_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    with marker_path.open("x" if exclusive else "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + ("\n" if lines else ""))
     return marker_path
 
 

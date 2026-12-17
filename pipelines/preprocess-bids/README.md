@@ -7,7 +7,7 @@
 
 This pipeline coordinates adapter-driven BIDS preprocessing. Its Snakemake
 workflow loads a reviewed run manifest, delegates runtime-plan construction to
-the selected adapter, fans out plan units, and aggregates completion markers.
+the registered adapter, fans out plan units, and aggregates completion markers.
 It does not own tool-specific scientific or command semantics:
 
 - `research-core` owns generic manifests and orchestration contracts;
@@ -28,9 +28,18 @@ Each referenced fMRIPost-AROMA BIDS filter must be a regular file with
 one link and match the generated JSON exactly. The adapter accepts the
 current sorted key order and the earlier insertion order.
 
-The runners load saved plans without repeating these checks. If a
-control or filter is missing or differs, preserve the old evidence and
-choose a new run ID. See [runtime plan and command preview](../../packages/research-neuro/README.md#runtime-plan-and-command-preview)
+Start the managed runner with empty `outputs/`. It records
+`runtime-review.json` beside the run manifest and checks the batch,
+plan, executable preview and selected filters before use and before
+writing success markers. Dry runs permit only `--plan-only`. Even on
+a dry run, this action can write the plan, preview, filters and review
+without running preprocessing or writing a success marker. Leave
+`--aggregate-only` to Snakemake, which supplies the unit dependencies.
+Invoked directly, it can write a completion marker without running units
+or checking their success.
+
+For missing, changed or older controls, preserve the run and choose a
+fresh ID. See [runtime plan and command preview](../../packages/research-neuro/README.md#runtime-plan-and-command-preview)
 for file permissions and recovery limits.
 
 Review each step's `expected_products`, a minimum list of filenames

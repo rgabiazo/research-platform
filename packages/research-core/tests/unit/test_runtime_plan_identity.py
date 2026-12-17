@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -10,7 +9,6 @@ import tempfile
 import unittest
 from unittest import mock
 
-WORKSPACE = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from research_platform.core.runtime_plan import (
@@ -193,11 +191,8 @@ class RuntimePlanIdentityTests(unittest.TestCase):
                 load_runtime_plan(self.path)
 
     def test_preprocess_dispatch_checks_all_units_once_before_running_in_unit_order(self):
-        path = WORKSPACE / "pipelines/preprocess-bids/scripts/run_bids_preprocess.py"
-        spec = importlib.util.spec_from_file_location("preprocess_runner", path)
-        runner = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(runner)
-        dispatch = runner._execute_runtime_plan_steps
+        from research_platform.core.runtime_runner import _execute_preprocessing as dispatch
+
         plan = self.plan()
         plan["container_prep"] = None
         self.assertNotEqual(dispatch(plan | {"units": [], "steps": []}, cwd=self.root), 0)

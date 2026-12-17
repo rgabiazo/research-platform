@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from research_platform.core.bids_batches import read_runtime_table
+from research_platform.core.bids_batches import read_runtime_table, select_preprocessing_rows
 from research_platform.utils.text import optional_text as _optional_text
 
 from .._runtime_files import completion_markers
@@ -227,6 +227,7 @@ class FmripostAromaAdapter:
         workspace_root: str,
         plan_path: str,
         command_script_path: str,
+        legacy_defaults: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         import os
 
@@ -234,29 +235,40 @@ class FmripostAromaAdapter:
         batch_path = Path(workspace_root) / manifest["batch"]["path"]
         options = manifest.get("tool", {}).get("options") or {}
         batch = read_runtime_table(batch_path, manifest["batch"], compact=self.compact_batch_columns(options))
+        rows = list(batch.rows)
+        filters = manifest["batch"].get("filters")
+        if filters and len(select_preprocessing_rows(rows, filters)) != len(rows):
+            raise ValueError("The fMRIPost-AROMA batch contains rows outside its saved filters.")
 
         mode = str(manifest["execution"]["mode"])
-        local_backend = os.environ.get("RP_FMRIPOST_AROMA_LOCAL_BACKEND", DEFAULT_LOCAL_BACKEND)
-        slurm_backend = os.environ.get("RP_FMRIPOST_AROMA_SLURM_BACKEND", DEFAULT_HPC_BACKEND)
-        backend = slurm_backend if mode == "slurm" else local_backend
-        image_repository = os.environ.get("RP_FMRIPOST_AROMA_IMAGE_REPOSITORY", DEFAULT_IMAGE_REPOSITORY)
-        image_tag = os.environ.get("RP_FMRIPOST_AROMA_IMAGE_TAG", DEFAULT_IMAGE_TAG)
+        defaults = legacy_defaults if legacy_defaults is not None else {}
+
+        def choice(key: str, fallback: str) -> str:
+            variable = "RP_FMRIPOST_AROMA_" + key.upper()
+            value = os.environ.get(variable, defaults.get(key, fallback))
+            if not isinstance(value, str) or not value or value != value.strip() or not value.isprintable():
+                raise ValueError(f"Set {variable} or tool.{key} to nonempty text without outer whitespace.")
+            return value
+
+        backend = choice("slurm_backend", DEFAULT_HPC_BACKEND) if mode == "slurm" else choice("local_backend", DEFAULT_LOCAL_BACKEND)
+        image_repository = choice("image_repository", DEFAULT_IMAGE_REPOSITORY)
+        image_tag = choice("image_tag", DEFAULT_IMAGE_TAG)
         container_pull_mode = os.environ.get("RP_FMRIPOST_AROMA_CONTAINER_PULL_MODE")
         if container_pull_mode is None and mode == "slurm" and backend in {"apptainer", "singularity"}:
             container_pull_mode = DEFAULT_APPTAINER_PULL_MODE
         container_image_root = os.environ.get("RP_FMRIPOST_AROMA_IMAGE_ROOT")
         if container_image_root is None and mode == "slurm" and backend in {"apptainer", "singularity"}:
             container_image_root = DEFAULT_APPTAINER_IMAGE_ROOT
-        templateflow_home = _optional_text(
-            os.environ.get("RP_TEMPLATEFLOW_HOME")
-            or os.environ.get("TEMPLATEFLOW_HOME")
-        )
+        home = os.environ.get("RP_TEMPLATEFLOW_HOME") or os.environ.get("TEMPLATEFLOW_HOME") or defaults.get("templateflow_home", "")
+        if not isinstance(home, str) or home != home.strip() or not home.isprintable():
+            raise ValueError("Set RP_TEMPLATEFLOW_HOME to a path without outer whitespace.")
+        templateflow_home = home or None
 
         return build_batch_runtime_plan(
             raw_bids_root=_resolve_manifest_path(workspace_root_path, manifest["dataset"]["root"]),
             derivative_root=_resolve_manifest_path(workspace_root_path, manifest["dataset"]["derivative_root"]),
             derivative_name=str(manifest["dataset"]["derivative_name"]),
-            batch_rows=list(batch.rows),
+            batch_rows=rows,
             batch_path=batch_path,
             completion_markers=tuple(completion_markers(manifest, workspace_root)),
             _publish_controls=True,
