@@ -11,7 +11,7 @@ from statistics import mean, stdev
 from typing import Any
 
 from ._identity import _CANONICAL
-from ._numeric import average_ranks as _average_ranks, pearson as _pearson
+from ._numeric import average_ranks as _average_ranks, integer_weights as _integer_weights, pearson as _pearson
 from ._statistics import MIGRATION, REPEATED, ROLES, complete_rows, named_rows, number, positions, settings
 from ._tabular import _table_records
 
@@ -163,20 +163,30 @@ def _report(
 def _anova(groups: dict[str, list[float]]) -> dict[str, Any]:
     if len(groups) < 2:
         raise ValueError("ANOVA requires at least two groups.")
-    all_values = [value for values in groups.values() for value in values]
-    grand_mean = _mean(all_values)
-    between = within = 0.0
-    for values in groups.values():
-        center = _mean(values)
-        between += len(values) * (center - grand_mean) ** 2
-        within += sum((value - center) ** 2 for value in values)
+    n = sum(map(len, groups.values()))
     df_between = len(groups) - 1
-    df_within = len(all_values) - len(groups)
-    if not df_within or not 0 < within / df_within < math.inf:
-        raise ValueError("ANOVA requires positive finite within-group variation and residual degrees of freedom.")
-    f = (between / df_between) / (within / df_within)
-    if not 0 <= f < math.inf:
-        raise ValueError("ANOVA F is outside its finite range. Check the input scale.")
+    df_within = n - len(groups)
+    if not df_within:
+        raise ValueError("ANOVA requires positive residual degrees of freedom. Supply more rows than groups.")
+
+    # Keep sums of squares exact so a rounded group mean cannot change the F ratio.
+    total = between = within = Fraction()
+    for values in groups.values():
+        weights, scale = _integer_weights(values)
+        group_total = Fraction(sum(weights), scale)
+        correction = group_total**2 / len(values)
+        total += group_total
+        between += correction
+        within += Fraction(sum(w * w for w in weights), scale**2) - correction
+    if not within:
+        raise ValueError("ANOVA requires positive pooled within-group variation.")
+    between -= total**2 / n
+    try:
+        f = float((between * df_within) / (within * df_between))
+    except OverflowError as exc:
+        raise ValueError("ANOVA F exceeds the finite range of binary64.") from exc
+    if not f and between:
+        raise ValueError("Positive ANOVA F would round to zero in binary64.")
     return {"f": f, "df_between": df_between, "df_within": df_within}
 
 
@@ -202,10 +212,6 @@ def _summary(values: list[float]) -> dict[str, float | int | None]:
         if not 0 < sd < math.inf:
             raise ValueError(error)
     return {"n": len(values), "mean": center, "std": sd, "min": low, "max": high}
-
-
-def _mean(values: list[float]) -> float:
-    return sum(values) / len(values)
 
 
 def _least_squares(matrix: list[list[float]], targets: list[float]) -> list[float]:

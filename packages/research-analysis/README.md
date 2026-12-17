@@ -94,9 +94,29 @@ Distinct inputs can round to the same float before calculation, especially
 at large offsets. Spearman ranks use the original decimal values and average
 ties. For Python floats, ranking uses the shortest round-trip decimal spelling.
 It cannot recover precision lost before input. A nonzero correlation that would
-round to zero raises an error. Extreme scales can affect ANOVA and least squares.
-Nearly dependent predictors can also make least squares estimates unstable. See the
-[managed statistics guide](../../docs/analysis-workflows.md#statistics-from-one-table)
+round to zero raises an error. Extreme scales and nearly dependent predictors
+can make least squares estimates unstable.
+
+`stats anova` and `anova_report` use complete outcome and group pairs for
+one-way ANOVA. Use independent observations with a common within-group
+variance. The classical F reference distribution also assumes normal errors.
+The report gives F and degrees of freedom without a p-value.
+For `k` observed groups and `n` complete rows, `df_between` is `k - 1`
+and `df_within` is `n - k`. Both must be positive. A group with one
+observation contributes its mean but no residual degrees of
+freedom. If no group has variation, check the labels and outcome precision
+or use `grouped_summary` to describe the data.
+
+ANOVA uses unrounded group sums of the binary64 observations and rounds
+the final F once. With positive pooled variation, exactly equal group means
+give `f = 0`. Means that look equal after rounding can still give a positive
+F. Use the original rows to check or reproduce the result.
+
+Group summaries must also be reportable. If a mean or sample SD would
+overflow or a nonzero value would round to zero, try rescaling all original
+measurements by the same nonzero factor. This preserves the mathematical F,
+so it cannot fix a positive F that would itself overflow or round to zero.
+See the [managed statistics guide](../../docs/analysis-workflows.md#statistics-from-one-table)
 for project settings and local report checks.
 
 ## Tested tabular example

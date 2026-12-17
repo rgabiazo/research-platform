@@ -98,6 +98,13 @@ at least one nonblank cell. Individual cells can be blank as described below.
 | `linear_model` | `outcome`, ordered `predictors` | At least as many complete rows as coefficients, including the intercept. The predictors and intercept must be linearly independent. |
 | `anova` | `outcome`, `group` | Complete rows from at least two groups. Requires positive residual degrees of freedom (more complete rows than observed groups) and positive pooled within-group variation. |
 
+One-way ANOVA compares group means using a pooled estimate of the
+within-group variance. Use independent observations and check that a common
+variance across groups is plausible. The classical F reference distribution
+also assumes normal errors. The report gives F and its degrees of freedom
+without a p-value. A group with one observation contributes to the
+comparison but has no sample SD.
+
 Selected nonblank measurements must convert to finite binary64 values without
 rounding a nonzero input to zero. Distinct measurements can round to the same
 value before calculation, especially at large offsets. Spearman ranks use

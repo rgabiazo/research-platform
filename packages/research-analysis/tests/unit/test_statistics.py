@@ -51,6 +51,72 @@ def test_grouped_summary_preserves_first_seen_labels_and_counts_complete_rows():
         stats.mixed_effects_report(rows, outcome="y", group="g", predictors=[])
 
 
+@pytest.mark.parametrize("offset, scale", [
+    (0, 1), (1e15, .125), (-1e15, .125), (0, 2.0**-650), (0, 2.0**980),
+])
+def test_anova_shift_and_scale_invariance_and_report_replay(tmp_path, offset, scale):
+    # For [1, 2] and [4, 5], the between and pooled within mean squares are 9 and 1/2.
+    rows = [{"g": g, "y": str(offset + scale * y)} for g, y in [("01", 1), ("01", 2), ("1", 4), ("1", 5)]]
+    rows.extend([{"g": " ", "y": "99"}, {"g": "unused", "y": ""}])
+    report = stats.anova_report(rows, outcome="y", group="g")
+    assert report["n"] == 4 and (report["df_between"], report["df_within"]) == (1, 2)
+    assert report["f"] == 18
+    assert list(report["groups"]) == ["01", "1"]
+    for label, center in (("01", 1.5), ("1", 4.5)):
+        group = report["groups"][label]
+        assert group["n"] == 2 and group["mean"] == offset + scale * center
+        assert group["std"] == scale * math.sqrt(.5)
+    assert stats.anova_report(rows[::-1], outcome="y", group="g") == report
+    table, output = tmp_path / "input.tsv", tmp_path / "result.json"
+    table.write_text("g\ty\n" + "".join(f"{row['g']}\t{row['y']}\n" for row in rows))
+    assert main(["stats", "anova", "--outcome=y", "--group=g", "--table", str(table), "--output", str(output)]) == 0
+    saved = json.loads(output.read_text())
+    assert saved == {**report, "table": str(table)}
+    config = dict(kind="anova", outcome="y", group="g", input_table=str(table))
+    stats.validate_statistics_report(table.read_bytes(), config, saved)
+    with pytest.raises(ValueError, match="differs"):
+        stats.validate_statistics_report(table.read_bytes(), config, {**saved, "f": 4.0})
+
+
+def test_anova_singletons_contribute_to_between_group_variation():
+    rows = [{"g": g, "y": str(y)} for g, y in [("a", 1), ("b", 2), ("b", 3), ("c", 4)]]
+    report = stats.anova_report(rows, outcome="y", group="g")
+    assert report["n"] == 4 and (report["df_between"], report["df_within"]) == (2, 1)
+    assert report["f"] == 4.5
+    assert report["groups"]["a"] == {"n": 1, "mean": 1, "min": 1, "max": 1, "std": None}
+    assert report["groups"]["c"]["std"] is None
+
+
+@pytest.mark.parametrize("groups, expected", [
+    ([[1, 2, 4], [3, 7]], 192 / 95),  # Between SS is 128/15, within SS is 38/3.
+    ([[1, 2, 3], [2]], 0),
+    ([[-1e308, 1e308], [0]], 0),
+    # For [-1, 1] and [t, t], F = t². Adding ±t to separate [-1, 1] groups gives 2t²/(3+t²).
+    ([[-1, 1], [2**-537] * 2], math.ulp(0.0)),
+    ([[-1, 1, 2**-537], [-1, 1, -(2**-537)]], math.ulp(0.0)),
+    ([[-1, 1], [2**-538] * 2], "round to zero"),
+    ([[-1, 1], [2**512] * 2], "finite range"),
+    ([[1, 2]], "two groups"),
+    ([[1], [2]], "residual degrees of freedom"),
+    ([[0.1] * 3, [0.1] * 3], "within-group variation"),
+    ([[1, 1], [2, 2]], "within-group variation"),
+])
+def test_anova_zero_and_range_limits(tmp_path, capsys, groups, expected):
+    rows = [{"g": str(i), "y": str(y)} for i, values in enumerate(groups) for y in values]
+    table, output = tmp_path / "input.tsv", tmp_path / "result.json"
+    table.write_text("g\ty\n" + "".join(f"{row['g']}\t{row['y']}\n" for row in rows))
+    args = ["stats", "anova", "--outcome=y", "--group=g", "--table", str(table), "--output", str(output)]
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
+            stats.anova_report(rows, outcome="y", group="g")
+        assert main(args) == 1 and expected in capsys.readouterr().err
+        assert not output.exists()
+        return
+    assert stats.anova_report(rows, outcome="y", group="g")["f"] == expected
+    assert main(args) == 0
+    assert json.loads(output.read_text())["f"] == expected
+
+
 def test_each_complete_row_has_equal_weight():
     rows = [{"person": name, "x": str(x), "y": str(y)} for name, x, y in (("a", 0, 1), ("b", 1, -2), ("c", 2, 2))]
     for data, r, slope in ((rows, 3 / math.sqrt(156), .5), (rows + rows[:1] * 5, -2 / math.sqrt(2356), -2 / 31)):
@@ -122,6 +188,8 @@ def test_python_rows_require_named_fields_and_distinct_roles():
             stats.summary_table_report(rows, columns=columns)
     with pytest.raises(ValueError, match="intercept"):
         stats.linear_model_report(rows, outcome="a", predictors=["intercept"])
+    with pytest.raises(ValueError, match="distinct"):
+        stats.anova_report(rows, outcome="a", group="a")
 
 
 @pytest.mark.parametrize("value", ["NaN", "9e800", "-1e-800", "12/10"])
