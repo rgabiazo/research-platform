@@ -1158,3 +1158,28 @@ def test_tabular_association_correlations_have_no_forbidden_imports_or_study_spe
         assert text not in production_text
     assert re.search("sub-" + r"\d{3}", combined_text) is None
     assert math.isfinite(1.0)
+
+
+def test_longitudinal_observations_are_counted_after_pairwise_exclusions():
+    doc = _workflow_doc()
+    for column in doc["sources"][0]["schema"]["columns"]:
+        if column["column_name"] == "predictor-alpha":
+            column["required"] = False
+    doc["duplicate_subject_policy"] = {"key_columns": ["participant-id", "visit"]}
+    rows = [
+        {**_clean_rows()[0], "participant-id": f"person-{i}", "visit": j,
+         "outcome-alpha": i + j, "predictor-alpha": i}
+        for i in range(6) for j in range(2)
+    ]
+    for n, people in [(12, 6), (11, 6), (10, 5)]:
+        result = run_tabular_association_correlations(doc, source_rows_by_id={"source-alpha": rows})
+        row = result.result_rows[0]
+        assert result.valid and row["status"] == "warning" and row["statistic_value"] is not None
+        assert row["n_total"] == 12 and row["n_used"] == n
+        assert row["participant_count"] == people and row["repeated_observation_count"] == n - people
+        assert row["weighting"] == "observation" and row["independence_assessed"] is False
+        assert "repeated_observations" in str(result.warnings)
+        rows[12 - n]["predictor-alpha"] = None
+    rows[4]["participant-id"] = None
+    failed = run_tabular_association_correlations(doc, source_rows_by_id={"source-alpha": rows})
+    assert not failed.valid and failed.result_rows[0]["participant_count"] is None

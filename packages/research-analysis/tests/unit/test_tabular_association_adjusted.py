@@ -1031,3 +1031,18 @@ def test_tabular_association_adjusted_has_no_forbidden_imports_or_study_specific
     for text in forbidden_production_text:
         assert text not in production_text
     assert re.search("sub-" + r"\d{3}", combined_text) is None
+
+
+def test_repeated_school_observations_use_complete_model_rows():
+    doc = _workflow_doc()
+    doc["duplicate_subject_policy"] = {"key_columns": ["participant-id", "term"]}
+    rows = [{**row, "participant-id": f"school-{i}", "term": term}
+            for i, row in enumerate(_partial_rows()) for term in ("fall", "spring")]
+    rows[0]["covariate-alpha"] = None
+    result = run_tabular_association_adjusted(doc, source_rows_by_id={"source-alpha": rows})
+    assert result.valid and len(result.result_rows) == 2
+    for row in result.result_rows:
+        assert row["n_total"] == 10 and row["n_used"] == 9
+        assert row["participant_count"] == 5 and row["repeated_observation_count"] == 4
+        assert row["weighting"] == "observation" and row["independence_assessed"] is False
+        assert "repeated_observations" in str(row["warnings"]) and row["statistic_value"] is not None

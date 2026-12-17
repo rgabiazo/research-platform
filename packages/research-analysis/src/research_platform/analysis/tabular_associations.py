@@ -2235,8 +2235,18 @@ class AssociationPairPlanRow(_TabularQcRowMixin):
         object.__setattr__(self, "output_written", False)
 
 
+@dataclass(frozen=True, kw_only=True)
+class _ObservationFields(_TabularQcRowMixin):
+    """Unit counts describe eligible rows, even when a fit subsequently fails."""
+
+    participant_count: int | None = None
+    repeated_observation_count: int | None = None
+    weighting: str = "observation"
+    independence_assessed: bool = False
+
+
 @dataclass(frozen=True)
-class CorrelationAssociationResultRow(_TabularQcRowMixin):
+class CorrelationAssociationResultRow(_ObservationFields):
     """Computed or deferred Pearson/Spearman association result row."""
 
     workflow_id: str
@@ -2323,7 +2333,7 @@ class CorrelationAssociationResultRow(_TabularQcRowMixin):
 
 
 @dataclass(frozen=True)
-class CorrelationComputationQcRow(_TabularQcRowMixin):
+class CorrelationComputationQcRow(_ObservationFields):
     """Computation QC for one Pearson/Spearman pair."""
 
     workflow_id: str
@@ -2659,7 +2669,7 @@ class AdjustedAssociationPairPlanRow(_TabularQcRowMixin):
 
 
 @dataclass(frozen=True)
-class AdjustedAssociationResultRow(_TabularQcRowMixin):
+class AdjustedAssociationResultRow(_ObservationFields):
     """Computed or deferred residualized Pearson-style partial association row."""
 
     workflow_id: str
@@ -2744,7 +2754,7 @@ class AdjustedAssociationResultRow(_TabularQcRowMixin):
 
 
 @dataclass(frozen=True)
-class RegressionAssociationResultRow(_TabularQcRowMixin):
+class RegressionAssociationResultRow(_ObservationFields):
     """Computed or deferred OLS primary-predictor association row."""
 
     workflow_id: str
@@ -2834,7 +2844,7 @@ class RegressionAssociationResultRow(_TabularQcRowMixin):
 
 
 @dataclass(frozen=True)
-class AdjustedAssociationComputationQcRow(_TabularQcRowMixin):
+class AdjustedAssociationComputationQcRow(_ObservationFields):
     """Computation QC for one adjusted/regression association pair."""
 
     workflow_id: str
@@ -11636,6 +11646,7 @@ def _computed_adjusted_result_row(
     source_rows = tuple(loaded_source["rows"])
     counts, outcome_values, predictor_values, covariate_rows = _adjusted_numeric_counts(
         source_rows,
+        subject_column=loaded_source["subject_id_column"],
         outcome_column=pair.outcome_column,
         predictor_column=pair.predictor_column,
         covariate_columns=pair.covariate_columns,
@@ -11792,6 +11803,7 @@ def _final_adjusted_rows(
             residual_degrees_of_freedom=residual_df,
             n_total=counts["n_total"],
             n_used=counts["n_used"],
+            **_eligible_units(counts),
             n_missing_outcome=counts["n_missing_outcome"],
             n_missing_predictor=counts["n_missing_predictor"],
             n_missing_covariates=counts["n_missing_covariates"],
@@ -11825,6 +11837,7 @@ def _final_adjusted_rows(
             covariate_count=pair.covariate_count,
             n_total=counts["n_total"],
             n_used=counts["n_used"],
+            **_eligible_units(counts),
             n_missing_outcome=counts["n_missing_outcome"],
             n_missing_predictor=counts["n_missing_predictor"],
             n_missing_covariates=counts["n_missing_covariates"],
@@ -11854,6 +11867,7 @@ def _final_adjusted_rows(
         covariate_count=pair.covariate_count,
         n_total=counts["n_total"],
         n_used=counts["n_used"],
+        **_eligible_units(counts),
         n_missing_outcome=counts["n_missing_outcome"],
         n_missing_predictor=counts["n_missing_predictor"],
         n_missing_covariates=counts["n_missing_covariates"],
@@ -11875,6 +11889,7 @@ def _final_adjusted_rows(
 def _adjusted_numeric_counts(
     rows: Sequence[Mapping[str, Any]],
     *,
+    subject_column: str,
     outcome_column: str,
     predictor_column: str,
     covariate_columns: Sequence[str],
@@ -11893,6 +11908,7 @@ def _adjusted_numeric_counts(
     outcome_values: list[float] = []
     predictor_values: list[float] = []
     covariate_values: list[tuple[float, ...]] = []
+    participants: set[str | None] = set()
     for row in rows:
         outcome_status, outcome_number = _finite_float_or_missing(row.get(outcome_column))
         predictor_status, predictor_number = _finite_float_or_missing(row.get(predictor_column))
@@ -11932,6 +11948,10 @@ def _adjusted_numeric_counts(
             predictor_values.append(predictor_number)
             covariate_values.append(tuple(float(number) for number in covariate_numbers if number is not None))
             counts["n_used"] += 1
+            participant = row.get(subject_column)
+            participants.add(None if _is_missing_value(participant) else participant)
+    counts["n_identified"] = len(participants) - int(None in participants)
+    counts["unknown_identity"] = int(None in participants)
     return counts, tuple(outcome_values), tuple(predictor_values), tuple(covariate_values)
 
 
@@ -12184,6 +12204,7 @@ def _association_inputs(
         loaded_by_id[source.source_id] = loaded_source
         source_inventory_rows.append(_source_inventory_row(workflow, source, loaded_source))
         source_load_rows.append(_source_load_row(workflow, source, loaded_source))
+        loaded_source["subject_id_column"] = source.schema.subject_id_column
         loaded_source["strict_numeric"] = source.schema.numeric_validation.policy == "strict"
         loaded_source["workflow_errors"] = failures
         input_qc_summary_rows.append(_association_input_qc_summary_row(
@@ -12386,6 +12407,7 @@ def _computed_correlation_result_row(
     rank = pair.method_name == METHOD_SPEARMAN
     counts, outcome_values, predictor_values = _correlation_numeric_pair_counts(
         source_rows,
+        subject_column=loaded_source["subject_id_column"],
         outcome_column=pair.outcome_column,
         predictor_column=pair.predictor_column,
         rank=rank,
@@ -12444,6 +12466,7 @@ def _computed_correlation_result_row(
         predictor_column=pair.predictor_column,
         n_total=counts["n_total"],
         n_used=counts["n_used"],
+        **_eligible_units(counts),
         n_missing_outcome=counts["n_missing_outcome"],
         n_missing_predictor=counts["n_missing_predictor"],
         n_missing_pairwise=counts["n_missing_pairwise"],
@@ -12472,6 +12495,7 @@ def _computed_correlation_result_row(
         predictor_column=pair.predictor_column,
         n_total=counts["n_total"],
         n_used=counts["n_used"],
+        **_eligible_units(counts),
         n_missing_outcome=counts["n_missing_outcome"],
         n_missing_predictor=counts["n_missing_predictor"],
         n_missing_pairwise=counts["n_missing_pairwise"],
@@ -12494,6 +12518,7 @@ def _computed_correlation_result_row(
 def _correlation_numeric_pair_counts(
     rows: Sequence[Mapping[str, Any]],
     *,
+    subject_column: str,
     outcome_column: str,
     predictor_column: str,
     rank: bool,
@@ -12511,6 +12536,7 @@ def _correlation_numeric_pair_counts(
     }
     outcome_values = []
     predictor_values = []
+    participants: set[str | None] = set()
     for row in rows:
         outcome, predictor = row.get(outcome_column), row.get(predictor_column)
         outcome_status, outcome_number = _finite_float_or_missing(outcome)
@@ -12535,6 +12561,10 @@ def _correlation_numeric_pair_counts(
             outcome_values.append(_qc_decimal(outcome) if rank else outcome_number)
             predictor_values.append(_qc_decimal(predictor) if rank else predictor_number)
             counts["n_used"] += 1
+            participant = row.get(subject_column)
+            participants.add(None if _is_missing_value(participant) else participant)
+    counts["n_identified"] = len(participants) - int(None in participants)
+    counts["unknown_identity"] = int(None in participants)
     return counts, outcome_values, predictor_values
 
 
@@ -12542,6 +12572,14 @@ def _finite_float_or_missing(value: Any) -> tuple[str, float | None]:
     if _is_missing_value(value):
         return "missing", None
     return _finite_float(value)
+
+
+def _eligible_units(counts: Mapping[str, int]) -> dict[str, int | None]:
+    known = not counts["unknown_identity"]
+    return {
+        "participant_count": counts["n_identified"] if known else None,
+        "repeated_observation_count": counts["n_used"] - counts["n_identified"] if known else None,
+    }
 
 
 def _association_exclusion_messages(
@@ -12552,6 +12590,15 @@ def _association_exclusion_messages(
 ) -> tuple[list[str], list[str]]:
     warnings: list[str] = []
     errors = list(loaded_source["workflow_errors"])
+    if counts["unknown_identity"]:
+        warnings.append("unknown_identity: Cannot count distinct units or assess independence.")
+    elif counts["n_used"] > counts["n_identified"]:
+        warnings.append(
+            f"repeated_observations: {counts['n_used']} eligible observations from "
+            f"{counts['n_identified']} distinct units in {loaded_source['subject_id_column']!r}. "
+            "Each observation has equal weight. Independence is unassessed. "
+            "Within-unit dependence can invalidate standard errors and p-values."
+        )
     if loaded_source["duplicate_warning"]:
         warnings.append(loaded_source["duplicate_warning"])
     strict_numeric = loaded_source["strict_numeric"]

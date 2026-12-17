@@ -268,3 +268,18 @@ def test_correlation_cli_rejects_repetition_and_abbreviations(extra, capsys):
               "--method=pearson", "--x=x", "--y=y", *extra])
     assert caught.value.code == 2
     assert "error" in capsys.readouterr().err
+
+
+def test_statistics_reports_cannot_infer_units_from_labels(tmp_path):
+    rows = [{"school": "one", "x": str(i), "y": str(i) if i else ""} for i in range(4)]
+    report = stats.correlation_report(rows, x_column="x", y_column="y")
+    assert report["n_total"] == 4 and report["n"] == report["n_used"] == 3
+    assert report["participant_count"] is None and report["repeated_observation_count"] is None
+    assert report["independence_assessed"] is False and report["weighting"] == "observation"
+    assert "independence" in str(report["warnings"])
+    summary = stats.summary_table_report(rows, columns=["x", "y"])
+    assert summary["n_used"] == {"x": 4, "y": 3}
+    table, output = tmp_path / "input.tsv", tmp_path / "output.json"
+    table.write_text("x\ty\n0\t\n1\t1\n2\t2\n3\t3\n")
+    assert main(["stats", "correlation", "--x", "x", "--y", "y", "--table", str(table), "--output", str(output)]) == 0
+    assert json.loads(output.read_text()) == {**report, "table": str(table)}

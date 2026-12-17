@@ -113,6 +113,30 @@ def _pairs(records, names, *, rank):
 def _report(
     config: dict[str, Any], names: list[str], records: Iterable[Sequence[Any]],
 ) -> dict[str, Any]:
+    total = 0
+
+    def counted():
+        nonlocal total
+        for row in records:
+            total += 1
+            yield row
+
+    report = _row_statistics(config, names, counted())
+    report.update(
+        n_total=total,
+        n_used=report["n"] if "n" in report else {k: v["n"] for k, v in report["summaries"].items()},
+        participant_count=None,
+        repeated_observation_count=None,
+        weighting="observation",
+        independence_assessed=False,
+        warnings=["Counts refer to observations. No unit identifier was declared, so repeats and independence are unknown."],
+    )
+    return report
+
+
+def _row_statistics(
+    config: dict[str, Any], names: list[str], records: Iterable[Sequence[Any]],
+) -> dict[str, Any]:
     kind = config["kind"]
     if kind == "summary_table":
         columns = {name: [] for name in names}
