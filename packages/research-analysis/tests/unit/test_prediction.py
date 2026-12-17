@@ -39,6 +39,14 @@ def _digest(model: dict[str, Any]) -> str:
     ("model evaluate", ["--split", "s", "--model", "m"], "--expected-training-sha256"),
     ("model train", ["--split", "s"], "--table-reference"),
     ("model evaluate", ["--split", "s", "--model", "m"], "--model"),
+    ("regression train", ["--split", "s"], "--table"),
+    ("regression train", ["--split", "s"], "--alpha"),
+    ("regression train", ["--split", "s"], "--table-reference"),
+    ("regression train", ["--split", "s"], "--expected-plan-sha256"),
+    ("regression evaluate", ["--split", "s", "--model", "m"], "--output"),
+    ("regression evaluate", ["--split", "s", "--model", "m"], "--expected-model-sha256"),
+    ("regression evaluate", ["--split", "s", "--model", "m"], "--bootstrap-iterations"),
+    ("regression evaluate", ["--split", "s", "--model", "m"], "--bootstrap-seed"),
     ("stats summary_table", ["--column", "x"], "--expected-table-sha256"),
 ])
 def test_plan_commands_reject_ambiguous_options(route, options, duplicate, capsys):
@@ -46,6 +54,42 @@ def test_plan_commands_reject_ambiguous_options(route, options, duplicate, capsy
         main([*route.split(), "--table", "t", "--output", "out", *options, duplicate, "3", duplicate, "4"])
     assert error.value.code == 2
     assert "only once" in capsys.readouterr().err
+
+
+def test_regression_rejects_appended_overrides_and_preserves_predictor_order(tmp_path, capsys):
+    rows = [{"id": str(i), "--alpha": str(i), "-x": str(i % 3), "target": str(i)} for i in range(10)]
+    table = _tabular.write_rows(tmp_path / "data.tsv", fieldnames=list(rows[0]), rows=rows)
+    split = tmp_path / "split.json"
+    assert main([
+        "split", "create", "--table", str(table), "--output", str(split), "--target-column", "target",
+        "--objective", "independent_rows", "--unit-column", "id", "--strategy", "stratified_binned",
+    ]) == 0
+    assert _tabular.read_json(split)["stratify_bin_count"] == 5
+    inputs = ["--table", str(table), "--split", str(split)]
+    model, report = tmp_path / "model.json", tmp_path / "report.json"
+    train = [
+        "regression", "train", *inputs, "--output", str(model), "--kind=elastic_net_regression",
+        "--feature-columns=-x", "--feature-columns=--alpha", "--alpha", "0.25",
+    ]
+    for override in ("--kind=xgboost_regression", "--al=0.25"):
+        with pytest.raises(SystemExit) as error:
+            main([*train, override])
+        assert error.value.code == 2
+        assert "only once" in capsys.readouterr().err
+        assert not model.exists()
+    assert main(train) == 0
+    assert _tabular.read_json(model)["feature_columns"] == ["-x", "--alpha"]
+    evaluate = [
+        "regression", "evaluate", *inputs, "--output", str(report), "--model", str(model),
+        "--expected-model-sha256", hashlib.sha256(model.read_bytes()).hexdigest(), "--bootstrap-iterations=80",
+    ]
+    with pytest.raises(SystemExit) as error:
+        main([*evaluate, "--mod=other.json", "--expected-model-sha256", "0" * 64])
+    assert error.value.code == 2
+    assert "argument --model: supply this option only once" in capsys.readouterr().err
+    assert not report.exists()
+    assert main(evaluate) == 0
+    assert _tabular.read_json(report)["model_sha256"] == _tabular.read_json(model)["model_sha256"]
 
 
 @pytest.mark.parametrize(("objective", "positive", "columns"), [

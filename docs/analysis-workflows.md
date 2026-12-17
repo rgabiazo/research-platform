@@ -645,7 +645,9 @@ Every row needs a nonblank target. For binary stratification, supply two
 classes with at least two independent units each. Choose a test size that
 can retain both classes in both sets. Binned stratification uses finite
 numbers and needs at least two rows per bin. Use it only with
-`independent_rows`. Choose `--strategy random` for grouped regression.
+`independent_rows`. Supply `--stratify-bin-count` only with
+`--strategy stratified_binned` (default five bins). Choose
+`--strategy random` for grouped regression.
 A random split does not enforce class balance. Logistic training requires
 both classes in training and never retries the split.
 
@@ -703,7 +705,9 @@ Supply an ordered `--feature-columns` list for `prep fit` and raw training.
 For prepared training, omit the list to use the plan's predictors or
 repeat them in the same order. For names starting with a dash, use
 `--target-column=--target` and `--unit-column=--unit`. Split, preprocessing,
-logistic and statistics commands reject repeated scalar options. You can
+logistic, regression and statistics commands reject repeated scalar options,
+even when the values agree. In scripts, replace an existing setting before
+launching the command instead of appending an override. You can
 repeat `--feature-columns` to extend the list in order, for example
 `--feature-columns=-x --feature-columns=plain --feature-columns=--other`.
 

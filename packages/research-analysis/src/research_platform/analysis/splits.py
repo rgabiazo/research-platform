@@ -13,6 +13,7 @@ from ._tabular import finite_float, read_json, write_json
 
 
 _SPLIT_NAMES = ("train", "test")
+_UNSET: Any = object()
 
 
 def _validate_settings(manifest: dict[str, Any]) -> None:
@@ -38,6 +39,8 @@ def _validate_settings(manifest: dict[str, Any]) -> None:
             raise ValueError("Use a unit_column distinct from the target and split_set.")
         if objective == "new_groups" and strategy == "stratified_binned":
             raise ValueError("Grouped binned splitting is unsupported. Use random for grouped regression.")
+        if strategy != "stratified_binned" and "stratify_bin_count" in manifest:
+            raise ValueError("stratify_bin_count requires split_strategy='stratified_binned'. Omit it for other strategies.")
     if "seed" in manifest and type(manifest["seed"]) is not int:
         raise ValueError("Split seed must be an integer.")
     if "test_fraction" in manifest:
@@ -62,7 +65,7 @@ def create_split_manifest(
     test_fraction: float,
     seed: int,
     split_strategy: str = "stratified_binary",
-    stratify_bin_count: int = 5,
+    stratify_bin_count: int = _UNSET,
 ) -> dict[str, Any]:
     manifest, _ = _create_split(
         rows=rows, target_column=target_column, objective=objective, unit_column=unit_column,
@@ -75,7 +78,7 @@ def create_split_manifest(
 def _create_split(
     *, rows: list[dict[str, str]], target_column: str, objective: str, unit_column: str,
     table_path: str | Path, test_fraction: float, seed: int,
-    split_strategy: str = "stratified_binary", stratify_bin_count: int = 5,
+    split_strategy: str = "stratified_binary", stratify_bin_count: int = _UNSET,
 ) -> tuple[dict[str, Any], Iterator[str]]:
     """Return the split and its row labels together for use on this source snapshot."""
 
@@ -90,11 +93,12 @@ def _create_split(
         "seed": seed,
         "test_fraction": test_fraction,
         "split_strategy": split_strategy,
-        "stratify_bin_count": stratify_bin_count,
     }
+    if stratify_bin_count is not _UNSET:
+        manifest["stratify_bin_count"] = stratify_bin_count
+    elif split_strategy == "stratified_binned":
+        manifest["stratify_bin_count"] = 5
     _validate_settings(manifest)
-    if split_strategy != "stratified_binned":
-        del manifest["stratify_bin_count"]
     membership, counts, _ = _allocate(rows, manifest)
     manifest["counts"] = counts
     for code, name in enumerate(_SPLIT_NAMES, 1):

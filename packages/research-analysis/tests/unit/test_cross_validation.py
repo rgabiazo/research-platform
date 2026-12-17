@@ -26,7 +26,8 @@ def _rows():
 def _inputs(rows, target="label", *, strategy="random", objective="new_groups"):
     split = create_split_manifest(
         rows=rows, table_path="data.tsv", target_column=target, seed=23, test_fraction=0.25,
-        unit_column="id", objective=objective, split_strategy=strategy, stratify_bin_count=2,
+        unit_column="id", objective=objective, split_strategy=strategy,
+        **({"stratify_bin_count": 2} if strategy == "stratified_binned" else {}),
     )
     return dict(rows=rows, split_manifest=split, table_path="data.tsv", target_column=target, feature_columns=["z", "x"])
 

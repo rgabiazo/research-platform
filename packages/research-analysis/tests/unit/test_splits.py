@@ -25,6 +25,26 @@ def _create(values: list[str], **options: Any) -> dict[str, Any]:
     )
 
 
+@pytest.mark.parametrize("strategy", ["random", "stratified_binary"])
+@pytest.mark.parametrize("bins", [2, 5, None])
+def test_inactive_bin_counts_are_rejected_even_at_the_default(strategy, bins):
+    values = list("01" * 5)
+    with pytest.raises(ValueError, match="stratify_bin_count.*stratified_binned"):
+        _create(values, split_strategy=strategy, stratify_bin_count=bins)
+    assert "stratify_bin_count" not in _create(values, split_strategy=strategy)
+
+
+def test_binned_default_matches_five_explicit_bins_but_rejects_null():
+    values = list("0123456789")
+    implicit = _create(values, split_strategy="stratified_binned")
+    assert implicit["stratify_bin_count"] == 5
+    assert implicit == _create(values, split_strategy="stratified_binned", stratify_bin_count=5)
+    with pytest.raises(ValueError, match="integer"):
+        _create(values, split_strategy="stratified_binned", stratify_bin_count=None)
+    with pytest.raises(ValueError, match="Use split strategy"):
+        _create(values, split_strategy="unknown", stratify_bin_count=5)
+
+
 @pytest.mark.parametrize("unit", ["", " x", "x ", "a\tb", "a\x7fb", "a\u2028b", "a\u200bb", 1, None])
 def test_units_require_exact_unpadded_text(unit: Any) -> None:
     rows = [{"id": unit, "target": "0"}, {"id": "2", "target": "1"}]
@@ -72,6 +92,12 @@ def test_unit_column_must_be_declared_separately(column: Any) -> None:
         _create(list("0011"), unit_column=column)
 
 
+def _strategy_options(strategy: str) -> dict[str, Any]:
+    if strategy == "stratified_binned":
+        return {"split_strategy": strategy, "stratify_bin_count": 2}
+    return {"split_strategy": strategy}
+
+
 @pytest.mark.parametrize(
     "strategy,values,seed,expected",
     [
@@ -83,7 +109,7 @@ def test_unit_column_must_be_declared_separately(column: Any) -> None:
 def test_seeded_assignments_with_rounding_ties(
     strategy: str, values: list[str], seed: int, expected: list[int]
 ) -> None:
-    split = _create(values, seed=seed, split_strategy=strategy, stratify_bin_count=2)
+    split = _create(values, seed=seed, **_strategy_options(strategy))
     assert split["test_rows"] == expected
     assert split["train_rows"] == [i for i in range(len(values)) if i not in expected]
 
@@ -104,8 +130,8 @@ def test_both_sets_retain_each_stratum(fraction: float, expected: int) -> None:
         (list("12345"), {"split_strategy": "stratified_binned", "stratify_bin_count": 3}),
         (list("0011"), {"seed": True}),
         (list("0011"), {"seed": 1.25}),
-        (list("0011"), {"stratify_bin_count": 2.5}),
-        (list("0011"), {"stratify_bin_count": False}),
+        (list("0011"), {"split_strategy": "stratified_binned", "stratify_bin_count": 2.5}),
+        (list("0011"), {"split_strategy": "stratified_binned", "stratify_bin_count": False}),
         (list("0011"), {"test_fraction": "0.5"}),
         (list("0011"), {"test_fraction": float("nan")}),
     ],
@@ -125,7 +151,7 @@ def test_every_strategy_requires_observed_targets(strategy: str, bad_row: dict[s
             objective="independent_rows", unit_column="id",
             rows=[bad_row, {"target": "1"}, {"target": "1"}, {"target": "0"}],
             target_column="target", table_path="input.tsv", test_fraction=0.25, seed=0,
-            split_strategy=strategy, stratify_bin_count=2,
+            **_strategy_options(strategy),
         )
 
 
@@ -233,7 +259,7 @@ def test_consumers_require_each_stratum_in_both_sets(values: str, strategy: str)
 
 @pytest.mark.parametrize("strategy", ["stratified_binary", "stratified_binned"])
 def test_consumers_accept_each_stratum_on_both_sides(strategy: str) -> None:
-    split = _create(list("0101"), split_strategy=strategy, stratify_bin_count=2, seed=1)
+    split = _create(list("0101"), seed=1, **_strategy_options(strategy))
     rows = [{"id": str(i), "target": value} for i, value in enumerate("0101")]
     assert split_membership(split, rows=rows, target_column="target") == {
         0: "train", 1: "train", 2: "test", 3: "test",

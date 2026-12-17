@@ -256,6 +256,10 @@ generated `split_set`. Each row needs an observed nonblank target.
   the seed. An infeasible split fails. Row totals and class proportions
   can differ across sets. Use random selection for grouped regression.
 
+Only `stratified_binned` accepts `stratify_bin_count` in Python or
+`--stratify-bin-count` on the CLI. For other strategies, omit the argument
+entirely, even when a script previously passed the default of five.
+
 Random selection uses a single stratum. The default seed is 23 and the
 default test fraction is 0.25. Choose independent, exchangeable units
 within strata. Check for undeclared dependencies. These splits do not
@@ -311,7 +315,7 @@ but cannot authenticate a manifest or guarantee independent observations.
 Supply ordered `--feature-columns` to `prep fit` and to training commands
 using original tables. Repeat `--feature-columns` to extend the ordered list
 without duplicating names. Supply each scalar option only once in split,
-preprocessing, logistic and statistics commands. When applying a plan
+preprocessing, logistic, regression and statistics commands. When applying a plan
 with a split, the source, split and prepared values must match.
 Without a split, application checks
 the plan and accepts compatible new rows without assigning labels.

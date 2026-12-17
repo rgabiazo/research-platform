@@ -34,6 +34,7 @@ SPLIT_CREATE = ["split", "create", "--objective", "independent_rows", "--unit-co
     (["--strategy=random", "--strategy=random"], "--strategy"),
     (["--test-fraction=0.5", "--test-fraction=0.5"], "--test-fraction"),
     (["--stratify-bin-count=2"], "--stratify-bin-count"),
+    (["--strategy=random", "--stratify-bin-count=5"], "--stratify-bin-count"),
     (["--strategy=stratified_binned", "--stratify-bin-count=2", "--stratify-bin-count=2"], "--stratify-bin-count"),
 ])
 def test_split_cli_rejects_ambiguous_or_unused_options(
