@@ -10,8 +10,16 @@ from typing import Any
 import os
 import shutil
 import subprocess
+import zlib
 
-from .._roi_runtime_outputs import RoiRuntimeOutput, RoiRuntimeOutputTransaction
+from .._roi_runtime_outputs import (
+    RoiRuntimeOutput,
+    RoiRuntimeOutputTransaction,
+    _reject_symlink_ancestors,
+    _validate_staged_file,
+    validate_output_paths,
+)
+from ._process import process_returncode
 
 
 CommandRunner = Callable[[Sequence[str]], Any]
@@ -200,39 +208,51 @@ def build_flame1_command_plan(
     if len(copes) != len(varcopes):
         raise ValueError("COPE and VARCOPE input counts must match.")
 
-    root = Path(work_dir).resolve()
+    root = Path(work_dir).absolute()
     merged_cope = root / "merged_cope.nii.gz"
     merged_varcope = root / "merged_varcope.nii.gz"
     flame_out = root / "flame1"
     design_paths = one_sample_design_paths(root)
+    mask = Path(mask_path).resolve()
     env = {str(name): str(value) for name, value in dict(environment or {}).items()}
-    commands: tuple[tuple[str, ...], ...] = (
+    return Flame1CommandPlan(
+        cope_inputs=copes,
+        varcope_inputs=varcopes,
+        mask_path=mask,
+        work_dir=root,
+        output_zstat_path=Path(output_zstat_path).absolute(),
+        merged_cope_path=merged_cope,
+        merged_varcope_path=merged_varcope,
+        flame_output_dir=flame_out,
+        design_paths=design_paths,
+        commands=_flame1_commands(copes, varcopes, mask, merged_cope, merged_varcope, design_paths, flame_out),
+        environment=env,
+    )
+
+
+def _flame1_commands(
+    copes: Sequence[Path],
+    varcopes: Sequence[Path],
+    mask: Path,
+    merged_cope: Path,
+    merged_varcope: Path,
+    design: OneSampleDesignPaths,
+    output: Path,
+) -> tuple[tuple[str, ...], ...]:
+    return (
         ("fslmerge", "-t", str(merged_cope), *(str(path) for path in copes)),
         ("fslmerge", "-t", str(merged_varcope), *(str(path) for path in varcopes)),
         (
             "flameo",
             f"--cope={merged_cope}",
             f"--vc={merged_varcope}",
-            f"--mask={Path(mask_path).resolve()}",
-            f"--dm={design_paths.design_mat}",
-            f"--tc={design_paths.design_con}",
-            f"--cs={design_paths.design_grp}",
+            f"--mask={mask}",
+            f"--dm={design.design_mat}",
+            f"--tc={design.design_con}",
+            f"--cs={design.design_grp}",
             "--runmode=flame1",
-            f"--ld={flame_out}",
+            f"--ld={output}",
         ),
-    )
-    return Flame1CommandPlan(
-        cope_inputs=copes,
-        varcope_inputs=varcopes,
-        mask_path=Path(mask_path).resolve(),
-        work_dir=root,
-        output_zstat_path=Path(output_zstat_path).resolve(),
-        merged_cope_path=merged_cope,
-        merged_varcope_path=merged_varcope,
-        flame_output_dir=flame_out,
-        design_paths=design_paths,
-        commands=commands,
-        environment=env,
     )
 
 
@@ -332,30 +352,153 @@ def execute_flame1_command_plan(
     *,
     runner: CommandRunner | None = None,
 ) -> Path:
-    """Execute a FLAME1 command plan and materialize the configured zstat path."""
+    """Execute and validate a FLAME1 plan in staging, then publish fresh outputs."""
+    canonical = build_flame1_command_plan(
+        cope_inputs=plan.cope_inputs,
+        varcope_inputs=plan.varcope_inputs,
+        mask_path=plan.mask_path,
+        work_dir=plan.work_dir,
+        output_zstat_path=plan.output_zstat_path,
+        environment=plan.environment,
+    )
+    if plan != canonical:
+        raise ValueError("FLAME1 commands and paths must match the plan from build_flame1_command_plan.")
+    if ".." in plan.output_zstat_path.parts:
+        raise ValueError("FLAME1 zstat destination must not contain parent traversal.")
 
-    plan.work_dir.mkdir(parents=True, exist_ok=True)
-    write_one_sample_group_mean_design(plan.work_dir, n_subjects=len(plan.cope_inputs))
-    command_runner = runner or _subprocess_runner(plan.environment)
-    for command in plan.commands:
-        command_runner(command)
+    design = plan.design_paths
+    files = (design.design_mat, design.design_con, design.design_grp, plan.merged_cope_path, plan.merged_varcope_path)
+    nested_zstat = plan.output_zstat_path.is_relative_to(plan.flame_output_dir) and (
+        plan.output_zstat_path != plan.flame_output_dir
+    )
+    if not nested_zstat:
+        files += (plan.output_zstat_path,)
+    outputs = [RoiRuntimeOutput(path, "FLAME1 product") for path in files]
+    outputs.append(RoiRuntimeOutput(plan.flame_output_dir, "FLAME1 log directory", kind="directory"))
+    sources = (*plan.cope_inputs, *plan.varcope_inputs, plan.mask_path)
+    validate_output_paths(sources, (output.destination for output in outputs))
+    for output in outputs:
+        _require_fresh(output.destination)
 
-    produced_zstat = _find_flame1_zstat(plan.flame_output_dir)
-    if produced_zstat is None:
-        expected = ", ".join(str(path) for path in _flame1_zstat_candidates(plan.flame_output_dir))
-        raise FileNotFoundError(f"FLAME1 did not produce expected zstat map at any supported location: {expected}")
+    from .._localizer_ffx_images import read_mask
 
-    plan.output_zstat_path.parent.mkdir(parents=True, exist_ok=True)
-    if produced_zstat.resolve() != plan.output_zstat_path:
-        shutil.copyfile(produced_zstat, plan.output_zstat_path)
+    inputs = {path: _file_revision(path) for path in sources}
+    reference, support = read_mask(plan.mask_path)
+    command_runner = _subprocess_runner(plan.environment) if runner is None else runner
+    with RoiRuntimeOutputTransaction(outputs, existing_output="fail") as transaction:
+        candidate = transaction.candidate_path
+        staged_design = OneSampleDesignPaths(
+            candidate(design.design_mat), candidate(design.design_con), candidate(design.design_grp),
+        )
+        n_subjects = len(plan.cope_inputs)
+        revisions = {}
+        for path, contents in (
+            (staged_design.design_mat, _design_mat_text(n_subjects)),
+            (staged_design.design_con, _design_con_text()),
+            (staged_design.design_grp, _design_grp_text(n_subjects)),
+        ):
+            path.write_text(contents, encoding="utf-8")
+            revisions[path] = _file_revision(path)
+
+        merged_copes = candidate(plan.merged_cope_path)
+        merged_varcopes = candidate(plan.merged_varcope_path)
+        flame_output = candidate(plan.flame_output_dir)
+        commands = _flame1_commands(
+            plan.cope_inputs, plan.varcope_inputs, plan.mask_path,
+            merged_copes, merged_varcopes, staged_design, flame_output,
+        )
+        for command, path in zip(commands[:2], (merged_copes, merged_varcopes), strict=True):
+            _require_fresh(path)
+            _run_flame1_command(command, command_runner)
+            _validate_flame1_stack(path, reference, support, command[3:])
+            revisions[path] = _file_revision(path)
+            _check_revisions(revisions)
+
+        _require_fresh(flame_output)
+        _run_flame1_command(commands[2], command_runner)
+        _check_revisions(revisions)
+        _check_revisions(inputs)
+        produced = _find_flame1_zstat(flame_output)
+        _validate_flame1_zstat(produced, reference, support)
+        if nested_zstat:
+            zstat = flame_output / plan.output_zstat_path.relative_to(plan.flame_output_dir)
+            _reject_symlink_ancestors(zstat)
+        else:
+            zstat = candidate(plan.output_zstat_path)
+        if zstat != produced:
+            _require_fresh(zstat)
+            zstat.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(produced, zstat)
+
+        for output in outputs:
+            _require_fresh(output.destination)
+        validate_output_paths(sources, (output.destination for output in outputs))
+        transaction.promote()
     return plan.output_zstat_path
 
 
-def _find_flame1_zstat(flame_output_dir: Path) -> Path | None:
-    for candidate in _flame1_zstat_candidates(flame_output_dir):
-        if candidate.exists():
-            return candidate
-    return None
+def _require_fresh(path: Path) -> None:
+    if os.path.lexists(path):
+        raise FileExistsError(f"FLAME1 product already exists at {path}. Choose a fresh destination.")
+
+
+def _file_revision(path: Path) -> tuple[int, ...]:
+    info = path.lstat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _check_revisions(revisions: Mapping[Path, tuple[int, ...]]) -> None:
+    for path, expected in revisions.items():
+        if _file_revision(path) != expected:
+            raise ValueError(f"FLAME1 input or product changed during execution: {path}.")
+
+
+def _run_flame1_command(command: tuple[str, ...], runner: CommandRunner) -> None:
+    outcome = runner(command)
+    if outcome is not None:
+        returncode = process_returncode(outcome, command)
+        if returncode:
+            raise subprocess.CalledProcessError(returncode, command)
+
+
+def _validate_flame1_stack(path: Path, reference: Any, support: Any, sources: Sequence[str]) -> None:
+    from .._localizer_ffx_images import check_stack
+    from ..nifti import _require_nibabel, _single_file_nifti, load_nifti_image
+
+    _validate_staged_file(path)
+    backend = _require_nibabel()
+    try:
+        if not _single_file_nifti(load_nifti_image(path)):
+            raise ValueError("Expected single-file NIfTI data.")
+        # Verify both stacks without imposing fixed-effects variance eligibility on FLAME1.
+        check_stack(path, sources, reference, support, variance=False)
+    except (
+        OSError, EOFError, ValueError, zlib.error, backend.filebasedimages.ImageFileError,
+        backend.spatialimages.HeaderDataError, backend.spatialimages.HeaderTypeError,
+    ) as exc:
+        raise ValueError(f"Invalid merged FLAME1 image {path}: {exc}") from exc
+
+
+def _validate_flame1_zstat(path: Path, reference: Any, support: Any) -> None:
+    import numpy as np
+
+    from ..nifti import _read_image_values, _single_file_nifti
+
+    _validate_staged_file(path)
+    image, values = _read_image_values(path, reference=reference, mask=support)
+    if not _single_file_nifti(image) or not np.isfinite(values).all():
+        raise ValueError(f"Expected a finite FLAME1 zstat on mask support at {path}.")
+
+
+def _find_flame1_zstat(flame_output_dir: Path) -> Path:
+    candidates = _flame1_zstat_candidates(flame_output_dir)
+    present = [path for path in candidates if os.path.lexists(path)]
+    if not present:
+        expected = ", ".join(str(path) for path in candidates)
+        raise FileNotFoundError(f"FLAME1 did not produce expected zstat map at any supported location: {expected}")
+    if len(present) != 1:
+        raise ValueError("FLAME1 produced both direct and wrapper zstat maps. Expected one result.")
+    return present[0]
 
 
 def _flame1_zstat_candidates(flame_output_dir: Path) -> tuple[Path, ...]:

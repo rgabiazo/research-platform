@@ -350,12 +350,42 @@ class RoiExtractionPlan:
 
 
 @dataclass(frozen=True)
-class _FslRoiMaskSpec:
+class _RoiMaskSpec:
     roi_label: str
     mask_path: Path
     roi_desc: str | None = None
     roi_family: str | None = None
     sidecar: Mapping[str, Any] = field(default_factory=dict)
+    selection_inputs: tuple[Path, ...] = ()
+
+
+_SELECTION_WARNING = (
+    "The measurement uses a file named by the ROI selection plan. "
+    "Check the localizer runs and statistical independence before inference."
+)
+
+
+def _selection_inputs(action: RoiBuildAction | None) -> tuple[Path, ...]:
+    if action is None:
+        return ()
+    return tuple(
+        path for role, path in action.input_paths.items()
+        if role in {"stat_map", "loso_zstat"} or role.startswith(("cope:", "varcope:"))
+    )
+
+
+def _selection_warnings(spec: _RoiMaskSpec, image: Path) -> list[str]:
+    if not spec.selection_inputs:
+        return []
+    value = _existing_nifti_path(image)
+    for source in spec.selection_inputs:
+        try:
+            if source == value or source.samefile(value):
+                return [_SELECTION_WARNING]
+        except OSError:
+            # A plan may refer to images that have not been built yet.
+            continue
+    return []
 
 
 CommandFinder = Callable[[str], str | None]
@@ -768,10 +798,12 @@ def run_roi_extraction(
                         "mask_path": str(action.mask_path),
                         **dict(action.metadata),
                     }.items()
-                    if value is not None and key != "value_desc"
+                    if value is not None and key not in {"value_desc", "warnings"}
                 },
             )
             row = extraction_result_to_row(result)
+            if action.metadata.get("warnings"):
+                row["warnings"] = ";".join(action.metadata["warnings"])
             row["metrics"] = list(action.metrics)
             statistics = set(action.metrics).difference(_SUPPORT_COUNTS)
             if statistics and not row["valid_voxel_count"]:
@@ -976,8 +1008,10 @@ def _stage_loso_job(
         (final_sidecar, Path(str(runtime_job["sidecar_path"]))),
         *generated_pairs,
     ]
-    if bool(job.get("cache_reuse")) and all(
-        source.is_file() and not source.is_symlink() for source, _candidate in cache_pairs
+    from research_platform.neuro.roi_loso import _can_reuse_group_map
+
+    if _can_reuse_group_map(final_zstat, final_sidecar, str(job["cache_key"]), bool(job.get("cache_reuse"))) and all(
+        source.is_file() and not source.is_symlink() for source, _candidate in generated_pairs
     ):
         for source, candidate in cache_pairs:
             candidate.parent.mkdir(parents=True, exist_ok=True)
@@ -1235,6 +1269,11 @@ def _append_extraction_input_checks(
     prepared = list(plan.actions)
     psc_operands: dict[Path, Any] | None = None
     for index, action in enumerate(plan.actions):
+        if _SELECTION_WARNING in action.metadata.get("warnings", ()):
+            checks.append(_execution_check(
+                "selection_overlap", "warning", f"{action.target_name}/{action.roi_label}: {_SELECTION_WARNING}",
+                path=action.value_map_path, category="value_image",
+            ))
         # Keep a single raw pair only for consecutive masks on the same value map.
         previous = plan.actions[index - 1] if index else None
         if not previous or (action.backend, action.value_map_path) != (previous.backend, previous.value_map_path):
@@ -1738,7 +1777,13 @@ def _validate_staged_build_outputs(
             _affine_mm(zstat_image)
         except Exception as exc:
             raise RoiRuntimeOutputError("ROI build produced an unreadable or non-3D LOSO group zstat.") from exc
-        _validate_runtime_json_sidecar(staged_group_sidecar_path, label="LOSO group-map sidecar", portable=True)
+        group_evidence = _validate_runtime_json_sidecar(
+            staged_group_sidecar_path, label="LOSO group-map sidecar", portable=True,
+        )
+        if group_evidence.get("cache_key") != job["cache_key"] or (
+            group_evidence.get("zstat_sha256") != file_sha256(staged_zstat_path)
+        ):
+            raise RoiRuntimeOutputError("Staged LOSO group zstat differs from its provenance.")
 
         generated = job.get("generated_group_mask")
         group_mask_path = (
@@ -1820,7 +1865,7 @@ def _validate_staged_featquery_outputs(
                 raise RoiRuntimeOutputError(f"Changed or unreadable staged Featquery mask: {exc}") from exc
 
 
-def _validate_runtime_json_sidecar(path: Path, *, label: str, portable: bool) -> None:
+def _validate_runtime_json_sidecar(path: Path, *, label: str, portable: bool) -> Mapping[str, Any]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -1833,6 +1878,7 @@ def _validate_runtime_json_sidecar(path: Path, *, label: str, portable: bool) ->
         errors = validate_portable_provenance_paths(payload, label=label)
         if errors:
             raise RoiRuntimeOutputError(f"ROI build produced an invalid {label}: {'; '.join(errors)}")
+    return payload
 
 
 def _publish_loso_roi_build_if_enabled(
@@ -2120,7 +2166,9 @@ def _plan_extraction_target(
             label=f"extraction target {target.name} inputs",
         )
         value_desc = _optional_text(_mapping_value(value_spec).get("desc")) or target.desc or target.name
-        for roi_label, mask_path in mask_specs:
+        for spec in mask_specs:
+            roi_label, mask_path = spec.roi_label, spec.mask_path
+            warnings = _selection_warnings(spec, value_map_path)
             actions.append(
                 RoiExtractionAction(
                     target_name=target.name,
@@ -2136,6 +2184,7 @@ def _plan_extraction_target(
                         "task_id": entities.get("task_id"),
                         "space": entities.get("space"),
                         "value_desc": value_desc,
+                        **({"warnings": warnings} if warnings else {}),
                     },
                 )
             )
@@ -2143,7 +2192,7 @@ def _plan_extraction_target(
 
 
 def _plan_native_target(
-    target: Any, entities: Mapping[str, Any], masks: Sequence[tuple[str, Path]],
+    target: Any, entities: Mapping[str, Any], masks: Sequence[_RoiMaskSpec],
     table: Path, *, context: RoiExecutionContext,
 ) -> list[RoiExtractionAction]:
     from .psc_files import compute_psc_from_files
@@ -2158,7 +2207,8 @@ def _plan_native_target(
     }
     identity = {key: entities.get(key) for key in ("subject_id", "session_id", "task_id", "run_id", "model", "space")}
     actions = []
-    for label, mask in masks:
+    for spec in masks:
+        label, mask = spec.roi_label, spec.mask_path
         try:
             plan = compute_psc_from_files(**options, **inputs, mask=mask, plan_only=True)
         except (ValueError, OSError, RuntimeError) as exc:
@@ -2304,7 +2354,7 @@ def _plan_fsl_featquery_target(
                         _build_roi_sidecar_path(command_plan.roi_mask_path),
                     ))
                     missing_inputs: list[str] = []
-                    warnings: list[str] = []
+                    warnings = _selection_warnings(roi_spec, value_map)
                     if not feat_dir.exists():
                         message = f"FEAT directory is missing: {feat_dir}"
                         if _missing_policy(merged, "feat_dir") == "skip":
@@ -2613,13 +2663,13 @@ def _fsl_roi_mask_specs(
     build_actions: Sequence[RoiBuildAction],
     context: RoiExecutionContext,
     entities: Mapping[str, Any],
-) -> tuple[_FslRoiMaskSpec, ...]:
+) -> tuple[_RoiMaskSpec, ...]:
     raw_masks = fields.get("roi_masks")
     requested_labels = _optional_string_set(fields.get("roi_labels"))
     if raw_masks is not None:
         if not isinstance(raw_masks, list) or not raw_masks:
             raise ValueError("roi_masks must contain a non-empty list when declared.")
-        specs: list[_FslRoiMaskSpec] = []
+        specs: list[_RoiMaskSpec] = []
         for index, raw in enumerate(raw_masks):
             spec_map = _mapping_value(raw)
             roi_label = _setting((spec_map, ("label", "roi_label")))
@@ -2636,7 +2686,7 @@ def _fsl_roi_mask_specs(
             )
             sidecar = load_mask_sidecar(mask_path, subject=entities["subject_id"])
             specs.append(
-                _FslRoiMaskSpec(
+                _RoiMaskSpec(
                     roi_label=roi_label,
                     mask_path=mask_path,
                     roi_desc=_optional_text(spec_map.get("desc")) or _optional_text(sidecar.get("desc")),
@@ -2672,12 +2722,13 @@ def _fsl_roi_mask_specs(
                 mask_path, subject=entities["subject_id"], action=action, contrast_alias=published["contrast_alias"],
             )
             specs.append(
-                _FslRoiMaskSpec(
+                _RoiMaskSpec(
                     roi_label=roi_label,
                     mask_path=mask_path,
                     roi_desc=_optional_text(published.get("roi_desc")) or _optional_text(sidecar.get("desc")),
                     roi_family=_optional_text(published.get("roi_family")) or _optional_text(sidecar.get("roi_family")),
                     sidecar=sidecar,
+                    selection_inputs=_selection_inputs(action),
                 )
             )
         if not specs:
@@ -2695,12 +2746,13 @@ def _fsl_roi_mask_specs(
             publication=_mapping_value(roi_set.fields.get("publication")),
         )
         specs.append(
-            _FslRoiMaskSpec(
+            _RoiMaskSpec(
                 roi_label=action.roi_label,
                 mask_path=action.mask_path,
                 roi_desc=_optional_text(action.metadata.get("desc")) or _optional_text(sidecar.get("desc")),
                 roi_family=action.family,
                 sidecar=sidecar,
+                selection_inputs=_selection_inputs(action),
             )
         )
     if not specs:
@@ -3346,19 +3398,19 @@ def _roi_mask_specs(
     *,
     context: RoiExecutionContext,
     entities: Mapping[str, Any],
-) -> tuple[tuple[str, Path], ...]:
+) -> tuple[_RoiMaskSpec, ...]:
     raw_masks = _setting((fields, ("roi_masks", "masks")), compound=True)
     if raw_masks is not None:
         if not isinstance(raw_masks, list) or not raw_masks:
             raise ValueError("roi_masks must contain a non-empty list when declared.")
-        resolved: list[tuple[str, Path]] = []
+        resolved: list[_RoiMaskSpec] = []
         for index, spec in enumerate(raw_masks):
             spec_map = _mapping_value(spec)
             roi_label = _setting((spec_map, ("label", "roi_label")))
             if roi_label is None:
                 raise ValueError(f"roi_masks[{index}] must define label or roi_label.")
             resolved.append(
-                (
+                _RoiMaskSpec(
                     roi_label,
                     _extraction_path(spec, context=context, entities={**entities, "roi_label": roi_label}, label=f"roi_masks[{index}]"),
                 )
@@ -3367,12 +3419,12 @@ def _roi_mask_specs(
 
     assert roi_set is not None
     requested_labels = _optional_string_set(fields.get("roi_labels"))
-    masks: list[tuple[str, Path]] = []
+    masks: list[_RoiMaskSpec] = []
     for roi in roi_set.rois:
         if requested_labels is not None and roi.label not in requested_labels:
             continue
         action = _plan_build_action(roi_set, roi, context=context)
-        masks.append((roi.label, action.mask_path))
+        masks.append(_RoiMaskSpec(roi.label, action.mask_path, selection_inputs=_selection_inputs(action)))
     if not masks:
         raise ValueError("No ROI masks were selected for extraction.")
     return tuple(masks)

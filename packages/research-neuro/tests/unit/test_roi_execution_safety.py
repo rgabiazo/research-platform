@@ -1024,3 +1024,26 @@ def test_unreportable_generic_sum_aborts_transaction(tmp_path: Path) -> None:
         run_roi_extraction(extraction, **options)
     assert not any(path.exists() for path in _extraction_output_paths(plan))
     assert not list(tmp_path.rglob(".roi-runtime-*"))
+
+
+def test_extraction_flags_the_same_selection_map_without_rejecting_it(tmp_path):
+    context = _context(tmp_path)
+    roi, extraction = _prepare_extraction(context)
+    region = roi["roi_set"]["rois"][0]
+    region.update(family="functional_threshold_map", z_threshold=1, seed_coordinate=[2, 2, 2],
+                  search_radius_mm=1, stat_map=region["reference_image"])
+    opts = dict(context=context, roi_set_document=roi)
+    action, = plan_roi_extraction(extraction, **opts).actions
+    assert not action.metadata.get("warnings")
+    region["stat_map"] = {"root_ref": "project_root", "path": "inputs/roi/example_value_map.nii.gz"}
+    action, = plan_roi_extraction(extraction, **opts).actions
+    assert "selection" in action.metadata["warnings"][0]
+    _write_image(action.mask_path, np.ones((9, 9, 9)))
+    report = preflight_roi_extraction(extraction, **opts)
+    assert report.ready_for_execution
+    assert any(check.status == "warning" and check.check_id == "selection_overlap" for check in report.checks)
+    result = run_roi_extraction(extraction, **opts)
+    values, qc = result.tables
+    assert "selection" in qc.read_text()
+    assert "selection" not in values.read_text()
+    assert result.actions[0].result["mean"] == 364

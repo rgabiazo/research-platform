@@ -484,6 +484,21 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
         self.assertEqual(plan.actions[0].metadata["roi_sidecar"]["voxel_count"], 19)
         self.assertEqual(plan.actions[0].metadata["roi_sidecar"]["fallback_status"], "thresholded")
 
+    def test_featquery_warns_only_for_an_identifiable_training_operand(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            image = self._write_feat_dir(root) / "stats/cope1.nii.gz"
+            self._write_loso_fixed_effects_inputs(root)
+            roi = self._published_loso_roi_document()
+            self._write_published_loso_mask(root)
+            doc = self._published_mask_extraction_document()
+            job = plan_roi_build(roi, context=context).actions[0].metadata["loso_group_job"]
+            for role, selected in ((job["heldout_input"], False), (job["training_inputs"][0], True)):
+                image.unlink()
+                image.hardlink_to(role["cope_path"])
+                action, = plan_roi_extraction(doc, roi_set_document=roi, context=context).actions
+                self.assertEqual("selection" in str(action.metadata["warnings"]), selected)
+
     def test_loso_mask_sidecar_matches_selected_build_job_without_requiring_metadata(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root, _, context = self._workspace_context(tmpdir)

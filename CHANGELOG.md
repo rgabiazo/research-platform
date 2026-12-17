@@ -8,6 +8,19 @@ The coordinated Python distributions use
 
 ## [Unreleased]
 
+### Imaging and remote execution
+
+- FLAME1 now requires fresh product paths and checks merged images and the
+  fitted map before publication. Recompute uncertain earlier fits and their
+  dependent results. LOSO disk caches need a matching map digest. Linked
+  ROI extraction warns about identifiable selection-file reuse.
+- Pulls require a fresh destination. Previews print their plan without
+  changing scheduler status. Staging reserves the configured remote
+  workspace through job completion. Review [manual release and uncertain
+  submissions](docs/how-to/hpc-troubleshooting.md#remote-workspace-reservation)
+  before reusing the workspace. Reconcile earlier jobs before regenerating
+  older plans with new IDs.
+
 ### Scientific results and compatibility
 
 Keep earlier outputs with their software version. When a change below

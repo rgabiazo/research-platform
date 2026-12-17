@@ -890,13 +890,51 @@ Multiple ROI labels using the same fit reuse the same group zstat map.
 Keep trusted local files stable through planning and execution. The cache
 uses paths, device and inode, size, modification time and change time.
 These are lightweight revision checks. They do not verify file contents.
-Older cache entries without this information will miss.
-The example removes the runtime cache after successful publication.
+Disk reuse also requires the group-map bytes to match `zstat_sha256` in
+the runtime sidecar. Preserve older results. An absent digest or a changed
+map requires recomputation in a fresh location or explicit managed
+replacement. The example removes the runtime cache after publication.
 
-The local FLAME1 runner accepts FSL's direct `flame1/zstat1.nii.gz` output and
-also tolerates an existing wrapper-style `flame1/stats/zstat1.nii.gz`. ROI
-sidecars record cached group maps with root/env references such as
-`${ROI_DERIV_ROOT:-}/loso_groupmaps/...` rather than local absolute paths.
+The Python FLAME1 runner requires unused design, merge, log and result
+paths. An empty working directory is fine. After interruption, preserve
+the old tree and choose fresh paths. Use only one writer per output set.
+Managed replacement stages a new fit separately from the prior results.
+A successful exit alone cannot publish a map. The runner compares the
+merged volumes with the input order and values on mask support and requires
+one fresh, readable map on the mask grid, finite within the mask, at either
+`flame1/zstat1.nii.gz` or `flame1/stats/zstat1.nii.gz`. An injected runner
+must write to the temporary paths in its actual argument vector. Sidecars
+describe the logical destinations using portable references such as
+`${ROI_DERIV_ROOT:-}/loso_groupmaps/...`. These checks do not validate the
+fit or authenticate the software. If an earlier fit reused a work directory
+and you cannot establish which map it produced, recompute the fit, masks
+and dependent measurements before interpreting them.
+
+## Check independence before interpreting extracted values
+
+Selecting voxels for a large effect and then measuring that same effect
+can inflate estimates. For inference, establish that selection and the
+tested statistic are independent under the null, or use an appropriate
+independent localizer or held-out data. See
+[Kriegeskorte et al. on circular analysis](https://www.nature.com/articles/nn.2303).
+
+In a linked ROI set, extraction can compare the measurement file with
+the configured threshold map or, for LOSO Featquery, the group zstat
+and training COPE and VARCOPE files. A matching path or file identity
+adds a warning to the plan and QC table and a `selection_overlap` warning
+to preflight. Extraction remains available for descriptive use and for
+designs with justified independence. The warning leaves numerical values
+and QC eligibility unchanged. A held-out person's coverage mask alone
+does not count as using their effect to choose the peak.
+
+Review the localizer plan and the extraction inputs side by side. Trace
+the participants, sessions, original runs and fitted contrasts contributing
+to each estimate. Check the role of each mask and any shared preprocessing.
+The fixed-effects handoff identifies products. It cannot reconstruct all
+contributing runs from their filenames. A matching task or COPE index
+alone cannot establish reuse. Copied images, different maps from a common
+fit and explicit masks without a linked build, including native PSC masks,
+may provide no detectable overlap. Silence does not establish independence.
 
 ## Planning subject-level localizer fixed effects in Python
 

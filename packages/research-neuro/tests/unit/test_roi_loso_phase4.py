@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import copy
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import types
@@ -762,7 +764,109 @@ class RoiLosoPhase4Tests(unittest.TestCase):
 
         self.assertTrue(any("command_plan.commands[0][1]" in error and "personal absolute path" in error for error in errors))
 
-    def test_mocked_local_fsl_execution_materializes_real_flameo_zstat(self) -> None:
+    @unittest.skipIf(nib is None or np is None, "numpy and nibabel are needed")
+    def test_direct_flame1_validates_and_publishes_fresh_zstat_in_both_layouts(self) -> None:
+        for wrapper, nested in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(wrapper=wrapper, nested=nested), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                output = root / ("work/flame1/zstat1.nii.gz" if nested else "out/zstat.nii.gz")
+                plan = _direct_flame1_plan(root, output=output)
+                plan.work_dir.mkdir()
+                unrelated = plan.work_dir / "keep.txt"
+                unrelated.write_bytes(b"keep")
+                calls = []
+
+                def runner(command):
+                    calls.append(command)
+                    self.assertFalse(output.exists())
+                    _fake_flame1(command, wrapper=wrapper)
+                    return subprocess.CompletedProcess(command, 0) if wrapper else None
+
+                result = execute_flame1_command_plan(plan, runner=runner)
+                self.assertEqual(result, output)
+                self.assertEqual([command[0] for command in calls], ["fslmerge", "fslmerge", "flameo"])
+                self.assertFalse(any(str(plan.flame_output_dir) in part for part in calls[-1]))
+                self.assertEqual(nib.load(result).get_fdata()[2, 2, 2], 5.5)
+                self.assertEqual(unrelated.read_bytes(), b"keep")
+
+    @unittest.skipIf(nib is None or np is None, "numpy and nibabel are needed")
+    def test_direct_flame1_does_not_publish_failed_or_invalid_products(self) -> None:
+        for failure, error in (
+            ("merge missing", RuntimeError),
+            ("merge invalid", ValueError),
+            ("merge volume count", ValueError),
+            ("merge wrong data", ValueError),
+            ("alternate zstat", FileNotFoundError),
+            ("source changed", ValueError),
+            ("exit", subprocess.CalledProcessError),
+            ("invalid status", ValueError),
+            ("interrupted", KeyboardInterrupt),
+            ("no zstat", FileNotFoundError),
+            ("invalid zstat", ValueError),
+            ("wrong grid", ValueError),
+            ("two zstats", ValueError),
+            ("zstat link", RuntimeError),
+            ("changed merge", ValueError),
+        ):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                plan = _direct_flame1_plan(root)
+                plan.work_dir.mkdir()
+                keep = plan.work_dir / "keep.txt"
+                keep.write_bytes(b"keep")
+                calls = []
+
+                def runner(command):
+                    calls.append(command)
+                    if command[0] == "fslmerge":
+                        if failure == "merge missing":
+                            return 0
+                        if failure == "merge invalid":
+                            Path(command[2]).write_bytes(b"not an image")
+                            return 0
+                        if failure == "merge wrong data":
+                            nib.save(_image(np.zeros((5, 5, 5, 1))), command[2])
+                            return 0
+                        if failure == "merge volume count":
+                            nib.save(_image(np.zeros((5, 5, 5, 2))), command[2])
+                            return 0
+                        return _fake_flame1(command)
+                    if failure == "exit":
+                        return 2
+                    if failure == "invalid status":
+                        return False
+                    if failure == "interrupted":
+                        raise KeyboardInterrupt
+                    if failure == "no zstat":
+                        return 0
+                    _fake_flame1(command)
+                    path = _fake_zstat_path(command)
+                    if failure == "invalid zstat":
+                        path.write_bytes(b"not an image")
+                    elif failure == "wrong grid":
+                        nib.save(_image(np.full((4, 5, 5), 5.5)), path)
+                    elif failure == "two zstats":
+                        _fake_flame1(command, wrapper=True)
+                    elif failure == "zstat link":
+                        path.unlink()
+                        path.symlink_to(plan.mask_path)
+                    elif failure == "alternate zstat":
+                        path.parent.rename(str(path.parent) + "+")
+                    elif failure == "source changed":
+                        plan.cope_inputs[0].write_bytes(b"changed")
+                    elif failure == "changed merge":
+                        Path(calls[0][2]).write_bytes(b"changed")
+                    return 0
+
+                with self.assertRaises(error):
+                    execute_flame1_command_plan(plan, runner=runner)
+                self.assertFalse(plan.output_zstat_path.exists())
+                self.assertEqual(list(plan.work_dir.iterdir()), [keep])
+                self.assertEqual(keep.read_bytes(), b"keep")
+                self.assertFalse(any(root.rglob(".roi-runtime-*")))
+                self.assertEqual(len(calls), 1 if failure.startswith("merge") else 3)
+
+    def test_direct_flame1_refuses_alternate_log_directory_before_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             plan = build_flame1_command_plan(
@@ -772,22 +876,22 @@ class RoiLosoPhase4Tests(unittest.TestCase):
                 work_dir=root / "work",
                 output_zstat_path=root / "out" / "zstat.nii.gz",
             )
-            calls: list[tuple[str, ...]] = []
+            alternate = root / "alternate"
+            alternate.mkdir()
+            prior = alternate / "zstat1.nii.gz"
+            prior.write_bytes(b"stale")
+            changed = replace(plan, commands=(*plan.commands[:2], (*plan.commands[2][:-1], f"--ld={alternate}")))
+            runner = mock.Mock(return_value=0)
 
-            def runner(command: tuple[str, ...]) -> None:
-                calls.append(tuple(command))
-                if command[0] == "flameo":
-                    zstat = plan.flame_output_dir / "zstat1.nii.gz"
-                    zstat.parent.mkdir(parents=True, exist_ok=True)
-                    zstat.write_text("synthetic zstat", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "must match the plan"):
+                execute_flame1_command_plan(changed, runner=runner)
 
-            output = execute_flame1_command_plan(plan, runner=runner)
-            output_text = output.read_text(encoding="utf-8")
+            runner.assert_not_called()
+            self.assertEqual(prior.read_bytes(), b"stale")
+            self.assertFalse(plan.work_dir.exists())
+            self.assertFalse(plan.output_zstat_path.exists())
 
-        self.assertEqual([call[0] for call in calls], ["fslmerge", "fslmerge", "flameo"])
-        self.assertEqual(output_text, "synthetic zstat")
-
-    def test_mocked_local_fsl_execution_accepts_legacy_stats_zstat(self) -> None:
+    def test_direct_flame1_rejects_prior_products_before_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             plan = build_flame1_command_plan(
@@ -797,17 +901,99 @@ class RoiLosoPhase4Tests(unittest.TestCase):
                 work_dir=root / "work",
                 output_zstat_path=root / "out" / "zstat.nii.gz",
             )
+            stale = plan.flame_output_dir / "stats" / "zstat1.nii.gz"
+            stale.parent.mkdir(parents=True)
+            stale.write_bytes(b"prior statistic")
+            runner = mock.Mock(return_value=0)
 
-            def runner(command: tuple[str, ...]) -> None:
-                if command[0] == "flameo":
-                    zstat = plan.flame_output_dir / "stats" / "zstat1.nii.gz"
-                    zstat.parent.mkdir(parents=True, exist_ok=True)
-                    zstat.write_text("legacy wrapper zstat", encoding="utf-8")
+            with self.assertRaisesRegex(FileExistsError, "already exists"):
+                execute_flame1_command_plan(plan, runner=runner)
 
-            output = execute_flame1_command_plan(plan, runner=runner)
-            output_text = output.read_text(encoding="utf-8")
+            runner.assert_not_called()
+            self.assertFalse(plan.output_zstat_path.exists())
+            self.assertEqual(stale.read_bytes(), b"prior statistic")
 
-        self.assertEqual(output_text, "legacy wrapper zstat")
+    def test_direct_flame1_preserves_owned_products_and_protected_paths(self) -> None:
+        for obstruction in ("design", "merge", "final", "work link", "output link", "input alias", "traversal"):
+            with self.subTest(obstruction=obstruction), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                plan = build_flame1_command_plan(
+                    cope_inputs=[root / "cope1.nii.gz"],
+                    varcope_inputs=[root / "varcope1.nii.gz"],
+                    mask_path=root / "mask.nii.gz",
+                    work_dir=root / "work",
+                    output_zstat_path={
+                        "input alias": root / "cope1.nii.gz",
+                        "traversal": root / "work/flame1/../../../zstat.nii.gz",
+                    }.get(obstruction, root / "zstat.nii.gz"),
+                )
+                protected = root / "protected.txt"
+                protected.write_bytes(b"keep")
+                if obstruction == "work link":
+                    plan.work_dir.symlink_to(root, target_is_directory=True)
+                elif obstruction == "output link":
+                    plan.output_zstat_path.symlink_to(protected)
+                elif obstruction in ("design", "merge", "final"):
+                    product = {
+                        "design": plan.design_paths.design_con,
+                        "merge": plan.merged_cope_path,
+                        "final": plan.output_zstat_path,
+                    }[obstruction]
+                    product.parent.mkdir(parents=True, exist_ok=True)
+                    product.write_bytes(b"prior")
+                runner = mock.Mock(return_value=0)
+
+                with self.assertRaisesRegex(
+                    (OSError, RuntimeError, ValueError), "already exists|symbolic link|overlaps an input|parent traversal",
+                ):
+                    execute_flame1_command_plan(plan, runner=runner)
+
+                runner.assert_not_called()
+                self.assertEqual(protected.read_bytes(), b"keep")
+                if obstruction in ("design", "merge", "final"):
+                    self.assertEqual(product.read_bytes(), b"prior")
+
+    @unittest.skipIf(nib is None or np is None, "numpy and nibabel are needed")
+    def test_direct_loso_rejects_invalid_cache_and_preserves_prior_sidecar(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            context = _context(root)
+            document = _loso_document()
+            _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
+            action = plan_roi_build(document, context=context).actions[0]
+            roi = load_loso_roi_set_config(document).rois[0]
+            job = action.metadata["loso_group_job"]
+            sidecar = Path(job["sidecar_path"])
+            sidecar.parent.mkdir(parents=True, exist_ok=True)
+            sidecar.write_bytes(b"existing provenance")
+            runner = mock.Mock(side_effect=_fake_flame1)
+            with mock.patch("research_platform.neuro.fsl.flame._subprocess_runner", return_value=runner):
+                with self.assertRaises(ValueError):
+                    execute_loso_build_action(action, roi, context=context)
+                self.assertEqual(sidecar.read_bytes(), b"existing provenance")
+                sidecar.unlink()
+                cache = {}
+                execute_loso_build_action(action, roi, context=context, cache_state=cache)
+                zstat = Path(job["zstat_path"])
+                nib.save(_image(np.full((5, 5, 5), 8.0)), zstat)
+                with self.assertRaisesRegex(ValueError, "cache"):
+                    execute_loso_build_action(action, roi, context=context, cache_state=cache)
+                self.assertEqual(runner.call_count, 3)
+
+    @unittest.skipIf(nib is None or np is None, "numpy and nibabel are needed")
+    def test_direct_loso_rechecks_planned_sources_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            context = _context(root)
+            document = _loso_document()
+            _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
+            action = plan_roi_build(document, context=context).actions[0]
+            job = action.metadata["loso_group_job"]
+            Path(job["training_inputs"][0]["cope_path"]).touch()
+            with mock.patch("research_platform.neuro.fsl.flame._subprocess_runner", return_value=_fake_flame1) as runner:
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    execute_loso_build_action(action, load_loso_roi_set_config(document).rois[0], context=context)
+                runner.assert_not_called()
 
     def test_loso_cache_key_changes_when_input_fingerprint_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1023,6 +1209,66 @@ class RoiLosoPhase4Tests(unittest.TestCase):
             self.assertIn("label-SeedA_desc-CondA_mask.nii.gz", actions[0].mask_path.name)
             self.assertIn("/rois/loso_demo/sub-001/ses-01/func/", str(actions[0].mask_path))
             self.assertFalse((root / "artifacts" / "roi-derivatives" / "roi-loso-flame1").exists())
+
+    @unittest.skipIf(nib is None or np is None, "numpy and nibabel are needed")
+    def test_managed_flame1_recomputes_altered_zstat_with_matching_cache_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            context = _context(root)
+            document = _loso_document()
+            document["roi_set"]["runtime"] = {"existing_output": "replace"}
+            _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
+
+            runner = mock.Mock(side_effect=_fake_flame1)
+            with (
+                mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_loso_fsl_tool),
+                mock.patch("research_platform.neuro.fsl.flame._subprocess_runner", return_value=runner),
+            ):
+                built = run_roi_build(document, context=context)
+                job = built.actions[0].metadata["loso_group_job"]
+                zstat = Path(job["zstat_path"])
+                sidecar = Path(job["sidecar_path"])
+                original = zstat.read_bytes()
+                group_evidence = json.loads(sidecar.read_text())
+                altered = np.zeros((5, 5, 5), dtype=np.float32)
+                altered[2, 2, 2] = 9.0
+                nib.save(_image(altered), zstat)
+                prior = zstat.read_bytes()
+
+                def omit_zstat(command):
+                    if command[0] == "fslmerge":
+                        _fake_flame1(command)
+                    return 0
+
+                runner.side_effect = omit_zstat
+                with self.assertRaisesRegex(FileNotFoundError, "did not produce expected zstat"):
+                    run_roi_build(document, context=context)
+                self.assertEqual(zstat.read_bytes(), prior)
+                self.assertEqual(json.loads(sidecar.read_text()), group_evidence)
+
+                runner.side_effect = _fake_flame1
+                for stale_reason in ("tampered zstat", "legacy sidecar", "other key"):
+                    with self.subTest(stale_reason=stale_reason):
+                        if stale_reason != "tampered zstat":
+                            evidence = dict(group_evidence)
+                            if stale_reason == "legacy sidecar":
+                                evidence.pop("zstat_sha256")
+                            else:
+                                evidence["cache_key"] = "stale"
+                            sidecar.write_text(json.dumps(evidence))
+                        runner.reset_mock()
+                        repaired = run_roi_build(document, context=context)
+                        repaired_sidecar = repaired.actions[0].sidecar_path
+                        self.assertEqual(runner.call_count, 3)
+                        self.assertEqual(zstat.read_bytes(), original)
+                        self.assertEqual(json.loads(sidecar.read_text()), group_evidence)
+                        self.assertEqual(json.loads(repaired_sidecar.read_text())["group_map_cache_status"], "computed")
+
+                runner.reset_mock()
+                reused = run_roi_build(document, context=context)
+                runner.assert_not_called()
+                mask_evidence = json.loads(reused.actions[0].sidecar_path.read_text())
+                self.assertEqual(mask_evidence["group_map_cache_status"], "reused_existing")
 
     @unittest.skipIf(nib is None or np is None, "numpy and nibabel are required for LOSO NIfTI execution tests")
     def test_loso_tool_failure_restores_cache_and_work_sentinels(self) -> None:
@@ -1431,6 +1677,11 @@ class RoiLosoPhase4Tests(unittest.TestCase):
             output_root = Path("/home/alice/example/artifacts/roi-derivatives")
             zstat_path = output_root / "loso_groupmaps" / "loso_demo" / "group" / "func" / "task-memory_desc-CondA_heldout-sub001_zstat.nii.gz"
             action = _mock_loso_action(root, output_root=output_root, zstat_path=zstat_path)
+            recorded = dict(action.metadata["loso_group_job"])
+            zstat_path = root / "zstat.nii.gz"
+            zstat_path.write_bytes(b"synthetic")
+            action.metadata["loso_group_job"]["zstat_path"] = str(zstat_path)
+            from research_platform.neuro.roi_loso import _path_fingerprint
             action.metadata["roi_parameters"]["allow_below_threshold_fallback"] = "false"
             context = RoiExecutionContext(
                 workspace_root=root,
@@ -1497,7 +1748,8 @@ class RoiLosoPhase4Tests(unittest.TestCase):
                     action,
                     RoiDefinition(label="SeedA", family="loso_group_map", backend="fsl_flame1"),
                     context=context,
-                    cache_state={"abc123": {"zstat_path": str(zstat_path), "status": "reused_in_memory"}},
+                    cache_state={"abc123": {"revision": _path_fingerprint(zstat_path)}},
+                    provenance_job=recorded,
                 )
 
             sidecar = json.loads(Path(result.sidecar_path).read_text(encoding="utf-8"))
@@ -1652,6 +1904,35 @@ def _write_nested_gfeat_tree(
             (cope_dir / "stats" / "cope1.nii.gz").write_text("cope", encoding="utf-8")
             (cope_dir / "stats" / "varcope1.nii.gz").write_text("varcope", encoding="utf-8")
             (cope_dir / "mask.nii.gz").write_text("mask", encoding="utf-8")
+
+
+def _direct_flame1_plan(root, *, output=None):
+    plan = build_flame1_command_plan(
+        cope_inputs=[root / "cope1.nii.gz"],
+        varcope_inputs=[root / "varcope1.nii.gz"],
+        mask_path=root / "mask.nii.gz",
+        work_dir=root / "work",
+        output_zstat_path=output if output is not None else root / "out/zstat.nii.gz",
+    )
+    for path in (*plan.cope_inputs, *plan.varcope_inputs, plan.mask_path):
+        nib.save(_image(np.ones((5, 5, 5), dtype=np.float32)), path)
+    return plan
+
+
+def _fake_zstat_path(command, *, wrapper=False):
+    output_dir = Path(next(argument.split("=", 1)[1] for argument in command if argument.startswith("--ld=")))
+    return output_dir / ("stats/zstat1.nii.gz" if wrapper else "zstat1.nii.gz")
+
+
+def _fake_flame1(command, *, wrapper=False):
+    if command[0] == "fslmerge":
+        nib.save(_image(np.ones((5, 5, 5, len(command[3:])), dtype=np.float32)), command[2])
+    else:
+        zstat = _fake_zstat_path(command, wrapper=wrapper)
+        zstat.parent.mkdir(parents=True)
+        data = np.zeros((5, 5, 5), dtype=np.float32)
+        data[2, 2, 2] = 5.5
+        nib.save(_image(data), zstat)
 
 
 def _image(data: np.ndarray) -> object:
