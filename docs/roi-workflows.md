@@ -1627,6 +1627,13 @@ extraction_set:
         report_values: warn
 ```
 
+For Featquery, any target-level `subject`, `subject_id`, `subjects` or
+`subject_ids` replaces the shared subject selection. The same rule
+applies to session, task and model. Use one nonempty string or a list
+of distinct strings per selector. Aliases at the same level must agree
+in order after removing optional `sub-` and `ses-` prefixes. Omit the
+session or model settings when those dimensions do not apply.
+
 Plan without running FSL:
 
 ```bash
@@ -1714,10 +1721,46 @@ Injected runners must return an integer status or an explicit integer
 checks the parsed report's SHA-256 again before promotion. Review the QC
 table when `missing.report_values` is `warn`. Use `fail` to stop on missing
 or ambiguous values. The parser retains a zero count as evidence and
-marks that report unusable. In managed raw and PSC extraction,
-`roi_voxel_count` uses the ROI sidecar's `voxel_count` when present, then
-falls back to the report. Inspect `report.txt` for the count that FSL
-reported.
+marks that report unusable.
+
+Managed raw and PSC extraction require a nonempty binary source mask.
+The adjacent JSON sidecar is optional. If present, use a regular file
+without links or duplicate keys. Keep runtime fields, including those
+under `RuntimeSidecar`, consistent with published fields. For example,
+`voxel_count` and `VoxelCount` must agree. Supply a nonnegative JSON integer
+or a legacy decimal string such as `"19"` with no padding. If present,
+`shape` must contain three positive JSON integers. Preflight checks both
+against the original mask. Zero support stops execution. JSON numbers
+with fractions or exponents round to binary64 precision. The entire
+sidecar is rejected if a number overflows or a nonzero value rounds to
+zero. Representable subnormal values and signed zeros are accepted.
+
+Use a nonempty list of QC codes for `qc_flags` or `QCFlags`. A code
+beginning with `fail` in any letter case records `roi_qc_failed` and
+excludes the measurement from the values table. Combining `pass` with
+any failure invalidates the sidecar and stops execution.
+
+`HeldOutSubject` or `held_out_subject` must match the requested participant.
+Write IDs as JSON strings. `"001"` and `"sub-001"` agree, while `"1"`
+is different. A supplied `Subject` or `subject_id` must match for
+participant-level or held-out records. A supplied training list for
+a held-out participant must contain distinct IDs and exclude that participant.
+
+For runtime or published masks from an ROI set, any supplied ROI label
+must match the selected build. For LOSO builds, `source_contrast` or
+`ContrastName` identifies the configured contrast ID in the build job.
+Any supplied ID, contrast alias, COPE number and training membership
+must match that job, even if the sidecar omits the held-out ID.
+Independent explicit masks can have a different label and defining
+contrast from the measurement. These checks cannot establish independence.
+
+In the QC table, `source_mask_voxel_count` counts selected source voxels.
+`reported_voxel_count` records the count from FSL. The values table uses
+the verified sidecar count for `roi_voxel_count` when supplied, falling
+back to the report. QC identifies that choice in `roi_voxel_count_source`
+as `sidecar` or `report`, blank when neither supplies a count. FSL's `-V`
+can count only nonzero values and transformations can change support.
+Neither count verifies the mask actually sampled after transformation.
 
 When checked against a single-image command, a positional FSL report
 row must identify FEAT index 1 and the selected COPE. It includes

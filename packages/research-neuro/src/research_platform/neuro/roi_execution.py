@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
+from itertools import product
 from pathlib import Path
 from string import Formatter
 from typing import Any, NamedTuple, TextIO
@@ -27,6 +28,7 @@ from research_platform.neuro._roi_runtime_outputs import (
 )
 from research_platform.neuro._roi_path_safety import configured_path_is_unsafe
 from research_platform.neuro._roi_extraction_outputs import validate_destinations
+from research_platform.neuro._roi_mask_evidence import load_mask_sidecar
 
 from research_platform.neuro.roi import (
     ExtractionSet,
@@ -95,6 +97,9 @@ VALUES_TABLE_EXCLUDED_COLUMNS = frozenset(
         "value_image",
         "featquery_output_name",
         "stats_image",
+        "source_mask_voxel_count",
+        "reported_voxel_count",
+        "roi_voxel_count_source",
     }
 )
 VALUES_TABLE_METRIC_COLUMNS = frozenset(
@@ -562,6 +567,21 @@ def preflight_roi_extraction(
 ) -> RoiExecutionPreflight:
     """Inspect complete ROI extraction readiness without writes or tool execution."""
 
+    preflight, _ = _prepare_roi_extraction(
+        extraction_document, roi_set_document=roi_set_document, context=context,
+        validate_personal_paths=validate_personal_paths, command_finder=command_finder,
+    )
+    return preflight
+
+
+def _prepare_roi_extraction(
+    extraction_document: Mapping[str, Any],
+    *,
+    roi_set_document: Mapping[str, Any] | None,
+    context: RoiExecutionContext,
+    validate_personal_paths: bool,
+    command_finder: CommandFinder | None = None,
+) -> tuple[RoiExecutionPreflight, RoiExtractionPlan | None]:
     checks: list[RoiExecutionCheck] = []
     try:
         existing_output = runtime_existing_output_policy(extraction_document, payload_key="extraction_set")
@@ -573,7 +593,7 @@ def preflight_roi_extraction(
             load_roi_set_for_execution(roi_set_document, validate_personal_paths=validate_personal_paths)
     except (TypeError, ValueError) as exc:
         checks.append(_execution_check("configuration_valid", "error", str(exc), category="configuration"))
-        return _preflight_result(checks, existing_output="fail")
+        return _preflight_result(checks, existing_output="fail"), None
 
     checks.append(
         _execution_check(
@@ -599,7 +619,7 @@ def preflight_roi_extraction(
                 category="backend",
             )
         )
-        return _preflight_result(checks, existing_output=existing_output)
+        return _preflight_result(checks, existing_output=existing_output), None
     checks.append(
         _execution_check(
             "roi_family_supported",
@@ -620,23 +640,31 @@ def preflight_roi_extraction(
         validate_destinations(plan, outputs, existing_output=existing_output)
     except RoiRuntimeOutputError as exc:
         checks.append(_execution_check(_runtime_output_failure_check_id(exc), "error", str(exc), category="output"))
-        return _preflight_result(checks, existing_output=existing_output)
+        return _preflight_result(checks, existing_output=existing_output), None
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         checks.append(_execution_check(_planning_failure_check_id(exc), "error", str(exc), category="planning"))
-        return _preflight_result(checks, existing_output=existing_output)
+        return _preflight_result(checks, existing_output=existing_output), None
 
     _append_output_preflight_checks(checks, outputs, existing_output=existing_output)
     _append_nifti_dependency_check(
         checks,
         required=bool(plan.actions),
     )
-    _append_extraction_input_checks(checks, plan)
+    support = _append_extraction_input_checks(checks, plan)
     _append_extraction_tool_checks(checks, plan, command_finder=command_finder or shutil.which)
-    return _preflight_result(
+    preflight = _preflight_result(
         checks,
         existing_output=existing_output,
         output_paths=tuple(output.destination for output in outputs),
     )
+    if not preflight.ready_for_execution:
+        return preflight, None
+    actions = tuple(
+        replace(action, metadata={**action.metadata, "source_mask_voxel_count": support[action.mask_path]})
+        if action.backend == "fsl_featquery" else action
+        for action in plan.actions
+    )
+    return preflight, replace(plan, actions=actions)
 
 
 def run_roi_extraction(
@@ -648,19 +676,14 @@ def run_roi_extraction(
 ) -> RoiExtractionPlan:
     """Execute local ROI extraction and write configured summary tables."""
 
-    preflight = preflight_roi_extraction(
+    preflight, plan = _prepare_roi_extraction(
         extraction_document,
         roi_set_document=roi_set_document,
         context=context,
         validate_personal_paths=validate_personal_paths,
     )
     _require_ready_preflight(preflight, operation="ROI extraction")
-    plan = plan_roi_extraction(
-        extraction_document,
-        roi_set_document=roi_set_document,
-        context=context,
-        validate_personal_paths=validate_personal_paths,
-    )
+    assert plan is not None
     rows_by_table: dict[Path, list[dict[str, Any]]] = {}
     executed: list[RoiExtractionAction] = []
     outputs = _extraction_runtime_outputs(plan)
@@ -1156,8 +1179,9 @@ def _append_build_input_checks(checks: list[RoiExecutionCheck], plan: RoiBuildPl
         _append_generic_build_geometry_checks(checks, action, loaded)
 
 
-def _append_extraction_input_checks(checks: list[RoiExecutionCheck], plan: RoiExtractionPlan) -> None:
+def _append_extraction_input_checks(checks: list[RoiExecutionCheck], plan: RoiExtractionPlan) -> dict[Path, int]:
     image_cache: dict[Path, Any] = {}
+    support: dict[Path, int] = {}
     for action in plan.actions:
         if action.backend == "fsl_featquery":
             feat_dir = action.metadata.get("feat_dir")
@@ -1187,14 +1211,14 @@ def _append_extraction_input_checks(checks: list[RoiExecutionCheck], plan: RoiEx
                 else None
             )
             mask_image = (
-                _load_preflight_image(checks, action.mask_path, category="roi_mask", cache=image_cache)
+                _load_preflight_image(checks, action.mask_path, category="roi_mask", cache=image_cache, defer_data=True)
                 if mask_exists
                 else None
             )
             if value_image is not None:
                 _append_3d_image_check(checks, value_image, path=value_path, category="value_image")
             if mask_image is not None:
-                _append_binary_mask_check(checks, mask_image, path=action.mask_path, category="roi_mask")
+                _check_featquery_mask(checks, action, mask_image, support)
             if value_image is not None and mask_image is not None:
                 _append_geometry_check(
                     checks,
@@ -1246,6 +1270,40 @@ def _append_extraction_input_checks(checks: list[RoiExecutionCheck], plan: RoiEx
                 "image_geometry_compatible", "ok", "Value image and binary mask have compatible grids.",
                 path=action.mask_path, category="value_image_to_roi_mask",
             ))
+    return support
+
+
+def _check_featquery_mask(
+    checks: list[RoiExecutionCheck], action: RoiExtractionAction, image: Any, support: dict[Path, int],
+) -> None:
+    from research_platform.neuro.nifti import _image_values
+    from research_platform.neuro.roi_masks import validate_binary_mask
+
+    path = action.mask_path
+    sidecar = action.metadata["roi_sidecar"]
+    if path not in support:
+        try:
+            data = _image_values(image, label="ROI source mask")
+            mask = validate_binary_mask(data, allow_empty=True, label="ROI source mask")
+        except (ValueError, OSError, OverflowError) as exc:
+            checks.append(_execution_check(
+                "image_readable", "error", f"Cannot read binary ROI mask {path}: {exc}", path=path, category="roi_mask",
+            ))
+            return
+        support[path] = int(mask.sum())
+
+    count = support[path]
+    if "shape" in sidecar and sidecar["shape"] != list(image.shape):
+        issue = f"Sidecar shape {sidecar['shape']} differs from source mask shape {list(image.shape)}"
+    elif "voxel_count" in sidecar and sidecar["voxel_count"] != count:
+        issue = f"Sidecar voxel_count {sidecar['voxel_count']} differs from source mask count {count}"
+    elif not count:
+        issue = "The source mask has zero support. Choose a nonempty ROI mask"
+    else:
+        return
+    checks.append(_execution_check(
+        "image_geometry_compatible", "error", f"{issue}: {path}.", path=path, category="roi_mask",
+    ))
 
 
 def _append_loso_input_checks(
@@ -1991,7 +2049,7 @@ def _plan_fsl_featquery_target(
     )
 
     actions: list[RoiExtractionAction] = []
-    for base_entities in _fsl_entity_groups(merged):
+    for base_entities in _fsl_entity_groups(common, fields):
         for contrast in _featquery_contrasts(merged):
             entities = {
                 **base_entities,
@@ -2138,6 +2196,9 @@ def _execute_fsl_featquery_action(
             "mean_psc": row.get("mean_psc"),
             "mean_cope": row.get("mean_cope"),
             "roi_voxel_count": row.get("roi_voxel_count"),
+            "source_mask_voxel_count": row.get("source_mask_voxel_count"),
+            "reported_voxel_count": row.get("reported_voxel_count"),
+            "roi_voxel_count_source": row.get("roi_voxel_count_source"),
             "usable": row.get("usable"),
             "qc_flags": row.get("qc_flags"),
             "warnings": row.get("warnings"),
@@ -2164,57 +2225,43 @@ def _validate_featquery_metrics(metrics: Sequence[str], *, include_percent_signa
     )
 
 
-def _fsl_entity_groups(fields: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
-    subjects = _entity_values(fields, "subject", "subjects", "subject_ids", strip_prefix="sub", required=True)
-    sessions = _entity_values(fields, "session", "sessions", "session_ids", strip_prefix="ses", required=False)
-    tasks = _entity_values(fields, "task", "tasks", "task_ids", required=True)
-    models = _entity_values(fields, "model", "models", "model_ids", required=False)
-    scalar_fields = _scalar_template_fields(fields)
-    output: list[dict[str, Any]] = []
-    for subject in subjects:
-        for session in sessions:
-            for task in tasks:
-                for model in models:
-                    entities = dict(scalar_fields)
-                    entities.update(
-                        {
-                            "subject_id": subject,
-                            "subject": subject,
-                            "subject_dir": f"sub-{subject}",
-                            "session_id": session,
-                            "session": session,
-                            "session_dir": f"ses-{session}" if session else "",
-                            "task_id": task,
-                            "task": task,
-                            "model": model,
-                        }
-                    )
-                    space = _first_text(fields, "space")
-                    if space is not None:
-                        entities["space"] = space
-                    output.append({key: value for key, value in entities.items() if value is not None})
-    return tuple(output)
+def _fsl_entity_groups(
+    common: Mapping[str, Any], target: Mapping[str, Any],
+) -> tuple[dict[str, Any], ...]:
+    from research_platform.neuro.roi_loso import _labels
 
+    # A target replaces a complete selector family, regardless of its spelling.
+    fields = _scalar_template_fields({**common, **target})
+    choices = []
+    for name, prefix in (("subject", "sub-"), ("session", "ses-"), ("task", ""), ("model", "")):
+        keys = (name, f"{name}_id", f"{name}s", f"{name}_ids")
+        selected: tuple[str, ...] = ()
+        for scope in (common, target):
+            values = [_labels(scope[key], key, prefix) for key in keys if key in scope]
+            if values:
+                if any(value != values[0] for value in values[1:]):
+                    raise ValueError(f"Conflicting featquery {name} selectors. Supply one consistent selection.")
+                selected = values[0]
+                for key in keys:
+                    if scope is target and key not in target:
+                        fields.pop(key, None)
+        if not selected and name in ("subject", "task"):
+            raise ValueError(f"fsl_featquery extraction requires {name} or {name}s in config.")
+        choices.append(selected or (None,))
 
-def _entity_values(
-    fields: Mapping[str, Any],
-    singular: str,
-    plural: str,
-    aliases: str,
-    *,
-    strip_prefix: str | None = None,
-    required: bool,
-) -> tuple[str | None, ...]:
-    for key in (plural, aliases, singular, f"{singular}_id"):
-        value = fields.get(key)
-        values = _optional_list(value)
-        if not values:
-            continue
-        normalized = tuple(_strip_entity_prefix(item, strip_prefix) if strip_prefix else item for item in values)
-        return normalized
-    if required:
-        raise ValueError(f"fsl_featquery extraction requires {singular} or {plural} in config.")
-    return (None,)
+    space = _first_text(fields, "space")
+    if space is not None:
+        fields["space"] = space
+    groups = []
+    for subject, session, task, model in product(*choices):
+        entities = {
+            **fields,
+            "subject_id": subject, "subject": subject, "subject_dir": f"sub-{subject}",
+            "session_id": session, "session": session, "session_dir": f"ses-{session}" if session else "",
+            "task_id": task, "task": task, "model": model, "model_id": model,
+        }
+        groups.append({key: value for key, value in entities.items() if value is not None})
+    return tuple(groups)
 
 
 def _featquery_contrasts(fields: Mapping[str, Any]) -> tuple[_FslFeatqueryContrast, ...]:
@@ -2439,7 +2486,7 @@ def _fsl_roi_mask_specs(
                 entities={**entities, "roi_label": roi_label},
                 label=f"roi_masks[{index}]",
             )
-            sidecar = _load_roi_sidecar(mask_path)
+            sidecar = load_mask_sidecar(mask_path, subject=entities["subject_id"])
             specs.append(
                 _FslRoiMaskSpec(
                     roi_label=roi_label,
@@ -2473,7 +2520,9 @@ def _fsl_roi_mask_specs(
             if action is not None and not _build_action_matches_entities(action, entities):
                 continue
             mask_path = Path(published["mask_path"])
-            sidecar = _load_roi_sidecar(mask_path)
+            sidecar = load_mask_sidecar(
+                mask_path, subject=entities["subject_id"], action=action, contrast_alias=published["contrast_alias"],
+            )
             specs.append(
                 _FslRoiMaskSpec(
                     roi_label=roi_label,
@@ -2493,7 +2542,10 @@ def _fsl_roi_mask_specs(
             continue
         if not _build_action_matches_entities(action, entities):
             continue
-        sidecar = _load_roi_sidecar(action.mask_path)
+        sidecar = load_mask_sidecar(
+            action.mask_path, subject=entities["subject_id"], action=action,
+            publication=_mapping_value(roi_set.fields.get("publication")),
+        )
         specs.append(
             _FslRoiMaskSpec(
                 roi_label=action.roi_label,
@@ -2525,59 +2577,6 @@ def _build_action_matches_entities(action: RoiBuildAction, entities: Mapping[str
     return True
 
 
-def _load_roi_sidecar(mask_path: Path) -> Mapping[str, Any]:
-    from research_platform.bids.roi import build_roi_sidecar_path
-
-    sidecar_path = build_roi_sidecar_path(mask_path)
-    _reject_symlink_ancestors(sidecar_path)
-    if sidecar_path.is_symlink():
-        raise ValueError(f"ROI sidecar is a symbolic link. Supply a regular file at {sidecar_path}.")
-    if not sidecar_path.exists():
-        return {}
-    try:
-        payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {"warnings": [f"ROI sidecar could not be parsed: {sidecar_path}"]}
-    return _normalize_roi_sidecar(payload) if isinstance(payload, Mapping) else {}
-
-
-def _normalize_roi_sidecar(payload: Mapping[str, Any]) -> Mapping[str, Any]:
-    runtime = payload.get("RuntimeSidecar")
-    normalized: dict[str, Any] = dict(runtime) if isinstance(runtime, Mapping) else {}
-    normalized.update({key: value for key, value in payload.items() if key != "RuntimeSidecar"})
-    aliases = {
-        "roi_label": ("roi_label", "ROILabel", "ROI"),
-        "roi_family": ("roi_family",),
-        "desc": ("desc", "Description"),
-        "source_contrast": ("source_contrast", "ContrastName"),
-        "cope_number": ("cope_number", "FSLCOPE"),
-        "held_out_subject": ("held_out_subject", "HeldOutSubject"),
-        "voxel_count": ("voxel_count", "VoxelCount"),
-        "qc_flags": ("qc_flags", "QCFlags"),
-        "warnings": ("warnings", "Warnings"),
-        "fallback_status": ("fallback_status", "FallbackStatus"),
-        "loso_peak_coordinate": ("loso_peak_coordinate", "PeakCoordinate"),
-        "selected_peak_coordinate": ("selected_peak_coordinate", "PeakCoordinate"),
-        "selected_peak_z": ("selected_peak_z", "PeakZStatistic"),
-        "selected_peak_stat": ("selected_peak_stat", "PeakZStatistic"),
-        "sphere_radius_mm": ("sphere_radius_mm", "SphereRadiusMM"),
-        "search_radius_mm": ("search_radius_mm", "SearchRadiusMM"),
-        "seed_coordinate": ("seed_coordinate", "SeedCoordinate"),
-    }
-    for canonical, names in aliases.items():
-        if normalized.get(canonical) is not None:
-            continue
-        for name in names:
-            if payload.get(name) is not None:
-                normalized[canonical] = payload[name]
-                break
-    if isinstance(normalized.get("QCFlags"), list) and normalized.get("qc_flags") is None:
-        normalized["qc_flags"] = normalized["QCFlags"]
-    if isinstance(normalized.get("Warnings"), list) and normalized.get("warnings") is None:
-        normalized["warnings"] = normalized["Warnings"]
-    return normalized
-
-
 def _fsl_featquery_row(
     action: RoiExtractionAction,
     *,
@@ -2602,7 +2601,7 @@ def _fsl_featquery_row(
     fallback_status = _optional_text(sidecar.get("fallback_status"))
     peak_coordinate = sidecar.get("loso_peak_coordinate") or sidecar.get("selected_peak_coordinate")
     peak = peak_coordinate if isinstance(peak_coordinate, Sequence) and not isinstance(peak_coordinate, (str, bytes)) else ()
-    sidecar_voxel_count = _sidecar_voxel_count(sidecar)
+    sidecar_voxel_count = sidecar.get("voxel_count")
     report_voxel_count = report_values.get("roi_voxel_count")
     usable = (
         not missing_inputs
@@ -2632,6 +2631,11 @@ def _fsl_featquery_row(
         "mean_psc": report_values.get("mean_psc"),
         "mean_cope": report_values.get("mean_cope"),
         "roi_voxel_count": sidecar_voxel_count if sidecar_voxel_count is not None else report_voxel_count,
+        "source_mask_voxel_count": metadata["source_mask_voxel_count"],
+        "reported_voxel_count": report_voxel_count,
+        "roi_voxel_count_source": (
+            "sidecar" if sidecar_voxel_count is not None else "report" if report_voxel_count is not None else None
+        ),
         "usable": usable,
         "thresholded_peak": fallback_status == "thresholded" if fallback_status else None,
         "below_threshold_fallback": fallback_status == "below_threshold_fallback" if fallback_status else None,
@@ -2648,7 +2652,7 @@ def _fsl_featquery_row(
 
 def _featquery_report_required_metrics(metrics: Sequence[str], metadata: Mapping[str, Any]) -> tuple[str, ...]:
     sidecar = metadata.get("roi_sidecar") if isinstance(metadata.get("roi_sidecar"), Mapping) else {}
-    if _sidecar_voxel_count(sidecar) is None:
+    if "voxel_count" not in sidecar:
         return tuple(metrics)
     return tuple(metric for metric in metrics if metric != "roi_voxel_count")
 
@@ -2664,7 +2668,7 @@ def _featquery_blocking_missing_fields(
         missing.append("mean_cope")
     if "percent_signal_change" in metrics_set and report_values.get("mean_psc") is None:
         missing.append("mean_psc")
-    if "roi_voxel_count" in metrics_set and report_values.get("roi_voxel_count") is None and _sidecar_voxel_count(sidecar) is None:
+    if "roi_voxel_count" in metrics_set and report_values.get("roi_voxel_count") is None and "voxel_count" not in sidecar:
         missing.append("roi_voxel_count")
     return tuple(missing)
 
@@ -2688,21 +2692,8 @@ def _featquery_row_qc_flags(
     return flags
 
 
-def _sidecar_voxel_count(sidecar: Mapping[str, Any]) -> int | None:
-    value = sidecar.get("voxel_count")
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _roi_sidecar_failed_qc(sidecar: Mapping[str, Any]) -> bool:
-    flags = sidecar.get("qc_flags")
-    if not isinstance(flags, Sequence) or isinstance(flags, (str, bytes)):
-        return False
-    return any(str(flag).startswith("fail") for flag in flags)
+    return any(flag.startswith("fail") for flag in sidecar.get("qc_flags", ()))
 
 
 def _record_missing(

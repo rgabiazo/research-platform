@@ -295,6 +295,9 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
         self.assertIn("percent signal change", mean_psc["Description"])
         self.assertNotEqual(mean_psc["Units"], "millimeters")
         self.assertEqual(mean_cope["Units"], "arbitrary")
+        self.assertEqual(_column_description("source_mask_voxel_count")["Format"], "integer")
+        self.assertEqual(_column_description("reported_voxel_count")["Format"], "integer")
+        self.assertIn("sidecar", _column_description("roi_voxel_count_source")["Description"])
         self.assertIn("Raw mean COPE", mean_cope["Description"])
 
     def test_summary_writer_normalizes_subject_and_session_ids(self) -> None:
@@ -478,6 +481,38 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
         self.assertEqual(plan.actions[0].metadata["missing_inputs"], [])
         self.assertEqual(plan.actions[0].metadata["roi_sidecar"]["voxel_count"], 19)
         self.assertEqual(plan.actions[0].metadata["roi_sidecar"]["fallback_status"], "thresholded")
+
+    def test_loso_mask_sidecar_matches_selected_build_job_without_requiring_metadata(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            self._write_feat_dir(root)
+            self._write_loso_fixed_effects_inputs(root)
+            roi = self._published_loso_roi_document()
+            action = plan_roi_build(roi, context=context).actions[0]
+            _write_test_nifti(action.mask_path, binary=True)
+            published = self._write_published_loso_mask(root)
+            for mask in (action.mask_path, published):
+                doc = self._published_mask_extraction_document()
+                if mask == action.mask_path:
+                    del doc["extraction_set"]["roi_mask_source"]
+                sidecar = build_roi_sidecar_path(mask)
+                for claim in (
+                    {"ROILabel": "SeedB"}, {"ROI": "Other"}, {"training_subjects": ["001"]},
+                    {"TrainingSubjects": ["999"]}, {"RuntimeSidecar": {"training_subjects": ["sub-003"]}},
+                    {"Subject": "002"}, {"source_contrast": "Other"}, {"ContrastName": "Other"},
+                    {"cope_number": "2"}, {"FSLCOPE": True}, {"ContrastAlias": "Other"},
+                ):
+                    with self.subTest(mask=mask, claim=claim):
+                        sidecar.write_text(json.dumps(claim))
+                        self._refused_before_dispatch(doc, context, roi_set_document=roi)
+                for claim in (
+                    {},
+                    {"ROI": "SeedA", "TrainingSubjects": ["sub-002"], "FSLCOPE": 1, "ContrastAlias": "CondA",
+                     "RuntimeSidecar": {"training_subjects": ["002"], "subject_id": "001"}},
+                ):
+                    sidecar.write_text(json.dumps(claim))
+                    plan = plan_roi_extraction(doc, context=context, roi_set_document=roi)
+                    self.assertEqual(plan.actions[0].mask_path, mask)
 
     def test_published_loso_mask_execution_uses_normalized_sidecar_qc(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1116,11 +1151,241 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
         self.assertTrue(dataset_exists)
         self.assertTrue(any(path.name.endswith("_roistats.tsv") for path in published))
 
+    def test_featquery_target_aliases_select_the_same_participant_for_files_and_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            feat = self._write_feat_dir(root)
+            mask = self._write_explicit_mask(root)
+            other_feat = Path(str(feat).replace("sub-001", "sub-002"))
+            other_mask = Path(str(mask).replace("sub-001", "sub-002"))
+            _write_test_nifti(other_feat / "stats/cope1.nii.gz", binary=False)
+            _write_test_nifti(other_mask, binary=True)
+            for key in ("subject", "subject_id", "subject_ids"):
+                doc = self._explicit_extraction_document()
+                target = doc["extraction_set"]["targets"][0]
+                target[key] = ["sub-002"] if key == "subject_ids" else "002"
+                with self.subTest(key=key):
+                    plan = plan_roi_extraction(doc, context=context)
+                    self.assertEqual(plan.actions[0].mask_path, other_mask)
+                    self.assertEqual(plan.actions[0].metadata["subject_id"], "002")
+            sidecar = build_roi_sidecar_path(other_mask)
+            sidecar.write_text('{"HeldOutSubject":"001"}')
+            with self.subTest(mismatch=True):
+                self._refused_before_dispatch(doc, context)
+            sidecar.write_text('{"HeldOutSubject":"002"}')
+            with (
+                mock.patch("research_platform.neuro.fsl.featquery.subprocess.run",
+                           side_effect=fake_featquery("Mean cope: 2\nVoxels: 19")) as runner,
+                mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_featquery),
+            ):
+                plan = run_roi_extraction(doc, context=context)
+            self.assertEqual(runner.call_args.args[0][2], str(other_feat))
+            self.assertEqual(runner.call_args.args[0][-1], str(other_mask))
+            self.assertEqual(self._read_tsv(plan.tables[0])[1][0]["subject_id"], "002")
+            json.dumps(plan.to_dict(), allow_nan=False)
+
+    def test_featquery_entity_overrides_and_optional_dimensions(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            self._write_explicit_mask(root)
+            doc = self._explicit_extraction_document()
+            settings = doc["extraction_set"]
+            target = settings["targets"][0]
+            target.update(session_id="ses-02", tasks=["learn"], model_ids=["ModelB"], subject="001")
+            target["inputs"]["feat_dir"] = "{subject_dir}/{session_dir}/{task_id}-{model_id}.feat"
+            target["missing"] = {"feat_dir": "warn", "roi_mask": "warn"}
+            action = plan_roi_extraction(doc, context=context).actions[0]
+            self.assertTrue(action.metadata["feat_dir"].endswith("sub-001/ses-02/learn-ModelB.feat"))
+            self.assertEqual(action.metadata["session_id"], "02")
+            self.assertEqual(action.metadata["model"], "ModelB")
+            self.assertEqual(action.metadata["task_id"], "learn")
+            for key in ("session", "model"):
+                del settings[key]
+            del target["model_ids"], target["session_id"]
+            target["inputs"]["feat_dir"] = "{subject_dir}/{task_id}.feat"
+            target["roi_masks"][0]["pattern"] = "{subject_dir}/mask.nii.gz"
+            action = plan_roi_extraction(doc, context=context).actions[0]
+            self.assertIsNone(action.metadata["session_id"])
+            self.assertIsNone(action.metadata["model"])
+
+    def test_featquery_bad_selectors_cannot_fall_back_to_shared_values(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            self._write_feat_dir(root)
+            self._write_explicit_mask(root)
+            for invalid in (
+                {"subject_id": "002", "subjects": ["001"]}, {"subjects": ["001", "sub-001"]},
+                {"session_id": False}, {"task_id": None}, {"model_id": ["ModelA", "ModelA"]},
+                *({"subject": value} for value in ([], [""], None, False, 1, "sub-sub-001", ["001", None])),
+            ):
+                doc = self._explicit_extraction_document()
+                doc["extraction_set"]["targets"][0].update(invalid)
+                with self.subTest(invalid=invalid):
+                    self._refused_before_dispatch(doc, context)
+
+    def test_sidecar_json_zero_exponents_and_subnormals_survive_serialization(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            self._write_feat_dir(root)
+            sidecar = build_roi_sidecar_path(self._write_explicit_mask(root))
+            sidecar.write_text('{"PeakCoordinate":[-0.0e-400,0E500,5e-324],"meta":[1e-300]}')
+            plan = plan_roi_extraction(self._explicit_extraction_document(), context=context)
+            data = json.loads(json.dumps(plan.to_dict(), allow_nan=False))
+            peak = data["actions"][0]["metadata"]["roi_sidecar"]["loso_peak_coordinate"]
+            self.assertEqual(peak, [-0.0, 0, 5e-324])
+
+    def test_invalid_mask_sidecar_refuses_dispatch_and_output_writes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            feat = self._write_feat_dir(root)
+            sidecar = build_roi_sidecar_path(self._write_explicit_mask(root))
+            raw = self._explicit_extraction_document()
+            psc = self._explicit_extraction_document(metrics=["percent_signal_change", "roi_voxel_count"], include_psc=True)
+            for evidence in (
+                "{", "[]", '{"VoxelCount":1,"VoxelCount":125}', '{"QCFlags":["fail"],"QCFlags":["pass"]}',
+                '{"meta":{"nested":[1e309]}}', '{"PeakZStatistic":-1e-400}', '{"PeakCoordinate":[1.234e-400,1,2]}',
+                '{"PeakZStatistic":1e-400}', '{"meta":1e-99999999999999999999999999999999999999999}',
+                {"VoxelCount": 125, "RuntimeSidecar": {"voxel_count": 1}},
+                {"voxel_count": 125, "VoxelCount": 2}, {"RuntimeSidecar": []},
+                {"QCFlags": "fail"}, {"qc_flags": [None]}, {"qc_flags": ["pass;FAIL"]},
+                {"QCFlags": ["pass"], "RuntimeSidecar": {"qc_flags": ["FAIL"]}},
+                {"QCFlags": ["FAIL"], "qc_flags": ["pass"]},
+                {"runtime_sidecar": {"QCFlags": ["FAIL"]}, "QCFlags": ["pass"]},
+                {"QCFlags": ["pass", "FAIL"]}, {"QCFlags": []}, {"QCFlags": ["PASS", "fail:bad"]},
+                {"voxel_count": "0125"}, {"voxel_count": " 125"}, {"QCFlags": {"fail": True}},
+                {"HeldOutSubject": "sub-1"}, {"held_out_subject": "sub-sub-001"},
+                {"RuntimeSidecar": {"HeldOutSubject": "002"}, "held_out_subject": "001"},
+                {"Subject": "002", "AnalysisLevel": "participant"},
+                {"Subject": "001", "AnalysisLevel": "participant", "RuntimeSidecar": {"subject_id": "002"}},
+                {"HeldOutSubject": "001", "RuntimeSidecar": {"subject_id": "002"}},
+                {"HeldOutSubject": "001", "Subject": "002"},
+                {"HeldOutSubject": "001", "training_subjects": ["001", "002"]},
+                {"HeldOutSubject": "001", "TrainingSubjects": ["005", "sub-005"]},
+                {"HeldOutSubject": "001", "RuntimeSidecar": {"training_subjects": []}},
+                {"HeldOutSubject": "001", "training_subjects": "002"},
+                {"HeldOutSubject": "001", "training_subjects": ["002"], "TrainingSubjects": ["003"]},
+                {"PeakCoordinate": [1, 2]}, {"PeakZStatistic": "unknown"},
+                {"shape": [5, 5, 4]}, {"shape": [5.0, 5, 5]}, {"voxel_count": 125, "shape": []},
+                *({"voxel_count": value} for value in (
+                    None, -1, 0, 124, 126, True, 125.4, 125.0, "125.0", "unknown", float("inf"), float("nan"),
+                )),
+            ):
+                sidecar.write_text(evidence if isinstance(evidence, str) else json.dumps(evidence))
+                for doc in (raw, psc):
+                    with self.subTest(evidence=evidence, metrics=doc["extraction_set"]["targets"][0]["metrics"]):
+                        self._refused_before_dispatch(doc, context)
+            self.assertEqual(list(feat.iterdir()), [feat / "stats"])
+            self.assertFalse(context.artifacts_root.exists())
+
+    def test_mask_counts_are_distinct_from_report_counts_and_failed_qc_is_excluded(self):
+        for psc, flags in ((False, ["pass"]), (True, ["pass"]), (False, ["FAIL_min_voxels"])):
+            with self.subTest(psc=psc, flags=flags), tempfile.TemporaryDirectory() as tmpdir:
+                root, _, context = self._workspace_context(tmpdir)
+                self._write_feat_dir(root)
+                mask = self._write_explicit_mask(root)
+                build_roi_sidecar_path(mask).write_text(json.dumps({
+                    "HeldOutSubject": "001", "Subject": "sub-001", "TrainingSubjects": ["sub-002", "003"],
+                    "ContrastName": "IndependentLocalizer", "ROILabel": "Anatomical", "Extra": {"unknown": True},
+                    "RuntimeSidecar": {"VoxelCount": "125", "held_out_subject": "sub-001",
+                                       "QCFlags": flags, "training_subjects": ["002", "sub-003"]},
+                }))
+                doc = self._explicit_extraction_document(
+                    metrics=["percent_signal_change" if psc else "mean_cope", "roi_voxel_count"], include_psc=psc,
+                )
+                report = ("Mean PSC" if psc else "Mean cope") + ": 1\nVoxels: 19"
+                with (
+                    mock.patch("research_platform.neuro.fsl.featquery.subprocess.run", side_effect=fake_featquery(report)),
+                    mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_featquery),
+                ):
+                    result = run_roi_extraction(doc, context=context)
+                header, values = self._read_tsv(result.tables[0])
+                _, qc = self._read_tsv(result.tables[1])
+                self.assertEqual(bool(values), flags == ["pass"])
+                self.assertEqual(qc[0]["usable"], str(bool(values)))
+                self.assertEqual(qc[0]["roi_voxel_count"], "125")
+                self.assertEqual(qc[0]["source_mask_voxel_count"], "125")
+                self.assertEqual(qc[0]["reported_voxel_count"], "19")
+                self.assertEqual(qc[0]["roi_voxel_count_source"], "sidecar")
+                self.assertNotIn("source_mask_voxel_count", header)
+
+    def test_source_sidecars_must_be_regular_unlinked_files(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            self._write_feat_dir(root)
+            sidecar = build_roi_sidecar_path(self._write_explicit_mask(root))
+            other = root / "other.json"
+            other.write_text("{}")
+            sidecar.hardlink_to(other)
+            self._refused_before_dispatch(self._explicit_extraction_document(), context)
+            sidecar.unlink()
+            sidecar.symlink_to(other)
+            self._refused_before_dispatch(self._explicit_extraction_document(), context)
+
+    def test_featquery_validates_shared_source_mask_once_before_dispatch(self):
+        from research_platform.neuro import nifti
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            feat = self._write_feat_dir(root)
+            _write_test_nifti(feat / "stats/cope2.nii.gz", binary=False)
+            self._write_explicit_mask(root)
+            doc = self._explicit_extraction_document()
+            doc["extraction_set"]["targets"][0]["contrasts"].append({"id": "CondB", "cope": 2})
+            with (
+                mock.patch("research_platform.neuro.fsl.featquery.subprocess.run",
+                           side_effect=fake_featquery("Mean cope: 2\nVoxels: 19")) as runner,
+                mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_featquery),
+                mock.patch("research_platform.neuro.roi_execution.plan_roi_extraction", wraps=plan_roi_extraction) as plan,
+                mock.patch.object(nifti, "_image_values", wraps=nifti._image_values) as read,
+            ):
+                result = run_roi_extraction(doc, context=context)
+            self.assertEqual(runner.call_count, 2)
+            self.assertEqual(plan.call_count, 1)
+            self.assertEqual(read.call_count, 1)
+            _, rows = self._read_tsv(result.tables[1])
+            self.assertEqual(rows[0]["source_mask_voxel_count"], "125")
+            self.assertEqual(rows[0]["roi_voxel_count_source"], "report")
+
+    def test_invalid_source_mask_data_fails_image_readability(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            self._write_feat_dir(root)
+            mask = self._write_explicit_mask(root)
+            for kind in ("complex", "scaled", "truncated"):
+                with self.subTest(kind=kind):
+                    if kind == "complex":
+                        image = nib.Nifti1Image(np.full((5, 5, 5), 1 + 1j), np.eye(4))
+                        nib.save(image, mask)
+                    elif kind == "scaled":
+                        # Separate multiply/add rounds this to 1, exact support is not binary.
+                        image = nib.Nifti1Image(np.full((5, 5, 5), 2.0**52 + 1), np.eye(4))
+                        image.header.set_slope_inter(1.25, -1.25 * 2**52)
+                        nib.save(image, mask)
+                    else:
+                        mask.write_bytes(mask.read_bytes()[:50])
+                    doc = self._explicit_extraction_document()
+                    check = preflight_roi_extraction(doc, context=context, command_finder=fake_find_featquery)
+                    self.assertTrue(any(
+                        item.check_id == "image_readable" and item.status == "error" and item.path == mask
+                        for item in check.checks
+                    ))
+                    self._refused_before_dispatch(doc, context)
+
+    def test_empty_source_mask_cannot_support_a_mean(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, _, context = self._workspace_context(tmpdir)
+            self._write_feat_dir(root)
+            mask = self._write_explicit_mask(root)
+            _write_test_nifti(mask, binary=True, support=0)
+            build_roi_sidecar_path(mask).write_text('{"VoxelCount":0}')
+            self._refused_before_dispatch(self._explicit_extraction_document(), context)
+
     def test_sidecar_roi_voxel_count_satisfies_requested_count_when_report_omits_it(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root, _project_root, context = self._workspace_context(tmpdir)
             self._write_feat_dir(root)
             mask = self._write_explicit_mask(root)
+            _write_test_nifti(mask, binary=True, support=19)
             build_roi_sidecar_path(mask).write_text(
                 json.dumps({"roi_label": "SeedA", "roi_family": "manual_mask", "voxel_count": 19, "qc_flags": ["pass"]}),
                 encoding="utf-8",
@@ -1196,9 +1461,10 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
                 self._refused_before_dispatch(doc, context)
                 self.assertEqual((output / "notes").read_text(), "keep")
 
-    def _refused_before_dispatch(self, doc, context):
+    def _refused_before_dispatch(self, doc, context, *, roi_set_document=None):
         check = preflight_roi_extraction(
             doc, context=context, command_finder=fake_find_featquery, validate_personal_paths=False,
+            roi_set_document=roi_set_document,
         )
         self.assertFalse(check.ready_for_execution)
         with (
@@ -1206,7 +1472,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
             mock.patch("research_platform.neuro.fsl.featquery.subprocess.run") as run,
             self.assertRaises(RoiRuntimeOutputError),
         ):
-            run_roi_extraction(doc, context=context, validate_personal_paths=False)
+            run_roi_extraction(doc, context=context, validate_personal_paths=False, roi_set_document=roi_set_document)
         run.assert_not_called()
 
     def test_replacement_protects_all_inputs_and_output_roles(self):
@@ -1872,7 +2138,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
             mask_desc="ModelALOSOFlame1Sphere6mm",
         )
         mask.parent.mkdir(parents=True, exist_ok=True)
-        _write_test_nifti(mask, binary=True)
+        _write_test_nifti(mask, binary=True, support=19)
         build_roi_sidecar_path(mask).write_text(
             json.dumps(
                 {
@@ -1932,10 +2198,12 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
         return {"extraction_set": extraction_set}
 
 
-def _write_test_nifti(path: Path, *, binary: bool) -> None:
+def _write_test_nifti(path: Path, *, binary: bool, support: int | None = None) -> None:
     if nib is None or np is None:
         raise unittest.SkipTest("numpy and nibabel are required for ROI execution tests")
     data = np.ones((5, 5, 5), dtype=np.uint8 if binary else float)
+    if support is not None:
+        data.flat[support:] = 0
     path.parent.mkdir(parents=True, exist_ok=True)
     nib.save(nib.Nifti1Image(data, np.eye(4)), path)
 

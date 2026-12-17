@@ -757,7 +757,10 @@ def _column_description(column: str) -> dict[str, Any]:
         "cope": "FSL COPE index.",
         "mean_cope": "Raw mean COPE value reported by featquery without percent-signal-change conversion.",
         "mean_psc": "Mean percent signal change reported by featquery with FSL's -p conversion.",
-        "roi_voxel_count": "Number of ROI voxels.",
+        "roi_voxel_count": "Verified mask sidecar count when supplied, otherwise the featquery report count.",
+        "source_mask_voxel_count": "Number of selected voxels on the original binary mask grid.",
+        "reported_voxel_count": "Count reported by featquery, which can differ from the original mask count.",
+        "roi_voxel_count_source": "Source of roi_voxel_count (sidecar or report), blank when unavailable.",
         "thresholded_peak": "Whether the ROI peak met the configured z threshold.",
         "below_threshold_fallback": "Whether the ROI used the below-threshold fallback peak.",
         "peak_x_mm": "Selected peak x coordinate in millimeters.",
@@ -785,7 +788,7 @@ def _column_description(column: str) -> dict[str, Any]:
         payload["Units"] = "millimeters"
     if column == "z_at_peak":
         payload["Units"] = "z statistic"
-    if column in {"cope", "roi_voxel_count"}:
+    if column in {"cope", "roi_voxel_count", "source_mask_voxel_count", "reported_voxel_count"}:
         payload["Format"] = "integer"
     return payload
 
