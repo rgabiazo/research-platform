@@ -6,17 +6,12 @@ from collections.abc import Sequence
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING
-from unicodedata import normalize
 
-from ._roi_runtime_outputs import RoiRuntimeOutput, RoiRuntimeOutputError, _reject_symlink_ancestors
+from ._roi_runtime_outputs import RoiRuntimeOutput, RoiRuntimeOutputError, _path_key as _key, _reject_symlink_ancestors
 from .fsl import featquery
 
 if TYPE_CHECKING:
     from .roi_execution import RoiExtractionPlan
-
-
-def _key(path: Path) -> Path:
-    return Path(normalize("NFC", str(path).casefold()))
 
 
 def _refuse(path: Path, reason: str) -> None:

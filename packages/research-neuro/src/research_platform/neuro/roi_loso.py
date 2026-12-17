@@ -12,7 +12,7 @@ import hashlib
 import json
 import stat
 
-from research_platform.neuro._roi_path_safety import configured_path_is_unsafe
+from research_platform.neuro._roi_runtime_outputs import _named_root_relative_path
 from research_platform.neuro.roi import (
     RoiDefinition,
     RoiSet,
@@ -336,7 +336,9 @@ def plan_loso_group_map_build_actions(
 
     from research_platform.neuro.roi_execution import RoiBuildAction
 
-    jobs = _plan_unique_group_jobs(roi_set, rois, context=context)
+    sources: set[Path] = set()
+    jobs = _plan_unique_group_jobs(roi_set, rois, context=context, sources=sources)
+    protected = frozenset(sources)
     actions: list[RoiBuildAction] = []
     output_root = _resolve_base_output_root(_roi_set_common_fields(roi_set), context=context)
     roi_output_root = output_root / "rois" / roi_set.name
@@ -375,6 +377,7 @@ def plan_loso_group_map_build_actions(
                     mask_path=mask_path,
                     sidecar_path=sidecar_path,
                     input_paths=input_paths,
+                    _loso_inputs=protected,
                     metadata={
                         "desc": method_desc,
                         "entities": entities,
@@ -735,6 +738,7 @@ def _plan_unique_group_jobs(
     rois: Sequence[RoiDefinition],
     *,
     context: Any,
+    sources: set[Path] | None = None,
 ) -> dict[tuple[str, str | None, str, str, str], LosoGroupMapJob]:
     common = _roi_set_common_fields(roi_set)
     selection = _selection(common)
@@ -751,6 +755,10 @@ def _plan_unique_group_jobs(
             if key not in groups:
                 group = _Group(fields, selection, session, task, model, contrast, files)
                 _discover_fixed_effects_inputs_for_group(group, context=context)
+                if sources is not None:
+                    # Protect even absent components of incomplete and held-out subjects.
+                    for item in group.inputs:
+                        sources.update((item.cope_path, item.varcope_path, item.mask_path))
                 groups[key] = group
             jobs[(heldout, session, task, model, contrast.contrast_id)] = _plan_group_job(
                 roi_set, groups[key], context=context, heldout_subject=heldout,
@@ -1491,15 +1499,6 @@ def _resolve_base_output_root(fields: Mapping[str, Any], *, context: Any) -> Pat
     return context.artifacts_root / "roi" / project / "derivatives"
 
 
-def _named_root_relative_path(value: Any, *, label: str) -> Path:
-    text = str(value).strip()
-    if not text or configured_path_is_unsafe(text):
-        raise ValueError(
-            f"{label} must be a relative path that remains beneath its configured root."
-        )
-    return Path(text)
-
-
 def _build_roi_mask_path(
     derivative_root: Path,
     *,
@@ -1584,25 +1583,26 @@ def _resolve_relative_or_spec(
         rendered = _render_template(str(raw), values, label=key)
         path = Path(rendered).expanduser()
         directory = root if key.endswith(("pattern", "_path")) else base
-        paths.append((directory / path).resolve())
+        paths.append(directory / path)
     if paths:
         return _agree(label, paths)
     if input_config["layout"] == FIXED_EFFECTS_LAYOUT_FSL_GFEAT_NESTED:
-        return (base / _FSL_GFEAT_NESTED_IMAGES[label]).resolve()
+        return base / _FSL_GFEAT_NESTED_IMAGES[label]
     raise ValueError(f"LOSO fixed-effects input config must define {label}.")
 
 
 def _resolve_input_path(root: Path, pattern: Any, values: Mapping[str, Any], *, label: str) -> Path:
     rendered = _render_template(str(pattern), values, label=label)
     path = Path(rendered).expanduser()
-    return path.resolve() if path.is_absolute() else (root / path).resolve()
+    return root / path
 
 
 def _resolve_path(spec: Any, *, context: Any, values: Mapping[str, Any], label: str) -> Path:
+    # Keep the declared entry for collision checks. Fingerprints resolve its target.
     if isinstance(spec, (str, Path)):
         rendered = _render_template(str(spec), values, label=label)
         path = Path(rendered).expanduser()
-        return path.resolve() if path.is_absolute() else (context.project_root / path).resolve()
+        return context.project_root / path
     if not isinstance(spec, Mapping):
         raise ValueError(f"{label} must be a path string or mapping.")
     root_ref, root_value = _root_options(spec)
@@ -1617,7 +1617,7 @@ def _resolve_path(spec: Any, *, context: Any, values: Mapping[str, Any], label: 
     if root_ref is not None:
         return Path(base) / _named_root_relative_path(rendered, label=label)
     path = Path(rendered).expanduser()
-    return path.resolve() if path.is_absolute() else (Path(base) / path).resolve()
+    return Path(base) / path
 
 
 def _resolve_path_root(root_value: Any, *, context: Any, values: Mapping[str, Any], label: str) -> Path:
@@ -1625,7 +1625,7 @@ def _resolve_path_root(root_value: Any, *, context: Any, values: Mapping[str, An
         return _resolve_path(root_value, context=context, values=values, label=label)
     rendered = _render_template(str(root_value), values, label=label)
     path = Path(rendered).expanduser()
-    return path.resolve() if path.is_absolute() else (context.project_root / path).resolve()
+    return context.project_root / path
 
 
 class _PathContext:

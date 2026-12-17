@@ -12,9 +12,12 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from unicodedata import normalize
 import os
 import shutil
 import tempfile
+
+from ._roi_path_safety import configured_path_is_unsafe
 
 
 ExistingOutputPolicy = Literal["fail", "replace"]
@@ -23,6 +26,20 @@ OutputKind = Literal["file", "directory"]
 
 class RoiRuntimeOutputError(RuntimeError):
     """Raised when a ROI runtime output set is unsafe or cannot be committed."""
+
+
+def _path_key(path: Path) -> Path:
+    # pathlib preserves the POSIX // anchor even where it aliases /.
+    if path.anchor == "//":
+        path = Path("/", *path.parts[1:])
+    return Path(normalize("NFC", str(path).casefold()))
+
+
+def _named_root_relative_path(value: object, *, label: str) -> Path:
+    text = str(value).strip()
+    if not text or configured_path_is_unsafe(text):
+        raise ValueError(f"{label} must be a relative path that remains beneath its configured root.")
+    return Path(text)
 
 
 @dataclass(frozen=True)
@@ -372,11 +389,18 @@ def _preflight_destination(output: RoiRuntimeOutput, *, existing_output: Existin
         )
 
 
-def _reject_symlink_ancestors(destination: Path) -> None:
+def _validate_staged_file(path: Path) -> None:
+    _reject_symlink_ancestors(path)
+    if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+        raise RoiRuntimeOutputError(f"Expected a single regular file without links at {path}.")
+
+
+def _reject_symlink_ancestors(destination: Path, *, show_path: bool = True) -> None:
     current = destination.parent
     while current != current.parent:
         if current.is_symlink():
-            raise RoiRuntimeOutputError(f"ROI runtime destination parent is a symbolic link: {current}.")
+            location = f": {current}" if show_path else ""
+            raise RoiRuntimeOutputError(f"ROI runtime destination parent is a symbolic link{location}.")
         current = current.parent
 
 

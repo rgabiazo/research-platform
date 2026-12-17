@@ -821,6 +821,65 @@ class RoiLosoPhase4Tests(unittest.TestCase):
         self.assertEqual(fallback_sidecar["thresholded_voxel_count"], 0)
 
     @unittest.skipIf(nib is None or np is None, "numpy and nibabel are required for LOSO NIfTI execution tests")
+    def test_loso_build_refuses_group_input_in_any_runtime_destination(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            context = _context(root)
+            document = _loso_document(two_rois=True)
+            document["roi_set"]["runtime"] = {"existing_output": "replace"}
+            _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
+            action = plan_roi_build(document, context=context).actions[1]
+            mask = action.mask_path
+            for path in (mask, mask.with_name(mask.name.lower())):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                nib.save(_image(np.ones((5, 5, 5))), path)
+                document["roi_set"]["group_mask"] = {
+                    "root_ref": "artifacts_root", "pattern": str(path.relative_to(context.artifacts_root)),
+                }
+                with self.subTest(path=path):
+                    report = preflight_roi_build(document, context=context, command_finder=fake_find_loso_fsl_tool)
+                    self.assertTrue(any(item.check_id == "output_collision" and item.status == "error"
+                                        for item in report.checks), report.errors)
+
+    def test_loso_build_checks_project_links_at_their_declared_location(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            context = _context(root)
+            document = _loso_document()
+            fields = document["roi_set"]
+            fields["runtime"] = {"existing_output": "replace"}
+            fields["outputs"] = {"root": "results"}
+            _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
+            action, = plan_roi_build(document, context=context).actions
+            work = Path(action.metadata["loso_group_job"]["work_dir"])
+            work.mkdir(parents=True)
+
+            def ready():
+                return preflight_roi_build(
+                    document, context=context, command_finder=fake_find_loso_fsl_tool,
+                ).ready_for_execution
+
+            for directory in (work.parent, work):
+                link = directory / "alias.nii.gz"
+                link.symlink_to(action.input_paths["group_mask"])
+                fields["group_mask"] = {"path": str(link.relative_to(context.project_root))}
+                with self.subTest(directory=directory):
+                    self.assertEqual(ready(), directory != work)
+
+            # The target and cache key stay the same, but replacing work would
+            # remove an intermediate link needed to reach the original mask.
+            (context.project_root / "outer.nii.gz").symlink_to(link)
+            (context.project_root / "outer").symlink_to(work, target_is_directory=True)
+            for alias in ("outer.nii.gz", "outer/alias.nii.gz"):
+                fields["group_mask"] = {"path": alias}
+                with self.subTest(alias=alias):
+                    self.assertFalse(ready())
+
+            (context.project_root / "alias").symlink_to("results", target_is_directory=True)
+            fields["outputs"] = {"root": "alias"}
+            fields["group_mask"] = _loso_document()["roi_set"]["group_mask"]
+            self.assertFalse(ready())
+
     def test_execute_loso_roi_reuses_one_group_map_across_roi_labels(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

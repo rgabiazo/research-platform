@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 import json
@@ -143,16 +144,25 @@ def write_roi_nifti_mask(mask: Any, reference_image: Any, output_path: str | Pat
     return save_nifti_image(image, output_path)
 
 
-def write_roi_sidecar(sidecar_path: str | Path, provenance: Mapping[str, Any]) -> Path:
-    """Write and validate an ROI JSON sidecar."""
+def _mask_digest(mask: np.ndarray) -> bytes:
+    return sha256(np.packbits(mask, axis=None)).digest()
 
+
+def _sidecar_text(provenance: Mapping[str, Any]) -> str:
     payload = normalize_sidecar_provenance(provenance)
     errors = validate_roi_sidecar_document(payload)
     if errors:
         raise ValueError("Invalid ROI sidecar provenance: " + "; ".join(errors))
+    return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+
+def write_roi_sidecar(sidecar_path: str | Path, provenance: Mapping[str, Any]) -> Path:
+    """Write and validate an ROI JSON sidecar."""
+
+    text = _sidecar_text(provenance)
     output_path = Path(sidecar_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    output_path.write_text(text, encoding="utf-8")
     return output_path
 
 

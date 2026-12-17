@@ -32,6 +32,12 @@ from research_platform.neuro._roi_path_safety import (
     published_text_contains_local_path_reference,
     published_value_local_path_fields,
 )
+from research_platform.neuro._roi_runtime_outputs import (
+    RoiRuntimeOutputError,
+    _named_root_relative_path,
+    _validate_staged_file,
+)
+from research_platform.utils.hashing import file_sha256
 
 
 LOSO_FLAME1_BIDSLIKE_LAYOUT = "loso_flame1_bidslike"
@@ -260,6 +266,14 @@ def publish_loso_roi_build_result(
     if not missing_sources and not duplicate_destinations and expected_sources > 0:
         if portability_errors:
             raise portability_errors[0]
+        from ._roi_build_outputs import validate_build_destinations
+
+        try:
+            validate_build_destinations(actions, published_paths, publication=True)
+        except RoiRuntimeOutputError as exc:
+            raise RoiPublicationError(str(exc)) from None
+        except (OSError, RuntimeError):
+            raise RoiPublicationError("Could not inspect ROI build paths. Check input links and destinations.") from None
         _render_validate_and_promote_publication(files, root=root, settings=settings, context=context)
     missing_destinations = tuple(path for path in published_paths if not path.exists())
     return RoiPublicationResult(
@@ -497,9 +511,9 @@ def _publication_root(settings: Mapping[str, Any], *, context: Any, default_root
     raw = settings.get("root") or settings.get("output_root")
     if isinstance(raw, Mapping):
         root_ref = _text(raw.get("root_ref"))
-        base = Path(context.resolve_root_ref(root_ref)).resolve() if root_ref else Path(context.project_root).resolve()
+        base = Path(context.resolve_root_ref(root_ref) if root_ref else context.project_root)
         subpath = _text(raw.get("path") or raw.get("subpath"))
-        return (base / subpath).resolve() if subpath else base
+        return base / _named_root_relative_path(subpath, label="publication.root.path") if subpath else base
     if raw is not None:
         path = Path(str(raw)).expanduser()
         if path.is_absolute():
@@ -509,16 +523,14 @@ def _publication_root(settings: Mapping[str, Any], *, context: Any, default_root
                 and resolved_path == (Path(default_root) / DEFAULT_PUBLICATION_DIRNAME).resolve()
                 and "dataset_derivatives_root" in getattr(context, "root_refs", {})
             ):
-                return (Path(context.resolve_root_ref("dataset_derivatives_root")) / DEFAULT_PUBLICATION_DIRNAME).resolve()
+                return Path(context.resolve_root_ref("dataset_derivatives_root")) / DEFAULT_PUBLICATION_DIRNAME
             if str(path) == f"/{DEFAULT_PUBLICATION_DIRNAME}" and not os.environ.get("ROI_DERIV_ROOT") and default_root is not None:
                 if "dataset_derivatives_root" in getattr(context, "root_refs", {}):
-                    return (Path(context.resolve_root_ref("dataset_derivatives_root")) / DEFAULT_PUBLICATION_DIRNAME).resolve()
-                return (default_root / DEFAULT_PUBLICATION_DIRNAME).resolve()
-            return resolved_path
-        return (Path(context.project_root) / path).resolve()
-    if default_root is not None:
-        return (default_root / DEFAULT_PUBLICATION_DIRNAME).resolve()
-    return (Path(context.artifacts_root) / DEFAULT_PUBLICATION_DIRNAME).resolve()
+                    return Path(context.resolve_root_ref("dataset_derivatives_root")) / DEFAULT_PUBLICATION_DIRNAME
+                return default_root / DEFAULT_PUBLICATION_DIRNAME
+            return path
+        return Path(context.project_root) / path
+    return (default_root or Path(context.artifacts_root)) / DEFAULT_PUBLICATION_DIRNAME
 
 
 def _default_build_publication_base(actions: Sequence[Any]) -> Path | None:
@@ -937,6 +949,8 @@ def _render_validate_and_promote_publication(
     duplicate_destinations = _duplicate_paths(entry.destination for entry in ordered)
     if duplicate_destinations:
         raise RoiPublicationError("ROI publication produced duplicate destination paths before rendering.")
+    if any(path.is_symlink() for path in (root, *root.parents)):
+        raise RoiPublicationError("ROI publication root or parent is a symbolic link.")
     for entry in ordered:
         _preflight_destination(entry.destination, root=root)
 
@@ -965,6 +979,13 @@ def _render_validate_and_promote_publication(
         )
 
 
+def _publication_text(entry: _PublicationFile) -> str:
+    if entry.json_payload is not None:
+        return json.dumps(_json_ready(entry.json_payload), indent=2, sort_keys=True) + "\n"
+    assert entry.text is not None
+    return entry.text
+
+
 def _render_publication_file(
     entry: _PublicationFile,
     *,
@@ -986,14 +1007,8 @@ def _render_publication_file(
     try:
         if entry.source is not None:
             _stage_source_file(entry.source, target)
-        elif entry.json_payload is not None:
-            target.write_text(
-                json.dumps(_json_ready(entry.json_payload), indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-        elif entry.text is not None:
-            target.write_text(entry.text, encoding="utf-8", newline="\n")
+        elif entry.json_payload is not None or entry.text is not None:
+            target.write_bytes(_publication_text(entry).encode("utf-8"))
         elif entry.table_source is not None:
             _write_portable_table(
                 entry.table_source,
@@ -1028,14 +1043,22 @@ def _validate_staged_publication(
                 f"ROI publication rejected output '{relative_text}': output filename contains a local path reference."
             )
         staged = candidate_root / relative
+        try:
+            _validate_staged_file(staged)
+            if entry.source is not None:
+                if not staged.stat().st_size or file_sha256(staged) != file_sha256(entry.source):
+                    raise ValueError("Staged image differs from source.")
+            elif entry.json_payload is not None or entry.text is not None:
+                text = staged.read_bytes().decode("utf-8")
+                if text != _publication_text(entry):
+                    raise ValueError("Staged metadata differs from expected contents.")
+        except (OSError, RoiRuntimeOutputError, ValueError):
+            raise RoiPublicationError(
+                f"ROI publication could not verify staged output '{relative_text}' ({entry.category})."
+            ) from None
         suffix = staged.suffix.casefold()
-        if suffix == ".json":
-            try:
-                payload = json.loads(staged.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-                raise RoiPublicationError(
-                    f"ROI publication could not validate output '{relative_text}' as JSON."
-                ) from exc
+        if entry.json_payload is not None:
+            payload = json.loads(text)
             fields = published_value_local_path_fields(payload, label="JSON")
             if fields:
                 category = "JSON mapping key" if "<mapping-key:" in fields[0] else "JSON value"
@@ -1061,13 +1084,7 @@ def _validate_staged_publication(
                 raise RoiPublicationError(
                     f"ROI publication rejected output '{relative_text}': {category} contains a local path reference."
                 )
-        elif suffix in {".md", ".txt"}:
-            try:
-                text = staged.read_text(encoding="utf-8")
-            except (OSError, UnicodeError) as exc:
-                raise RoiPublicationError(
-                    f"ROI publication could not validate output '{relative_text}' as text."
-                ) from exc
+        elif entry.text is not None:
             if published_text_contains_local_path_reference(text):
                 raise RoiPublicationError(
                     f"ROI publication rejected output '{relative_text}': Markdown content contains a local path reference."

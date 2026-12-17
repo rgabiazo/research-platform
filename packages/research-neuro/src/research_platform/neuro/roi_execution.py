@@ -23,10 +23,12 @@ from research_platform.neuro._roi_runtime_outputs import (
     RoiRuntimeOutput,
     RoiRuntimeOutputError,
     RoiRuntimeOutputTransaction,
+    _named_root_relative_path as _runtime_output_relative_path,
     _reject_symlink_ancestors,
+    _validate_staged_file,
     preflight_runtime_outputs,
 )
-from research_platform.neuro._roi_path_safety import configured_path_is_unsafe
+from research_platform.neuro._roi_build_outputs import validate_build_destinations
 from research_platform.neuro._roi_extraction_outputs import validate_destinations
 from research_platform.neuro._roi_mask_evidence import load_mask_sidecar
 
@@ -37,7 +39,6 @@ from research_platform.neuro.roi import (
     parse_extraction_set_document,
     parse_roi_set_document,
     runtime_existing_output_policy,
-    validate_roi_sidecar_document,
 )
 from research_platform.utils.text import optional_text as _optional_text
 from research_platform.utils.hashing import file_sha256
@@ -229,6 +230,7 @@ class RoiBuildAction:
     input_paths: Mapping[str, Path] = field(default_factory=dict)
     metadata: Mapping[str, Any] = field(default_factory=dict)
     result: Mapping[str, Any] | None = None
+    _loso_inputs: frozenset[Path] = field(default_factory=frozenset, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return _json_ready(
@@ -393,13 +395,23 @@ def preflight_roi_build(
 ) -> RoiExecutionPreflight:
     """Inspect complete ROI build readiness without creating files or running tools."""
 
+    preflight, _ = _prepare_roi_build(
+        document, context=context, validate_personal_paths=validate_personal_paths, command_finder=command_finder,
+    )
+    return preflight
+
+
+def _prepare_roi_build(
+    document: Mapping[str, Any], *, context: RoiExecutionContext,
+    validate_personal_paths: bool, command_finder: CommandFinder | None = None,
+) -> tuple[RoiExecutionPreflight, RoiBuildPlan | None]:
     checks: list[RoiExecutionCheck] = []
     try:
         existing_output = runtime_existing_output_policy(document, payload_key="roi_set")
         roi_set = load_roi_set_for_execution(document, validate_personal_paths=validate_personal_paths)
     except (TypeError, ValueError) as exc:
         checks.append(_execution_check("configuration_valid", "error", str(exc), category="configuration"))
-        return _preflight_result(checks, existing_output="fail")
+        return _preflight_result(checks, existing_output="fail"), None
 
     checks.append(_execution_check("configuration_valid", "ok", "ROI set configuration is structurally valid.", category="configuration"))
     family_errors: list[str] = []
@@ -413,7 +425,7 @@ def preflight_roi_build(
             _execution_check("roi_family_supported", "error", message, category="roi_family")
             for message in family_errors
         )
-        return _preflight_result(checks, existing_output=existing_output)
+        return _preflight_result(checks, existing_output=existing_output), None
     checks.append(
         _execution_check(
             "roi_family_supported",
@@ -425,11 +437,15 @@ def preflight_roi_build(
 
     try:
         plan = plan_roi_build(document, context=context, validate_personal_paths=validate_personal_paths)
-    except (ImportError, RuntimeError, ValueError) as exc:
+        outputs = _build_runtime_outputs(plan)
+        validate_build_destinations(plan.actions, (output.destination for output in outputs))
+    except RoiRuntimeOutputError as exc:
+        checks.append(_execution_check(_runtime_output_failure_check_id(exc), "error", str(exc), category="output"))
+        return _preflight_result(checks, existing_output=existing_output), None
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
         checks.append(_execution_check(_planning_failure_check_id(exc), "error", str(exc), category="planning"))
-        return _preflight_result(checks, existing_output=existing_output)
+        return _preflight_result(checks, existing_output=existing_output), None
 
-    outputs = _build_runtime_outputs(plan)
     _append_output_preflight_checks(checks, outputs, existing_output=existing_output)
     _append_nifti_dependency_check(checks, required=bool(plan.actions))
     _append_build_input_checks(checks, plan)
@@ -438,7 +454,7 @@ def preflight_roi_build(
         checks,
         existing_output=existing_output,
         output_paths=tuple(output.destination for output in outputs),
-    )
+    ), plan
 
 
 def run_roi_build(
@@ -449,17 +465,19 @@ def run_roi_build(
 ) -> RoiBuildPlan:
     """Execute local ROI mask builds and write sidecars."""
 
-    preflight = preflight_roi_build(
+    preflight, plan = _prepare_roi_build(
         document,
         context=context,
         validate_personal_paths=validate_personal_paths,
     )
     _require_ready_preflight(preflight, operation="ROI build")
-    plan = plan_roi_build(document, context=context, validate_personal_paths=validate_personal_paths)
+    assert plan is not None
     executed: list[RoiBuildAction] = []
+    results = []
     roi_set = load_roi_set_for_execution(document, validate_personal_paths=validate_personal_paths)
     loso_cache_state: dict[str, Mapping[str, Any]] = {}
     outputs = _build_runtime_outputs(plan)
+    validate_build_destinations(plan.actions, (output.destination for output in outputs))
     with RoiRuntimeOutputTransaction(outputs, existing_output=preflight.existing_output) as transaction:
         staged_loso_jobs: dict[tuple[str, ...], Mapping[str, Any]] = {}
         staged_actions: list[RoiBuildAction] = []
@@ -496,6 +514,7 @@ def run_roi_build(
                 )
             else:
                 result = _execute_build_action(staged_action, roi, context=context)
+            results.append(result)
             executed.append(
                 replace(
                     action,
@@ -506,7 +525,8 @@ def run_roi_build(
                     ),
                 )
             )
-        _validate_staged_build_outputs(plan, transaction)
+        _validate_staged_build_outputs(plan, transaction, results)
+        validate_build_destinations(plan.actions, (output.destination for output in transaction.outputs))
         transaction.promote()
     executed_actions = tuple(executed)
     cleanup = _publish_loso_roi_build_if_enabled(document, actions=executed_actions, context=context)
@@ -1588,31 +1608,30 @@ def _append_geometry_check(
     )
 
 
-def _validate_staged_build_outputs(plan: RoiBuildPlan, transaction: RoiRuntimeOutputTransaction) -> None:
-    from research_platform.neuro.roi_masks import validate_binary_mask
+def _validate_staged_build_outputs(
+    plan: RoiBuildPlan, transaction: RoiRuntimeOutputTransaction, results: Sequence[Any],
+) -> None:
+    from research_platform.neuro.nifti import _read_image_values
+    from research_platform.neuro.roi_masks import _mask_digest, _sidecar_text, validate_binary_mask
 
-    for action in plan.actions:
+    for output in transaction.outputs:
+        if output.kind == "file":
+            _validate_staged_file(transaction.candidate_path(output.destination))
+    for action, result in zip(plan.actions, results, strict=True):
         mask = transaction.candidate_path(action.mask_path)
         sidecar = transaction.candidate_path(action.sidecar_path)
         try:
-            image = _load_nifti_image(mask)
-            validate_binary_mask(image.get_fdata(), allow_empty=True, label="staged ROI mask")
             reference_path = _build_action_reference_path(action, transaction=transaction)
-            if reference_path is not None:
-                from research_platform.neuro.nifti import validate_compatible_geometry
-
-                validate_compatible_geometry(_load_nifti_image(reference_path), image)
+            _, values = _read_image_values(mask, reference=_load_nifti_image(reference_path))
+            binary = validate_binary_mask(values, allow_empty=True, label="staged ROI mask")
+            if _mask_digest(binary) != result._mask_digest:
+                raise ValueError("Staged voxels differ from the computed mask.")
+            if sidecar.read_text(encoding="utf-8") != _sidecar_text(result.provenance):
+                raise ValueError("Staged sidecar differs from the computed provenance.")
         except Exception as exc:
             raise RoiRuntimeOutputError(
-                f"ROI build staged an unreadable or invalid mask for {action.roi_label}."
+                f"ROI build staged an invalid mask or sidecar for {action.roi_label}: {exc}"
             ) from exc
-        try:
-            payload = json.loads(sidecar.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            raise RoiRuntimeOutputError(f"ROI build staged an invalid JSON sidecar for {action.roi_label}.") from exc
-        errors = validate_roi_sidecar_document(payload)
-        if errors:
-            raise RoiRuntimeOutputError(f"ROI build staged an invalid ROI sidecar for {action.roi_label}: {'; '.join(errors)}")
 
     validated_jobs: set[tuple[Path, Path]] = set()
     for action in plan.actions:
@@ -1663,18 +1682,14 @@ def _validate_staged_build_outputs(plan: RoiBuildPlan, transaction: RoiRuntimeOu
 def _build_action_reference_path(
     action: RoiBuildAction,
     *,
-    transaction: RoiRuntimeOutputTransaction | None = None,
-) -> Path | None:
+    transaction: RoiRuntimeOutputTransaction,
+) -> Path:
     if action.family == "loso_group_map":
-        job = action.metadata.get("loso_group_job")
-        if not isinstance(job, Mapping) or not job.get("zstat_path"):
-            return None
-        path = Path(str(job["zstat_path"]))
-        return transaction.candidate_path(path) if transaction is not None else path
+        return transaction.candidate_path(Path(_loso_job_metadata(action)["zstat_path"]))
     for name in ("reference_image", "source_mask", "stat_map"):
         if name in action.input_paths:
             return action.input_paths[name]
-    return None
+    raise RoiRuntimeOutputError(f"No reference grid for {action.roi_label}.")
 
 
 def _validate_staged_extraction_outputs(
@@ -1685,9 +1700,7 @@ def _validate_staged_extraction_outputs(
     for output in outputs:
         path = transaction.candidate_path(output.destination)
         try:
-            _reject_symlink_ancestors(path)
-            if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
-                raise ValueError("Expected a single regular table without links.")
+            _validate_staged_file(path)
             if file_sha256(path) != expected[output.destination]:
                 raise ValueError("Staged table differs from the extraction results.")
         except (OSError, KeyError, ValueError) as exc:
@@ -3045,8 +3058,6 @@ def _resolve_runtime_output_root_spec(
             raise ValueError(f"{label} must be a non-empty path string or mapping.")
         _reject_project_parent_traversal(text, label=label)
         path = Path(text).expanduser()
-        if path.is_absolute():
-            return _resolved_configured_root(path)
         # The project root is already a trusted canonical base. Keep the
         # configured suffix lexical so runtime preflight can see any symlink
         # introduced by the output-root declaration.
@@ -3071,16 +3082,7 @@ def _resolve_runtime_output_root_spec(
         return base / _runtime_output_relative_path(rendered, label=label)
     _reject_project_parent_traversal(rendered, label=label)
     path = Path(rendered).expanduser()
-    return _resolved_configured_root(path if path.is_absolute() else base / path)
-
-
-def _runtime_output_relative_path(value: Any, *, label: str) -> Path:
-    text = str(value).strip()
-    if not text or configured_path_is_unsafe(text):
-        raise ValueError(
-            f"{label} must be a relative path that remains beneath its configured root."
-        )
-    return Path(text)
+    return base / path
 
 
 def _default_roi_derivative_root(context: RoiExecutionContext) -> Path:
@@ -3109,7 +3111,7 @@ def _resolve_optional_path(
 ) -> Path | None:
     for key in keys:
         if key in fields and fields[key] is not None:
-            return _resolve_path_spec(fields[key], context=context, entities=entities, label=key)
+            return _resolve_path_spec(fields[key], context=context, entities=entities, label=key, preserve_links=True)
     return None
 
 
@@ -3193,7 +3195,7 @@ def _coverage_mask_paths(
     if not isinstance(raw, Mapping):
         raise ValueError("coverage_masks must contain a mapping of names to path specs.")
     return {
-        str(name): _resolve_path_spec(spec, context=context, entities=entities, label=f"coverage_masks.{name}")
+        str(name): _resolve_path_spec(spec, context=context, entities=entities, label=f"coverage_masks.{name}", preserve_links=True)
         for name, spec in raw.items()
     }
 

@@ -42,7 +42,8 @@ _CHECK_ACTIONS = {
     "image_readable": "Replace or correct the input with a readable NIfTI image.",
     "image_geometry_compatible": "Use inputs with compatible image geometry before execution.",
     "output_collision": (
-        "Choose an unused output location, or deliberately set runtime.existing_output to replace."
+        "Choose distinct, unlinked outputs separate from inputs. Use runtime.existing_output: replace "
+        "only for reviewed existing outputs."
     ),
 }
 

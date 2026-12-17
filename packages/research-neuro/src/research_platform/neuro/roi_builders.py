@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,7 @@ from research_platform.neuro.nifti import (
 )
 from research_platform.neuro.roi_masks import (
     VoxelCountQc,
+    _mask_digest,
     apply_coverage_masks,
     check_min_voxel_count,
     mask_sidecar_metadata,
@@ -35,6 +36,7 @@ class RoiBuildResult:
     qc: VoxelCountQc
     provenance: Mapping[str, Any]
     peak: PeakSelection | None = None
+    _mask_digest: bytes = field(default=b"", repr=False, compare=False)
 
 
 def build_coordinate_sphere_roi(
@@ -176,14 +178,7 @@ def build_functional_threshold_map_roi(
         fail_on_qc=fail_on_qc,
         provenance=_merge_provenance(payload, provenance),
     )
-    return RoiBuildResult(
-        mask_path=result.mask_path,
-        sidecar_path=result.sidecar_path,
-        voxel_count=result.voxel_count,
-        qc=result.qc,
-        provenance=result.provenance,
-        peak=peak,
-    )
+    return replace(result, peak=peak)
 
 
 def build_loso_group_map_roi(
@@ -242,14 +237,7 @@ def build_loso_group_map_roi(
         fail_on_qc=fail_on_qc,
         provenance=_merge_provenance(payload, provenance),
     )
-    return RoiBuildResult(
-        mask_path=result.mask_path,
-        sidecar_path=result.sidecar_path,
-        voxel_count=result.voxel_count,
-        qc=result.qc,
-        provenance=result.provenance,
-        peak=peak,
-    )
+    return replace(result, peak=peak)
 
 
 def _write_mask_with_sidecar(
@@ -273,6 +261,7 @@ def _write_mask_with_sidecar(
     if fail_on_qc and not qc.passed:
         raise ValueError("; ".join(qc.warnings) or "ROI mask failed voxel-count QC.")
 
+    digest = _mask_digest(coverage.mask)
     mask_path = write_roi_nifti_mask(coverage.mask, reference_image, output_mask_path)
     metadata = mask_sidecar_metadata(reference_image, coverage.mask)
     payload = {
@@ -299,6 +288,7 @@ def _write_mask_with_sidecar(
         voxel_count=qc.voxel_count,
         qc=qc,
         provenance=payload,
+        _mask_digest=digest,
     )
 
 

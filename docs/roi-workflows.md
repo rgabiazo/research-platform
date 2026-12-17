@@ -505,12 +505,15 @@ set has been reviewed and replacement is intended; there is no additional CLI
 flag. The `publication.root.path` value must be relative and remain beneath its
 named root. Unrelated files already present in the derivative remain outside
 the replacement set. Directory/special-file collisions and symbolic-link
-parents are rejected; published maps and masks are independent copies rather
-than links back to mutable runtime files.
+parents are rejected. Published maps and masks are independent copies.
+LOSO mask publication protects the build inputs and runtime files even
+when replacing an existing derivative.
 
-Before promotion, the publisher preflights every source and destination, renders
-the complete output set into a temporary staging directory on the same
-filesystem, and validates the staged tree. It then promotes the completed tree
+The publisher preflights every source and destination and renders the complete
+output set into a temporary staging directory on the same filesystem.
+It requires regular staged files without links, compares each copied map and
+mask with its source, and checks the JSON and README against the expected
+text. It then promotes the completed tree
 transactionally. A validation, serialization, copy, or promotion failure rolls
 back the operation, removes publication staging data, and leaves the previous
 derivative tree unchanged. If the underlying filesystem rejects both the
@@ -531,6 +534,17 @@ The safe default is `fail`, including when `existing_output` is omitted. Set it
 to `replace` only after reviewing the complete plan and deliberately choosing
 to replace that runtime output set. This policy is independent of
 `publication.existing_output`, and scaffold `--force` never changes it.
+
+For builds, keep all output paths distinct even after case and Unicode
+normalization. Avoid symbolic links and extra hard links on outputs.
+Use the actual input path or one direct symbolic link. If a link points
+through another link or enters a folder and then steps back out of it,
+supply the actual path. Keep the link and its target outside the
+replacement set.
+Replacement cannot overwrite references, source masks, coverage masks or
+fixed-effects inputs, including those for incomplete and held-out subjects.
+Replacing a LOSO work directory replaces its contents. Keep unrelated files
+outside it.
 
 For extraction, review the values and QC tables and every query directory
 across all targets. Keep these destinations distinct, including by case
@@ -586,15 +600,19 @@ Before execution writes anything, the runtime preflight checks every input and
 planned destination, including duplicate paths, unexpected file types,
 symbolic-link parents, image readability, and geometry. Generic NIfTI
 mask/sidecar and values/QC sets are rendered under same-filesystem temporary
-roots, validated, and promoted transactionally. Featquery runs into a hidden
+roots, validated, and promoted transactionally. Before promoting a build,
+the executor checks each staged ROI mask against its reference grid and
+computed voxels and each JSON sidecar against its expected provenance.
+This includes final LOSO ROI masks. Featquery runs into a hidden
 same-filesystem output name and promotes the completed directory with its
 tables. Before promotion, extraction checks the complete staged values and
 QC files against the expected headers, rows and cells in order. Keep inputs
 and destinations stable during execution. LOSO zstats, sidecars, generated
-masks, work trees, and final ROI files
-also use same-filesystem candidates; a complete reusable cache set is copied
-into candidates before validation rather than modified in place. FSL receives
-only candidate paths, while recorded provenance retains the reviewed logical
+masks, work trees, and final ROI files also use same-filesystem candidates.
+The executor copies a complete reusable cache set into staging for validation.
+During a managed LOSO build, FSL reads the original COPE and VARCOPE images
+and any configured static group mask. It uses a staged work directory,
+generated mask (if requested) and outputs. Provenance records the reviewed
 destinations. Temporary runtime trees are removed after success or a
 successfully rolled-back failure. FSL and ANTs remain advanced
 external-runtime integrations.

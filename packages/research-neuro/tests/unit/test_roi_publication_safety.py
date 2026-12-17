@@ -570,6 +570,48 @@ def test_publication_rejects_directory_at_file_destination_without_data_loss(tmp
     _assert_no_publication_temporary_paths(root)
 
 
+@pytest.mark.parametrize("kind", ["group", "case", "alias", "runtime", "hardlink"])
+def test_build_publication_preserves_sources_during_replace(tmp_path: Path, kind: str) -> None:
+    context, paths = _context(tmp_path)
+    document = _roi_document(existing_output="replace")
+    action = _build_action(paths)
+    root = _publication_root(paths)
+    publish_loso_roi_build_result(document, actions=[action], context=context)
+    mask = next((root / "masks").rglob("*.nii.gz"))
+    mask.write_bytes(b"protected")
+    source = mask
+    if kind == "runtime":
+        action.mask_path = mask
+    elif kind == "hardlink":
+        (tmp_path / "linked").hardlink_to(mask)
+    else:
+        if kind == "case":
+            source = mask.with_name(mask.name.lower())
+            source.write_bytes(b"protected")
+        elif kind == "alias":
+            source = root / "alias.nii.gz"
+            source.symlink_to(mask)
+        action.metadata["loso_group_job"]["group_mask_path"] = source
+    before = _tree_bytes(root)
+    with pytest.raises(RoiPublicationError, match="destination") as error:
+        publish_loso_roi_build_result(document, actions=[action], context=context)
+    assert str(tmp_path) not in str(error.value)
+    assert _tree_bytes(root) == before
+    _assert_no_publication_temporary_paths(root)
+
+
+def test_build_publication_rejects_linked_derivative_root(tmp_path: Path) -> None:
+    context, paths = _context(tmp_path)
+    root = _publication_root(paths)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(RoiPublicationError, match="symbolic link"):
+        publish_loso_roi_build_result(_roi_document(), actions=[_build_action(paths)], context=context)
+    assert not list(outside.iterdir())
+
+
 def test_published_maps_and_masks_are_independent_copies(tmp_path: Path) -> None:
     root, action = _publish_build(tmp_path)
     public_map = next((root / "maps").rglob("*.nii.gz"))
@@ -585,6 +627,45 @@ def test_published_maps_and_masks_are_independent_copies(tmp_path: Path) -> None
 
     assert public_map.read_bytes() == map_bytes
     assert public_mask.read_bytes() == mask_bytes
+
+
+@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("change", ["empty-map", "reversed-mask", "symlink", "hardlink", "json", "text"])
+def test_build_publication_checks_staged_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace: bool, change: str,
+) -> None:
+    context, paths = _context(tmp_path)
+    action = _build_action(paths)
+    root = _publication_root(paths)
+    if replace:
+        _write_text(root / "dataset_description.json", "prior content")
+    before = _tree_bytes(root)
+    original = roi_publication._render_publication_file
+
+    def substitute(entry, *, candidate_root, root, context):
+        original(entry, candidate_root=candidate_root, root=root, context=context)
+        staged = candidate_root / entry.destination.relative_to(root)
+        if change == "empty-map" and entry.category == "map":
+            staged.write_bytes(b"")
+        elif change == "reversed-mask" and entry.category == "mask":
+            staged.write_bytes(staged.read_bytes()[::-1])
+        elif change in {"symlink", "hardlink"} and entry.category == "mask":
+            staged.unlink()
+            link = staged.symlink_to if change == "symlink" else staged.hardlink_to
+            link(entry.source)
+        elif change == "json" and entry.json_payload is not None:
+            staged.write_text('{"substituted": true}')
+        elif change == "text" and entry.text is not None:
+            staged.write_text("substituted")
+
+    monkeypatch.setattr(roi_publication, "_render_publication_file", substitute)
+    document = _roi_document(existing_output="replace" if replace else "fail")
+    with pytest.raises(RoiPublicationError) as error:
+        publish_loso_roi_build_result(document, actions=[action], context=context)
+    assert str(tmp_path) not in str(error.value)
+    assert _tree_bytes(root) == before
+    assert root.exists() == replace
+    _assert_no_publication_temporary_paths(root)
 
 
 def test_mid_render_failure_leaves_existing_sentinel_and_no_temporary_tree(

@@ -3,6 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 import csv
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import sys
@@ -107,7 +108,8 @@ def test_build_collision_fails_before_execution_and_preserves_sentinel(tmp_path:
     assert not list(tmp_path.rglob(".roi-runtime-*"))
 
 
-def test_build_rejects_symlinked_configured_output_root_before_execution(tmp_path: Path) -> None:
+@pytest.mark.parametrize("root", ["linked-output", {"path": "linked-output/results"}])
+def test_build_rejects_symlinked_configured_output_root_before_execution(tmp_path: Path, root) -> None:
     context = _context(tmp_path)
     document = _roi_document()
     _write_reference(context)
@@ -115,7 +117,7 @@ def test_build_rejects_symlinked_configured_output_root_before_execution(tmp_pat
     outside.mkdir()
     linked_root = context.project_root / "linked-output"
     linked_root.symlink_to(outside, target_is_directory=True)
-    document["roi_set"]["outputs"] = {"root": "linked-output"}
+    document["roi_set"]["outputs"] = {"root": root}
     before = _tree_snapshot(outside)
 
     with mock.patch.object(roi_execution, "_execute_build_action") as executor:
@@ -124,6 +126,101 @@ def test_build_rejects_symlinked_configured_output_root_before_execution(tmp_pat
 
     executor.assert_not_called()
     assert _tree_snapshot(outside) == before
+    assert not list(tmp_path.rglob(".roi-runtime-*"))
+
+
+@pytest.mark.parametrize("case", ["reference", "manual", "coverage", "alias", "case", "mask-link", "sidecar-link", "labels"])
+def test_build_checks_all_inputs_before_replacement(tmp_path: Path, case: str) -> None:
+    context = _context(tmp_path)
+    document = _roi_document(existing_output="replace", roi_count=2)
+    _write_reference(context)
+    first, second = document["roi_set"]["rois"]
+    action = plan_roi_build(document, context=context).actions[0]
+    source = action.mask_path
+    if case == "case":
+        source = source.with_name(source.name.swapcase().replace(".NII.GZ", ".nii.gz"))
+    _write_image(source, np.ones((9, 9, 9)))
+    if case == "alias":
+        link = source.with_name("alias.nii.gz")
+        link.symlink_to(source)
+        source = link
+    spec = {"root_ref": "artifacts_root", "path": str(source.relative_to(context.artifacts_root))}
+    if case == "manual":
+        second.update(family="manual_mask", backend="manual", source=spec)
+    elif case == "coverage":
+        second["coverage_masks"] = {"brain": spec}
+    elif case.endswith("-link"):
+        destination = source if case == "mask-link" else action.sidecar_path
+        destination.touch()
+        (tmp_path / "other").hardlink_to(destination)
+    elif case == "labels":
+        second.update(label=first["label"].lower(), desc=first["desc"].lower())
+    else:
+        second["reference_image"] = spec
+    before = _tree_snapshot(tmp_path)
+    report = preflight_roi_build(document, context=context)
+    assert any(check.check_id == "output_collision" and check.status == "error" for check in report.checks)
+    with mock.patch.object(roi_execution, "_execute_build_action") as executor, pytest.raises(RoiRuntimeOutputError):
+        run_roi_build(document, context=context)
+    executor.assert_not_called()
+    assert _tree_snapshot(tmp_path) == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX double-slash anchor")
+@pytest.mark.parametrize("reverse", [False, True])
+def test_build_rejects_expanded_double_slash_root_overlapping_input(tmp_path: Path, reverse: bool) -> None:
+    context = _context(tmp_path)
+    document = _roi_document(existing_output="replace", roi_count=2)
+    _write_reference(context)
+    fields = document["roi_set"]
+    fields["outputs"] = {"root": f"/{context.artifacts_root}/results"}
+    plan = plan_roi_build(document, context=context, validate_personal_paths=False)
+    mask = plan.actions[0].mask_path
+    assert mask.anchor == "//"
+    source = mask.resolve()
+    _write_image(source, np.ones((9, 9, 9)))
+    fields["rois"][1]["reference_image"] = str(source)
+    if reverse:
+        fields["rois"].reverse()
+
+    report = preflight_roi_build(document, context=context, validate_personal_paths=False)
+    assert any(check.check_id == "output_collision" and check.status == "error" for check in report.checks)
+
+
+@pytest.mark.parametrize("change", ["voxels", "units", "label", "count", "duplicate", "mask-link", "sidecar-link"])
+def test_build_verifies_all_staged_results_before_promotion(tmp_path: Path, change: str) -> None:
+    context = _context(tmp_path)
+    document = _roi_document(existing_output="replace", roi_count=2)
+    _write_reference(context)
+    prior = _seed_sentinels(_build_output_paths(plan_roi_build(document, context=context)))
+    original = roi_execution._execute_build_action
+    staged = []
+
+    def corrupt(*args, **kwargs):
+        result = original(*args, **kwargs)
+        staged.append(result)
+        if len(staged) == 2:
+            mask, sidecar = staged[0].mask_path, staged[0].sidecar_path
+            if change in {"voxels", "units"}:
+                data = nib.load(mask).get_fdata()
+                image = nib.Nifti1Image(np.roll(data, 2, axis=0) if change == "voxels" else data, np.eye(4))
+                if change == "units":
+                    image.header.set_xyzt_units("meter")
+                nib.save(image, mask)
+            elif change.endswith("-link"):
+                (tmp_path / "alias").hardlink_to(mask if change == "mask-link" else sidecar)
+            elif change == "duplicate":
+                sidecar.write_text(sidecar.read_text().replace("{", '{"voxel_count":0,', 1))
+            else:
+                data = json.loads(sidecar.read_text())
+                data.update({"voxel_count": 999} if change == "count" else {"roi_label": "wrong"})
+                sidecar.write_text(json.dumps(data))
+        return result
+
+    with mock.patch.object(roi_execution, "_execute_build_action", side_effect=corrupt), pytest.raises(RoiRuntimeOutputError):
+        run_roi_build(document, context=context)
+    assert len(staged) == 2
+    assert _read_paths(prior) == prior
     assert not list(tmp_path.rglob(".roi-runtime-*"))
 
 
