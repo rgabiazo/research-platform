@@ -16,6 +16,7 @@ from research_platform.neuro.fmripost_aroma.command import (
     DEFAULT_APPTAINER_IMAGE_ROOT,
     DEFAULT_IMAGE_TAG,
     THREAD_ENVIRONMENT,
+    _resolve_templateflow_home,
     build_thread_environment,
     build_batch_runtime_plan,
     resolve_fmripost_aroma_runtime_resources,
@@ -73,6 +74,7 @@ class AcquisitionTests(unittest.TestCase):
             self.plan()
         self.assertFalse(self.filters.exists())
 
+    @patch.dict(os.environ, clear=True)
     def test_control_competing_plan_blocks_managed_pair(self):
         from research_platform.neuro.fmripost_aroma.adapter import FmripostAromaAdapter
 
@@ -226,6 +228,71 @@ class AcquisitionTests(unittest.TestCase):
                 with self.subTest(prep=prep), self.assertRaises(ValueError):
                     execute_runtime_plan({"container_prep": prep, "steps": [good, later]}, cwd=".")
             run.assert_not_called()
+
+    def test_default_templateflow_path_follows_output_layout(self):
+        for output, expected in (
+            ("/outputs", "/outputs/templateflow"),
+            ("/tmp/case/outputs", "/tmp/case/outputs/templateflow"),
+            ("/srv/site/project/results", "/srv/site/project/results/templateflow"),
+            ("/study/runs/run-01/outputs", "/study/templateflow"),
+            ("/runs/run-01/outputs", "/runs/run-01/outputs/templateflow"),
+            ("/study/runs/run-01/results", "/study/runs/run-01/results/templateflow"),
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(_resolve_templateflow_home(Path(output), None), Path(expected))
+        with self.assertRaisesRegex(ValueError, "TemplateFlow"):
+            _resolve_templateflow_home(Path("/"), None)
+        self.assertEqual(_resolve_templateflow_home(Path("/"), "/cache"), Path("/cache"))
+
+    def test_direct_default_templateflow_is_created_under_actual_output(self):
+        self.add("task-A")
+        controls = self.raw.parent / "controls" / "custom" / "plans"
+        plan = self.plan(
+            plan_path=controls / "plan.json", command_script_path=controls / "run.sh", templateflow_home=None,
+        )
+        expected = self.output / "templateflow"
+        self.assertEqual(plan["templateflow_home"], str(expected))
+        self.assertTrue(expected.is_dir())
+        step, = plan["steps"]
+        self.assertIn(f"{expected}:/templateflow", step["command"])
+        self.assertEqual(step["container_env"]["TEMPLATEFLOW_HOME"], "/templateflow")
+
+    @patch.dict(os.environ, clear=True)
+    def test_managed_templateflow_defaults_and_overrides(self):
+        from research_platform.neuro.fmripost_aroma.adapter import FmripostAromaAdapter
+
+        raw = self.add("task-A")
+        raw.write_bytes(b"raw")
+        next(self.func.glob("*.nii.gz")).write_bytes(b"derivative")
+        root = self.raw.parent
+        (root / "batch.tsv").write_text("subject_id\tsession_id\nsub-A\t\n")
+        legacy = {"templateflow_home": str(root / "legacy")}
+        for name, output, environment, defaults, expected in (
+            ("canonical", "study/runs/run-01/outputs", {}, None, "study/templateflow"),
+            ("custom", "results/run-02", {}, None, "results/run-02/templateflow"),
+            ("legacy", "results/run-03", {}, legacy, "legacy"),
+            ("standard-env", "results/run-04", {"TEMPLATEFLOW_HOME": str(root / "standard")}, legacy, "standard"),
+            ("rp-env", "results/run-05", {"RP_TEMPLATEFLOW_HOME": str(root / "rp"),
+                                         "TEMPLATEFLOW_HOME": str(root / "standard")}, legacy, "rp"),
+        ):
+            with self.subTest(name=name), patch.dict(os.environ, environment):
+                controls = root / "controls" / name / "plans"
+                manifest = {
+                    "batch": {"path": "batch.tsv"},
+                    "dataset": {"root": "raw", "derivative_root": str(self.der), "derivative_name": "fmriprep"},
+                    "execution": {"mode": "local", "output_dir": output, "work_dir": "work"},
+                }
+                plan = FmripostAromaAdapter().build_runtime_plan(
+                    manifest=manifest, workspace_root=str(root), plan_path=str(controls / "plan.json"),
+                    command_script_path=str(controls / "run.sh"), managed=True,
+                    legacy_defaults=defaults,
+                )
+                cache = root / expected
+                self.assertEqual(plan["templateflow_home"], str(cache))
+                self.assertTrue(cache.is_dir())
+                step, = plan["steps"]
+                self.assertIn(f"{cache}:/templateflow", step["command"])
+                self.assertEqual(step["container_env"]["TEMPLATEFLOW_HOME"], "/templateflow")
 
     def test_declared_mount_modes_survive_container_rendering(self):
         self.add("task-A")

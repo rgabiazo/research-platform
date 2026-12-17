@@ -111,6 +111,15 @@ Inspect the actual mounts on your host, including any implicit
 or nested mounts. See [cache requirements](../../docs/how-to/hpc-setup.md#container-cache-requirements)
 for image and Nextflow preparation.
 
+For fMRIPost-AROMA, `RP_TEMPLATEFLOW_HOME` takes precedence over
+`TEMPLATEFLOW_HOME` on the execution host. The dedicated runner also
+honors the pipeline's `tool.templateflow_home` when neither variable is set.
+By default, runs with outputs under `<artifacts-root>/runs/<run-id>/outputs`
+share `<artifacts-root>/templateflow` when the artifacts root is below the
+filesystem root. Other layouts use `templateflow/` inside the output
+directory. Choose an output directory below the filesystem root.
+The container always sees the cache at `/templateflow`.
+
 For [DeepPrep](../../docs/how-to/run-deepprep-on-slurm.md#check-the-execution-scope),
 use one row per participant and task, or per participant for anatomy
 alone. Leave session and acquisition run fields blank. All eligible

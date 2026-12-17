@@ -123,7 +123,7 @@ def build_batch_runtime_plan(
     work_root_path = _runtime_root(work_root, inputs)
     plan_path_obj = output_path(plan_path)
     command_script_path_obj = output_path(command_script_path)
-    templateflow_root = _resolve_templateflow_home(plan_path_obj, templateflow_home)
+    templateflow_root = _resolve_templateflow_home(output_root_path, templateflow_home)
     filter_root = output_root_path / "bids-filters"
     output_data_root = output_root_path / "fmripost_aroma"
     unit_marker_root = output_root_path / "runtime-plan-markers" / "fmripost_aroma"
@@ -328,10 +328,18 @@ def write_command_script(plan: Mapping[str, Any], command_script_path: str | Pat
     return write_preview(plan, command_script_path, "fmripost_aroma")
 
 
-def _resolve_templateflow_home(plan_path: Path, override: str | Path | None) -> Path:
+def _resolve_templateflow_home(output_root: Path, override: str | Path | None) -> Path:
     if override is not None and str(override).strip():
         return output_path(Path(override).expanduser())
-    return plan_path.parents[3] / "templateflow"
+    anchor = Path(output_root.anchor)
+    if output_root == anchor:
+        raise ValueError("Choose an output directory below the filesystem root or set an explicit TemplateFlow cache.")
+    runs_root = output_root.parent.parent
+    if output_root.name == "outputs" and runs_root.name == "runs":
+        artifacts_root = runs_root.parent
+        if artifacts_root != anchor:
+            return artifacts_root / "templateflow"
+    return output_root / "templateflow"
 
 
 def _run_label(
