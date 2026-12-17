@@ -994,6 +994,7 @@ def _rdm_group_summary(
     result["table_rows"] = _rdm_compact_rows(result["stats_rows"])
     result["manifest"] = {
         "table_family": "RDMGroupSummary",
+        "value_column": "group_mean_crossnobis",
         "count_source": "reported",
         "ci_source": "reported",
         "description": "RDM/condition-pair group summary output. This is not ROI-level group inference and not phase-pooled group inference.",
@@ -2002,6 +2003,7 @@ def _family_manifest(desc: str, *, source_table_relpath: str, note: str, rows: S
     return {
         "table_family": desc,
         "description": note,
+        "value_column": "crossnobis",
         "independent_unit": "participant",
         "source_table_relpath": source_table_relpath,
         "row_count": len(rows),

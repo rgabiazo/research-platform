@@ -548,6 +548,7 @@ def _manifest(
     return {
         "table_set": table_set,
         "executed": executed,
+        "value_column": "distance",
         "outputs": {
             key: {"relative_path": str(target["relative_path"]), "filename": str(target["filename"])}
             for key, target in targets.items()

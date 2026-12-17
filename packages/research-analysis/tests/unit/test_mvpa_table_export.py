@@ -168,6 +168,7 @@ def test_plan_builds_lean_and_audit_tables_without_writing(tmp_path: Path) -> No
         "session_id": "ses-01",
         "task_id": "memory",
     }
+    assert result["manifest"]["value_column"] == "distance"
     assert not any(Path(output["path"]).exists() for output in result["outputs"].values())
 
 
@@ -639,6 +640,7 @@ def test_table_validates_metric_and_exact_counts_and_exports_audit_values(tmp_pa
     {"context": "not JSON"}, {"run": "01"},
     {"context": '{"estimator":"manual_diagonal_crossnobis_v1"}', "engine_name": "native_reference"},
     {"feature_count": 1}, {"normalization_method": "identity"},
+    {"n_voxels_used": 1}, {"retained_feature_count": 11},
     {"context": '{"n_voxels_used":100}'}, {"context": '{"valid_runs":["01","02"]}'},
     {"context": '{"valid_runs":["01","run-01","03"]}'}, {"context": '{"valid_runs":["01","02",null]}'},
     {"context": '{"cv_unit":"session","valid_runs":["1","ses-1","3"]}'},
@@ -672,6 +674,20 @@ def test_conflicting_prepared_evidence_stops_before_writes(tmp_path: Path, confl
         )
         assert not result["valid"] and result["errors"] and not result["executed"]
         assert not any(Path(output["path"]).exists() for output in result["outputs"].values())
+
+
+def test_prepared_manual_pair_must_match_distance(tmp_path: Path) -> None:
+    config = _config()["mvpa_table_export"]
+    config["sources"] = config["sources"][:1]
+    config["expected"] = {}
+    context = json.dumps({"run_pair_details": [dict(run_id_i="1", run_id_j="2", distance=-0.25)]})
+    _write_source(tmp_path, "encoding_main", [
+        {"subject_id": subject, "cv_unit_count": 2, "context": context} for subject in ("1", "2")
+    ])
+    result = plan_or_execute_mvpa_table_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and "run_pair_details" in str(result["errors"])
 
 
 def test_custom_condition_pair_accepts_reversal_and_equivalent_group_key(tmp_path: Path) -> None:

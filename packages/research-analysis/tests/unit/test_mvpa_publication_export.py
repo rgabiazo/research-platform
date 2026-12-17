@@ -1391,6 +1391,14 @@ def test_publication_rechecks_cv_labels_with_paired_cv_unit(tmp_path: Path, type
 
 
 @pytest.mark.parametrize("subject_context,audit_context,valid", [
+    ({"crossnobis": 0.1}, {"crossnobis": 0.1}, True),
+    ({"crossnobis": "0.1"}, {"crossnobis": 0.1}, True),
+    ({"crossnobis": -0.1}, {"crossnobis": -0.1}, False),
+    ({}, {"crossnobis": -0.1}, False),
+    ({}, {"run_pair_details": [
+        dict(run_id_i=i, run_id_j=j, dot_product=-4.1)
+        for i, j in (("1", "2"), ("2", "3"), ("3", "1"))
+    ]}, False),
     ({}, {"cv_labels": ["1", "2"]}, False),
     ({"cv_labels": ["1", "2", "3"]}, {"cv_labels": ["1", "2", "4"]}, False),
     ({"cv_labels": ["1", "2", "3"]}, {"excluded_cv_labels": ["run-2"]}, False),

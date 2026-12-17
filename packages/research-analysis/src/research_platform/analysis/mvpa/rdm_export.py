@@ -21,6 +21,7 @@ from ._participants import (
     filter_rows,
     participant_values,
     read_table,
+    validate_distance_column,
     validate_selection,
 )
 from ._path_safety import (
@@ -280,9 +281,6 @@ def _validate_rdm_mapping(rdm: Mapping[str, Any], *, index: int, seen_ids: set[s
     kind = _optional_text(rdm.get("kind"))
     if kind not in SUPPORTED_RDM_KINDS:
         errors.append(f"mvpa_rdm_export.rdms[{index}].kind must be one of: {', '.join(SUPPORTED_RDM_KINDS)}.")
-    value_column = _optional_text(rdm.get("value_column")) or "crossnobis"
-    if not _safe_column(value_column):
-        errors.append(f"mvpa_rdm_export.rdms[{index}].value_column must be a safe column name.")
     output_basename = _optional_text(rdm.get("output_basename"))
     if output_basename is None:
         errors.append(f"mvpa_rdm_export.rdms[{index}].output_basename must be defined.")
@@ -370,6 +368,10 @@ def _validate_rdm_mapping(rdm: Mapping[str, Any], *, index: int, seen_ids: set[s
             errors.append(f"mvpa_rdm_export.rdms[{index}] strict_all_pairs is missing pair mapping(s): {formatted}.")
 
     aggregate = _mapping(rdm.get("aggregate_within_participant"))
+    group_by = _text_sequence(aggregate.get("group_by"))
+    validate_distance_column(
+        _value_column(rdm), f"rdms[{index}].value_column", errors, aggregate=aggregate, group_by=group_by,
+    )
     if rdm.get("aggregate_within_participant") is not None and not isinstance(rdm["aggregate_within_participant"], Mapping):
         errors.append(f"RDM {rdm_id} aggregate_within_participant must be a mapping.")
     if aggregate:
@@ -379,7 +381,6 @@ def _validate_rdm_mapping(rdm: Mapping[str, Any], *, index: int, seen_ids: set[s
             errors.append(f"mvpa_rdm_export.rdms[{index}].aggregate_within_participant.method must be mean.")
         if bool(aggregate.get("enabled", False)):
             across = _optional_text(aggregate.get("across"))
-            group_by = _text_sequence(aggregate.get("group_by"))
             if "group_by" in aggregate and ("participant_id" not in group_by or across in group_by):
                 errors.append(f"RDM {rdm_id} group_by must include participant_id and exclude across.")
             if not across or not _safe_column(across) or across == "contrast_id":
@@ -973,6 +974,7 @@ def _rdm_manifest(
     return {
         "schema_version": "research_platform.analysis.mvpa.rdm_export.v1",
         "rdm_id": rdm_result["rdm_id"],
+        "value_column": _value_column(rdm_result["config"]),
         "kind": rdm_result["kind"],
         "enabled": rdm_result["enabled"],
         "status": "written" if executed else rdm_result["status"],
@@ -1065,7 +1067,7 @@ def _filename_prefix(payload: Mapping[str, Any]) -> str:
 
 
 def _value_column(rdm: Mapping[str, Any]) -> str:
-    return _optional_text(rdm.get("value_column")) or "crossnobis"
+    return rdm.get("value_column", "crossnobis")
 
 
 def _pair_key(condition_a: str, condition_b: str) -> tuple[str, str]:

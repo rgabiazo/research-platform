@@ -13,7 +13,6 @@ from typing import Any
 
 from research_platform.utils.text import optional_text
 
-from .._numeric import integer_weights
 from ._identifiers import cv_identities, entity_label, validated_cv_unit
 from ._inference import checked_mean
 from .contracts import _count, _real_number, _unique_labels
@@ -28,12 +27,48 @@ COUNT_MINIMUMS = {"feature_count": 1, "cv_unit_count": 2, "observation_count": 4
 COUNTS = tuple(COUNT_MINIMUMS)
 _MANUAL_INCLUDED = ("cv_labels", "valid_runs", "sigma_pooling_source_runs", "run_pair_details")
 _MANUAL_EXCLUDED = ("excluded_cv_labels", "excluded_runs", "invalid_runs")
+_WIDTH_EVIDENCE = ("retained_feature_count", "original_feature_count", "dropped_feature_count",
+                   "n_voxels_used", "n_voxels_raw")
 _NESTED_SUPPORT = (*_MANUAL_INCLUDED, *_MANUAL_EXCLUDED, "n_valid_runs",
-                   "pattern_ids", "excluded_pattern_ids", "observation_counts")
+                   "pattern_ids", "excluded_pattern_ids", "observation_counts", *_WIDTH_EVIDENCE)
 METHODS = ("metric", "engine_name", "normalization_method")
 MEASUREMENT_CONTEXT = (*ENTITIES, *METHODS, "cv_unit", *SOURCE_COLUMNS, "roi_sources")
 CONTEXT = (*MEASUREMENT_CONTEXT, "analysis_variant", "family_id", "phase_id", "contrast_id", "roi_label")
 POOL_COLUMNS = ("pooled_across", "pooled_levels", "pooled_row_count", "pooled_roi_count", "pooled_mean_ratio")
+_SUPPORT_COLUMNS = (
+    *COUNTS, *_NESTED_SUPPORT, *POOL_COLUMNS, "roi_count", "source_rows_count",
+    "mean_roi_count_per_participant", "mean_valid_cv_units", "event_count_a", "event_count_b",
+    "dropped_noise_feature_count", "dropped_nonfinite_feature_count", "dropped_feature_fraction",
+    "dropped_noise_count", "nonfinite_feature_count", "min_events", "min_retained_features",
+    "min_valid_voxels", "warn_dropped_feature_fraction",
+    "participant_count", "pair_count", "condition_count", "n", "N", "context", "dot_product", "estimator",
+    *(f"{column}_{stat}" for column in COUNTS for stat in ("min", "mean", "max")),
+    *(f"mean_{column}" for column in COUNTS),
+)
+_IDENTITY_COLUMNS = (
+    *CONTEXT, *ENDPOINTS, "participant_id", "subject_id", "condition_pair_id", "condition_id",
+    "group_id", "group_key", "mvpa_set", "figure_id", "rdm_id", "pattern_id", "cv_label",
+    "source_contrast_id", "condition_a", "condition_b", "roi_set_id", "roi_labels",
+    "feature_space_id", "voxel_index_hash", "voxel_order", "roi_definition_id",
+    "session", "task", "run", "dir", "source_distances_relpath",
+)
+
+
+def validate_distance_column(
+    column: Any, label: str, errors: list[str], *, aggregate: Mapping[str, Any],
+    group_by: Sequence[str], x: str | None = None,
+) -> None:
+    if (not isinstance(column, str) or not column or not all(c.isalnum() or c in "._-" for c in column)
+            or column in _IDENTITY_COLUMNS or column in _SUPPORT_COLUMNS):
+        errors.append(f"{label} must name a distance column, separate from identifiers and support fields.")
+        return
+    if aggregate.get("value", column) != column:
+        errors.append(f"Aggregate value must match {label} ({column}).")
+    across = optional_text(aggregate.get("across"))
+    if column in (x, across, *group_by):
+        errors.append(f"Keep {label} separate from grouping and repeated dimensions.")
+    if across in _SUPPORT_COLUMNS:
+        errors.append(f"Choose a repeated dimension for across. {across} records measurement support.")
 
 
 def finite_number(value: Any) -> float | None:
@@ -146,9 +181,9 @@ def _check_group_key(
     # Runtime distance tables duplicate the declared group_key as flat columns.
     group = _evidence(row, "group_key", label, errors)
     if not prepared_distances and not optional_text(row.get("contrast_id")) and any(
-        key in group for key in (*ENDPOINTS, "condition_pair_id")
+        key in group or optional_text(row.get(key)) for key in (*ENDPOINTS, "condition_pair_id")
     ):
-        errors.append(f"{label} retain contrast_id for the condition pair declared in group_key.")
+        errors.append(f"{label} retain contrast_id for the supplied condition pair.")
     aliases = {"session": "session_id", "task": "task_id", "run": "run_id", "dir": "direction"}
     for key, value in group.items():
         column = aliases.get(key, key)
@@ -245,28 +280,61 @@ def _membership(values: Any, key: str, *, unit: str | None = None, allow_empty: 
     return cv_identities(labels, unit, field_name=key) if unit else set(labels)
 
 
-def _consistent_pair_values(dot: float, distance: float, width: int) -> bool:
-    # Both reports round independently from the unrounded dot. Compare their
-    # rounding intervals in the same integer scale, even for subnormal results.
-    if not dot or not distance or (dot < 0) != (distance < 0):
-        return dot == distance
-    a, b = abs(dot), abs(distance)
-    (x, y, up_x, up_y, down_x, down_y), _ = integer_weights((
-        a, b, math.ulp(a), math.ulp(b), a - math.nextafter(a, 0), b - math.nextafter(b, 0),
-    ))
-    gap = x - width * y
-    room = down_x + width * up_y if gap > 0 else up_x + width * down_y
-    if 2 * abs(gap) == room:
-        # A shared midpoint must round to both reported values (ties to even).
-        return x // up_x % 2 == 0 and y // up_y % 2 == 0
-    return 2 * abs(gap) < room
+# Endpoints sort just below (-1), at (0) or just above (+1) a midpoint.
+_Interval = tuple[tuple[int, int], tuple[int, int]]
+_SUBNORMAL_DENOMINATOR_BITS = math.ulp(0.0).as_integer_ratio()[1].bit_length()
+
+
+def _subnormal_units(value: float) -> int:
+    # Binary64 denominators are powers of two, so this shift is exact.
+    numerator, denominator = value.as_integer_ratio()
+    return numerator << (_SUBNORMAL_DENOMINATOR_BITS - denominator.bit_length())
+
+
+def _rounding_interval(value: float, scale: int = 1) -> _Interval:
+    """Unrounded values compatible with one report, then multiplied by scale."""
+    if value == 0:  # The manual estimator rejects underflow to zero.
+        return (0, 0), (0, 0)
+    # Doubling the coordinates below keeps even the smallest midpoint integral.
+    x = _subnormal_units(value)
+    away = _subnormal_units(math.ulp(value))
+    toward = _subnormal_units(abs(value - math.nextafter(value, 0.0)))
+    down, up = (toward, away) if x > 0 else (away, toward)
+    odd = (x // away) % 2  # Midpoints round to the even significand.
+    return ((2 * x - down) * scale, odd), ((2 * x + up) * scale, -odd)
+
+
+def _intersection(left: _Interval, right: _Interval) -> _Interval:
+    low, high = max(left[0], right[0]), min(left[1], right[1])
+    if low > high:
+        raise ValueError("Inconsistent run_pair_details. Check the dot products, retained width and distances.")
+    return low, high
+
+
+def _interval_sum(reports: list[_Interval]) -> _Interval:
+    # A sum reaches its endpoint only if every term reaches its own.
+    lows, highs = zip(*reports)
+    low = sum(x for x, _ in lows), max(edge for _, edge in lows)
+    high = sum(x for x, _ in highs), min(edge for _, edge in highs)
+    return low, high
+
+
+def _unknown_width(dot: _Interval) -> _Interval:
+    # With width >= 2, twice the distance is 2/width times the dot.
+    # This can approach zero but cannot change sign or turn nonzero into zero.
+    low, high = dot
+    return ((0, 1) if low > (0, 0) else low), ((0, -1) if high < (0, 0) else high)
 
 
 def _run_pair_members(
-    details: Sequence[Mapping[str, Any]], unit: str | None, retained: int | None,
+    details: Sequence[Mapping[str, Any]], unit: str | None, retained: int | None, distance: float | None,
 ) -> set[str]:
     members: set[str] = set()
     seen: set[frozenset[str]] = set()
+    width = retained or 2
+    reports: list[_Interval] = []
+    unscaled_dots: list[_Interval] = []
+    distance_only: list[_Interval] = []
     for detail in details:
         labels = (detail.get("run_id_i"), detail.get("run_id_j"))
         pair = frozenset(_membership(labels, "run_pair_details", unit=unit))
@@ -278,18 +346,41 @@ def _run_pair_members(
             key: _real_number(detail[key], message=f"run_pair_details requires finite {key}.")
             for key in ("dot_product", "distance") if key in detail
         }
-        if retained and len(values) == 2 and not _consistent_pair_values(
-            values["dot_product"], values["distance"], retained,
-        ):
-            raise ValueError("run_pair_details distance must equal dot_product divided by n_voxels_used.")
+        if distance is None and len(values) < 2:
+            continue
+        bounds = None
+        if "dot_product" in values:
+            bounds = _rounding_interval(values["dot_product"])
+            if retained is None:
+                unscaled_dots.append(bounds)
+                bounds = _unknown_width(bounds)
+        if "distance" in values:
+            scaled = _rounding_interval(values["distance"], width)
+            if retained is None and bounds is None:
+                distance_only.append(scaled)
+            bounds = scaled if bounds is None else _intersection(bounds, scaled)
+        if bounds is not None:
+            reports.append(bounds)
     if len(seen) != math.comb(len(members), 2):
         raise ValueError("run_pair_details must cover every unordered pair of contributing CV units.")
+    if distance is not None and reports and len(reports) == len(details):
+        total = _interval_sum(reports)
+        if unscaled_dots:
+            # Sum all dots before applying their shared unknown width.
+            dot_total = _unknown_width(_interval_sum(unscaled_dots))
+            total = _intersection(total, _interval_sum([dot_total, *distance_only]))
+        _intersection(total, _rounding_interval(distance, width * len(reports)))
     return members
+
+
+def _context_distance(value: Any) -> float:
+    return _real_number(value, message="context.crossnobis must be finite numeric.")
 
 
 def check_pair_support(
     context: Mapping[str, Any], *, units: int | None, observations: int | None,
     endpoints: tuple[str, str], manual: bool, crossnobis: bool = True, retained: int | None = None,
+    distance: float | None = None,
 ) -> tuple[str | None, int | None]:
     """Check support evidence and return the known CV type and original feature count."""
     original, retained = _feature_counts(context, manual=manual, retained=retained)
@@ -299,6 +390,10 @@ def check_pair_support(
     included = _MANUAL_INCLUDED if manual else ("cv_labels",)
     excluded = _MANUAL_EXCLUDED if manual else ("excluded_cv_labels",)
     contributors = None
+    if manual and "crossnobis" in context:
+        supplied_value = _context_distance(context["crossnobis"])
+        if distance is not None and distance != supplied_value:
+            raise ValueError("context.crossnobis disagrees with the selected distance.")
     if manual and "n_valid_runs" in context:
         supplied = _count(context["n_valid_runs"], field_name="n_valid_runs")
         if units is not None and units != supplied:
@@ -308,7 +403,7 @@ def check_pair_support(
         if key not in context:
             continue
         if key == "run_pair_details":
-            names = _run_pair_members(context[key], unit, retained)
+            names = _run_pair_members(context[key], unit, retained, distance)
         else:
             names = _membership(context[key], key, unit=unit, allow_empty=not crossnobis and units == 0)
         if units is not None and len(names) != units:
@@ -349,7 +444,9 @@ def check_pair_support(
     return unit, original
 
 
-def _check_counts(row: dict[str, str], context: dict[str, Any], label: str, errors: list[str]) -> None:
+def _check_counts(
+    row: dict[str, str], context: dict[str, Any], label: str, errors: list[str], *, distance: float | None = None,
+) -> None:
     if row.get("cv_unit") and context.setdefault("cv_unit", row["cv_unit"]) != row["cv_unit"]:
         errors.append(f"{label} cv_unit disagrees with context. Regenerate the distance rows.")
     counts = {}
@@ -372,7 +469,7 @@ def _check_counts(row: dict[str, str], context: dict[str, Any], label: str, erro
         unit, _ = check_pair_support(
             context, units=counts.get("cv_unit_count"), observations=counts.get("observation_count"),
             endpoints=(row.get("condition_id_a", ""), row.get("condition_id_b", "")),
-            manual=manual, retained=counts.get("feature_count"),
+            manual=manual, retained=counts.get("feature_count"), distance=distance,
         )
         if unit:
             row["cv_unit"] = unit
@@ -386,10 +483,9 @@ def _merge_support(
     """Compare repeated evidence, keeping all supplied exclusions for the joint check."""
     included = (*_MANUAL_INCLUDED, "pattern_ids") if manual else ("cv_labels", "pattern_ids")
     excluded = (*_MANUAL_EXCLUDED, "excluded_pattern_ids") if manual else ("excluded_cv_labels", "excluded_pattern_ids")
-    fields = (*COUNTS, "observation_counts", "retained_feature_count", "original_feature_count",
-              "dropped_feature_count", "n_voxels_used", "n_voxels_raw")
+    fields = (*COUNTS, "observation_counts", *_WIDTH_EVIDENCE)
     if manual:
-        fields += ("n_valid_runs", "estimator")
+        fields += ("n_valid_runs", "estimator", "crossnobis")
     for key in (*fields, *included, *excluded):
         if key not in other:
             continue
@@ -399,6 +495,8 @@ def _merge_support(
         left, right = context[key], other[key]
         if key in COUNTS:
             left, right = count(left), count(right)
+        elif key == "crossnobis":
+            left, right = _context_distance(left), _context_distance(right)
         elif key != "run_pair_details" and (key in included or key in excluded):
             identity = None if key.endswith("pattern_ids") else unit
             left = _membership(left, key, unit=identity, allow_empty=key in excluded)
@@ -419,7 +517,7 @@ def attach_pair_support(row: dict[str, str], audit: Mapping[str, str], errors: l
     if unit:
         row["cv_unit"] = unit
     context = _evidence(row, "context", "Subject", errors)
-    other = _evidence(audit, "context", "Audit", errors)
+    other = {} if row.get("context") == audit.get("context") else _evidence(audit, "context", "Audit", errors)
     try:
         if other:
             manual = row.get("engine_name") == ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1
@@ -427,10 +525,12 @@ def attach_pair_support(row: dict[str, str], audit: Mapping[str, str], errors: l
     except ValueError as exc:
         errors.append(str(exc))
         return
-    _check_counts(row, context, "Subject and audit", errors)
+    _check_counts(row, context, "Subject and audit", errors, distance=finite_number(row.get("crossnobis")))
 
 
-def _check_row(row: dict[str, str], label: str, errors: list[str], *, reported_summary: bool) -> None:
+def _check_row(
+    row: dict[str, str], label: str, errors: list[str], *, reported_summary: bool, prepared_distances: bool,
+) -> None:
     if row.get("metric") and row["metric"] != "crossnobis":
         errors.append(f"{label} metric must be crossnobis.")
     if not reported_summary:
@@ -445,7 +545,8 @@ def _check_row(row: dict[str, str], label: str, errors: list[str], *, reported_s
             errors.append(f"{label} keep participant support ({field}) out of reported group summaries.")
     if reported_summary:
         context = {"cv_unit": context["cv_unit"]} if "cv_unit" in context else {}
-    _check_counts(row, context, label, errors)
+    distance = finite_number(row.get("distance")) if prepared_distances else None
+    _check_counts(row, context, label, errors, distance=distance)
     for column in (*SOURCE_COLUMNS, *ENDPOINTS):
         if column in row and row[column] != row[column].strip():
             errors.append(f"{label} requires trimmed {column} labels.")
@@ -525,7 +626,7 @@ def read_table(
             errors.append(f"{path.name} row {number} contains a null character.")
             return [], columns
         label = f"{path.name} row {number}"
-        _check_row(row, label, errors, reported_summary=reported_summary)
+        _check_row(row, label, errors, reported_summary=reported_summary, prepared_distances=prepared_distances)
         _check_group_key(row, label, errors, prepared_distances=prepared_distances)
     if not reported_summary:
         check_condition_pairs(rows, errors)
@@ -615,12 +716,14 @@ def participant_values(
     *,
     label: str,
     errors: list[str],
-    value: str = "crossnobis",
+    value: str | None = None,
     across: str | None = None,
     levels: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Reduce one cell to one value per person, with equal weights for complete levels."""
-    if across in ("participant_id", "subject_id", value, "analysis_variant", "family_id", "cv_unit", *METHODS, *SOURCE_COLUMNS):
+    distance_column = value if value is not None else "crossnobis"
+    if across in ("participant_id", "subject_id", distance_column, "analysis_variant", "family_id", "cv_unit",
+                  *METHODS, *SOURCE_COLUMNS, *_SUPPORT_COLUMNS):
         errors.append(f"{label} needs an independent repeated dimension for across.")
         return []
     context: dict[str, str] = {}
@@ -658,10 +761,16 @@ def participant_values(
             unit = f"participant and {across} level" if across else "participant"
             errors.append(f"{label} has duplicate rows. Keep one row per {unit}.")
             return []
-        number = finite_number(row.get(value))
+        number = finite_number(row.get(distance_column))
         if number is None:
-            errors.append(f"{label} {value} must be finite numeric. Check or rescale the distances.")
+            errors.append(f"{label} {distance_column} must be finite numeric. Check or rescale the distances.")
             return []
+        # Publication already checked the combined subject and audit evidence.
+        # Figures and RDMs choose their own value after filtering the shared TSV.
+        if value and row.get("context") and row.get("engine_name") == ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1:
+            evidence = _evidence(row, "context", label, errors)
+            if "crossnobis" in evidence or "run_pair_details" in evidence:
+                _check_counts(dict(row), evidence, label, errors, distance=number)
         values[level] = number
 
     if len(by_person) < 2:

@@ -152,6 +152,15 @@ def test_config_validation_accepts_figure_export_document() -> None:
     assert validate_mvpa_figure_export_document(_config()) == []
 
 
+def test_missing_y_is_a_configuration_error(tmp_path: Path) -> None:
+    figure = _strip_figure()
+    del figure["y"]
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[figure]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and ".y" in str(result["errors"])
+
+
 def test_plan_mode_writes_nothing(tmp_path: Path) -> None:
     artifact_root = tmp_path / "artifacts"
     _write_table(artifact_root, _rows_for_strip())
@@ -305,6 +314,7 @@ def test_execute_writes_vector_and_preview_outputs_with_editable_svg_text(tmp_pa
     assert "source_distances_relpath" not in plot_rows[0]
     assert summary_rows[0]["mean"] == "2.0"
     assert manifest["editable_text_settings"]["svg.fonttype"] == "none"
+    assert manifest["value_column"] == "crossnobis"
     assert manifest["layout_qc"]["status"] == "ok"
     assert manifest["layout_qc"]["warnings"] == []
 
@@ -616,12 +626,46 @@ def test_figure_rejects_mixed_cv_unit(tmp_path: Path, second: str) -> None:
     assert not result["valid"] and "cv_unit" in str(result["errors"])
 
 
+@pytest.mark.parametrize("change", [
+    {"y": "feature_count"}, {"aggregate": {"value": "observation_count"}},
+    {"aggregate": {"value": "score"}}, {"aggregate": {"value": None}},
+    {"aggregate": {"across": "feature_count"}},
+    {"y": "mean_valid_cv_units"}, {"y": "mean_roi_count_per_participant"},
+    {"y": "dropped_noise_feature_count"}, {"aggregate": {"across": "dropped_nonfinite_feature_count"}},
+])
+def test_figure_keeps_one_distance_and_independent_levels(change: dict) -> None:
+    figure = _category_figure(y=change.get("y", "crossnobis"))
+    figure["aggregate"].pop("value")
+    figure["aggregate"].update(change.get("aggregate", {}))
+    assert validate_mvpa_figure_export_document(_config(figures=[figure]))
+
+
+@pytest.mark.parametrize("selected", [-2, 2])
+def test_figure_checks_manual_evidence_for_selected_value(tmp_path: Path, selected: int) -> None:
+    context = json.dumps({"run_pair_details": [dict(run_id_i="1", run_id_j="2", distance=-2)]})
+    rows = [dict(row, score=selected, crossnobis="unused", engine_name="manual_diagonal_crossnobis_v1",
+                 context=context) for row in _rows_for_strip()[:3]]
+    _write_table(tmp_path, rows, columns=list(rows[0]))
+    result = plan_or_execute_mvpa_figure_export(
+        _config(figures=[_strip_figure(y="score", order=["RoiA"], filters={})]),
+        workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert result["valid"] is (selected == -2), result["errors"]
+    if result["valid"]:
+        assert result["figures"][0]["manifest"]["value_column"] == "score"
+
+
 @pytest.mark.parametrize("key", ["condition_pair_id", "condition_id_a"])
-def test_figure_declared_pair_needs_retained_contrast(tmp_path: Path, key: str) -> None:
+@pytest.mark.parametrize("nested", [True, False])
+def test_figure_declared_pair_needs_retained_contrast(tmp_path: Path, key: str, nested: bool) -> None:
     rows = _rows_for_strip()[:3]
     for i, row in enumerate(rows):
-        row.update(condition_id_a=f"a{i}", condition_id_b="b", condition_pair_id=f"pair{i}")
-        row["group_key"] = json.dumps({key: row[key]})
+        if key == "condition_pair_id":
+            row[key] = f"pair{i}"
+        else:
+            row.update(condition_id_a=f"a{i}", condition_id_b="b")
+        if nested:
+            row["group_key"] = json.dumps({key: row[key]})
     _write_table(tmp_path, rows, columns=list(rows[0]))
     result = plan_or_execute_mvpa_figure_export(
         _config(figures=[_strip_figure(order=["RoiA"], filters={})]),

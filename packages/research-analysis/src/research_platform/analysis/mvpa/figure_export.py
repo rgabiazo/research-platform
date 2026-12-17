@@ -21,6 +21,7 @@ from ._participants import (
     filter_rows,
     participant_values,
     read_table,
+    validate_distance_column,
     validate_selection,
 )
 from ._path_safety import (
@@ -127,12 +128,9 @@ def validate_mvpa_figure_export_document(document: Mapping[str, Any] | Any) -> l
                 errors.append(
                     f"mvpa_figure_export.figures[{index}].kind must be one of: {', '.join(SUPPORTED_FIGURE_KINDS)}."
                 )
-            for key in ("x", "y"):
-                value = _optional_text(figure.get(key))
-                if value is None:
-                    errors.append(f"mvpa_figure_export.figures[{index}].{key} must be defined.")
-                elif not _safe_column(value):
-                    errors.append(f"mvpa_figure_export.figures[{index}].{key} must be a safe column name.")
+            x = _optional_text(figure.get("x"))
+            if not x or not _safe_column(x):
+                errors.append(f"mvpa_figure_export.figures[{index}].x must be a safe column name.")
             output_basename = _optional_text(figure.get("output_basename"))
             if output_basename is None:
                 errors.append(f"mvpa_figure_export.figures[{index}].output_basename must be defined.")
@@ -148,6 +146,10 @@ def validate_mvpa_figure_export_document(document: Mapping[str, Any] | Any) -> l
                     f"{', '.join(unknown_formats)}."
                 )
             aggregate = figure.get("aggregate")
+            group_by = _text_sequence(_mapping(aggregate).get("group_by"))
+            validate_distance_column(
+                figure.get("y"), f"figures[{index}].y", errors, aggregate=_mapping(aggregate), group_by=group_by, x=x,
+            )
             if aggregate is not None and not isinstance(aggregate, Mapping):
                 errors.append(f"mvpa_figure_export.figures[{index}].aggregate must be a mapping when defined.")
             elif isinstance(aggregate, Mapping):
@@ -158,7 +160,6 @@ def validate_mvpa_figure_export_document(document: Mapping[str, Any] | Any) -> l
                 method = _optional_text(aggregate.get("method")) or "mean"
                 if method != "mean":
                     errors.append(f"mvpa_figure_export.figures[{index}].aggregate.method must be mean.")
-                group_by = _text_sequence(aggregate.get("group_by"))
                 across = _optional_text(aggregate.get("across"))
                 if "participant_id" not in group_by:
                     errors.append(f"Figure {figure_id} aggregate.group_by must include participant_id.")
@@ -377,7 +378,6 @@ def _prepare_figure(
     across = _optional_text(aggregate.get("across"))
     group_by = _text_sequence(aggregate.get("group_by"))
     levels = declared_levels(aggregate, _mapping(figure.get("filters")), across, errors)
-    value_column = _optional_text(aggregate.get("value")) or y_column
     cells: dict[str, list[Mapping[str, Any]]] = {}
     for row in filtered_rows:
         category = _optional_text(row[x_column])
@@ -404,7 +404,7 @@ def _prepare_figure(
             if column != "participant_id" and len({row[column] for row in cell}) > 1:
                 errors.append(f"{label} contains multiple {column} groups. Filter or separate the cells.")
         participants = participant_values(
-            cell, label=label, errors=errors, value=value_column, across=across, levels=levels,
+            cell, label=label, errors=errors, value=y_column, across=across, levels=levels,
         )
         if not participants:
             continue
@@ -457,7 +457,6 @@ def _required_columns(figure: Mapping[str, Any]) -> set[str]:
     aggregate = figure.get("aggregate")
     if isinstance(aggregate, Mapping):
         columns.update(_text_sequence(aggregate.get("group_by")))
-        columns.add(str(aggregate.get("value") or figure.get("y") or ""))
         across = _optional_text(aggregate.get("across"))
         if across:
             columns.add(across)
@@ -652,6 +651,7 @@ def _figure_manifest(
     return {
         "schema_version": "research_platform.analysis.mvpa.figure_export.v1",
         "figure_id": figure_result["figure_id"],
+        "value_column": figure_result["config"].get("y"),
         "kind": figure_result["kind"],
         "executed": executed,
         "input_table_relpath": input_relative_path,

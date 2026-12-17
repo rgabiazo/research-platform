@@ -225,6 +225,7 @@ def test_execute_writes_rdm_outputs_with_editable_svg_text_and_symmetric_matrix(
     assert list(long_rows[0]) == list(LONG_COLUMNS)
     assert list(subject_rows[0]) == list(SUBJECT_PAIR_COLUMNS)
     assert manifest["editable_text_settings"]["svg.fonttype"] == "none"
+    assert manifest["value_column"] == "crossnobis"
     assert manifest["layout_qc"]["status"] == "ok"
     assert manifest["absolute_source_paths_excluded"] is True
 
@@ -450,6 +451,7 @@ def test_filters_select_rows_and_custom_value_column_is_supported(tmp_path: Path
 
     assert result["valid"] is True
     assert [row["participant_id"] for row in result["rdms"][0]["subject_pair_rows"]] == ["sub-001", "sub-002"]
+    assert result["rdms"][0]["manifest"]["value_column"] == "distance_value"
     assert result["rdms"][0]["long_rows"][0]["group_mean_crossnobis"] == pytest.approx(2.0)
 
 
@@ -736,6 +738,35 @@ def _plan(tmp_path: Path, rdm: dict) -> dict:
     )
 
 
+@pytest.mark.parametrize("column", [
+    "feature_count", "cv_unit_count", "observation_count", "participant_id", "direction",
+    "run_id", "model", "condition_pair_id", "engine_name", "retained_feature_count",
+    "n_voxels_used", "pooled_row_count", "pattern_source_name", "roi_source_name", "feature_space_id",
+    "roi_definition_id", "feature_count_mean", "mean_cv_unit_count", "source_contrast_id", None, "", " crossnobis",
+    "mean_valid_cv_units", "mean_roi_count_per_participant", "dropped_noise_feature_count",
+    "dropped_nonfinite_feature_count", "dropped_noise_count", "nonfinite_feature_count", "dropped_feature_fraction",
+])
+def test_rdm_requires_a_distance_column(column: object) -> None:
+    errors = validate_mvpa_rdm_export_document(_config(rdms=[_two_condition_rdm(value_column=column)]))
+    assert "value_column" in str(errors)
+
+
+@pytest.mark.parametrize("change", [{"value": "distance_value"}, {"value": ""}, {"across": "feature_count"}])
+def test_rdm_aggregation_respects_distance_and_support_roles(change: dict) -> None:
+    rdm = _two_condition_rdm()
+    rdm["aggregate_within_participant"].update(change)
+    assert validate_mvpa_rdm_export_document(_config(rdms=[rdm]))
+
+
+@pytest.mark.parametrize("field", ["n_voxels_used", "retained_feature_count"])
+def test_manual_width_aliases_belong_in_context(tmp_path: Path, field: str) -> None:
+    rows = [dict(row, engine_name="manual_diagonal_crossnobis_v1", **{field: 1})
+            for row in _rows_for_two_condition()[:4]]
+    _write_table(tmp_path, rows, columns=[*rows[0], "analysis_variant", "phase_id", "contrast_id"])
+    result = _plan(tmp_path, _two_condition_rdm())
+    assert not result["valid"] and field in str(result["errors"]) and "context" in str(result["errors"])
+
+
 def test_partial_triangular_rdm_preserves_mapping_and_blanks(tmp_path: Path) -> None:
     _write_table(tmp_path, _rows_for_two_condition())
     rdm = _two_condition_rdm(
@@ -887,7 +918,9 @@ def test_rdm_requires_context_for_flat_support(tmp_path: Path, column: str) -> N
     assert not result["valid"] and column in str(result["errors"]) and "context" in str(result["errors"])
 
 
-@pytest.mark.parametrize("change", [{}, {"run_id_j": "03"}, {"n_voxels_used": 9}, {"distance": 0.5}])
+@pytest.mark.parametrize("change", [
+    {}, {"run_id_j": "03"}, {"n_voxels_used": 9}, {"distance": 0.5}, {"dot_product": 1, "distance": 0.1},
+])
 def test_rdm_checks_manual_run_pair_details(tmp_path: Path, change: dict) -> None:
     pairs = [
         dict(run_id_i=left, run_id_j=right, n_voxels_used=10, dot_product=-1, distance=-0.1)

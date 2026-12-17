@@ -881,9 +881,10 @@ participant, visit, task, run and ROI labels must agree with it. Retain
 `run_id` for run-specific distances. Use one unordered condition pair per
 contrast within each analysis variant, family and phase. A custom contrast
 label is fine. Reversing the pair leaves the distance unchanged. Table A
-retains supplied condition endpoints. When `group_key` includes an
-endpoint or `condition_pair_id`, keep the corresponding `contrast_id`
-in the participant tables used for figures and inference. RDM pair
+retains supplied condition endpoints. Keep `contrast_id` in participant
+tables whenever an endpoint or `condition_pair_id` appears in a column
+or in `group_key`. If both IDs are nonempty, `contrast_id` must equal
+`condition_pair_id`. RDM pair
 mappings must agree with the endpoints. Publication checks the combined
 endpoint evidence from both tables before applying filters.
 
@@ -952,7 +953,10 @@ the study design.
 
 In participant distance TSVs, put membership lists, `observation_counts`,
 `n_valid_runs` and `run_pair_details` inside the JSON `context`. Remove
-flat columns for these fields. Use `cv_unit_count` for the flat unit count.
+flat columns for these fields. Use `cv_unit_count` for the flat unit count
+and `feature_count` for the retained width. Move `n_voxels_used`,
+`retained_feature_count`, `n_voxels_raw`, `original_feature_count` and
+`dropped_feature_count` into `context` if supplied.
 Supplied `cv_labels` and `pattern_ids` must be distinct within each list,
 match their respective unit and observation counts and exclude omitted
 labels and patterns.
@@ -978,8 +982,34 @@ the declared fold type. The units must agree with any supplied membership
 lists and counts, including `n_valid_runs`. Each `n_voxels_used` must agree
 with the retained width. When both values and the width are available,
 the reader checks that `distance` equals `dot_product` divided by the
-width, allowing independent binary64 rounding. Rounded pair reports
-cannot reliably reconstruct the aggregate distance.
+width. Without a width the reader checks signs, zeros and bounds
+implied by at least two features. Passing those checks does not
+establish the retained width or show that one integer width fits
+all reports. Supply the width for a precise check.
+
+For a manual estimate, a supplied `context.crossnobis` must match the
+selected distance. The same holds for a single run pair's reported
+`distance`. With multiple pairs, supply full precision for each pair's
+`distance` or its `dot_product` and retained width. If every pair has
+enough evidence, the reader checks the mean against all supplied reports.
+The checks assume independent binary64 rounding to nearest with ties
+to even. Zero denotes an exact zero because the manual estimator rejects
+underflow to zero. Rounding and cancellation can hide differences.
+If a pair lacks both numbers, the reader cannot check the mean. Keep the
+original aggregate even when averaging rounded pairs gives another value.
+Regenerate inconsistent reports from the original estimates.
+
+Only figure and RDM exports accept custom distance column names.
+Table A reads `distance` from prepared inputs. Publication inference
+reads `crossnobis` from participant tables.
+Set figure `y` and RDM `value_column` to the input distance column.
+Only the RDM setting can be omitted, in which case it uses `crossnobis`.
+For a custom name such as `distance_value`, remove any old
+`aggregate.value` or `aggregate_within_participant.value` override,
+or set it to the same name. Check `value_column` in the plan and export
+manifests. Keep identifiers, grouping columns and support fields separate
+from the distance. Use an actual repeated dimension such as `roi_label`
+for averaging. Counts such as `feature_count` cannot define levels.
 
 Each ROI, phase pool, figure category or RDM pair needs at least two
 participants and one finite value per person after any declared averaging.

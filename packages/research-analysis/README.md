@@ -533,6 +533,11 @@ normalization and at least two retained features. A supplied manual
 `estimator` in the context must match `engine_name`. Optional
 `run_pair_details` must cover every unordered pair of contributing
 units once. Keep both `run_id_i` and `run_id_j` in each record.
+Keep the original manual distance at full precision. A supplied
+`context["crossnobis"]` and a sole pair's reported distance must match it.
+Complete numerical reports for multiple pairs are checked against the
+aggregate with allowance for independent binary64 rounding. Supply
+the retained width to check the scale of reported dot products.
 See the [MVPA guide](../../docs/mvpa-crossnobis.md) for TSV evidence
 and rounding checks.
 

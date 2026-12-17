@@ -125,7 +125,7 @@ def _validated_estimates(
             observations = _count(context["observation_count"], field_name="observation_count")
         evidence["cv_unit"], evidence["original_feature_count"] = check_pair_support(
             context, endpoints=(a, b), units=units, observations=observations,
-            manual=manual,
+            manual=manual, distance=item.distance,
             crossnobis=item.metric == METRIC_CROSSNOBIS and a != b,
         )
         for key, value in evidence.items():

@@ -211,7 +211,8 @@ def test_run_pair_details_reconcile_width_and_independent_rounding() -> None:
                     dict(pair, dot_product=7 * step, distance=2 * step),
                     # A dot of 4.5 steps and its third both round to even.
                     dict(pair, dot_product=4 * step, distance=2 * step)):
-        rdm_long_rows_from_estimates([_manual_estimate([details], feature_count=3)])
+        estimate = _manual_estimate([details], feature_count=3)
+        rdm_long_rows_from_estimates([replace(estimate, distance=details["distance"])])
     for change in (
         {"n_voxels_used": 2}, {"n_voxels_used": True}, {"distance": False},
         {"dot_product": math.inf}, {"distance": math.nan}, {"distance": "1e-500"},
@@ -219,4 +220,108 @@ def test_run_pair_details_reconcile_width_and_independent_rounding() -> None:
         {"dot_product": step, "distance": 0}, {"dot_product": 7 * step, "distance": 3 * step},
     ):
         with pytest.raises(ValueError):
-            rdm_long_rows_from_estimates([_manual_estimate([{**pair, **change}], feature_count=3)])
+            estimate = _manual_estimate([{**pair, **change}], feature_count=3)
+            rdm_long_rows_from_estimates([replace(estimate, distance=0.1)])
+
+
+def test_manual_distance_matches_context_and_sole_pair() -> None:
+    pair = {"run_id_i": "1", "run_id_j": "2"}
+    for evidence in ({"distance": math.nextafter(-1, 0)}, {"dot_product": 2}):
+        with pytest.raises(ValueError, match="run_pair_details"):
+            rdm_long_rows_from_estimates([_manual_estimate([{**pair, **evidence}], feature_count=2)])
+    for value in (1, False, None):
+        with pytest.raises(ValueError, match="crossnobis"):
+            rdm_long_rows_from_estimates([_manual_estimate([pair], crossnobis=value)])
+
+
+def test_manual_distance_allows_independent_rounding_and_mixed_pair_evidence() -> None:
+    pairs = [
+        dict(run_id_i="1", run_id_j="2", dot_product=2**56),
+        dict(run_id_i="1", run_id_j="3", distance=-(2**55)),
+        dict(run_id_i="2", run_id_j="3", distance=-2),
+    ]
+    estimate = _manual_estimate(pairs, units=3, feature_count=2)
+    # The two largest products may differ by one before rounding.
+    rdm_long_rows_from_estimates([estimate])
+    with pytest.raises(ValueError, match="run_pair_details"):
+        rdm_wide_rows_from_estimates([replace(estimate, distance=10)])
+    del pairs[-1]["distance"]
+    rdm_long_rows_from_estimates([_manual_estimate(pairs, units=3, feature_count=2)])
+
+
+def test_manual_distance_checks_subnormal_reports_without_a_tolerance_floor() -> None:
+    step = math.ulp(0)
+    pairs = [
+        dict(run_id_i=i, run_id_j=j, distance=step)
+        for i, j in (("1", "2"), ("2", "3"), ("3", "1"))
+    ]
+    estimate = _manual_estimate(pairs, units=3)
+    rdm_long_rows_from_estimates([replace(estimate, distance=step)])
+    with pytest.raises(ValueError, match="run_pair_details"):
+        rdm_long_rows_from_estimates([replace(estimate, distance=-step)])
+
+
+def _three_pairs(*reports):
+    return [
+        dict(run_id_i=i, run_id_j=j, **report)
+        for (i, j), report in zip((("1", "2"), ("2", "3"), ("3", "1")), reports, strict=True)
+    ]
+
+
+@pytest.mark.parametrize("width", [None, 2, 4])
+def test_manual_mean_respects_asymmetric_rounding_at_powers_of_two(width) -> None:
+    values = (2**56, -(2**56), 14)
+    pairs = _three_pairs(*(dict(distance=v, dot_product=width * v) if width else dict(distance=v) for v in values))
+    estimate = _manual_estimate(pairs, units=3, **({"feature_count": width} if width else {}))
+    # The first two terms can move down by at most 4 and 8, respectively.
+    rdm_long_rows_from_estimates([replace(estimate, distance=14 / 3)])
+    with pytest.raises(ValueError, match="run_pair_details"):
+        rdm_long_rows_from_estimates([replace(estimate, distance=-0.5)])
+
+
+@pytest.mark.parametrize("report,invalid", [
+    ({"distance": 1}, math.nextafter(1, 2)),
+    ({"distance": math.nextafter(1, 0), "dot_product": 3}, 1),
+    ({"dot_product": 3}, math.nextafter(1, 2)),
+])
+def test_manual_mean_intersects_all_reports_with_ties_to_even(report, invalid) -> None:
+    estimate = _manual_estimate(_three_pairs(report, report, report), units=3, feature_count=3)
+    rdm_long_rows_from_estimates([replace(estimate, distance=report.get("distance", 1))])
+    with pytest.raises(ValueError, match="run_pair_details"):
+        rdm_long_rows_from_estimates([replace(estimate, distance=invalid)])
+
+
+@pytest.mark.parametrize("dot,distance", [(1, -0.5), (-1, 0.5), (1, 0), (0, 1), (-1, -1)])
+def test_manual_pair_without_width_requires_consistent_sign_and_minimum_width(dot, distance) -> None:
+    pair = dict(run_id_i="1", run_id_j="2", dot_product=dot)
+    estimate = _manual_estimate([pair])
+    rdm_long_rows_from_estimates([replace(estimate, distance=dot / 2)])
+    with pytest.raises(ValueError, match="run_pair_details"):
+        rdm_long_rows_from_estimates([replace(estimate, distance=distance)])
+
+
+@pytest.mark.parametrize("dots", [(1, 1, 1), (2, -1, 2)])
+def test_manual_mean_requires_consistent_dot_sum_even_without_width(dots) -> None:
+    pairs = _three_pairs(*(dict(dot_product=v) for v in dots))
+    estimate = _manual_estimate(pairs, units=3)
+    rdm_long_rows_from_estimates([replace(estimate, distance=0.5)])
+    with pytest.raises(ValueError, match="run_pair_details"):
+        rdm_long_rows_from_estimates([replace(estimate, distance=-0.1)])
+
+
+@pytest.mark.parametrize("first,second,third,valid,invalid", [
+    ({"dot_product": 4}, -3, 0.125, 0.125, -0.1),
+    ({"dot_product": -4}, 3, -0.125, -0.125, 0.1),
+    ({"dot_product": 4, "distance": 1}, -3, 0.125, 0.125, -0.1),
+    ({"dot_product": 4}, -4, 0, 0, 0.1),
+])
+def test_manual_mixed_reports_share_one_unknown_width(first, second, third, valid, invalid) -> None:
+    pairs = _three_pairs(first, {"dot_product": second}, {"distance": third})
+    estimate = _manual_estimate(pairs, units=3)
+    rdm_long_rows_from_estimates([replace(estimate, distance=valid)])  # Four retained features.
+    with pytest.raises(ValueError, match="run_pair_details"):
+        rdm_long_rows_from_estimates([replace(estimate, distance=invalid)])
+    # An unreported third value could change the sign of the aggregate.
+    del pairs[-1]["distance"]
+    partial = _manual_estimate(pairs, units=3)
+    rdm_long_rows_from_estimates([replace(partial, distance=invalid)])
