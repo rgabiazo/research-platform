@@ -12,10 +12,12 @@ import json
 import numpy as np
 
 from research_platform.neuro.nifti import (
+    _image_values,
+    _validate_image_grid,
     image_geometry_metadata,
     make_nifti_like,
     save_nifti_image,
-    validate_compatible_geometry,
+    spatial_shape,
 )
 from research_platform.neuro.roi import normalize_sidecar_provenance, validate_roi_sidecar_document
 
@@ -79,6 +81,7 @@ def apply_coverage_masks(
     subject_mask: Any | None = None,
     run_mask: Any | None = None,
     coverage_masks: Mapping[str, Any] | None = None,
+    reference_image: Any | None = None,
 ) -> CoverageApplication:
     """Apply supplied group, subject, run, and named coverage masks by intersection."""
 
@@ -92,14 +95,19 @@ def apply_coverage_masks(
         named_masks.extend((str(name), value) for name, value in coverage_masks.items())
 
     applied: list[str] = []
-    output = base.copy()
+    output = base
     for name, coverage_mask in named_masks:
         if coverage_mask is None:
             continue
+        if hasattr(coverage_mask, "affine"):
+            if reference_image is None:
+                raise ValueError("Image coverage masks require a reference image.")
+            _validate_image_grid(reference_image, coverage_mask)
+            coverage_mask = _image_values(coverage_mask, label=f"{name}_coverage_mask")
         coverage = validate_binary_mask(coverage_mask, allow_empty=True, label=f"{name}_coverage_mask")
         if coverage.shape != output.shape:
             raise ValueError(f"{name}_coverage_mask shape {coverage.shape} does not match ROI mask shape {output.shape}.")
-        output = np.logical_and(output, coverage)
+        output &= coverage
         applied.append(name)
     return CoverageApplication(mask=output, applied_masks=tuple(applied))
 
@@ -112,12 +120,21 @@ def check_min_voxel_count(
 ) -> VoxelCountQc:
     """Evaluate minimum voxel-count warn/fail thresholds for a mask."""
 
+    for label, minimum in (("min_voxels_warn", min_voxels_warn), ("min_voxels_fail", min_voxels_fail)):
+        if minimum is not None and (
+            isinstance(minimum, bool) or not isinstance(minimum, (int, np.integer)) or minimum < 0
+        ):
+            raise ValueError(f"{label} must be a nonnegative integer.")
     normalized = validate_binary_mask(mask, allow_empty=True)
     voxel_count = int(np.count_nonzero(normalized))
     warnings: list[str] = []
     qc_flags: list[str] = []
     passed = True
 
+    if not voxel_count:
+        passed = False
+        qc_flags.append("fail_empty_mask")
+        warnings.append("ROI mask contains no voxels.")
     if min_voxels_fail is not None and voxel_count < int(min_voxels_fail):
         passed = False
         qc_flags.append("fail_min_voxels")
@@ -170,11 +187,13 @@ def mask_sidecar_metadata(reference_image: Any, mask: Any) -> dict[str, Any]:
     """Return voxel-count and voxel-volume metadata for a mask sidecar."""
 
     normalized = validate_binary_mask(mask, allow_empty=True)
+    if _validate_image_grid(reference_image, reference_image) == "unknown":
+        return {"shape": list(spatial_shape(reference_image)), "voxel_count": int(np.count_nonzero(normalized))}
     return image_geometry_metadata(reference_image, mask=normalized)
 
 
 def validate_mask_image_geometry(reference_image: Any, mask_image: Any) -> None:
     """Validate that a mask image has compatible shape and affine."""
 
-    validate_compatible_geometry(reference_image, mask_image)
-    validate_binary_mask(mask_image.get_fdata(), allow_empty=True)
+    _validate_image_grid(reference_image, mask_image)
+    validate_binary_mask(_image_values(mask_image, label="mask"), allow_empty=True)

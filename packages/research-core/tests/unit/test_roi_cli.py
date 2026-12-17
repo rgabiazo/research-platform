@@ -2153,7 +2153,7 @@ class RoiCliTests(unittest.TestCase):
             def fake_execute(plan: object) -> Path:
                 data = np.zeros((5, 5, 5), dtype=float)
                 data[2, 2, 2] = 5.5
-                nib.save(nib.Nifti1Image(data, np.eye(4)), plan.output_zstat_path)
+                nib.save(_mm_image(data), plan.output_zstat_path)
                 return plan.output_zstat_path
 
             def fake_find_fsl_tool(tool: str, **_: object) -> str | None:
@@ -2722,7 +2722,7 @@ class RoiCliTests(unittest.TestCase):
             ("stat_map.nii.gz", stat),
             ("value_map.nii.gz", values),
         ):
-            nib.save(nib.Nifti1Image(data, np.eye(4)), fixtures / filename)
+            nib.save(_mm_image(data), fixtures / filename)
 
     def _write_coordinate_roi_set(self, project_root: Path) -> None:
         write_yaml(
@@ -2841,7 +2841,7 @@ class RoiCliTests(unittest.TestCase):
         group_mask = derivative / "group" / "ses-01" / "func" / "group_ses-01_task-memory_space-MNI152NLin2009cAsym_mask.nii.gz"
         group_mask.parent.mkdir(parents=True, exist_ok=True)
         if nifti_masks and nib is not None and np is not None:
-            nib.save(nib.Nifti1Image(np.ones((5, 5, 5), dtype=np.uint8), np.eye(4)), group_mask)
+            nib.save(_mm_image(np.ones((5, 5, 5), dtype=np.uint8)), group_mask)
         else:
             group_mask.write_text("group mask", encoding="utf-8")
         for subject in ("001", "002", "003"):
@@ -2866,7 +2866,7 @@ class RoiCliTests(unittest.TestCase):
                             data[1, 2, 2] = 0
                     else:
                         data = np.full((5, 5, 5), float(int(subject)), dtype=float)
-                    nib.save(nib.Nifti1Image(data, np.eye(4)), path)
+                    nib.save(_mm_image(data), path)
                 else:
                     path.write_text(kind, encoding="utf-8")
 
@@ -3137,6 +3137,12 @@ class RoiCliTests(unittest.TestCase):
                 }
             },
         )
+
+
+def _mm_image(data):
+    image = nib.Nifti1Image(data, np.eye(4))
+    image.header.set_xyzt_units("mm")
+    return image
 
 
 if __name__ == "__main__":

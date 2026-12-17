@@ -64,6 +64,55 @@ def test_generic_build_preflight_is_read_only_and_reports_stable_checks(tmp_path
     assert not list(tmp_path.rglob(".roi-runtime-*"))
 
 
+@pytest.mark.parametrize("field", ["fail_on_qc", "allow_below_threshold_fallback"])
+def test_generic_build_flags_are_checked_during_planning(tmp_path, field):
+    context = _context(tmp_path)
+    document = _roi_document()
+    roi = document["roi_set"]["rois"][0]
+    roi.update(family="functional_threshold_map", stat_map=roi["reference_image"], z_threshold=1)
+    roi[field] = "invalid"
+    with pytest.raises(ValueError, match=field):
+        plan_roi_build(document, context=context)
+
+
+def test_managed_peak_support_checks_selected_values(tmp_path):
+    context = _context(tmp_path)
+    document = _roi_document()
+    roi = document["roi_set"]["rois"][0]
+    roi.update(family="functional_threshold_map", stat_map=roi["reference_image"], z_threshold=1,
+               seed_coordinate=[2, 2, 2], search_radius_mm=1)
+    path = context.project_root / "inputs/roi/example_reference.nii.gz"
+    path.parent.mkdir(parents=True)
+    values = np.ones((5, 5, 5), dtype=np.int64)
+    values[0, 0, 0] = 2**53 + 1
+    image = nib.Nifti2Image(values, np.eye(4), dtype=np.int64)
+    image.header.set_xyzt_units("mm")
+    nib.save(image, path)
+    assert preflight_roi_build(document, context=context).ready_for_execution
+    roi["search_radius_mm"] = 5
+    assert not preflight_roi_build(document, context=context).ready_for_execution
+
+
+@pytest.mark.parametrize("unit", ["mm", "unknown", "meter"])
+def test_managed_coverage_requires_aligned_units(tmp_path, unit):
+    context = _context(tmp_path)
+    document = _roi_document()
+    _write_reference(context)
+    document["roi_set"]["rois"][0]["coverage_masks"] = {"brain": {"path": "inputs/roi/brain.nii"}}
+    data = np.zeros((9, 9, 9))
+    data[2, 2, 2] = 1
+    image = nib.Nifti1Image(data, np.eye(4))
+    image.header.set_xyzt_units(unit)
+    nib.save(image, context.project_root / "inputs/roi/brain.nii")
+    report = preflight_roi_build(document, context=context)
+    if unit != "mm":
+        assert not report.ready_for_execution
+    else:
+        assert report.ready_for_execution
+        result = run_roi_build(document, context=context)
+        np.testing.assert_array_equal(nib.load(result.actions[0].mask_path).dataobj, data)
+
+
 @pytest.mark.parametrize("reference_state", ["missing", "unreadable"])
 def test_build_input_failures_are_reported_before_writes(
     tmp_path: Path,
@@ -204,8 +253,7 @@ def test_build_verifies_all_staged_results_before_promotion(tmp_path: Path, chan
             if change in {"voxels", "units"}:
                 data = nib.load(mask).get_fdata()
                 image = nib.Nifti1Image(np.roll(data, 2, axis=0) if change == "voxels" else data, np.eye(4))
-                if change == "units":
-                    image.header.set_xyzt_units("meter")
+                image.header.set_xyzt_units("meter" if change == "units" else "mm")
                 nib.save(image, mask)
             elif change.endswith("-link"):
                 (tmp_path / "alias").hardlink_to(mask if change == "mask-link" else sidecar)
@@ -818,7 +866,12 @@ def _prepare_extraction(
 
 def _write_reference(context: RoiExecutionContext) -> object:
     data = np.zeros((9, 9, 9), dtype=float)
-    return _write_image(context.project_root / "inputs/roi/example_reference.nii.gz", data)
+    path = context.project_root / "inputs/roi/example_reference.nii.gz"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image = nib.Nifti1Image(data, np.eye(4))
+    image.header.set_xyzt_units("mm")
+    nib.save(image, path)
+    return image
 
 
 def _write_image(path: Path, data: object) -> object:

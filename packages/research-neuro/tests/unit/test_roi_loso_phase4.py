@@ -373,6 +373,57 @@ class LosoMembershipTests(unittest.TestCase):
                     self.assertFalse(job.cache_reuse)
                     self.assertEqual(job.backend_config, backend)
 
+    def test_coverage_templates_use_each_job_subject_and_model(self):
+        for item in self.inputs:
+            target = item.cope_dir.with_name(item.cope_dir.name.replace("ModelA", "ModelB"))
+            target.mkdir()
+            for source in (item.cope_path, item.varcope_path, item.mask_path):
+                (target / source.name).write_bytes(source.read_bytes())
+        self.fields.update(model=["ModelA", "ModelB"], held_out_subjects=["001", "002"])
+        for scope in ("set", "roi", "loso"):
+            doc = copy.deepcopy(self.document)
+            fields = doc["roi_set"]
+            fields["rois"] = fields["rois"][:1]
+            target = {"set": fields, "roi": fields["rois"][0], "loso": fields.setdefault("loso", {})}[scope]
+            target["coverage_masks"] = {
+                "extra": {"root_ref": "derivative_root", "path": "{subject_dir}/{session_dir}/{model}/extra.nii"},
+            }
+            with self.subTest(scope=scope):
+                actions = plan_roi_build(doc, context=self.context).actions
+                self.assertEqual(len(actions), 4)
+                for action in actions:
+                    job = action.metadata["loso_group_job"]
+                    subject = f"sub-{job['heldout_subject']}"
+                    path = self.root / "derivatives" / subject / "ses-01" / job["model"] / "extra.nii"
+                    self.assertEqual(action.input_paths["coverage_mask:extra"], path)
+                    self.assertEqual(action.metadata["coverage_masks"]["extra"], str(path))
+
+    def test_effective_loso_aliases_follow_roi_precedence(self):
+        self.fields.update(seed_coordinate=[1, 1, 1], sphere_radius_mm=1, below_threshold_fallback=False)
+        roi = self.fields["rois"][0]
+        del roi["seed_coordinate"], roi["sphere_radius_mm"]
+        roi.update(coordinate=[3, 3, 3], radius_mm=4)
+        plan = plan_roi_build(self.document, context=self.context)
+        params = plan.actions[0].metadata["roi_parameters"]
+        self.assertEqual(params["seed_coordinate"], (3, 3, 3))
+        self.assertEqual(params["sphere_radius_mm"], 4)
+        self.assertTrue(params["allow_below_threshold_fallback"])
+
+    def test_inherited_loso_settings_are_validated_before_execution(self):
+        for key, value in (
+            ("seed_coordinate", [0, 1, float("nan")]), ("z_threshold", "-inf"),
+            ("exploratory_z_threshold", 4), ("exploratory_z_threshold", float("nan")),
+            ("min_voxels_warn", 4),
+        ):
+            doc = copy.deepcopy(self.document)
+            fields = doc["roi_set"]
+            fields[key] = value
+            roi = fields["rois"][0]
+            roi.pop(key, None)
+            roi["min_voxels_fail"] = 5
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                plan_roi_build(doc, context=self.context)
+
     def test_intersection_policy_must_agree_within_each_roi_only(self):
         first, second = self.fields["rois"]
         first["mask_intersection_policy"] = "none"
@@ -880,12 +931,44 @@ class RoiLosoPhase4Tests(unittest.TestCase):
             fields["group_mask"] = _loso_document()["roi_set"]["group_mask"]
             self.assertFalse(ready())
 
+    def test_empty_training_mask_blocks_the_fit_even_when_final_qc_is_optional(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            context = _context(root)
+            _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
+            document = _loso_document()
+            document["roi_set"]["rois"][0]["fail_on_qc"] = False
+            action, = plan_roi_build(document, context=context).actions
+            nib.save(_image(np.zeros((5, 5, 5))), action.input_paths["mask:sub-002"])
+            report = preflight_roi_build(document, context=context, command_finder=fake_find_loso_fsl_tool)
+            self.assertFalse(report.ready_for_execution)
+
+    def test_loso_coverage_cannot_replace_or_bypass_required_masks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            context = _context(root)
+            _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
+            for name, policy in (("group", "intersection"), ("heldout_subject", "intersection"), ("extra", "none")):
+                with self.subTest(name=name):
+                    document = _loso_document()
+                    roi = document["roi_set"]["rois"][0]
+                    roi["mask_intersection_policy"] = policy
+                    roi["coverage_masks"] = {name: document["roi_set"]["group_mask"]}
+                    with self.assertRaisesRegex(ValueError, "coverage"):
+                        plan_roi_build(document, context=context)
+
     def test_execute_loso_roi_reuses_one_group_map_across_roi_labels(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             context = _context(root)
             document = _loso_document(two_rois=True, min_voxels_warn=7)
             _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
+            coverage = np.ones((5, 5, 5), dtype=np.uint8)
+            coverage[3, 2, 2] = 0
+            nib.save(_image(coverage), root / "derivatives/extra.nii")
+            document["roi_set"]["rois"][1]["coverage_masks"] = {
+                "extra": {"root_ref": "derivative_root", "path": "extra.nii"},
+            }
 
             def fake_execute(plan: object) -> Path:
                 data = np.zeros((5, 5, 5), dtype=float)
@@ -922,6 +1005,7 @@ class RoiLosoPhase4Tests(unittest.TestCase):
             self.assertEqual(sidecar["roi_family"], "loso_group_map")
             self.assertEqual(sidecar["fallback_status"], "thresholded")
             self.assertEqual(sidecar["voxel_count"], 6)
+            self.assertEqual(json.loads(actions[1].sidecar_path.read_text())["voxel_count"], 5)
             self.assertTrue(sidecar["group_map_path"].startswith("${ROI_DERIV_ROOT:-}/loso_groupmaps/"))
             self.assertEqual(validate_roi_sidecar_document(sidecar), [])
             self.assertTrue(group_sidecar["zstat_path"].startswith("${ROI_DERIV_ROOT:-}/loso_groupmaps/"))
@@ -1267,6 +1351,7 @@ class RoiLosoPhase4Tests(unittest.TestCase):
             output_root = Path("/home/alice/example/artifacts/roi-derivatives")
             zstat_path = output_root / "loso_groupmaps" / "loso_demo" / "group" / "func" / "task-memory_desc-CondA_heldout-sub001_zstat.nii.gz"
             action = _mock_loso_action(root, output_root=output_root, zstat_path=zstat_path)
+            action.metadata["roi_parameters"]["allow_below_threshold_fallback"] = "false"
             context = RoiExecutionContext(
                 workspace_root=root,
                 project_root=root / "project" / "project-default",
@@ -1282,6 +1367,7 @@ class RoiLosoPhase4Tests(unittest.TestCase):
             fake_builders = types.ModuleType("research_platform.neuro.roi_builders")
 
             def fake_build_loso_group_map_roi(**kwargs: object) -> object:
+                self.assertIs(kwargs["allow_below_threshold_fallback"], False)
                 payload = {
                     "roi_label": kwargs["roi_label"],
                     "roi_family": "loso_group_map",
@@ -1489,7 +1575,9 @@ def _write_nested_gfeat_tree(
 
 
 def _image(data: np.ndarray) -> object:
-    return nib.Nifti1Image(np.asarray(data), np.eye(4))
+    image = nib.Nifti1Image(np.asarray(data), np.eye(4))
+    image.header.set_xyzt_units("mm")
+    return image
 
 
 def _mock_loso_action(root: Path, *, output_root: Path, zstat_path: Path) -> object:

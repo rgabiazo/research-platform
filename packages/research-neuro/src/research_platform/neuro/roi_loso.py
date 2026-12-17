@@ -10,12 +10,14 @@ from string import Formatter
 from typing import Any
 import hashlib
 import json
+import math
 import stat
 
 from research_platform.neuro._roi_runtime_outputs import _named_root_relative_path
 from research_platform.neuro.roi import (
     RoiDefinition,
     RoiSet,
+    _validate_common_numeric_rules,
     normalize_sidecar_provenance,
     parse_roi_set_document,
     provenance_path_reference,
@@ -340,16 +342,18 @@ def plan_loso_group_map_build_actions(
     jobs = _plan_unique_group_jobs(roi_set, rois, context=context, sources=sources)
     protected = frozenset(sources)
     actions: list[RoiBuildAction] = []
-    output_root = _resolve_base_output_root(_roi_set_common_fields(roi_set), context=context)
+    common = _roi_set_common_fields(roi_set)
+    output_root = _resolve_base_output_root(common, context=context)
     roi_output_root = output_root / "rois" / roi_set.name
 
     for roi in rois:
-        fields = _merge_fields(_roi_set_common_fields(roi_set), roi.fields)
+        fields = _merge_fields(common, roi.fields)
         contrast = _contrast_for_roi(fields, _contrast_specs(fields))
         method_desc = _method_desc(roi, contrast)
-        parameters = _roi_loso_parameters(fields)
+        parameters = _roi_loso_parameters(common, roi.fields)
         policy = _mask_intersection_policy(fields)
-        coverage_paths = _coverage_mask_paths(fields, context=context)
+        coverage = _agree("coverage_masks", _declarations(fields, "coverage_masks"), {})
+        _check_coverage(coverage, policy)
         for job in jobs.values():
             if job.contrast.contrast_id != contrast.contrast_id:
                 continue
@@ -368,6 +372,10 @@ def plan_loso_group_map_build_actions(
                 method_desc=method_desc,
             )
             sidecar_path = _build_roi_sidecar_path(mask_path)
+            coverage_paths = {
+                name: _resolve_path(spec, context=context, values=entities, label=f"coverage_masks.{name}")
+                for name, spec in coverage.items()
+            }
             input_paths = _action_input_paths(job, coverage_paths)
             actions.append(
                 RoiBuildAction(
@@ -402,12 +410,15 @@ def execute_loso_build_action(
     """Execute one LOSO ROI build action, reusing group-map cache state."""
 
     from research_platform.neuro.fsl import flame
-    from research_platform.neuro.nifti import load_nifti_image, validate_compatible_geometry
+    from research_platform.neuro.nifti import load_nifti_image
     from research_platform.neuro.roi_builders import build_loso_group_map_roi
 
     job = _job_metadata(action)
     recorded_job = provenance_job or job
     parameters = dict(action.metadata.get("roi_parameters", {}))
+    policy = str(action.metadata.get("mask_intersection_policy") or "intersection")
+    extra_masks = action.metadata.get("coverage_masks", {})
+    _check_coverage(extra_masks, policy)
     cache_key = str(job["cache_key"])
     cache = cache_state if cache_state is not None else {}
     zstat_path = Path(str(job["zstat_path"]))
@@ -454,22 +465,15 @@ def execute_loso_build_action(
         cache[cache_key] = {"zstat_path": str(zstat_path), "status": cache_status}
 
     zstat_image = load_nifti_image(zstat_path)
-    policy = str(action.metadata.get("mask_intersection_policy") or "intersection")
     coverage_masks: dict[str, Any] = {}
     if policy == "intersection":
-        group_mask_image = load_nifti_image(job["group_mask_path"])
-        validate_compatible_geometry(zstat_image, group_mask_image)
-        coverage_masks["group"] = group_mask_image.get_fdata()
+        coverage_masks["group"] = load_nifti_image(job["group_mask_path"])
         heldout = job.get("heldout_input")
         if not isinstance(heldout, Mapping):
             raise ValueError("LOSO ROI execution requires a held-out subject fixed-effects mask.")
-        heldout_mask_image = load_nifti_image(str(heldout["mask_path"]))
-        validate_compatible_geometry(zstat_image, heldout_mask_image)
-        coverage_masks["heldout_subject"] = heldout_mask_image.get_fdata()
-        for name, raw_path in dict(action.metadata.get("coverage_masks", {})).items():
-            coverage_image = load_nifti_image(raw_path)
-            validate_compatible_geometry(zstat_image, coverage_image)
-            coverage_masks[str(name)] = coverage_image.get_fdata()
+        coverage_masks["heldout_subject"] = load_nifti_image(str(heldout["mask_path"]))
+        for name, raw_path in extra_masks.items():
+            coverage_masks[str(name)] = load_nifti_image(raw_path)
     elif policy != "none":
         raise ValueError("LOSO mask execution supports mask_intersection_policy none or intersection.")
 
@@ -504,11 +508,11 @@ def execute_loso_build_action(
         sphere_radius_mm=_number_value(parameters["sphere_radius_mm"], label="sphere_radius_mm"),
         z_threshold=_number_value(parameters["z_threshold"], label="z_threshold"),
         exploratory_z_threshold=_optional_number(parameters.get("exploratory_z_threshold")),
-        allow_below_threshold_fallback=bool(parameters.get("allow_below_threshold_fallback", False)),
+        allow_below_threshold_fallback=_bool_value(parameters.get("allow_below_threshold_fallback"), default=False),
         coverage_masks=coverage_masks,
         min_voxels_warn=_optional_int(parameters.get("min_voxels_warn")),
         min_voxels_fail=_optional_int(parameters.get("min_voxels_fail")),
-        fail_on_qc=bool(parameters.get("fail_on_qc", True)),
+        fail_on_qc=_bool_value(parameters.get("fail_on_qc"), default=True),
         provenance=provenance,
     )
 
@@ -558,26 +562,20 @@ def materialize_generated_group_mask(
         raise ValueError(f"Unsupported generated group mask strategy {generated.get('strategy')!r}.")
 
     import numpy as np
-    from research_platform.neuro.nifti import (
-        load_nifti_image,
-        make_nifti_like,
-        save_nifti_image,
-        validate_compatible_geometry,
-    )
+    from research_platform.neuro.nifti import _read_image_values, make_nifti_like, save_nifti_image
     from research_platform.neuro.roi_masks import validate_binary_mask
 
     source_paths = tuple(Path(str(path)) for path in generated.get("source_mask_paths", ()))
     if not source_paths:
         raise ValueError("Generated LOSO group mask requires at least one source mask.")
 
-    reference_image = load_nifti_image(source_paths[0])
-    source_masks = []
-    for index, source_path in enumerate(source_paths):
-        image = load_nifti_image(source_path)
-        validate_compatible_geometry(reference_image, image)
-        source_masks.append(validate_binary_mask(image.get_fdata(), allow_empty=True, label=f"source_masks[{index}]"))
-
-    intersection = np.logical_and.reduce(source_masks)
+    reference_image, data = _read_image_values(source_paths[0])
+    intersection = validate_binary_mask(data, label="source_masks[0]")
+    for index, source_path in enumerate(source_paths[1:], start=1):
+        _, data = _read_image_values(source_path, reference=reference_image)
+        intersection &= validate_binary_mask(data, label=f"source_masks[{index}]")
+    if not intersection.any():
+        raise ValueError("LOSO training masks have no common voxels.")
     mask_path = Path(str(generated["mask_path"]))
     mask_image = make_nifti_like(reference_image, intersection.astype(np.uint8), dtype=np.uint8)
     save_nifti_image(mask_image, mask_path)
@@ -944,19 +942,25 @@ def _discover_fixed_effects_inputs_for_group(
     group.inputs = tuple(inputs)
 
 
-def _roi_loso_parameters(fields: Mapping[str, Any]) -> dict[str, Any]:
-    seed = fields.get("seed_coordinate", fields.get("coordinate"))
-    if seed is None:
-        raise ValueError("LOSO ROI config must define seed_coordinate or coordinate.")
+def _roi_loso_parameters(common: Mapping[str, Any], roi: Mapping[str, Any]) -> dict[str, Any]:
+    # Resolve synonyms within each scope before applying the ROI overrides.
+    fields = {**common, **roi}
+    fallback = False
+    for scope in (common, roi):
+        for key, alias, parse in (
+            ("seed_coordinate", "coordinate", _number_sequence),
+            ("sphere_radius_mm", "radius_mm", _number_value),
+        ):
+            if key in scope or alias in scope:
+                fields[key] = _agree(key, (parse(scope[k], label=k) for k in (key, alias) if k in scope))
+        flags = _declarations(scope, "allow_below_threshold_fallback", "below_threshold_fallback")
+        fallback = _agree("allow_below_threshold_fallback", (_bool_value(v, default=False) for v in flags), fallback)
     parameters = {
-        "seed_coordinate": _number_sequence(seed, label="seed_coordinate"),
+        "seed_coordinate": _required_value(fields, "seed_coordinate", "coordinate"),
         "search_radius_mm": _number_value(_required_value(fields, "search_radius_mm"), label="search_radius_mm"),
-        "sphere_radius_mm": _number_value(_required_value(fields, "sphere_radius_mm", "radius_mm"), label="sphere_radius_mm"),
+        "sphere_radius_mm": _required_value(fields, "sphere_radius_mm", "radius_mm"),
         "z_threshold": _number_value(_required_value(fields, "z_threshold"), label="z_threshold"),
-        "allow_below_threshold_fallback": _bool_value(
-            fields.get("allow_below_threshold_fallback", fields.get("below_threshold_fallback")),
-            default=False,
-        ),
+        "allow_below_threshold_fallback": fallback,
         "fail_on_qc": _bool_value(fields.get("fail_on_qc"), default=True),
     }
     exploratory = _optional_number(fields.get("exploratory_z_threshold"))
@@ -966,6 +970,10 @@ def _roi_loso_parameters(fields: Mapping[str, Any]) -> dict[str, Any]:
         value = _optional_int(fields.get(key))
         if value is not None:
             parameters[key] = value
+    errors: list[str] = []
+    _validate_common_numeric_rules(parameters, f"LOSO ROI {roi['label']}", errors)
+    if errors:
+        raise ValueError("; ".join(errors))
     return parameters
 
 
@@ -1463,21 +1471,13 @@ def _generated_group_mask_scope(spec: Any) -> str:
     return scope
 
 
-def _coverage_mask_paths(fields: Mapping[str, Any], *, context: Any) -> dict[str, Path]:
-    raw = fields.get("coverage_masks") or _loso_block(fields).get("coverage_masks")
-    if raw is None:
-        return {}
+def _check_coverage(raw: Mapping[str, Any], policy: str) -> None:
     if not isinstance(raw, Mapping):
         raise ValueError("coverage_masks must contain a mapping.")
-    values = _entities(
-        subject_id=_strip_entity_prefix(_optional_text(fields.get("subject_id") or fields.get("subject")) or "group", "sub"),
-        session_id=_strip_entity_prefix(_optional_text(fields.get("session_id") or fields.get("session")), "ses"),
-        task_id=_optional_text(fields.get("task_id") or fields.get("task")) or "task",
-        model=_optional_text(fields.get("model")) or "model",
-        fields=fields,
-        roi_set_name=_optional_text(fields.get("name")) or _optional_text(fields.get("roi_set")) or "roi_set",
-    )
-    return {str(name): _resolve_path(spec, context=context, values=values, label=f"coverage_masks.{name}") for name, spec in raw.items()}
+    if raw and policy != "intersection":
+        raise ValueError("Use mask_intersection_policy intersection or remove extra coverage masks.")
+    if any(not isinstance(name, str) or not name.strip() or name in {"group", "heldout_subject"} for name in raw):
+        raise ValueError("Give each coverage mask a name other than the reserved group and heldout_subject.")
 
 
 def _resolve_base_output_root(fields: Mapping[str, Any], *, context: Any) -> Path:
@@ -1774,9 +1774,12 @@ def _number_value(value: Any, *, label: str) -> float:
     if isinstance(value, bool):
         raise ValueError(f"{label} must be numeric.")
     try:
-        return float(value)
-    except (TypeError, ValueError) as exc:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{label} must be numeric.") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be finite.")
+    return number
 
 
 def _optional_number(value: Any) -> float | None:

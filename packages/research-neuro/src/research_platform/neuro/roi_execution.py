@@ -448,7 +448,7 @@ def _prepare_roi_build(
 
     _append_output_preflight_checks(checks, outputs, existing_output=existing_output)
     _append_nifti_dependency_check(checks, required=bool(plan.actions))
-    _append_build_input_checks(checks, plan)
+    _append_build_input_checks(checks, plan, roi_set)
     _append_build_tool_checks(checks, plan, command_finder=command_finder or shutil.which)
     return _preflight_result(
         checks,
@@ -1182,7 +1182,7 @@ def _find_configured_tool(command_finder: CommandFinder, tool: str, configured_p
     return command_finder(tool)
 
 
-def _append_build_input_checks(checks: list[RoiExecutionCheck], plan: RoiBuildPlan) -> None:
+def _append_build_input_checks(checks: list[RoiExecutionCheck], plan: RoiBuildPlan, roi_set: RoiSet) -> None:
     image_cache: dict[Path, Any] = {}
     for action in plan.actions:
         if action.family == "loso_group_map":
@@ -1193,10 +1193,12 @@ def _append_build_input_checks(checks: list[RoiExecutionCheck], plan: RoiBuildPl
         for name, path in action.input_paths.items():
             if not _append_input_path_check(checks, path, category=name, expect_directory=False):
                 continue
-            image = _load_preflight_image(checks, path, category=name, cache=image_cache)
+            image = _load_preflight_image(
+                checks, path, category=name, cache=image_cache, build_family=action.family,
+            )
             if image is not None:
                 loaded[name] = image
-        _append_generic_build_geometry_checks(checks, action, loaded)
+        _append_generic_build_geometry_checks(checks, action, loaded, _roi_by_label(roi_set, action.roi_label))
 
 
 def _append_extraction_input_checks(checks: list[RoiExecutionCheck], plan: RoiExtractionPlan) -> dict[Path, int]:
@@ -1246,6 +1248,7 @@ def _append_extraction_input_checks(checks: list[RoiExecutionCheck], plan: RoiEx
                     mask_image,
                     path=action.mask_path,
                     category="value_image_to_roi_mask",
+                    check_units=False,
                 )
             continue
 
@@ -1340,7 +1343,9 @@ def _append_loso_input_checks(
             continue
         if not _append_input_path_check(checks, path, category=name, expect_directory=False):
             continue
-        image = _load_preflight_image(checks, path, category=name, cache=image_cache)
+        image = _load_preflight_image(
+            checks, path, category=name, cache=image_cache, build_family=action.family,
+        )
         if image is None:
             continue
         loaded.append((name, path, image))
@@ -1411,31 +1416,31 @@ def _load_preflight_image(
     category: str,
     cache: dict[Path, Any],
     defer_data: bool = False,
+    build_family: str | None = None,
 ) -> Any | None:
     resolved = Path(path)
-    if resolved in cache:
-        image = cache[resolved]
-        checks.append(
-            _execution_check(
-                "image_readable",
-                "ok",
-                f"Required {category} image is readable.",
-                path=resolved,
-                category=category,
-            )
-        )
-        return image
     try:
-        image = _load_nifti_image(resolved)
-        # Generic extraction checks selected data separately, before any cast.
-        if not defer_data:
+        image = cache.get(resolved)
+        if image is None:
+            image = _load_nifti_image(resolved)
+        if build_family:
+            from research_platform.neuro.nifti import _affine_mm, _image_values, _validate_image_grid
+
+            if build_family == "manual_mask":
+                _validate_image_grid(image, image)
+            else:
+                _affine_mm(image)
+            # Statistics and masks are decoded together in their search domain.
+            if "mask" not in category and category != "stat_map" and resolved not in cache:
+                _image_values(image, label=category)
+        elif not defer_data and resolved not in cache:
             image.get_fdata()
     except Exception as exc:
         checks.append(
             _execution_check(
                 "image_readable",
                 "error",
-                f"Required {category} image cannot be read: {resolved} ({type(exc).__name__}).",
+                f"Required {category} image cannot be read: {resolved} ({type(exc).__name__}: {exc}).",
                 path=resolved,
                 category=category,
             )
@@ -1458,6 +1463,7 @@ def _append_generic_build_geometry_checks(
     checks: list[RoiExecutionCheck],
     action: RoiBuildAction,
     images: Mapping[str, Any],
+    roi: RoiDefinition,
 ) -> None:
     reference_name: str | None = None
     if action.family == "coordinate_sphere":
@@ -1481,20 +1487,19 @@ def _append_generic_build_geometry_checks(
             )
     elif action.family == "functional_threshold_map":
         reference_name = "stat_map"
-        if "search_mask" in images and "stat_map" in images:
-            _append_binary_mask_check(
-                checks,
-                images["search_mask"],
-                path=action.input_paths["search_mask"],
-                category="search_mask",
-            )
-            _append_geometry_check(
-                checks,
-                images["stat_map"],
-                images["search_mask"],
-                path=action.input_paths["search_mask"],
-                category="stat_map_to_search_mask",
-            )
+        if "stat_map" in images and ("search_mask" not in action.input_paths or "search_mask" in images):
+            try:
+                from research_platform.neuro.roi_peaks import _peak_values
+
+                _peak_values(
+                    images["stat_map"], search_mask_image=images.get("search_mask"), search_mask=None,
+                    seed_xyz_mm=roi.fields.get("seed_coordinate"), search_radius_mm=roi.fields.get("search_radius_mm"),
+                )
+            except ValueError as exc:
+                checks.append(_execution_check(
+                    "image_geometry_compatible", "error", f"Invalid peak search for {action.roi_label}: {exc}",
+                    path=action.input_paths["stat_map"], category="stat_map_to_search_mask",
+                ))
 
     if reference_name is None or reference_name not in images:
         return
@@ -1519,15 +1524,17 @@ def _append_binary_mask_check(
     category: str,
 ) -> None:
     try:
+        from research_platform.neuro.nifti import _image_values
         from research_platform.neuro.roi_masks import validate_binary_mask
 
-        validate_binary_mask(image.get_fdata(), allow_empty=True, label=category)
+        fit_mask = category == "group_mask" or category.startswith("mask:sub-")
+        validate_binary_mask(_image_values(image, label=category), allow_empty=not fit_mask, label=category)
     except Exception as exc:
         checks.append(
             _execution_check(
                 "image_geometry_compatible",
                 "error",
-                f"Required {category} is not a readable 3D binary mask: {path} ({type(exc).__name__}).",
+                f"Required {category} is not a valid 3D binary mask: {path} ({exc}).",
                 path=path,
                 category=category,
             )
@@ -1581,17 +1588,21 @@ def _append_geometry_check(
     *,
     path: Path,
     category: str,
+    check_units: bool = True,
 ) -> None:
     try:
-        from research_platform.neuro.nifti import validate_compatible_geometry
+        from research_platform.neuro.nifti import _validate_image_grid, validate_compatible_geometry
 
-        validate_compatible_geometry(reference_image, other_image)
+        if check_units:
+            _validate_image_grid(reference_image, other_image)
+        else:
+            validate_compatible_geometry(reference_image, other_image)
     except Exception as exc:
         checks.append(
             _execution_check(
                 "image_geometry_compatible",
                 "error",
-                f"Required images have incompatible geometry for {category}: {path} ({type(exc).__name__}).",
+                f"Required images have incompatible geometry for {category}: {path} ({exc}).",
                 path=path,
                 category=category,
             )
@@ -1611,7 +1622,7 @@ def _append_geometry_check(
 def _validate_staged_build_outputs(
     plan: RoiBuildPlan, transaction: RoiRuntimeOutputTransaction, results: Sequence[Any],
 ) -> None:
-    from research_platform.neuro.nifti import _read_image_values
+    from research_platform.neuro.nifti import _affine_mm, _read_image_values
     from research_platform.neuro.roi_masks import _mask_digest, _sidecar_text, validate_binary_mask
 
     for output in transaction.outputs:
@@ -1649,10 +1660,8 @@ def _validate_staged_build_outputs(
         staged_zstat_path = transaction.candidate_path(zstat_path)
         staged_group_sidecar_path = transaction.candidate_path(group_sidecar_path)
         try:
-            zstat_image = _load_nifti_image(staged_zstat_path)
-            zstat_image.get_fdata()
-            if len(tuple(zstat_image.shape)) != 3:
-                raise ValueError("LOSO zstat must be 3D")
+            zstat_image, _ = _read_image_values(staged_zstat_path)
+            _affine_mm(zstat_image)
         except Exception as exc:
             raise RoiRuntimeOutputError("ROI build produced an unreadable or non-3D LOSO group zstat.") from exc
         _validate_runtime_json_sidecar(staged_group_sidecar_path, label="LOSO group-map sidecar", portable=True)
@@ -1664,11 +1673,8 @@ def _validate_staged_build_outputs(
             else Path(str(job["group_mask_path"]))
         )
         try:
-            group_mask_image = _load_nifti_image(group_mask_path)
-            validate_binary_mask(group_mask_image.get_fdata(), allow_empty=True, label="LOSO group mask")
-            from research_platform.neuro.nifti import validate_compatible_geometry
-
-            validate_compatible_geometry(zstat_image, group_mask_image)
+            _, group_mask = _read_image_values(group_mask_path, reference=zstat_image)
+            validate_binary_mask(group_mask, label="LOSO group mask")
         except Exception as exc:
             raise RoiRuntimeOutputError("ROI build produced or used an invalid LOSO group mask.") from exc
         if isinstance(generated, Mapping):
@@ -1798,6 +1804,10 @@ def _plan_build_action(roi_set: RoiSet, roi: RoiDefinition, *, context: RoiExecu
     backend = _build_backend(roi_set, roi)
     _require_supported_build_runtime(roi, backend)
     fields = dict(roi.fields)
+    if "fail_on_qc" in fields:
+        _optional_bool(fields["fail_on_qc"], label="fail_on_qc")
+    if roi.family == "functional_threshold_map" and "allow_below_threshold_fallback" in fields:
+        _optional_bool(fields["allow_below_threshold_fallback"], label="allow_below_threshold_fallback")
     entities = _entities(_roi_set_common_fields(roi_set), fields)
     method_desc = _method_desc(roi_set, roi)
     output_root, pipeline_name = _resolve_output_root(

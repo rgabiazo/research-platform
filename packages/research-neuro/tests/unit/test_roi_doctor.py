@@ -47,10 +47,11 @@ class RoiDoctorTests(unittest.TestCase):
             context = _context(root)
             reference_path = context.project_root / "inputs" / "roi" / "example_reference.nii.gz"
             reference_path.parent.mkdir(parents=True)
-            nib.save(
-                nib.Nifti1Image(np.zeros((9, 9, 9), dtype=np.float32), np.eye(4)),
-                reference_path,
-            )
+            image = nib.Nifti1Image(np.zeros((9, 9, 9), dtype=np.float32), np.eye(4))
+            nib.save(image, reference_path)
+            self.assertFalse(doctor_roi_set(document, context=context)["ready_for_execution"])
+            image.header.set_xyzt_units("mm")
+            nib.save(image, reference_path)
             before = _relative_paths(root)
 
             report = doctor_roi_set(document, context=context)

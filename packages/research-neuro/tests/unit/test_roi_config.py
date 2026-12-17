@@ -140,6 +140,21 @@ class RoiConfigValidationTests(unittest.TestCase):
         self.assertTrue(any(".family must be one of" in error for error in errors))
         self.assertTrue(any(".backend must be one of" in error for error in errors))
 
+    def test_physical_settings_must_be_finite(self) -> None:
+        for key, value in (("radius_mm", "nan"), ("coordinate", [0, False, 1]), ("z_threshold", float("inf"))):
+            with self.subTest(key=key):
+                document = _valid_roi_set()
+                document["roi_set"]["rois"][1][key] = value
+                self.assertTrue(any(key in error for error in validate_roi_set_document(document)))
+
+    def test_conflicting_physical_settings_and_fractional_counts_are_rejected(self) -> None:
+        for update in ({"threshold": 8}, {"sphere_radius_mm": 2, "radius_mm": 3},
+                       {"min_voxels_fail": True}, {"min_voxels_fail": 7.9}):
+            with self.subTest(update=update):
+                document = _valid_roi_set()
+                document["roi_set"]["rois"][3].update(update)
+                self.assertTrue(validate_roi_set_document(document))
+
     def test_radius_threshold_and_min_voxel_rules_are_rejected(self) -> None:
         document = _valid_roi_set()
         roi = document["roi_set"]["rois"][3]  # type: ignore[index]

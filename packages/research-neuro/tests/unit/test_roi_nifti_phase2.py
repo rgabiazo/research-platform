@@ -338,7 +338,9 @@ class RoiNiftiPhase2Tests(unittest.TestCase):
 
 
 def _image(data: np.ndarray, *, affine: np.ndarray | None = None) -> object:
-    return nib.Nifti1Image(np.asarray(data), affine if affine is not None else np.eye(4))
+    image = nib.Nifti1Image(np.asarray(data), affine if affine is not None else np.eye(4))
+    image.header.set_xyzt_units("mm")
+    return image
 
 
 if __name__ == "__main__":

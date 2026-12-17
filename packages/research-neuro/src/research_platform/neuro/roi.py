@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 import hashlib
+import math
 import re
 
 from research_platform.neuro._roi_path_safety import (
@@ -257,6 +258,8 @@ def validate_roi_set_document(
             errors.append(f"{label}.family must be one of: {', '.join(sorted(ROI_FAMILIES))}.")
         _validate_backend_value(roi.get("backend"), f"{label}.backend", errors)
         _validate_label_fields(roi, label, errors)
+        if family in {"coordinate_sphere", "functional_threshold_map", "loso_group_map"}:
+            _validate_physical_settings(roi, label, errors)
         _validate_common_numeric_rules(roi, label, errors)
 
     for duplicate in _duplicates(labels):
@@ -947,6 +950,29 @@ def _validate_bids_label_value(value: str, label: str, errors: list[str]) -> Non
         errors.append(f"{label} must contain only letters and numbers for BIDS-like label/desc use.")
 
 
+def _validate_physical_settings(roi: Mapping[str, Any], label: str, errors: list[str]) -> None:
+    for key in ("coordinate", "center_xyz_mm", "seed_coordinate"):
+        if key in roi:
+            _validate_coordinate(roi[key], f"{label}.{key}", errors)
+    for key in ("threshold", "z_threshold", "exploratory_z_threshold"):
+        if key in roi and _optional_number(roi[key]) is None:
+            errors.append(f"{label}.{key} must be a finite number.")
+    if roi["family"] == "coordinate_sphere":
+        aliases = (("radius_mm", "radius"), ("coordinate", "center_xyz_mm"))
+    elif roi["family"] == "functional_threshold_map":
+        aliases = (("sphere_radius_mm", "radius_mm"), ("z_threshold", "threshold"))
+    else:
+        aliases = (("sphere_radius_mm", "radius_mm"), ("seed_coordinate", "coordinate"))
+    for primary, other in aliases:
+        if primary not in roi or other not in roi:
+            continue
+        first, second = roi[primary], roi[other]
+        if primary not in {"coordinate", "seed_coordinate"}:
+            first, second = _optional_number(first), _optional_number(second)
+        if first != second:
+            errors.append(f"{label}.{primary} conflicts with {other}.")
+
+
 def _validate_common_numeric_rules(payload: Any, label: str, errors: list[str]) -> None:
     if isinstance(payload, Mapping):
         for key, value in payload.items():
@@ -962,6 +988,9 @@ def _validate_common_numeric_rules(payload: Any, label: str, errors: list[str]) 
 
         min_fail = _optional_int(payload.get("min_voxels_fail"))
         min_warn = _optional_int(payload.get("min_voxels_warn"))
+        for key, count in (("min_voxels_fail", min_fail), ("min_voxels_warn", min_warn)):
+            if payload.get(key) is not None and count is None:
+                errors.append(f"{label}.{key} must be an integer.")
         if min_fail is not None and min_fail < 0:
             errors.append(f"{label}.min_voxels_fail must be greater than or equal to zero.")
         if min_warn is not None and min_warn < 0:
@@ -1102,8 +1131,9 @@ def _optional_number(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -1111,8 +1141,9 @@ def _optional_int(value: Any) -> int | None:
     if value is None or isinstance(value, bool):
         return None
     try:
-        return int(value)
-    except (TypeError, ValueError):
+        number = int(value)
+        return number if isinstance(value, str) or value == number else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

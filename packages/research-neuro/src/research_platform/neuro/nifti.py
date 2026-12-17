@@ -343,6 +343,31 @@ def _read_image_values(
         raise ValueError(f"Could not read NIfTI image {path}: {exc}") from exc
 
 
+def _affine_mm(image_or_affine: Any, *, require_origin: bool = True) -> np.ndarray:
+    """Convert all three spatial rows for calculations only. Bare affines are in mm."""
+    if not hasattr(image_or_affine, "affine"):
+        matrix = affine_matrix(image_or_affine)
+        _handedness(matrix, "Affine")
+        return matrix
+    matrix, _, unit = _image_grid(image_or_affine)
+    scale = {"meter": 1000.0, "mm": 1.0, "micron": 0.001}.get(unit)
+    if scale is None:
+        raise GeometryMismatchError(
+            "Physical ROI calculations require known spatial units. "
+            "Verify the NIfTI header against the acquisition information."
+        )
+    if require_origin:
+        header = image_or_affine.header
+        if not (header["sform_code"] or header["qform_code"]):
+            raise GeometryMismatchError("World coordinates require a coded NIfTI sform or qform.")
+    result = matrix.copy()
+    with np.errstate(over="ignore"):
+        result[:3] *= scale
+    if not np.all(np.isfinite(result)):
+        raise GeometryMismatchError("Spatial coordinates exceed the millimeter range.")
+    return result
+
+
 def xyz_to_voxel(
     xyz_mm: Sequence[float],
     affine: Any,
@@ -354,7 +379,7 @@ def xyz_to_voxel(
     """Convert xyz millimeter coordinates into voxel indices."""
 
     xyz = _coordinate_array(xyz_mm, "xyz_mm")
-    voxel_float = np.linalg.inv(affine_matrix(affine)) @ np.array([*xyz, 1.0])
+    voxel_float = np.linalg.solve(_affine_mm(affine), np.array([*xyz, 1.0]))
     rounded = _round_voxel(voxel_float[:3], round_mode)
     if shape is not None:
         shape3 = _shape_tuple(shape)
@@ -369,7 +394,7 @@ def voxel_to_xyz(voxel_index: Sequence[int], affine: Any) -> tuple[float, float,
     """Convert voxel indices into xyz millimeter coordinates."""
 
     voxel = _coordinate_array(voxel_index, "voxel_index")
-    xyz = affine_matrix(affine) @ np.array([*voxel, 1.0])
+    xyz = _affine_mm(affine) @ np.array([*voxel, 1.0])
     return tuple(float(value) for value in xyz[:3])
 
 
@@ -383,18 +408,27 @@ def create_sphere_mask(
 ) -> np.ndarray:
     """Create a 3D boolean mask containing voxel centers inside a sphere."""
 
+    if not isinstance(include_boundary, bool):
+        raise ValueError("include_boundary must be a boolean.")
     shape3 = _shape_tuple(shape)
-    radius = float(radius_mm)
+    radius = _finite_number(radius_mm, "radius_mm")
     if radius <= 0:
         raise ValueError("radius_mm must be greater than zero.")
 
     center = _coordinate_array(center_xyz_mm, "center_xyz_mm")
-    grid = np.indices(shape3, dtype=float).reshape(3, -1).T
-    homogeneous = np.column_stack([grid, np.ones(grid.shape[0], dtype=float)])
-    xyz = (homogeneous @ affine_matrix(affine).T)[:, :3]
-    distances = np.linalg.norm(xyz - center, axis=1)
+    matrix = _affine_mm(affine)
+    if hasattr(affine, "affine") and spatial_shape(affine) != shape3:
+        raise GeometryMismatchError("Sphere shape must match the reference grid.")
+    # Reuse the in-plane displacements instead of building full coordinate volumes.
+    j = np.arange(shape3[1], dtype=float)[:, None]
+    k = np.arange(shape3[2], dtype=float)
+    plane = [row[1] * j + row[2] * k + (row[3] - c) for row, c in zip(matrix[:3], center)]
     tolerance = 1e-9 if include_boundary else -1e-9
-    return (distances <= radius + tolerance).reshape(shape3)
+    mask = np.empty(shape3, dtype=bool)
+    for i in range(shape3[0]):
+        x, y, z = (base + i * step for base, step in zip(plane, matrix[:3, 0]))
+        mask[i] = np.hypot(np.hypot(x, y), z) <= radius + tolerance
+    return mask
 
 
 def count_voxels(mask: Any) -> int:
@@ -406,7 +440,10 @@ def count_voxels(mask: Any) -> int:
 def voxel_volume_mm3(image_or_affine: Any) -> float:
     """Return the voxel volume implied by an affine matrix, in cubic mm."""
 
-    return float(abs(np.linalg.det(affine_matrix(image_or_affine)[:3, :3])))
+    volume = float(abs(np.linalg.det(_affine_mm(image_or_affine, require_origin=False)[:3, :3])))
+    if not 0 < volume < math.inf:
+        raise GeometryMismatchError("Voxel volume is outside the representable range in cubic mm.")
+    return volume
 
 
 def image_geometry_metadata(image: Any, *, mask: Any | None = None) -> dict[str, Any]:
@@ -436,7 +473,8 @@ def make_nifti_like(reference_image: Any, data: Any, *, dtype: Any | None = None
     if dtype is not None:
         array = array.astype(dtype)
         header.set_data_dtype(np.dtype(dtype))
-    return nib_module.Nifti1Image(array, affine_matrix(reference_image), header=header)
+    version = nib_module.Nifti2Image if isinstance(reference_image, nib_module.Nifti2Image) else nib_module.Nifti1Image
+    return version(array, affine_matrix(reference_image), header=header)
 
 
 def _require_nibabel() -> Any:
@@ -446,19 +484,29 @@ def _require_nibabel() -> Any:
 
 
 def _shape_tuple(shape: Sequence[int]) -> tuple[int, int, int]:
-    values = tuple(int(value) for value in shape[:3])
-    if len(values) != 3 or any(value <= 0 for value in values):
+    if len(shape) != 3 or any(
+        not isinstance(v, (int, np.integer)) or isinstance(v, bool) or v <= 0 for v in shape
+    ):
         raise ValueError("shape must contain three positive spatial dimensions.")
-    return values
+    return tuple(int(value) for value in shape)
+
+
+def _finite_number(value: Any, label: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not np.isscalar(value) or np.iscomplexobj(value):
+        raise ValueError(f"{label} must be a finite number.")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{label} must be a finite number.") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be a finite number.")
+    return number
 
 
 def _coordinate_array(values: Sequence[float], label: str) -> np.ndarray:
-    if len(values) != 3:
+    if isinstance(values, (str, bytes)) or np.shape(values) != (3,):
         raise ValueError(f"{label} must contain exactly three values.")
-    array = np.asarray(values, dtype=float)
-    if array.shape != (3,) or not np.all(np.isfinite(array)):
-        raise ValueError(f"{label} must contain exactly three finite numeric values.")
-    return array
+    return np.array([_finite_number(value, label) for value in values])
 
 
 def _round_voxel(values: np.ndarray, round_mode: RoundMode) -> np.ndarray:

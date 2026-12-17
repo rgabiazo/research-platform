@@ -9,9 +9,12 @@ from typing import Any
 import numpy as np
 
 from research_platform.neuro.nifti import (
+    _affine_mm,
+    _finite_number,
+    _image_values,
+    _validate_image_grid,
     create_sphere_mask,
     spatial_shape,
-    validate_compatible_geometry,
     voxel_to_xyz,
 )
 from research_platform.neuro.roi_masks import validate_binary_mask
@@ -43,6 +46,33 @@ class PeakSelection:
         }
 
 
+def _peak_values(
+    stat_image: Any, *, search_mask_image: Any, search_mask: Any,
+    seed_xyz_mm: Sequence[float] | None, search_radius_mm: float | None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Decode only the search region, before excluding nonfinite values."""
+    domain = None
+    if search_mask_image is not None:
+        _validate_image_grid(stat_image, search_mask_image)
+        values = _image_values(search_mask_image, label="search_mask_image")
+        domain = validate_binary_mask(values, allow_empty=True, label="search_mask_image")
+    if search_mask is not None:
+        search = validate_binary_mask(search_mask, allow_empty=True, label="search_mask")
+        if search.shape != spatial_shape(stat_image):
+            raise ValueError("search_mask shape must match the statistical map.")
+        domain = search if domain is None else domain & search
+    if seed_xyz_mm is not None:
+        if search_radius_mm is None:
+            raise ValueError("search_radius_mm is required when seed_xyz_mm is supplied.")
+        sphere = create_sphere_mask(spatial_shape(stat_image), stat_image, seed_xyz_mm, search_radius_mm)
+        domain = sphere if domain is None else domain & sphere
+    elif search_radius_mm is not None:
+        raise ValueError("seed_xyz_mm is required when search_radius_mm is supplied.")
+    if domain is not None and domain.all():
+        domain = None
+    return _image_values(stat_image, label="stat_image", mask=domain), domain
+
+
 def select_peak_from_map(
     stat_image: Any,
     *,
@@ -56,22 +86,25 @@ def select_peak_from_map(
 ) -> PeakSelection:
     """Select the strongest local maximum from an existing statistical map."""
 
-    data = np.asarray(stat_image.get_fdata(dtype=np.float64))
-    if data.ndim != 3:
-        raise ValueError("stat_image must be a 3D statistical map.")
-
+    if not isinstance(allow_below_threshold_fallback, bool) or not isinstance(local_maxima, bool):
+        raise ValueError("allow_below_threshold_fallback and local_maxima must be boolean.")
+    if threshold is not None:
+        threshold = _finite_number(threshold, "threshold")
+    affine = _affine_mm(stat_image)
+    data, domain = _peak_values(
+        stat_image, search_mask_image=search_mask_image, search_mask=search_mask,
+        seed_xyz_mm=seed_xyz_mm, search_radius_mm=search_radius_mm,
+    )
+    origin = (0, 0, 0)
+    if domain is not None:
+        box = _active_box(domain)
+        if box is None:
+            raise ValueError("No voxels are available in the peak search domain.")
+        origin = tuple(axis.start for axis in box)
+        region = np.full(domain[box].shape, np.nan)
+        region[domain[box]] = data
+        data = region
     domain_mask = np.isfinite(data)
-    if search_mask_image is not None:
-        validate_compatible_geometry(stat_image, search_mask_image)
-        domain_mask &= validate_binary_mask(search_mask_image.get_fdata(), allow_empty=True, label="search_mask_image")
-    if search_mask is not None:
-        domain_mask &= validate_binary_mask(search_mask, allow_empty=True, label="search_mask")
-    if seed_xyz_mm is not None:
-        if search_radius_mm is None:
-            raise ValueError("search_radius_mm is required when seed_xyz_mm is supplied.")
-        domain_mask &= create_sphere_mask(spatial_shape(stat_image), stat_image.affine, seed_xyz_mm, search_radius_mm)
-    elif search_radius_mm is not None:
-        raise ValueError("seed_xyz_mm is required when search_radius_mm is supplied.")
 
     searched_voxel_count = int(np.count_nonzero(domain_mask))
     if searched_voxel_count == 0:
@@ -86,7 +119,7 @@ def select_peak_from_map(
         thresholded_count = int(np.count_nonzero(candidate_mask))
         fallback_status = "not_applicable"
     else:
-        thresholded_mask = candidate_mask & (data >= float(threshold))
+        thresholded_mask = candidate_mask & (data >= np.float64(threshold))
         thresholded_count = int(np.count_nonzero(thresholded_mask))
         if thresholded_count:
             selected_mask = thresholded_mask
@@ -97,11 +130,12 @@ def select_peak_from_map(
         else:
             raise ValueError("No local maximum met the configured threshold.")
 
-    voxel_index = _argmax_index(data, selected_mask)
+    local = _argmax_index(data, selected_mask)
+    voxel_index = tuple(int(start + i) for start, i in zip(origin, local))
     return PeakSelection(
         voxel_index=voxel_index,
-        coordinate_xyz_mm=voxel_to_xyz(voxel_index, stat_image.affine),
-        value=float(data[voxel_index]),
+        coordinate_xyz_mm=voxel_to_xyz(voxel_index, affine),
+        value=float(data[local]),
         threshold=float(threshold) if threshold is not None else None,
         fallback_status=fallback_status,
         searched_voxel_count=searched_voxel_count,
@@ -109,18 +143,29 @@ def select_peak_from_map(
     )
 
 
+def _active_box(domain_mask: np.ndarray) -> tuple[slice, ...] | None:
+    bounds = []
+    for axes in ((1, 2), (0, 2), (0, 1)):
+        active = np.flatnonzero(domain_mask.any(axis=axes))
+        if not active.size:
+            return None
+        bounds.append(slice(active[0], active[-1] + 1))
+    return tuple(bounds)
+
+
 def _local_maxima_mask(data: np.ndarray, domain_mask: np.ndarray) -> np.ndarray:
     maxima = np.zeros(domain_mask.shape, dtype=bool)
-    for index in np.argwhere(domain_mask):
-        i, j, k = (int(value) for value in index)
-        slices = tuple(
-            slice(max(axis - 1, 0), min(axis + 2, data.shape[dim]))
-            for dim, axis in enumerate((i, j, k))
-        )
-        neighborhood_domain = domain_mask[slices]
-        neighborhood_values = data[slices][neighborhood_domain]
-        if neighborhood_values.size and data[i, j, k] >= np.max(neighborhood_values):
-            maxima[i, j, k] = True
+    box = _active_box(domain_mask)
+    if box is None:
+        return maxima
+    # Three one-axis maxima give the full 3x3x3 neighborhood, including ties.
+    work = np.where(domain_mask[box], data[box], -np.inf)
+    for axis in range(3):
+        lines = np.moveaxis(work, axis, 0)
+        pairs = np.maximum(lines[1:], lines[:-1])
+        np.maximum(lines[1:], pairs, out=lines[1:])
+        np.maximum(lines[:-1], pairs, out=lines[:-1])
+    maxima[box] = domain_mask[box] & (data[box] == work)
     return maxima
 
 

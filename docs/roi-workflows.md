@@ -756,6 +756,25 @@ roi_set:
       mask_intersection_policy: intersection
 ```
 
+The ROI's settings override set defaults even when they use different
+spellings. Use one of `seed_coordinate` or `coordinate`, one of
+`sphere_radius_mm` or `radius_mm`, and one of
+`allow_below_threshold_fallback` or `below_threshold_fallback`.
+Aliases within one scope must agree. Peak selection uses `z_threshold`.
+The sidecar records `exploratory_z_threshold` for context only.
+
+With `mask_intersection_policy: intersection`, the builder intersects the
+sphere with the group mask, held-out subject mask and each extra mask in
+`coverage_masks`. A coverage path such as
+`{subject_dir}/{session_dir}/{model}/extra.nii` uses the held-out
+participant, session and model of each job. This leaves the static group
+mask unchanged. Give extra masks distinct names. The names `group` and
+`heldout_subject` are reserved. Remove extra masks if using `none`.
+The [physical grid requirements](#example-coordinate-sphere-roi) apply
+to LOSO inputs and the fitted statistical map. An empty training mask or
+group mask blocks execution. Setting `fail_on_qc: false` applies only to
+the final ROI. The workflow checks the full fitted map before publication.
+
 To generate an intersection of training masks, replace the entire
 `group_mask` mapping under `roi_set` with the following block. Indent it
 two spaces under `roi_set` and keep only one `group_mask` key.
@@ -1158,6 +1177,22 @@ rows and does not repeat execution verification or hash the files.
 
 ## Example: Coordinate Sphere ROI
 
+Sphere centers, peak coordinates and radii use millimetres. Use 3D images
+with a coded sform or qform and spatial units of `mm`, `meter` or `micron`.
+If units or transforms are missing, verify the original acquisition and
+processing records before correcting the source header. A coded transform
+alone cannot establish registration. Bare affine matrices passed to Python
+helpers are already in millimetres.
+
+The builder converts all three spatial rows of the selected affine,
+including translation, for calculation only. It keeps the original image
+grid, units and NIfTI version. Membership uses voxel centers within the
+radius, including a boundary tolerance of `1e-9` mm. Header rounding can
+affect voxels right on the boundary. Coverage masks must share the
+[image grid](#example-generic-nifti-extraction). An empty result fails
+voxel-count QC. Setting `fail_on_qc: false` retains a failed mask for
+inspection. Check `qc_flags` before using a mask.
+
 For this example, use a project named `project-demo-roi`. Save the
 following as `config/analysis/roi_sets/coordinate_examples.yaml` in the
 project. The built-in `project_roi_root` points to its `config/analysis`
@@ -1241,21 +1276,10 @@ roi_set:
 
 ## Example: Manual Mask ROI
 
-```yaml
-roi_set:
-  name: manual_examples
-  rois:
-    - label: ManualMask
-      family: manual_mask
-      desc: CuratedMask
-      source:
-        root_ref: project_roi_root
-        pattern: manual_masks/sub-{subject}_space-MNI152NLin2009cAsym_label-ManualMask_mask.nii.gz
-```
-
-Use project or environment root references instead of personal absolute paths.
-
-The same build runs from project config:
+Save this as `config/analysis/roi_sets/manual_examples.yaml` in
+`project-demo-roi`. Supply the binary mask under `config/analysis` at the
+indicated path. Copying a mask with unknown spatial units preserves voxel
+counts and omits physical volume metadata.
 
 ```yaml
 roi_set:
@@ -1270,13 +1294,14 @@ roi_set:
   runtime:
     existing_output: fail
   rois:
-    - label: ManualMask
+    -
+      label: ManualMask
       family: manual_mask
       backend: manual
       desc: CuratedMask
       source:
         root_ref: project_roi_root
-        pattern: fixtures/manual_masks/sub-{subject}_space-MNI152NLin2009cAsym_label-ManualMask_mask.nii.gz
+        path: fixtures/manual_masks/sub-001_space-MNI152NLin2009cAsym_label-ManualMask_mask.nii.gz
 ```
 
 ```bash
@@ -1308,7 +1333,12 @@ The functional threshold map builder consumes an already-existing statistical ma
 group model or run FLAME1. Peak selection can be constrained by a search mask or
 by a spherical search region around a seed coordinate. If configured, the helper
 can fall back to the strongest below-threshold local maximum and records that
-status in the sidecar.
+status in the sidecar. With a restricted search, intensity precision
+checks on the statistical map apply only inside the search region.
+
+Save this as `config/analysis/roi_sets/functional_examples.yaml` in
+`project-demo-roi`. Supply the map under `config/analysis` at the indicated
+path with a [physical grid](#example-coordinate-sphere-roi) covering the seed.
 
 ```yaml
 roi_set:
@@ -1323,14 +1353,18 @@ roi_set:
   runtime:
     existing_output: fail
   rois:
-    - label: PeakSphere
+    -
+      label: PeakSphere
       family: functional_threshold_map
       backend: generic_nifti
       desc: ExistingMap
       stat_map:
-        root_ref: derivative_root
-        pattern: group/task-exampletask_space-MNI152NLin2009cAsym_desc-existing_stat-z_map.nii.gz
-      seed_coordinate: [0, -52, 26]
+        root_ref: project_roi_root
+        path: fixtures/group/task-exampletask_space-MNI152NLin2009cAsym_desc-existing_stat-z_map.nii.gz
+      seed_coordinate:
+        - 0
+        - -52
+        - 26
       search_radius_mm: 12
       sphere_radius_mm: 6
       z_threshold: 3.1
@@ -1381,6 +1415,8 @@ voxel boundaries, displacement along each axis must also stay within
 `0.01` voxel in both grids. This catches shifts that can pass the first
 check when coordinates are in meters. Extraction does not resample
 images or convert units. Verify anatomical alignment independently.
+Check the source mask's build `qc_flags` separately because generic
+extraction can measure a nonempty mask retained after failed build QC.
 
 Generic extraction summarizes finite selected intensities, including
 zeros, in the decoded map's units. It performs no percent signal change

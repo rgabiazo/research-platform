@@ -213,6 +213,11 @@ the ignored artifact root. It does not alter the input dataset or publish a
 canonical derivative. Reusing an occupied configured destination fails before
 changing the existing result.
 
+For [spheres and peak locations](../../docs/roi-workflows.md#example-coordinate-sphere-roi),
+verify that the header declares spatial units and a coded transform.
+Coordinates use millimetres. Rebuild masks and recompute summaries if
+earlier builds used images in metres or microns.
+
 For generic NIfTI summaries, compare `voxel_count` (mask size) with
 `valid_voxel_count` (finite selected intensities) in QC. Statistical rows
 need at least one finite value. Count-only requests retain zero counts.
