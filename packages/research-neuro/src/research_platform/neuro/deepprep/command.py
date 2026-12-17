@@ -21,7 +21,7 @@ from .._runtime_controls import pending_controls, publish_files, write_preview, 
 from .._runtime_files import check_preprocessing_outputs, completion_markers, output_path, runtime_directory
 from .._runtime_inputs import input_sha256, verify_input_sha256
 from .scope import option_enabled, resolve_scope, runtime_units as _runtime_units_from_rows
-from .selection import inventory
+from .selection import runtime_inventory
 
 DEFAULT_IMAGE = "docker://pbfslab/deepprep:25.1.0"
 DEFAULT_LOCAL_BACKEND = "docker"
@@ -83,7 +83,7 @@ def build_runtime_plan(
     _check_roles(raw_bids_root, output_root, work_root)
     if managed:
         _check_initial_outputs(output_data_root, units if scope.bold_only else [])
-    inputs = inventory(raw_bids_root, scope, units=units)
+    inputs = runtime_inventory(raw_bids_root, scope, units=units, managed=managed)
     runtime_resources = _resolve_runtime_resources(manifest.get("resources"))
     runtime_backend = _resolve_runtime_backend(manifest)
     fs_license_file = _resolve_fs_license_file(manifest=manifest, workspace_root=workspace_root_path)
@@ -164,7 +164,7 @@ def build_runtime_plan(
             }
         )
         if managed:
-            steps[-1]["input_sha256"] = input_sha256(selected)
+            steps[-1]["input_sha256"] = _input_digest(files)
 
     units = _build_plan_units(steps, marker_root=unit_marker_root)
     plan = {
@@ -228,6 +228,11 @@ def _check_initial_outputs(data: Path, units: list[dict]) -> None:
             expect(output / "Recon", {f"sub-{unit['subject_label']}"})
 
 
+def _input_digest(files: Mapping[str, list[Path]]) -> str:
+    images = (path for role, paths in files.items() if role != "sidecars" for path in paths)
+    return input_sha256(images, text=files.get("sidecars", ()))
+
+
 def verify_runtime_inputs(*, manifest: Mapping, workspace_root: Path, plan: dict, unit: dict | None) -> None:
     scope = resolve_scope(
         manifest["tool"].get("options", {}), manifest.get("selection", {}), filters=manifest["batch"].get("filters"),
@@ -237,13 +242,13 @@ def verify_runtime_inputs(*, manifest: Mapping, workspace_root: Path, plan: dict
         {"subject_label": step["subject_id"].removeprefix("sub-"), "task_label": step["task_id"].removeprefix("task-")}
         for step in steps
     ]
-    inputs = inventory(runtime_directory(plan["raw_bids_root"]), scope, units=units)
+    inputs = runtime_inventory(runtime_directory(plan["raw_bids_root"]), scope, units=units, managed=True)
     for step, labels in zip(steps, units, strict=True):
         subject = labels["subject_label"]
         files = inputs.get((subject, labels["task_label"]), {})
         if scope.bold_only:
             files["recon"] = _recon_files(Path(step["output_dir"]), subject)
-        verify_input_sha256(step, input_sha256(path for paths in files.values() for path in paths))
+        verify_input_sha256(step, _input_digest(files))
 
 
 def _products(subject: str, bold: Sequence[Path], options: Mapping[str, Any]) -> list[str]:

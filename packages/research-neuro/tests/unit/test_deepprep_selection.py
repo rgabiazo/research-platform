@@ -129,8 +129,8 @@ class DeepPrepSelectionTests(unittest.TestCase):
         direct = visit / "func/sub-A_ses-01_task-x_run-01_bold.json"
         inherited = root / "task-x_bold.json"
         selected = [
-            inherited, root / "sub-A/sub-A_bold.json", visit / "run-1_bold.json", direct,
-            root / "T1w.json", root / "epi.json", visit / "fmap/dir-AP_epi.json",
+            direct, visit / "run-1_bold.json", root / "sub-A/sub-A_bold.json", inherited,
+            root / "T1w.json", visit / "fmap/dir-AP_epi.json", root / "epi.json",
         ]
         for path in selected:
             path.touch()
@@ -141,7 +141,7 @@ class DeepPrepSelectionTests(unittest.TestCase):
             return expected_remote_input_files(root, remote_bids_root="/remote", row={"subject_id": "A", "task_id": "x"})
 
         with self.subTest(case="all levels"):
-            self.assertCountEqual(
+            self.assertEqual(
                 [p for p in project() if p.endswith(".json")],
                 [f"/remote/{p.relative_to(root)}" for p in selected],
             )

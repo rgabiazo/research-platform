@@ -48,11 +48,15 @@ state or scientific validity. Check the job status and results separately.
 Keep the execution dataset stable after runtime planning. DeepPrep
 rechecks eligible T1w and BOLD inputs for each participant and task,
 or the required Recon files instead of T1w in BOLD-only mode.
+Functional runs also check eligible B0 field maps across the selected
+participant’s sessions. Managed DeepPrep steps recheck applicable
+adjacent and inherited JSON sidecars by path, revision and content hash.
 fMRIPost-AROMA rechecks matching raw and derivative BOLD files under
 the generated filters. Unit checks assume BIDS files belong under the
 correct participant directory. Initial review and aggregation scan the
 full requested scope. Transfer checks do not establish this membership.
-Review field maps, other sidecars and external dependencies separately.
+Review field map use, metadata meaning, file validity and external
+dependencies separately. The checks cover selected files only.
 
 For missing, changed or older controls, preserve the run and choose a
 fresh ID. See [runtime plan and command preview](../../packages/research-neuro/README.md#runtime-plan-and-command-preview)

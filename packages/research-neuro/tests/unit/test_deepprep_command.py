@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shlex
 from pathlib import Path
 import sys
@@ -12,7 +13,7 @@ NEURO_PACKAGE_ROOT = WORKSPACE_ROOT / "packages" / "research-neuro"
 sys.path.insert(0, str(CORE_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(NEURO_PACKAGE_ROOT / "src"))
 
-from research_platform.neuro.deepprep.command import build_runtime_plan
+from research_platform.neuro.deepprep.command import build_runtime_plan, verify_runtime_inputs
 
 
 def _write_images(raw, subject="sub-synthetic02", task="exampletask"):
@@ -34,13 +35,122 @@ class DeepPrepScopeTests(unittest.TestCase):
             "tool": {"inputs": {"fs_license_file": "example"}, "options": {}},
         }
 
-    def plan(self, rows="001\t\tA+B\t\n", *, controls=""):
+    def plan(self, rows="001\t\tA+B\t\n", *, controls="", managed=False):
         (self.root / "batch.tsv").write_text("subject_id\tsession_id\ttask_id\trun_id\n" + rows)
         directory = self.root / controls
         return build_runtime_plan(
             manifest=self.manifest, workspace_root=self.root, plan_path=directory / "plan.json",
-            command_script_path=directory / "commands.sh",
+            command_script_path=directory / "commands.sh", managed=managed,
         )
+
+    def test_managed_images_and_inherited_sidecars_match_selected_transfer(self):
+        from research_platform.neuro.deepprep.selection import expected_remote_input_files
+
+        subject = self.raw / "sub-001"
+        fmap = subject / "ses-02/fmap"
+        fmap.mkdir(parents=True)
+        (subject / "func/sub-001_task-A+B_bold.nii.gz").rename(subject / "func/sub-001_task-A+B_run-01_bold.nii.gz")
+        images = list(subject.rglob("*.nii.gz"))
+        for suffix in ("dir-AP_epi", "fieldmap", "phase1", "phase2", "phasediff", "magnitude", "magnitude1", "magnitude2"):
+            images.append(fmap / f"sub-001_ses-02_{suffix}.nii")
+        images.append(subject / "func/sub-001_task-A+B_run-02_bold.nii.gz")
+        selected = set(images)
+        for image in images:
+            stem = image.name.split(".")[0]
+            selected.add(image.with_name(stem + ".json"))
+            selected.add(self.raw / (stem.split("_")[-1] + ".json"))
+        for path in selected:
+            path.write_bytes(b"{}")
+        shared = [self.raw / "dataset_description.json", self.raw / "participants.tsv"]
+        for path in shared:
+            path.write_bytes(b"shared")
+        plan = self.plan(managed=True)
+        step, = plan["steps"]
+        paths = [Path(p) for values in step["inputs"].values() for p in values]
+        remote = expected_remote_input_files(
+            self.raw, remote_bids_root="/remote", row={"subject_id": "001", "task_id": "A+B"},
+        )
+        self.assertCountEqual(paths, selected)
+        self.assertEqual(remote[:3], ["/remote/dataset_description.json", "/remote/participants.tsv", "/remote/sub-001"])
+        self.assertCountEqual(remote[3:], [f"/remote/{p.relative_to(self.raw)}" for p in paths])
+
+        args = dict(manifest=self.manifest, workspace_root=self.root, plan=plan)
+        for path in [*shared, self.raw / "task-y_bold.json", fmap / "unselected.json"]:
+            path.write_bytes(b"changed")
+        _write_images(self.raw, "sub-002", "A+B")
+        verify_runtime_inputs(**args, unit=None)
+        path = fmap / "sub-001_ses-02_phase2.nii"
+        moved = path.with_suffix(".saved")
+        path.rename(moved)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            verify_runtime_inputs(**args, unit=plan["units"][0])
+        path.write_bytes(b"{}")
+        original = moved.stat()
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        with self.assertRaisesRegex(ValueError, "changed"):
+            verify_runtime_inputs(**args, unit=None)
+
+    def test_managed_membership_rejects_new_selected_metadata_links_and_ambiguity(self):
+        subject = self.raw / "sub-001"
+        fmap = subject / "fmap"
+        fmap.mkdir()
+        inherited = self.raw / "task-A+B_bold.json"
+        inherited.write_text("{}")
+        plan = self.plan(managed=True)
+        args = dict(manifest=self.manifest, workspace_root=self.root, plan=plan, unit=None)
+        for path, reason in (
+            (fmap / "sub-001_dir-AP_epi.nii.gz", "changed"),
+            (subject / "anat/sub-001_T1w.json", "changed"),
+            (self.raw / "bold.json", "Ambiguous"),
+        ):
+            path.write_bytes(b"new")
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, reason):
+                verify_runtime_inputs(**args)
+            path.unlink()
+        direct = subject / "func/sub-001_task-A+B_bold.json"
+        direct.symlink_to(inherited)
+        with self.assertRaisesRegex(ValueError, "link"):
+            verify_runtime_inputs(**args)
+        direct.unlink()
+        verify_runtime_inputs(**args)
+        prior = inherited.stat()
+        inherited.write_text("[]")
+        os.utime(inherited, ns=(prior.st_atime_ns, prior.st_mtime_ns))
+        with self.assertRaisesRegex(ValueError, "changed"):
+            verify_runtime_inputs(**args)
+
+    def test_managed_plan_checks_field_maps_and_metadata_before_publication(self):
+        fmap = self.raw / "sub-001/fmap"
+        fmap.mkdir()
+        image = fmap / "sub-001_fieldmap.nii"
+        image.touch()
+        with self.assertRaisesRegex(ValueError, "nonempty"):
+            self.plan(managed=True)
+        image.write_bytes(b"image")
+        (fmap / "fieldmap.json").write_text("{}")
+        (fmap / "sub-001_fieldmap.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            self.plan(managed=True)
+        for name in ("out", "work", "plan.json", "commands.sh"):
+            self.assertFalse((self.root / name).exists())
+
+    def test_managed_bold_only_checks_recon_and_field_maps_but_skips_t1w(self):
+        self.manifest["tool"]["options"] = {"bold_only": True}
+        self._stage_recon()
+        fmap = self.raw / "sub-001/fmap"
+        fmap.mkdir()
+        (fmap / "sub-001_dir-AP_epi.nii.gz").write_bytes(b"image")
+        metadata = self.raw / "epi.json"
+        metadata.write_text("{}")
+        plan = self.plan(managed=True)
+        inputs = plan["steps"][0]["inputs"]
+        self.assertEqual(set(inputs), {"bold", "fmap", "sidecars", "recon"})
+        args = dict(manifest=self.manifest, workspace_root=self.root, plan=plan, unit=None)
+        (self.raw / "T1w.json").write_text("{}")
+        verify_runtime_inputs(**args)
+        metadata.unlink()
+        with self.assertRaisesRegex(ValueError, "changed"):
+            verify_runtime_inputs(**args)
 
     def test_managed_inputs_reject_empty_anatomy_and_functional_files(self):
         from research_platform.neuro.deepprep.adapter import DeepPrepAdapter
@@ -98,9 +208,15 @@ class DeepPrepScopeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "empty outputs"):
             adapter.build_runtime_plan(**args)
         old.rmdir()
+        (self.raw / "T1w.json").write_text("{}")
         plan = adapter.build_runtime_plan(**args)
         next(self.raw.rglob("*bold.nii.gz")).unlink()
+        (self.raw / "bold.json").touch()
+        (self.raw / "sub-001/fmap").symlink_to(self.raw / "absent")
         adapter.verify_runtime_inputs(manifest=self.manifest, workspace_root=self.root, plan=plan, unit=None)
+        (self.raw / "T1w.json").unlink()
+        with self.assertRaisesRegex(ValueError, "changed"):
+            adapter.verify_runtime_inputs(manifest=self.manifest, workspace_root=self.root, plan=plan, unit=None)
 
     def test_control_conflict_precedes_work_directories_and_plan(self):
         script = self.root / "commands.sh"
@@ -561,6 +677,15 @@ class DeepPrepScopeTests(unittest.TestCase):
         self.assertNotIn("--bold_task_type", step["command"])
         tool["options"] = {"bold_only": True}
         (self.raw / "sub-001/anat/sub-001_T1w.nii.gz").unlink()
+        path = self._stage_recon()
+        step, = self.plan()["steps"]
+        self.assertEqual(len(step["inputs"]["recon"]), 14)
+        self.assertTrue(all(p.startswith("BOLD/") for p in step["expected_products"]))
+        path.write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "Recon"):
+            self.plan()
+
+    def _stage_recon(self):
         recon = self.root / "out/deepprep_units/sub-001-A+B/Recon/sub-001"
         for folder, names in {
             "mri": "T1 brainmask norm aseg.presurf aseg aparc+aseg".split(),
@@ -571,12 +696,7 @@ class DeepPrepScopeTests(unittest.TestCase):
             for name in names:
                 path = recon / folder / (name + ".mgz" if folder == "mri" else name)
                 path.write_bytes(b"x")
-        step, = self.plan()["steps"]
-        self.assertEqual(len(step["inputs"]["recon"]), 14)
-        self.assertTrue(all(p.startswith("BOLD/") for p in step["expected_products"]))
-        path.write_bytes(b"")
-        with self.assertRaisesRegex(ValueError, "Recon"):
-            self.plan()
+        return recon / "label/rh.aparc.annot"
 
 
 class DeepPrepCommandTests(unittest.TestCase):

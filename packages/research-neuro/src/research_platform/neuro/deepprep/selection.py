@@ -261,6 +261,25 @@ def _sidecars(image: Path, root: Path, indexes: dict) -> list[Path]:
     return result
 
 
+def _images_with_sidecars(root: Path, files: dict, indexes: dict):
+    for role in ("bold", "t1w", "fmap"):
+        for image in files[role]:
+            try:
+                yield image, _sidecars(image, root, indexes)
+            except OSError as exc:
+                raise ValueError(f"Cannot inspect DeepPrep sidecars for {image}: {exc}") from exc
+
+
+def runtime_inventory(root: Path, scope: Scope, *, units: list[dict], managed: bool):
+    matches = inventory(root, scope, units=units, projection=managed)
+    if managed:
+        indexes = {}
+        for files in matches.values():
+            sidecars = _images_with_sidecars(root, files, indexes)
+            files["sidecars"] = list(dict.fromkeys(path for _, paths in sidecars for path in paths))
+    return matches
+
+
 def expected_remote_input_pairs(
     *, derivative_root: str | Path, remote_derivative_root: str,
     rows: list[Mapping[str, str]], context: dict[str, Any],
@@ -284,12 +303,9 @@ def expected_remote_input_pairs(
         paths = []
         if files:
             paths.extend([*shared, root / f"sub-{subject}"])
-            for image in (*files["bold"], *files["t1w"], *files["fmap"]):
+            for image, sidecars in _images_with_sidecars(root, files, indexes):
                 paths.append(image)
-                try:
-                    paths.extend(_sidecars(image, root, indexes))
-                except OSError as exc:
-                    raise ValueError(f"Cannot inspect local DeepPrep sidecars for {image}: {exc}") from exc
+                paths.extend(sidecars)
         groups.append(paths)
     return project_remote_inputs(
         groups, derivative_root=root, remote_derivative_root=remote_derivative_root, context=context,

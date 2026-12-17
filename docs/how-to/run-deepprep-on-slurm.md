@@ -230,9 +230,10 @@ Regenerate older per-run batches and plans under fresh names after checking
 that the wider scope is appropriate. To process only a specific session,
 prepare a separate, validated input dataset for that selection.
 
-Discovery and the execution-side plan check raw filenames. Use unlinked
-regular `.nii.gz` files, compress or separate selected `.nii` files and
-resolve duplicate or conflicting labels before rediscovery.
+Discovery and the execution-side plan check raw filenames. For BOLD and
+T1w, use regular, unlinked `.nii.gz` files. Compress or separate selected
+uncompressed BOLD and T1w images before rediscovery. Eligible B0 field
+maps can use `.nii` or `.nii.gz`. Resolve duplicate or conflicting labels.
 Place BOLD under `func/` and T1w under `anat/` inside the participant
 directory or its session directory. For example, use
 `sub-001/ses-01/func/sub-001_ses-01_task-study_run-01_bold.nii.gz`
@@ -268,11 +269,18 @@ inside each selected subject's tree are fine. Prior `WorkDir`, `BOLD`,
 other units or old markers require a fresh run. Live execution of this
 sequence remains unverified.
 
-Keep the required Recon files and selected raw images stable from
-runtime planning through aggregation. The managed runner rechecks
-file revisions and the selected T1w and BOLD inventory as applicable
-to the mode. Transfer checks are separate. Review field maps,
-inherited metadata and other FreeSurfer files independently.
+Keep selected files stable from runtime planning through aggregation.
+The managed runner rechecks image and required Recon file revisions.
+For each selected T1w, BOLD and B0 field map image, it also rechecks
+the applicable JSON sidecars, including inherited files, and hashes
+their bytes. Anatomy-only runs check T1w images and their sidecars.
+BOLD-only runs check the required Recon files in place of T1w inputs.
+These checks cannot establish which field maps DeepPrep uses, whether
+the files are valid or whether the entire dataset matches the workstation.
+Review field map associations, metadata and other FreeSurfer files yourself.
+If an input changes, preserve the prior run. Check the affected file and
+its metadata on the execution host, resolve any conflicts and plan again
+with a fresh run ID.
 
 ## Sync and verify
 
@@ -297,7 +305,7 @@ suffixes `epi`, `phase1`, `phase2`, `phasediff`, `fieldmap`, `magnitude`,
 [EPI field maps](https://bids-specification.readthedocs.io/en/stable/modality-specific-files/magnetic-resonance-imaging-data.html#case-4-multiple-phase-encoded-directions-pepolar)
 require `dir`. Nested folders, hidden files and other suffixes such as
 `m0scan` are outside this selection. Review field map associations yourself.
-The planner checks filenames without interpreting `IntendedFor` or validating
+Selection checks filenames without interpreting `IntendedFor` or validating
 `PhaseEncodingDirection`.
 
 Selected sync and verification include applicable JSON sidecars for
@@ -306,8 +314,10 @@ selected BOLD, T1w and field map images. Following the
 the planner checks the image directory and each parent through the dataset
 root. It includes up to one matching JSON per level with the same suffix
 and a subset of the image's entities. Resolve same-level conflicts and
-replace linked or nonregular sidecars before retrying. The planner checks
-filenames and paths without reading or merging JSON content.
+replace linked or nonregular sidecars before retrying. Transfer planning
+checks filenames and paths. Runtime review hashes the selected JSON
+without interpreting or merging it. The shared `dataset_description.json`
+and `participants.tsv` are outside this per-step review.
 
 ```bash
 rp hpc sync workspace
@@ -364,8 +374,8 @@ rp run slurm preprocess bids \
 Inspect `artifacts/runs/$CHECK_ID/submit.sbatch`, the filtered batch, requested resources, and the
 generated Snakemake command before submission. Check `tool.scope` in
 `run-manifest.yaml`. A workstation plan can use a prepared batch without
-local images. The execution-side runtime plan records selected image paths
-in each step’s `inputs`. Use `batch.local_path` to
+local images. In each managed runtime step, inspect `inputs` for selected
+image paths, including `fmap` and `sidecars` when present. Use `batch.local_path` to
 review the workstation copy. With absolute remote roots, `batch.path` and
 the command's `batch_manifest` should name the same file under the remote
 run's `inputs/` directory. Regenerate older filtered plans without this
