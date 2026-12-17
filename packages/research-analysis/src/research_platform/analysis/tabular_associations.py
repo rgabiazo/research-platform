@@ -4541,6 +4541,8 @@ class AssociationPublicationTableRow(_TabularQcRowMixin):
     row_id: str | None = None
     association_id: str | None = None
     result_id: str | None = None
+    participant_count: int | None = None
+    repeated_observation_count: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "workflow_id", _non_empty_text(self.workflow_id, field_name="workflow_id"))
@@ -4572,6 +4574,13 @@ class AssociationPublicationTableRow(_TabularQcRowMixin):
             value = getattr(self, field_name)
             if value is not None:
                 object.__setattr__(self, field_name, int(value))
+        for field_name in ("participant_count", "repeated_observation_count"):
+            value = getattr(self, field_name)
+            if value is not None:
+                count = _sample_count(value)
+                if count is None:
+                    raise ValueError(f"{field_name} must be a non-negative integer.")
+                object.__setattr__(self, field_name, count)
         object.__setattr__(self, "input_row_index", int(self.input_row_index))
         object.__setattr__(
             self,
@@ -7261,6 +7270,8 @@ _ASSOCIATION_PUBLICATION_STANDARD_FIELDS = frozenset(
         "n_rows",
         "n_used",
         "n_total",
+        "participant_count",
+        "repeated_observation_count",
         "status",
         "warnings",
         "errors",
@@ -7717,7 +7728,10 @@ def _validate_used_count(row: Mapping[str, Any], rowset: str, index: int) -> Non
 
 def _sample_count_evidence(row: Mapping[str, Any], rowset: str, index: int) -> dict[str, int]:
     counts: dict[str, int] = {}
-    for key in (*_SAMPLE_COUNTS, "n_rows"):
+    keys = (*_SAMPLE_COUNTS, "n_rows")
+    if rowset in {"association_rows", "multiplicity_rows"}:
+        keys += ("repeated_observation_count",)
+    for key in keys:
         if _is_missing_value(row.get(key)):
             continue
         count = _sample_count(row[key])
@@ -8019,6 +8033,8 @@ def _association_publication_table_row(
 ) -> AssociationPublicationTableRow:
     row_warnings = list(_publication_messages(row.get("warnings")))
     row_errors = list(_publication_messages(row.get("errors")))
+    participant_count = _sample_count(row.get("participant_count"))
+    repeated_count = _sample_count(row.get("repeated_observation_count"))
     if not _successful_association(row):
         # Keep failed rows available for QC without exposing statistics through extra fields.
         row = {key: value for key, value in row.items() if key in _ASSOCIATION_PUBLICATION_STANDARD_FIELDS}
@@ -8061,6 +8077,8 @@ def _association_publication_table_row(
         n=_sample_count(row.get("n_rows") if _is_missing_value(row.get("n")) else row["n"]),
         n_used=_sample_count(row.get("n_used")),
         n_total=_sample_count(row.get("n_total")),
+        participant_count=participant_count,
+        repeated_observation_count=repeated_count,
         status=_optional_text(row.get("status")) or "ok",
         warnings=row_warnings,
         errors=row_errors,
@@ -8357,6 +8375,18 @@ def _default_association_publication_table_spec(
                 column_type="numeric",
                 numeric_format=NumericFormatSpec(precision=0),
             ),
+            PublicationColumnSpec(
+                output_name="participant_count",
+                source="participant_count",
+                column_type="numeric",
+                numeric_format=NumericFormatSpec(precision=0),
+            ),
+            PublicationColumnSpec(
+                output_name="repeated_observation_count",
+                source="repeated_observation_count",
+                column_type="numeric",
+                numeric_format=NumericFormatSpec(precision=0),
+            ),
             PublicationColumnSpec(output_name="status", source="status"),
             PublicationColumnSpec(output_name="warnings", source="warnings"),
             PublicationColumnSpec(output_name="errors", source="errors"),
@@ -8533,7 +8563,18 @@ def _multiplicity_family_plan_rows(
                 errors = (message,)
             else:
                 warnings = (message,)
-        elif members and (members.mixed_scope or (group and not members.complete(group["n_family_total"]))):
+        elif group and members and members.missing_methods:
+            code = "incomplete_family"
+            missing = ", ".join(repr(method_id) for method_id in members.missing_methods)
+            message = f"{code}: {family_id!r} has no identified results for declared methods {missing}."
+            if p_value_policy == "error":
+                errors = (message,)
+            else:
+                warnings = (message,)
+        elif members and (
+            members.mixed_scope
+            or (members.planned is not None and group and not members.complete(group["n_family_total"]))
+        ):
             code = "incomplete_family"
             message = (
                 f"{code}: {family_id!r} matched {members.matched} of {members.planned} planned pairs "
@@ -8547,7 +8588,7 @@ def _multiplicity_family_plan_rows(
         else:
             executable = True
             code = "multiple_testing_family_planned"
-            if members is None:
+            if members is None or members.planned is None:
                 code = "supplied_family_only"
                 warnings = (_SUPPLIED_ONLY,)
         rows.append(
@@ -8613,7 +8654,7 @@ def _resolve_supplied_variables(
         if identity.setdefault(key, expected) != expected:
             raise conflict(key)
 
-    same_source = method is not None and method.method_name not in DEFERRED_ASSOCIATION_METHODS
+    deferred = method is not None and method.is_deferred()
     for role in ("outcome", "predictor"):
         key = f"{role}_id"
         variable_id = identity.get(key)
@@ -8627,15 +8668,22 @@ def _resolve_supplied_variables(
         bind(f"{role}_source_id", variable.source_id)
 
     covariate_ids = identity.get("covariate_ids", ())
-    if method and method.covariate_ids and not set(covariate_ids).issubset(method.covariate_ids):
-        raise conflict("covariate_ids")
-    covariates = [context["covariates"][key] for key in covariate_ids if key in context["covariates"]]
-    if covariates:
-        if len(covariates) != len(covariate_ids):
+    declared_ids = method.covariate_ids if method else ()
+    if declared_ids and covariate_ids:
+        if deferred and covariate_ids != declared_ids:
+            raise conflict("covariate_ids in declared order")
+        if not deferred and not set(covariate_ids).issubset(declared_ids):
             raise conflict("covariate_ids")
-        bind("covariate_columns", tuple(variable.column_name for variable in covariates))
-        bind("covariate_source_ids", tuple(variable.source_id for variable in covariates))
-    if same_source:
+    lookup_ids = covariate_ids or (declared_ids if deferred else ())
+    covariates = [context["covariates"][key] for key in lookup_ids if key in context["covariates"]]
+    if covariates:
+        if len(covariates) != len(lookup_ids):
+            raise conflict("covariate_ids")
+        if covariate_ids or identity.get("covariate_columns"):
+            bind("covariate_columns", tuple(variable.column_name for variable in covariates))
+        if covariate_ids or identity.get("covariate_source_ids"):
+            bind("covariate_source_ids", tuple(variable.source_id for variable in covariates))
+    if method is not None and not deferred:
         for key in ("outcome_source_id", "predictor_source_id"):
             if key in identity:
                 bind("source_id", identity[key])

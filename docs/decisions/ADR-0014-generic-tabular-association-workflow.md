@@ -231,8 +231,11 @@ A nonempty family method list constrains every identified method.
 Benjamini–Hochberg requires a successful result and a valid raw p-value
 for every supplied member. Dropping a failed member changes the number
 of hypotheses and can change decisions. Unresolved membership blocks
-all Benjamini–Hochberg adjustments in the call. An absent row cannot
-be inferred from the workflow's variable combinations.
+all Benjamini–Hochberg adjustments in the call. Enumerated families require
+every planned method, outcome, predictor and ordered adjustment. For external
+model terms, a method declaration requires at least one result identifying
+that method. When every declared method is represented, the supplied-family
+warning still applies because the term list needs independent verification.
 
 An association and correction must share a unique, same-named identifier
 (`result_row_id`, `pair_id`, `row_id`, `association_id` or `result_id`). Reuse requires
@@ -267,10 +270,12 @@ Matching compares shared sample counts exactly. Only `n` and `n_rows`
 are aliases. Rows used, total rows, observations, participants and clusters
 can have different counts. When a supplied variable identifies a declared
 outcome, predictor or covariate, correction retains its source and column for
-later checks even without a method ID. Explicit method restrictions apply
-only when that method is identified. A model term such as an intercept does
-not require a predictor ID. Rows used cannot exceed total rows, including
-when the two counts come from different sides of a match.
+later checks even without a method ID. Populated covariate IDs for a declared
+external adjustment must match the declaration in order. Default publication
+tables retain supplied participant and repeated observation counts. Explicit
+method restrictions apply only when that method is identified. A model term
+such as an intercept does not require a predictor ID. Rows used cannot exceed
+total rows, including when the counts come from different sides of a match.
 
 Multiplicity results carry original family counts and an order-independent
 SHA-256 `family_digest` over the correction rows, including identifiers,

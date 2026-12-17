@@ -29,6 +29,7 @@ from research_platform.analysis.tabular_associations import (
     build_tabular_association_publication_tables,
     normalize_tabular_association_model_result_rows,
     plan_tabular_association_model_results,
+    plan_tabular_association_multiplicity,
     run_tabular_association_multiplicity,
     validate_tabular_association_model_result_rows,
 )
@@ -633,3 +634,63 @@ def test_model_results_source_and_import_have_no_forbidden_dependencies_or_speci
         text=True,
     )
     assert completed.returncode == 0, completed.stderr
+
+
+def test_external_result_requires_covariates_in_declared_order():
+    doc = _workflow_doc()
+    doc["sources"][0]["schema"]["columns"].append("adjustment-beta")
+    doc["covariates"].append({
+        "variable_id": "covariate-beta", "source_id": "source-alpha", "column_name": "adjustment-beta",
+    })
+    ids = ["covariate-beta", "covariate-alpha"]
+    columns = ["adjustment-beta", "covariate-alpha"]
+    doc["methods"][0]["covariate_ids"] = ids
+    row = _model_result_row(covariate_ids=ids, covariate_columns=columns)
+    result = run_tabular_association_multiplicity(doc, result_rows=[row])
+
+    assert result.valid and result.result_rows[0]["q_value"] == 0.02
+    assert result.result_rows[0]["covariate_ids"] == ids
+    assert result.result_rows[0]["covariate_columns"] == columns
+    for check in (plan_tabular_association_multiplicity, run_tabular_association_multiplicity):
+        for reversed_ids, field in ((ids[::-1], "covariate_ids"), (None, "covariate_columns")):
+            reversed_row = dict(row, covariate_ids=reversed_ids, covariate_columns=columns[::-1])
+            rejected = check(doc, result_rows=[reversed_row])
+            assert not rejected.valid
+            assert field in str(rejected.errors)
+            if check is run_tabular_association_multiplicity:
+                assert all(item["q_value"] is None for item in rejected.result_rows)
+
+
+@pytest.mark.parametrize("family_reference", ["method", "family"])
+def test_external_family_withholds_adjustment_when_a_declared_method_is_missing(family_reference):
+    doc = _workflow_doc()
+    first = doc["methods"][0]
+    doc["methods"].append(dict(first, method_id="method-beta"))
+    doc["families"][0]["method_ids"] = ["method-alpha", "method-beta"] if family_reference == "family" else []
+    if family_reference == "family":
+        for method in doc["methods"]:
+            del method["family_id"]
+
+    rows = [
+        _model_result_row(result_row_id="A", result_id="A", p_value=0.01),
+        _model_result_row(result_row_id="B", result_id="B", p_value=0.04),
+    ]
+    for check in (plan_tabular_association_multiplicity, run_tabular_association_multiplicity):
+        for policy in ("warn", "error"):
+            result = check(doc, result_rows=rows, p_value_policy=policy)
+            family = result.family_plan_rows[0]
+            assert result.valid == (policy == "warn")
+            assert not family["executable"] and family["code"] == "incomplete_family"
+            assert "method-beta" in str(family["warnings"] or family["errors"])
+            assert family["n_planned"] is family["n_matched"] is None
+            if check is run_tabular_association_multiplicity:
+                assert all(row["q_value"] is None and row["n_adjusted"] == 0 for row in result.result_rows)
+
+    rows[1]["method_id"] = "method-beta"
+    for ordered in (rows, rows[::-1]):
+        result = run_tabular_association_multiplicity(doc, result_rows=ordered)
+        assert result.valid and result.family_plan_rows[0]["code"] == "supplied_family_only"
+        assert result.family_plan_rows[0]["n_planned"] is result.family_plan_rows[0]["n_matched"] is None
+        expected = [0.02, 0.04] if ordered is rows else [0.04, 0.02]
+        assert [row["q_value"] for row in result.result_rows] == expected
+        assert all("supplied_family_only" in str(row["warnings"]) for row in result.result_rows)

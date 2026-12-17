@@ -1136,7 +1136,10 @@ Benjamini–Hochberg family in the call. An explicit correction of
 For Pearson, Spearman, partial correlation and regression, each bound
 method contributes every planned outcome–predictor pair. Omitted variable
 lists use all variables for that role. Supply method, outcome and predictor
-IDs and the declared adjustment IDs in order. A new row label cannot turn
+IDs and the declared adjustment IDs in order. The order binds each ID to
+its source and column for reproducible matching. Reordering equivalent
+model terms can leave an estimate unchanged, but the correction cannot
+establish equivalence from a list of names. A new row label cannot turn
 a duplicate pair into a different test. Compare `n_planned` and `n_matched`
 with the supplied count `n_family_total`, valid p-values and `n_adjusted`.
 A matched identity can still have a failed test. Missing, extra, ambiguous,
@@ -1145,10 +1148,14 @@ Define smaller families in advance using separate methods with the intended
 variable lists. Do not remove unfavorable tests after seeing their results.
 
 Where no pair plan is available, such as externally defined model terms,
-`supplied_family_only` warns that only the submitted results were checked.
-Verify the complete family independently. Keep these families separate
-from planned pairs. The usual Benjamini–Hochberg guarantee needs valid
-p-values and independence or suitable positive dependence. Recreate old
+supply at least one result identifying each method declared for the family.
+Several terms from one method still count as evidence for that one method.
+Supply any declared covariate IDs in their original order, with columns and
+sources in the same order. With every declared method represented,
+`supplied_family_only` warns that the complete hypothesis list still needs
+independent verification. Keep these families separate from planned pairs.
+The usual Benjamini–Hochberg guarantee needs valid p-values and independence
+or suitable positive dependence. Recreate old
 correction receipts from the raw results because the family digest now
 includes the planned count.
 
@@ -1215,8 +1222,13 @@ Equal p-values cannot identify a hypothesis.
 
 Supply sample counts as non-negative integers. Use `n` or its alias `n_rows`
 for the same count. Keep `n_used`, `n_total` and model observation, participant
-and cluster counts separate. Rows used cannot exceed total rows. Regenerate
-older corrections that predate these count checks. If the workflow declares
+and cluster counts separate. Default tables include `participant_count` and
+`repeated_observation_count` from the original rows beside the row counts.
+A zero repeat count means no known repeats. Missing counts stay blank in
+the display and null in machine rows. Invalid counts block publication. Keep both
+counts and warnings when selecting columns for repeated observations.
+Rows used cannot exceed total rows. Regenerate older corrections that predate
+these count checks. If the workflow declares
 any of a row’s covariates, declare the full list to preserve their order.
 If a variable conflicts with a method declaration, check the
 method and source definitions against the original analysis before rerunning.

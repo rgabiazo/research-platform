@@ -835,3 +835,47 @@ def test_publication_handoff_has_no_forbidden_imports_or_study_specific_constant
     for text in forbidden_production_text:
         assert text not in production_text
     assert re.search("sub-" + r"\d{3}", combined_text) is None
+
+
+@pytest.mark.parametrize("publish", PUBLISHERS)
+def test_publication_keeps_repeated_observation_diagnostics(publish):
+    workflow = _workflow(1)
+    workflow["duplicate_subject_policy"] = {"key_columns": ["id", "visit"]}
+    rows = [
+        {"id": f"person-{person}", "visit": visit, "y": person + visit, "x1": person}
+        for person in range(4) for visit in range(2)
+    ]
+    result = tabular_associations.run_tabular_association_correlations(workflow, source_rows_by_id={"s": rows})
+    source = result.result_rows[0]
+    assert source["participant_count"] == source["repeated_observation_count"] == 4
+    assert "repeated_observations" in str(source["warnings"])
+
+    legacy = {key: value for key, value in source.items()
+              if key not in ("participant_count", "repeated_observation_count")}
+    publication = publish([source, legacy])
+    assert publication.valid
+    for rows in (publication.association_table_rows, publication.association_machine_rows):
+        assert rows[0]["n_used"] == 8
+        assert rows[0]["participant_count"] == rows[0]["repeated_observation_count"] == 4
+        assert rows[1]["participant_count"] is rows[1]["repeated_observation_count"] is None
+        assert all("repeated_observations" in str(row["warnings"]) for row in rows)
+    display = publication.association_display_rows
+    assert display[0]["participant_count"] == display[0]["repeated_observation_count"] == "4"
+    assert display[1]["participant_count"] == display[1]["repeated_observation_count"] == ""
+
+
+@pytest.mark.parametrize("publish", PUBLISHERS)
+@pytest.mark.parametrize("corrected", [False, True])
+def test_publication_distinguishes_zero_missing_and_invalid_repeat_counts(publish, corrected):
+    row = _pairs()[0]
+    options = {}
+    if corrected:
+        options["multiplicity_rows"] = run_tabular_association_multiplicity(_workflow(1), result_rows=[row]).result_rows
+    for count in (None, 0):
+        result = publish([dict(row, repeated_observation_count=count)], **options)
+        assert result.valid
+        assert result.association_machine_rows[0]["repeated_observation_count"] == count
+        assert result.association_display_rows[0]["repeated_observation_count"] == ("" if count is None else "0")
+    for invalid in (-1, 2.5, "2.0000000000000001", True):
+        result = publish([dict(row, repeated_observation_count=invalid)], **options)
+        _assert_invalid(result, "invalid_association_identity")
