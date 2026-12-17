@@ -30,12 +30,10 @@ from .manual_crossnobis import (
     ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1,
     ManualCrossnobisRun,
     NOISE_NONPOSITIVE_POLICY_DROP_FEATURES,
-    NOISE_NONPOSITIVE_POLICY_DROP_PATTERN,
-    NOISE_NONPOSITIVE_POLICY_FILTER_NONPOSITIVE_FEATURES,
     NOISE_NONPOSITIVE_POLICY_STRICT,
-    SUPPORTED_NOISE_NONPOSITIVE_POLICIES,
+    _compute_manual_diagonal,
+    _normalize_noise_nonpositive_policy,
     _validated_warn_dropped_feature_fraction,
-    compute_manual_diagonal_crossnobis_v1,
 )
 from .row_preparation import (
     MvpaPatternRowPreparationQcRow,
@@ -236,7 +234,7 @@ def compute_mvpa_distances_from_prepared_groups(
         raise ValueError("rsatoolbox requires balanced CV units.")
     selected_pairs = _validated_condition_pairs(condition_pairs)
     thresholds = _validated_threshold_sweeps(threshold_sweeps)
-    resolved_noise_policy = _validated_noise_nonpositive_policy(noise_nonpositive_policy)
+    resolved_noise_policy = _normalize_noise_nonpositive_policy(noise_nonpositive_policy)
     resolved_min_retained_features = _count(min_retained_features, field_name="min_retained_features", minimum=1)
     if engine_name == ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1:
         resolved_min_retained_features = _manual_min_valid_voxels(
@@ -742,7 +740,7 @@ def _compute_manual_diagonal_group_distances(
                 )
                 for label in labels
             ]
-            result = compute_manual_diagonal_crossnobis_v1(
+            result = _compute_manual_diagonal(
                 manual_runs,
                 min_events=min_events,
                 min_valid_voxels=min_retained_features,
@@ -819,6 +817,7 @@ def _compute_manual_diagonal_group_distances(
                 observation_count=len(support.rows),
                 context={
                     "estimator": ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1,
+                    "cv_unit": group.cv_unit,
                     "feature_count": result.n_voxels_used,
                     "n_voxels_raw": result.n_voxels_raw,
                     "n_voxels_used": result.n_voxels_used,
@@ -1083,7 +1082,7 @@ def _distance_row_from_estimate(
     group: PreparedMvpaPatternGroup,
     support: _PairSupport,
 ) -> PreparedMvpaDistanceRow:
-    context = {**estimate.context, **support.context()}
+    context = {**estimate.context, "cv_unit": group.cv_unit, **support.context()}
     if estimate.normalization_method == NOISE_NORMALIZATION_DIAGONAL:
         context["noise_pool_observation_count"] = len(group.rows)
     return PreparedMvpaDistanceRow(
@@ -1326,21 +1325,6 @@ def _optional_dependency_from_message(message: str) -> str | None:
         if f"'{dependency}'" in message:
             return dependency
     return None
-
-
-def _validated_noise_nonpositive_policy(policy: str) -> str:
-    normalized = str(policy).strip().lower()
-    if normalized in {"", NOISE_NONPOSITIVE_POLICY_STRICT, "fail", NOISE_NONPOSITIVE_POLICY_DROP_PATTERN}:
-        return NOISE_NONPOSITIVE_POLICY_STRICT
-    if normalized in {
-        NOISE_NONPOSITIVE_POLICY_DROP_FEATURES,
-        NOISE_NONPOSITIVE_POLICY_FILTER_NONPOSITIVE_FEATURES,
-    }:
-        return NOISE_NONPOSITIVE_POLICY_DROP_FEATURES
-    raise ValueError(
-        "noise_nonpositive_policy must be one of: "
-        f"{', '.join(sorted(SUPPORTED_NOISE_NONPOSITIVE_POLICIES))}."
-    )
 
 
 def _manual_min_valid_voxels(noise_nonpositive_policy: str, *, min_retained_features: int) -> int:

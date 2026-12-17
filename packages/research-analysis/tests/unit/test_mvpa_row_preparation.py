@@ -73,6 +73,18 @@ def test_cv_unit_run_derives_fold_labels_from_run_id() -> None:
     assert prepared.cv_label == "run-actual"
 
 
+@pytest.mark.parametrize("unit,prefix", [("run", "run-"), ("session", "ses-"), ("subject", "sub-")])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_typed_cv_rejects_aliases_in_the_selected_column(unit, prefix, explicit) -> None:
+    column = "fold" if explicit else f"{unit}_id"
+    for label in (prefix + "01", prefix, prefix * 2 + "02", prefix + "0 2"):
+        result = prepare_mvpa_pattern_row_groups(
+            [_row(**{column: "01"}), _row(**{column: label})],
+            cv_unit=unit, group_by=(), cv_label_column=column if explicit else None,
+        )
+        assert not result.groups and "invalid_cv_labels" in _codes(result)
+
+
 def test_default_cv_label_derivation_ignores_unrequested_canonical_column() -> None:
     result = prepare_mvpa_pattern_row_groups(
         [_row(run_id="run-existing", cross_validation_label="fold-canonical")],

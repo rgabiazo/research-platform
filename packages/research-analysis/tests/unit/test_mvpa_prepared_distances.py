@@ -22,6 +22,7 @@ from research_platform.analysis.mvpa import (
     PreparedMvpaPatternRow,
     compute_mvpa_distances_from_prepared_groups,
     prepare_mvpa_pattern_row_groups,
+    rdm_long_rows_from_estimates,
 )
 
 
@@ -408,6 +409,41 @@ def test_valid_diagonal_crossnobis_uses_mean_prepared_noise_variances() -> None:
     assert provenance["diagonal_noise_groups_failed"] == 0
     assert provenance["output_written"] is False
     assert provenance["rsatoolbox_adapter_used"] is False
+
+
+@pytest.mark.parametrize("engine", ["native_reference", ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1])
+@pytest.mark.parametrize("unit,other,valid", [
+    ("run", "run-01", False), ("session", "ses-01", False), ("subject", "sub-01", False),
+    ("run", "run-1", True), ("session", "ses-1", True), ("custom", "run-01", True),
+])
+def test_typed_cv_revalidated_before_pair_estimation(engine, unit, other, valid) -> None:
+    rows = [
+        _diagonal_row(condition, label, features, index=i, noise_values=[1, 1])
+        for i, (condition, label, features) in enumerate([
+            ("a", "01", [1, -1]), ("b", "01", [0, 0]),
+            ("a", other, [-1, 1]), ("b", other, [0, 0]),
+        ])
+    ]
+    group = replace(_group(rows, voxel_index_hash="hash-a"), cv_unit=unit,
+                    rows=[replace(row, cv_unit=unit) for row in rows])
+    result = compute_mvpa_distances_from_prepared_groups(
+        [group], engine_name=engine, noise_normalization_method=NOISE_NORMALIZATION_DIAGONAL,
+    )
+    if not valid:
+        assert not result.distances and "invalid_cv_labels" in _codes(result)
+        return
+    assert not result.errors
+    pair, = result.distances
+    # Native sums products. Manual averages products of centered differences.
+    assert pair.distance == (-2 if engine == "native_reference" else -1)
+    assert pair.cv_unit_count == 2
+    assert pair.context["cv_unit"] == unit and pair.context["cv_labels"] == ("01", other)
+    estimate = DistanceEstimate(
+        pair.condition_id_a, pair.condition_id_b, pair.distance, pair.metric,
+        engine_name=pair.engine_name, normalization_method=pair.normalization_method,
+        cv_unit_count=pair.cv_unit_count, context=pair.context,
+    )
+    assert rdm_long_rows_from_estimates([estimate])[0]["cv_labels"] == ("01", other)
 
 
 def test_manual_diagonal_engine_uses_run_pair_dot_per_valid_voxel() -> None:

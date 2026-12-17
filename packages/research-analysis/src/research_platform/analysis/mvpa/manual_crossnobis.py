@@ -11,6 +11,7 @@ from typing import Any
 
 from .._numeric import integer_weights
 from ._distance import _PreparedMean, distance_ratio, pairwise_sum
+from ._identifiers import cv_identities
 from .contracts import _count, _float_tuple, _non_empty_label, _ordered_tuple, _real_number
 
 
@@ -158,13 +159,25 @@ def compute_manual_diagonal_crossnobis_v1(
     """
 
     run_rows = _ordered_tuple(runs, field_name="runs")
-    run_ids: set[str] = set()
-    for run in run_rows:
-        if not isinstance(run, ManualCrossnobisRun):
-            raise ValueError("runs must contain ManualCrossnobisRun values.")
-        if run.run_id in run_ids:
-            raise ValueError(f"run_id must be unique across all runs: {run.run_id!r}.")
-        run_ids.add(run.run_id)
+    if any(not isinstance(run, ManualCrossnobisRun) for run in run_rows):
+        raise ValueError("runs must contain ManualCrossnobisRun values.")
+    cv_identities([run.run_id for run in run_rows], "run", field_name="run_id")
+    return _compute_manual_diagonal(
+        run_rows, min_events=min_events, min_valid_voxels=min_valid_voxels,
+        noise_nonpositive_policy=noise_nonpositive_policy,
+        warn_dropped_feature_fraction=warn_dropped_feature_fraction,
+    )
+
+
+def _compute_manual_diagonal(
+    run_rows: Sequence[ManualCrossnobisRun],
+    *,
+    min_events: int | None,
+    min_valid_voxels: int,
+    noise_nonpositive_policy: str,
+    warn_dropped_feature_fraction: float,
+) -> ManualCrossnobisResult:
+    """Calculate after the caller verifies the identities of its runs or prepared folds."""
     if min_events is not None:
         min_events = _count(min_events, field_name="min_events")
     # Spatial centering leaves no contrast when only one feature remains.

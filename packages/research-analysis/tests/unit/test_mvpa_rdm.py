@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import math
 
 import pytest
 
@@ -144,6 +145,25 @@ def test_long_rdm_retains_context_only_unit_count_for_custom_engine() -> None:
     assert rdm_long_rows_from_estimates([estimate])[0]["cv_unit_count"] == 3
 
 
+@pytest.mark.parametrize("render", [rdm_long_rows_from_estimates, rdm_wide_rows_from_estimates])
+def test_typed_cv_checks_entity_membership_and_shared_units(render) -> None:
+    estimate = _estimate("a", "b", -1)
+    for context in (
+        {"cv_unit": "session", "cv_labels": ["01", "ses-01"]},
+        {"cv_unit": "run", "cv_labels": ["01", "02"], "excluded_cv_labels": ["run-01"]},
+        {"cv_unit": "subject", "excluded_cv_labels": ["01", "sub-01"]},
+        {"cv_unit": "session", "cv_labels": ["ses-ses-01", "02"]},
+        {"cv_unit": "unknown"}, {"cv_unit": None},
+    ):
+        with pytest.raises(ValueError):
+            render([replace(estimate, context=context)])
+    session = replace(_estimate("a", "c", 3), context={"cv_unit": "session"})
+    with pytest.raises(ValueError, match="cv_unit"):
+        render([session, replace(estimate, context={"cv_unit": "run"})])
+    render([session, estimate])
+    render([replace(estimate, context={"cv_labels": ["01", "run-01"]})])
+
+
 def test_manual_rdm_accepts_two_retained_features() -> None:
     engine = "manual_diagonal_crossnobis_v1"
     estimate = DistanceEstimate(
@@ -151,3 +171,52 @@ def test_manual_rdm_accepts_two_retained_features() -> None:
         context={"estimator": engine, "original_feature_count": 5, "dropped_feature_count": 3},
     )
     assert rdm_wide_rows_from_estimates([estimate])[0]["b"] == -1
+
+
+def _manual_estimate(details, *, units=2, **context):
+    return DistanceEstimate(
+        "a", "b", -1, "crossnobis", engine_name="manual_diagonal_crossnobis_v1",
+        normalization_method="diagonal", cv_unit_count=units,
+        context={"run_pair_details": details, **context},
+    )
+
+
+@pytest.mark.parametrize("render", [rdm_long_rows_from_estimates, rdm_wide_rows_from_estimates])
+def test_run_pair_details_match_the_declared_units(render) -> None:
+    pair = {"run_id_i": "ses-03", "run_id_j": "04"}
+    estimate = _manual_estimate([pair], cv_unit="session", valid_runs=["03", "ses-04"])
+    render([estimate])
+    for invalid in (
+        _manual_estimate([dict(pair, run_id_j="03")], cv_unit="session"),
+        _manual_estimate([pair], cv_unit="session", cv_labels=["03", "05"]),
+        _manual_estimate([pair], cv_unit="session", excluded_cv_labels=["ses-04"]),
+        _manual_estimate([pair], n_valid_runs=4),
+        _manual_estimate([pair], units=10**100),
+        _manual_estimate([{"run_id_i": "run-01", "run_id_j": "01"}]),
+        _manual_estimate([pair, {"run_id_i": "04", "run_id_j": "03"}], cv_unit="session"),
+        _manual_estimate([pair, dict(pair, run_id_j="05")], units=None),
+        _manual_estimate([]), _manual_estimate(None), _manual_estimate([{}]), _manual_estimate([1]),
+    ):
+        with pytest.raises(ValueError):
+            render([invalid])
+    render([_manual_estimate([dict(pair, run_id_j="03")], cv_unit="custom")])
+    render([replace(_estimate("a", "b", 2), context={"run_pair_details": "third-party"})])
+
+
+def test_run_pair_details_reconcile_width_and_independent_rounding() -> None:
+    pair = {"run_id_i": "1", "run_id_j": "2", "dot_product": 0.3, "distance": 0.1}
+    assert pair["dot_product"] / 3 != pair["distance"]
+    step = math.ulp(0)
+    for details in (pair, dict(pair, dot_product=-0.3, distance=-0.1),
+                    dict(pair, dot_product=7 * step, distance=2 * step),
+                    # A dot of 4.5 steps and its third both round to even.
+                    dict(pair, dot_product=4 * step, distance=2 * step)):
+        rdm_long_rows_from_estimates([_manual_estimate([details], feature_count=3)])
+    for change in (
+        {"n_voxels_used": 2}, {"n_voxels_used": True}, {"distance": False},
+        {"dot_product": math.inf}, {"distance": math.nan}, {"distance": "1e-500"},
+        {"dot_product": 0.5}, {"distance": -0.1}, {"distance": math.nextafter(0.1, math.inf)},
+        {"dot_product": step, "distance": 0}, {"dot_product": 7 * step, "distance": 3 * step},
+    ):
+        with pytest.raises(ValueError):
+            rdm_long_rows_from_estimates([_manual_estimate([{**pair, **change}], feature_count=3)])

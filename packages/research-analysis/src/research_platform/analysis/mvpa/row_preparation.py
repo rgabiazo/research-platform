@@ -8,6 +8,7 @@ import json
 import math
 from typing import Any
 
+from ._identifiers import SUPPORTED_MVPA_ROW_PREPARATION_CV_UNITS, cv_identities, validated_cv_unit
 from .contracts import _count, _float_tuple, _non_empty_label, _ordered_tuple, _unique_labels
 
 
@@ -21,8 +22,6 @@ DEFAULT_MVPA_PATTERN_GROUP_BY = (
     "roi_source_name",
     "roi_label",
 )
-SUPPORTED_MVPA_ROW_PREPARATION_CV_UNITS = frozenset({"run", "session", "subject", "custom"})
-
 _CV_LABEL_COLUMNS = {
     "run": "run_id",
     "session": "session_id",
@@ -202,7 +201,7 @@ def prepare_mvpa_pattern_row_groups(
     the historical column selected by ``cv_unit``.
     """
 
-    resolved_cv_unit = _validated_cv_unit(cv_unit)
+    resolved_cv_unit = validated_cv_unit(cv_unit)
     resolved_cv_label_column = (
         _CV_LABEL_COLUMNS[resolved_cv_unit]
         if cv_label_column is None
@@ -460,7 +459,7 @@ def _group_consistency_qc(group: PreparedMvpaPatternGroup) -> tuple[MvpaPatternR
         _prepared_labels(group.group_by, field_name="group_by", allow_empty=True)
         if set(group.group_by) != set(group.group_key):
             raise ValueError("group_by must match the group key columns.")
-        _validated_cv_unit(group.cv_unit)
+        validated_cv_unit(group.cv_unit)
         _count(group.feature_count, field_name="feature_count", minimum=1)
         for row in rows:
             if not isinstance(row, PreparedMvpaPatternRow):
@@ -493,6 +492,7 @@ def _group_consistency_qc(group: PreparedMvpaPatternGroup) -> tuple[MvpaPatternR
 
     try:
         _prepared_labels(group.cv_labels, field_name="cv_labels")
+        cv_identities(group.cv_labels, group.cv_unit, field_name="cv_labels")
         if set(group.cv_labels) != {row.cv_label for row in rows}:
             raise ValueError("cv_labels must match the observed CV labels.")
     except ValueError as exc:
@@ -753,14 +753,6 @@ def _prepared_labels(values: Sequence[str], *, field_name: str, allow_empty: boo
     if any(str(label) != label for label in labels):
         raise ValueError(f"{field_name} must retain their values when converted to text.")
     return labels
-
-
-def _validated_cv_unit(value: object) -> str:
-    cv_unit = _prepared_label(value, field_name="cv_unit")
-    if cv_unit not in SUPPORTED_MVPA_ROW_PREPARATION_CV_UNITS:
-        supported = ", ".join(sorted(SUPPORTED_MVPA_ROW_PREPARATION_CV_UNITS))
-        raise ValueError(f"Unsupported cv_unit {cv_unit!r}. Use one of: {supported}.")
-    return cv_unit
 
 
 def _resolved_group_by(group_by: Sequence[str] | None, *, present_columns: set[str]) -> tuple[str, ...]:

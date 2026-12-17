@@ -49,6 +49,17 @@ def test_opposing_runs_have_negative_distance_and_cannot_share_an_id() -> None:
         compute_manual_diagonal_crossnobis_v1([first, _run("1", [0, 2])])
 
 
+def test_typed_cv_manual_checks_run_aliases_before_exclusions() -> None:
+    first = _run("01", [2, 0])
+    with pytest.raises(ValueError, match="run_id"):
+        compute_manual_diagonal_crossnobis_v1([first, _run("run-01", [0, 2])])
+    for invalid in ("run-01", "run-", "run-run-2", "run- 2"):
+        with pytest.raises(ValueError, match="run_id"):
+            compute_manual_diagonal_crossnobis_v1([first, _run(invalid, [0, 2], excluded=True)])
+    result = compute_manual_diagonal_crossnobis_v1([first, _run("run-1", [0, 2])])
+    assert result.valid_runs == ("01", "run-1") and result.crossnobis == -1
+
+
 @pytest.mark.parametrize("duplicate", [_run("1", [1], excluded=True), _run("1", [1, 0], events_a=None)])
 def test_duplicate_runs_fail_before_width_checks_or_exclusions(duplicate) -> None:
     with pytest.raises(ValueError, match="run_id"):

@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from typing import Any
 
-from ._participants import check_manual_method, check_pair_support, original_feature_count
+from ._participants import check_manual_method, check_pair_support
 from .contracts import (
     METRIC_CORRELATION,
     METRIC_CROSSNOBIS,
@@ -109,14 +109,10 @@ def _validated_estimates(
         manual = check_manual_method(context, item.engine_name, item.metric, item.normalization_method)
         evidence = {
             "metric": item.metric, "engine_name": item.engine_name, "normalization_method": item.normalization_method,
-            "original_feature_count": original_feature_count(context, manual=manual),
         }
         for key in ("feature_space_id", "voxel_index_hash", "voxel_order", "roi_definition_id"):
             if key in context:
                 evidence[key] = _non_empty_label(context[key], field_name=key)
-        for key, value in evidence.items():
-            if value is not None and common.setdefault(key, value) != value:
-                raise ValueError(f"All RDM estimates must share the same {key}.")
 
         units = item.cv_unit_count
         if "cv_unit_count" in context:
@@ -127,11 +123,14 @@ def _validated_estimates(
         observations = None
         if "observation_count" in context:
             observations = _count(context["observation_count"], field_name="observation_count")
-        check_pair_support(
+        evidence["cv_unit"], evidence["original_feature_count"] = check_pair_support(
             context, endpoints=(a, b), units=units, observations=observations,
             manual=manual,
             crossnobis=item.metric == METRIC_CROSSNOBIS and a != b,
         )
+        for key, value in evidence.items():
+            if value is not None and common.setdefault(key, value) != value:
+                raise ValueError(f"All RDM estimates must share the same {key}.")
 
     order = _unique_labels(tuple(observed) if condition_order is None else condition_order, field_name="condition_order")
     missing = observed.keys() - set(order)

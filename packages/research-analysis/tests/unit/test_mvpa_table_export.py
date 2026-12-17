@@ -638,6 +638,9 @@ def test_table_validates_metric_and_exact_counts_and_exports_audit_values(tmp_pa
     {"feature_count": 1}, {"normalization_method": "identity"},
     {"context": '{"n_voxels_used":100}'}, {"context": '{"valid_runs":["01","02"]}'},
     {"context": '{"valid_runs":["01","run-01","03"]}'}, {"context": '{"valid_runs":["01","02",null]}'},
+    {"context": '{"cv_unit":"session","valid_runs":["1","ses-1","3"]}'},
+    {"context": '{"cv_unit":"subject","cv_labels":["1","2","3"],"invalid_runs":["sub-1"]}'},
+    {"context": '{"run_pair_details":[{"run":"a"}]}'},
     {"mvpa_set": "other"}, {"mvpa_set": "other", "group_key": '{"mvpa_set":"other"}'},
     {"group_key": '{"subject_id":"wrong","subject_id":"2"}'},
     {"group_key": '{"participant_id":"sub-1"}'}, {"group_key": '{"session_id":"02"}'},
@@ -671,7 +674,10 @@ def test_custom_condition_pair_accepts_reversal_and_equivalent_group_key(tmp_pat
         {"subject_id": "1", "condition_pair_id": "custom", "run_id": "run-01",
          "context": json.dumps({"feature_count": 12, "observation_count": 6,
                                 "valid_runs": ["01", "02", "03"], "n_voxels_used": 12,
-                                "original_feature_count": 500, "run_pair_details": [{"run": "a"}]})},
+                                "original_feature_count": 500, "run_pair_details": [
+                                    {"run_id_i": a, "run_id_j": b, "n_voxels_used": 12}
+                                    for a, b in (("01", "02"), ("02", "03"), ("03", "01"))
+                                ]})},
         {"subject_id": "sub-2", "condition_id_a": "item", "condition_id_b": "pair",
          "condition_pair_id": "custom", "run_id": "01",
          "group_key": json.dumps({"subject_id": "2", "session_id": "01", "task_id": "task-memory",

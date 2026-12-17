@@ -838,6 +838,58 @@ def test_rdm_checks_prepared_pair_evidence(tmp_path: Path, change: dict) -> None
     assert result["valid"] is (not change), result["errors"]
 
 
+@pytest.mark.parametrize("unit,context,valid", [
+    ("run", {"cv_labels": ["1", "run-1", "3"]}, False),
+    ("session", {"cv_unit": "run"}, False),
+    ("subject", {"cv_labels": ["1", "2", "3"], "excluded_cv_labels": ["sub-2"]}, False),
+    ("run", {"cv_unit": "run", "cv_labels": ["1", "run-01", "3"]}, True),
+    ("custom", {"cv_labels": ["1", "run-1", "3"]}, True),
+])
+def test_typed_cv_in_rdm_distance_tables(tmp_path: Path, unit, context, valid) -> None:
+    rows = _rows_for_two_condition()[:4]
+    for row in rows:
+        row.update(cv_unit=unit, context=json.dumps(context), engine_name="native_reference")
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id", "crossnobis",
+        "engine_name", "cv_unit_count", "cv_unit", "context",
+    ])
+    result = _plan(tmp_path, _two_condition_rdm())
+    assert result["valid"] is valid, result["errors"]
+
+
+@pytest.mark.parametrize("column", ["cv_labels", "valid_runs", "invalid_runs", "excluded_cv_labels",
+                                    "sigma_pooling_source_runs", "run_pair_details", "observation_counts",
+                                    "n_valid_runs"])
+def test_rdm_requires_context_for_flat_support(tmp_path: Path, column: str) -> None:
+    rows = _rows_for_two_condition()[:4]
+    rows[0].update(cv_unit="session", **{column: "2" if column == "n_valid_runs" else '["1","ses-1"]'})
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id", "crossnobis",
+        "cv_unit", column,
+    ])
+    result = _plan(tmp_path, _two_condition_rdm())
+    assert not result["valid"] and column in str(result["errors"]) and "context" in str(result["errors"])
+
+
+@pytest.mark.parametrize("change", [{}, {"run_id_j": "03"}, {"n_voxels_used": 9}, {"distance": 0.5}])
+def test_rdm_checks_manual_run_pair_details(tmp_path: Path, change: dict) -> None:
+    pairs = [
+        dict(run_id_i=left, run_id_j=right, n_voxels_used=10, dot_product=-1, distance=-0.1)
+        for left, right in (("ses-03", "04"), ("04", "05"), ("05", "03"))
+    ]
+    pairs[0].update(change)
+    context = {"cv_unit": "session", "n_valid_runs": 3, "run_pair_details": pairs}
+    rows = _rows_for_two_condition()[:4]
+    for row in rows:
+        row.update(engine_name="manual_diagonal_crossnobis_v1", context=json.dumps(context), crossnobis=-0.1)
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id", "crossnobis",
+        "engine_name", "context", "feature_count", "cv_unit_count",
+    ])
+    result = _plan(tmp_path, _two_condition_rdm())
+    assert result["valid"] is (not change), result["errors"]
+
+
 def test_rdm_requires_flat_endpoints_with_condition_counts(tmp_path: Path) -> None:
     rows = _rows_for_two_condition()[:4]
     for row in rows:

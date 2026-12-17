@@ -902,9 +902,24 @@ least one feature, two cross-validation units and four total observations.
 The observation count must be at least twice the cross-validation unit
 count.
 
-Keep the prepared JSON `context` when available. Supplied `cv_labels` and
-`pattern_ids` must be distinct within each list, match their respective
-unit and observation counts and exclude omitted labels and patterns.
+Keep the prepared JSON `context` when available. Its `cv_unit` identifies
+the fold type. A matching TSV column, if supplied, must agree. For
+`run`, `session` and `subject`, the optional `run-`, `ses-` and `sub-`
+prefixes do not distinguish units. For example, `01` and `run-01` identify
+one run, distinct from `1`. Reserve `custom` for genuinely custom
+folds whose labels are compared literally.
+Older distances without a declared type use run identity for manual
+estimates and literal labels otherwise. If aliases may have inflated
+support, give all observations from the same acquisition one consistent
+source label and recompute the distances. Check independence against
+the study design.
+
+In participant distance TSVs, put membership lists, `observation_counts`,
+`n_valid_runs` and `run_pair_details` inside the JSON `context`. Remove
+flat columns for these fields. Use `cv_unit_count` for the flat unit count.
+Supplied `cv_labels` and `pattern_ids` must be distinct within each list,
+match their respective unit and observation counts and exclude omitted
+labels and patterns.
 When supplying `observation_counts`, retain both `condition_id_a` and
 `condition_id_b` as table columns. The two keys must match these endpoints.
 Their counts must sum to the total and each must be at least the number
@@ -915,11 +930,20 @@ For manual diagonal estimates, retain `engine_name=manual_diagonal_crossnobis_v1
 Any `estimator` in the JSON context must agree with that engine.
 The manual method uses crossnobis with diagonal normalization and requires
 at least two retained features. The `valid_runs`, `sigma_pooling_source_runs`
-and `cv_labels` lists must identify the same runs when supplied. Omit excluded
-and invalid runs from those lists. The optional `run-` prefix does not
-distinguish two runs. Check that `n_voxels_used` and `retained_feature_count`
-match the feature count and that adding `dropped_feature_count` recovers
-`original_feature_count`.
+and `cv_labels` lists must identify the same contributing units when
+supplied, even for a different declared fold type. Omit excluded and
+invalid units from those lists. Check that `n_voxels_used` and
+`retained_feature_count` match the feature count and that adding
+`dropped_feature_count` recovers `original_feature_count`.
+
+If supplied, manual `run_pair_details` must list each unordered pair of
+contributing units once using `run_id_i` and `run_id_j`. These IDs follow
+the declared fold type. The units must agree with any supplied membership
+lists and counts, including `n_valid_runs`. Each `n_voxels_used` must agree
+with the retained width. When both values and the width are available,
+the reader checks that `distance` equals `dot_product` divided by the
+width, allowing independent binary64 rounding. Rounded pair reports
+cannot reliably reconstruct the aggregate distance.
 
 Each ROI, phase pool, figure category or RDM pair needs at least two
 participants and one finite value per person after any declared averaging.

@@ -477,10 +477,12 @@ pattern IDs. The native engine averages them within that cell. Remove
 accidental copies before assigning IDs.
 
 Use nonblank text without surrounding whitespace for labels and feature
-names. Convert numeric IDs to consistent text upstream. Choose one spelling
-per independent unit since `"1"` and `"01"` are distinct. For manual diagonal
-crossnobis, supply one `ManualCrossnobisRun` per run with a unique `run_id`,
-including excluded runs. Verify independence from the study design.
+names. Convert numeric IDs to consistent text upstream. In a generic
+`PatternDataset`, each observation's `cv_unit` is a literal fold label.
+For manual diagonal crossnobis, supply one `ManualCrossnobisRun` per run
+with a unique `run_id`, including excluded runs. Here `"run-01"` and
+`"01"` identify the same run, distinct from `"1"`. Verify independence
+from the study design.
 
 When overriding `DistanceRequest` defaults, pass `CrossValidationSpec` and
 `NoiseNormalization` objects. By default each CV unit needs all conditions.
@@ -519,13 +521,20 @@ positive finite variances in each eligible run.
 
 Pass `DistanceEstimate` values to `rdm_long_rows_from_estimates` or
 `rdm_wide_rows_from_estimates`. Use one metric, engine, normalization and
-original feature space per matrix. Supplied feature widths refer to the
-retained features. For pair-specific masks, give the original width in
+original feature space per matrix. Supplied `context["cv_unit"]` types
+must agree across the matrix. Without a type, manual estimates use run
+identity and other estimates compare fold labels literally.
+Supplied feature widths refer to the retained features. For pair-specific
+masks, give the original width in
 `original_feature_count` or include the dropped count with the retained
 width. Keep the original estimates to inspect each mask.
 The `manual_diagonal_crossnobis_v1` engine requires crossnobis, diagonal
 normalization and at least two retained features. A supplied manual
-`estimator` in the context must match `engine_name`.
+`estimator` in the context must match `engine_name`. Optional
+`run_pair_details` must cover every unordered pair of contributing
+units once. Keep both `run_id_i` and `run_id_j` in each record.
+See the [MVPA guide](../../docs/mvpa-crossnobis.md) for TSV evidence
+and rounding checks.
 
 Supply at most one estimate per unordered pair. Crossnobis can be negative.
 A supplied CV count needs at least two units for each crossnobis pair.
@@ -547,6 +556,16 @@ Convert numeric identifiers to text. For string enums whose printed name
 differs from their text, pass the underlying `.value`. Omit `pattern_id`
 to generate one from the source row index. A supplied ID must be valid
 and unique within its group, including alongside generated IDs.
+
+Set `cv_unit` to `run` (default), `session`, `subject` or `custom`.
+These read labels from `run_id`, `session_id`, `subject_id` and
+`cv_unit`, respectively. Setting `cv_label_column` changes only the
+source column. Run, session and subject labels allow one optional
+`run-`, `ses-` or `sub-` prefix respectively. Use one spelling per unit
+within each group, without whitespace. Mixing `ses-01` and `01` fails
+session QC. Repeated rows may share the same label. Custom labels
+are literal. Pair context records the type in `cv_unit` and preserves
+the contributing labels in `cv_labels`.
 
 Omitting `usable` includes the row. Supply a boolean or case-insensitive
 text (`true`/`false`, `yes`/`no`, `y`/`n` or `1`/`0`). False excludes
