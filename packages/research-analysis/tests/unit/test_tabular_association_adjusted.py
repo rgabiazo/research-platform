@@ -510,6 +510,27 @@ def test_nonfinite_invalid_and_bool_numeric_counts_are_reported_without_raw_nonf
     json.dumps(payload, sort_keys=True, allow_nan=False)
 
 
+@pytest.mark.parametrize("xs, ys, expected", [
+    ([1e-300, -1e-300, 0, 0], [-1, 1, 0, 0], -1),
+    ([1, -1, 0, 0], [1e-300, -1e-300, 1e308, -1e308], "correlation_not_representable"),
+    ([1e308, 1e308, 0, 0], [-1, 1, 0, 0], "invalid_residuals"),
+])
+def test_partial_correlation_binary64_limits(xs, ys, expected):
+    rows = [{"participant-id": i, "outcome-alpha": x, "predictor-alpha": y, "covariate-alpha": i // 2}
+            for i, (x, y) in enumerate(zip(xs, ys, strict=True))]
+    result = run_tabular_association_adjusted(
+        _workflow_doc(methods=_methods()[:1]), source_rows_by_id={"source-alpha": rows},
+    )
+    row, qc = result.result_rows[0], result.computation_qc_rows[0]
+    assert row["n_used"] == qc["n_used"] == 4
+    if isinstance(expected, str):
+        assert row["status"] == "error" and row["statistic_value"] is None
+        assert qc["code"] == expected
+    else:
+        assert result.valid and row["statistic_value"] == expected
+    json.dumps(result.to_dict(), allow_nan=False)
+
+
 def test_partial_failure_modes_cover_too_few_singular_and_zero_residual_variance() -> None:
     methods = [_methods()[0]]
     too_few_payload = run_tabular_association_adjusted(

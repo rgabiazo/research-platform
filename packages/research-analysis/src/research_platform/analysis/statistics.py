@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from decimal import Decimal
 from fractions import Fraction
 from itertools import zip_longest
 import math
@@ -12,7 +11,7 @@ from statistics import mean, stdev
 from typing import Any
 
 from ._identity import _CANONICAL
-from ._numeric import pearson as _pearson
+from ._numeric import average_ranks as _average_ranks, pearson as _pearson
 from ._statistics import MIGRATION, REPEATED, ROLES, complete_rows, named_rows, number, positions, settings
 from ._tabular import _table_records
 
@@ -128,7 +127,8 @@ def _report(
         if len(xs) < 2:
             raise ValueError("Correlation requires at least two complete numeric pairs.")
         if rank:
-            xs, ys = _ranks(xs), _ranks(ys)
+            xs = _average_ranks(xs)[0]
+            ys = _average_ranks(ys)[0]
         r = _pearson(xs, ys)
         if not -1 <= r <= 1:
             raise ValueError("Correlation outside [-1, 1]. Check the input scale.")
@@ -206,21 +206,6 @@ def _summary(values: list[float]) -> dict[str, float | int | None]:
 
 def _mean(values: list[float]) -> float:
     return sum(values) / len(values)
-
-
-def _ranks(values: list[Decimal]) -> list[float]:
-    indexed = sorted((value, index) for index, value in enumerate(values))
-    ranks = [0.0] * len(values)
-    position = 0
-    while position < len(indexed):
-        end = position
-        while end + 1 < len(indexed) and indexed[end + 1][0] == indexed[position][0]:
-            end += 1
-        rank = (position + end + 2) / 2.0
-        for _, original_index in indexed[position : end + 1]:
-            ranks[original_index] = rank
-        position = end + 1
-    return ranks
 
 
 def _least_squares(matrix: list[list[float]], targets: list[float]) -> list[float]:

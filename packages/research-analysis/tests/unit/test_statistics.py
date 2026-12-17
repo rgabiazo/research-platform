@@ -90,6 +90,18 @@ def test_pearson_direct_and_cli(tmp_path, capsys, xs, ys, expected):
 
 
 @pytest.mark.parametrize("sign", [-1, 1])
+def test_spearman_direct_and_cli_perfect_decimal_order(tmp_path, sign):
+    rows = [{"x": str(2**53 + i), "y": str(sign * i)} for i in range(17)]
+    report = stats.correlation_report(rows, x_column="x", y_column="y", method="spearman")
+    assert report["n"] == 17 and report["r"] == sign
+    table, output = tmp_path / "input.tsv", tmp_path / "result.json"
+    table.write_text("x\ty\n" + "".join(f"{row['x']}\t{row['y']}\n" for row in rows))
+    assert main(["stats", "correlation", "--method=spearman", "--x=x", "--y=y",
+                 "--table", str(table), "--output", str(output)]) == 0
+    assert json.loads(output.read_text()) == {**report, "table": str(table)}
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
 def test_pearson_rounds_once_near_normal_and_subnormal_midpoints(sign):
     # The last pair moves the correlation just above or below a rounding midpoint.
     u = math.ulp(0.0)

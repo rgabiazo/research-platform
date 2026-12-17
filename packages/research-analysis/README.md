@@ -92,9 +92,10 @@ pairs with both variables varying. All selected nonblank numeric cells must
 convert to finite binary64 values without rounding a nonzero input to zero.
 Distinct inputs can round to the same float before calculation, especially
 at large offsets. Spearman ranks use the original decimal values and average
-ties. A nonzero correlation too small to represent raises an error. Extreme
-scales can affect ANOVA and least squares. Nearly dependent predictors can
-also make least squares estimates unstable. See the
+ties. For Python floats, ranking uses the shortest round-trip decimal spelling.
+It cannot recover precision lost before input. A nonzero correlation that would
+round to zero raises an error. Extreme scales can affect ANOVA and least squares.
+Nearly dependent predictors can also make least squares estimates unstable. See the
 [managed statistics guide](../../docs/analysis-workflows.md#statistics-from-one-table)
 for project settings and local report checks.
 
@@ -848,6 +849,34 @@ Correlations use complete finite rows for each outcome and predictor
 pair. Partial correlations and regressions also require the covariates
 in that model. Listwise exclusion applies within the model. Different
 pairs or models can use different observations.
+
+Pearson and Spearman require at least two complete pairs and variation
+in both series. Each measurement must convert to finite binary64 without
+rounding a nonzero input to zero. Pearson uses the converted values.
+Large offsets can make distinct measurements equal during conversion.
+
+After this range check, Spearman ranks the original values in complete
+pairs. It preserves numeric order in text, JSON numbers, integers and
+`Decimal` values. For floats, ranking uses the shortest round-trip decimal
+spelling. Ties receive their average rank. For the three outcomes `0.3`,
+`0.30` and `0.30000000000000001`, the first two tie and the third ranks
+higher. The report counts two tied observations (`tie_count_outcome = 2`)
+in one group (`tie_group_count_outcome = 1`).
+
+Partial correlation fits the outcome and predictor separately against an
+intercept and the covariates. Each residual is the observed value minus
+its fitted value. Pearson then measures correlation between the residuals.
+For `underdetermined_covariate_design`, check that the number of complete
+rows exceeds the number of covariates plus one for the intercept.
+For `singular_covariate_design`, check for constant or redundant covariates.
+Both residual series must vary. The codes `zero_residual_variance_outcome`
+and `zero_residual_variance_predictor` identify a constant series.
+Extreme scales or nearly dependent covariates can affect the fit.
+Nonfinite residuals produce `invalid_residuals`.
+
+Exact zero is a valid correlation. A tiny nonzero magnitude can round up
+to the smallest positive binary64 value. If it would round to zero,
+`correlation_not_representable` withholds the estimate.
 
 Missing values in required columns with roles in
 `missing_data_policy.required_roles` (outcome and predictor by default)

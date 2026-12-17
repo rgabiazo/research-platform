@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from decimal import Decimal, localcontext
 import hashlib
 import json
 import math
@@ -501,6 +502,78 @@ def _result_row(payload: dict[str, object], *, pair_id: str | None = None) -> di
 
 def _provenance(payload: dict[str, object]) -> dict[str, object]:
     return {str(row["key"]): row["value"] for row in payload["provenance_rows"]}  # type: ignore[index]
+
+
+@pytest.mark.parametrize("xs, ys, expected", [
+    ([1e15 - .125, 1e15], [1e15 - .375, 1e15], 1),
+    ([1e-100, 2e-100], [2e-100, 1e-100], -1),
+    ([-1e308, 0, 1e308], [1e-300, 0, -1e-300], -1),
+    ([-1e308, 0, 1e308], [1, -1, 1], 0),
+    ([1e308] * 3, [1, 2, 3], "zero_variance_outcome"),
+    ([1, -1, 0, 0], [1e-300, -1e-300, 1e308, -1e308], "correlation_not_representable"),
+    ([2, -2, 5e-324, -5e-324, 5e-324, -5e-324], [0, 0, 1, -1, 2**-200, -2**-200], 5e-324),
+])
+def test_pearson_binary64_limits(xs, ys, expected):
+    rows = [{"participant-id": i, "outcome-alpha": x, "predictor-alpha": y}
+            for i, (x, y) in enumerate(zip(xs, ys, strict=True))]
+    result = run_tabular_association_correlations(_workflow_doc(), source_rows_by_id={"source-alpha": rows})
+    row, qc = result.result_rows[0], result.computation_qc_rows[0]
+    assert row["n_used"] == qc["n_used"] == len(xs)
+    if isinstance(expected, str):
+        assert row["status"] == "error" and row["statistic_value"] is None
+        assert qc["code"] == expected
+    else:
+        assert result.valid and row["statistic_value"] == expected
+    json.dumps(result.to_dict(), allow_nan=False)
+
+
+def _rank_workflow(**kwargs):
+    method = {"method_id": "ranks", "method": "spearman",
+              "outcome_ids": ["outcome-alpha"], "predictor_ids": ["predictor-alpha"]}
+    return _workflow_doc(methods=[method], missing_strategy="allow", **kwargs)
+
+
+@pytest.mark.parametrize("source", ["records", "tsv", "json", "json-text"])
+def test_spearman_ranks_exact_complete_pairs(tmp_path, source):
+    xs = ["0.3", "0.30", "0.30000000000000001", "0.1", "-0.1", "2", "0.2"]
+    rows = [{"participant-id": i, "outcome-alpha": x, "predictor-alpha": i if i < 6 else None}
+            for i, x in enumerate(xs)]
+    if source == "records":
+        result = run_tabular_association_correlations(_rank_workflow(), source_rows_by_id={"source-alpha": rows})
+    else:
+        path = tmp_path / "source.data"
+        if source == "tsv":
+            path.write_text("participant-id\toutcome-alpha\tpredictor-alpha\n" +
+                            "".join(f"{i}\t{x}\t{i if i < 6 else ''}\n" for i, x in enumerate(xs)))
+        elif source == "json":
+            path.write_text("[" + ",".join(
+                f'{{"participant-id":{i},"outcome-alpha":{x},"predictor-alpha":{i if i < 6 else "null"}}}'
+                for i, x in enumerate(xs)
+            ) + "]")
+        else:
+            path.write_text(json.dumps(rows))
+        fmt = "tsv" if source == "tsv" else "json"
+        result = run_tabular_association_correlations(_rank_workflow(source_path=str(path), source_format=fmt))
+    # Outcome ranks for the six complete pairs are 3.5, 3.5, 5, 2, 1, 6.
+    for row in (result.result_rows[0], result.computation_qc_rows[0]):
+        assert row["n_used"] == 6 and row["n_missing_pairwise"] == 1
+        assert row["tie_count_outcome"] == 2 and row["tie_group_count_outcome"] == 1
+    assert result.result_rows[0]["statistic_value"] == pytest.approx(1 / math.sqrt(17 * 17.5))
+
+
+def test_spearman_preserves_numeric_order_and_ties_across_record_types():
+    xs = [-0.0, "0", "4e-324", "5e-324", 0.3, Decimal("0.30"), "0.30000000000000001", 2**53, 2**53 + 1]
+    ys = [1, 1, 2, 3, 4, 4, 5, 6, 7]
+    rows = [{"participant-id": i, "outcome-alpha": x, "predictor-alpha": y}
+            for i, (x, y) in enumerate(zip(xs, ys, strict=True))]
+    rows.append({"participant-id": 10, "outcome-alpha": "1e-900", "predictor-alpha": 9})
+    with localcontext() as context:
+        context.prec = 4
+        result = run_tabular_association_correlations(_rank_workflow(), source_rows_by_id={"source-alpha": rows})
+    row = result.result_rows[0]
+    assert row["n_used"] == 9 and row["n_invalid_numeric"] == row["n_nonfinite"] == 1
+    assert row["tie_count_outcome"] == 4 and row["tie_group_count_outcome"] == 2
+    assert row["statistic_value"] == 1
 
 
 def test_valid_pearson_correlation_from_in_memory_one_source_rows() -> None:

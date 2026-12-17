@@ -28,7 +28,7 @@ from research_platform.utils.text import (
 )
 
 from ._identity import validate_header
-from ._numeric import benjamini_hochberg
+from ._numeric import average_ranks as _average_ranks, benjamini_hochberg, pearson as _pearson
 from ._tabular import _rows_from_bytes, _unique_object, finite_float, read_input_bytes
 from .publication_tables import (
     NumericFormatSpec,
@@ -11695,15 +11695,15 @@ def _computed_partial_result_row(
             code = "singular_covariate_design"
             errors.append(f"{code}: covariate residualization design matrix is singular or collinear.")
         else:
-            statistic_value, variance_code = _pearson_coefficient(
+            statistic_value, error = _association_pearson(
                 outcome_residuals,
                 predictor_residuals,
                 zero_outcome_code="zero_residual_variance_outcome",
                 zero_predictor_code="zero_residual_variance_predictor",
             )
-            if variance_code is not None:
-                code = variance_code
-                errors.append(f"{variance_code}: partial association is undefined when one residual vector has zero variance.")
+            if error:
+                code, detail = error
+                errors.append(f"{code}: {detail}")
     result_row, qc_row = _final_adjusted_rows(pair, counts, code, warnings, errors, statistic_value=statistic_value)
     return result_row, qc_row
 
@@ -12470,10 +12470,12 @@ def _computed_correlation_result_row(
     loaded_source: Mapping[str, Any],
 ) -> tuple[CorrelationAssociationResultRow, CorrelationComputationQcRow]:
     source_rows = tuple(loaded_source["rows"])
+    rank = pair.method_name == METHOD_SPEARMAN
     counts, outcome_values, predictor_values = _correlation_numeric_pair_counts(
         source_rows,
         outcome_column=pair.outcome_column,
         predictor_column=pair.predictor_column,
+        rank=rank,
     )
     warnings, errors = _association_exclusion_messages(workflow, pair, loaded_source, counts)
     code = "correlation_computed"
@@ -12497,25 +12499,18 @@ def _computed_correlation_result_row(
         code = "too_few_valid_pairs"
         errors.append(f"{code}: at least two complete finite numeric pairs are required.")
     else:
-        if pair.method_name == METHOD_SPEARMAN:
-            outcome_ranks, tie_count_outcome, tie_group_count_outcome = _average_ranks(outcome_values)
-            predictor_ranks, tie_count_predictor, tie_group_count_predictor = _average_ranks(predictor_values)
-            statistic_value, variance_code = _pearson_coefficient(
-                outcome_ranks,
-                predictor_ranks,
-                zero_outcome_code="zero_variance_outcome_ranks",
-                zero_predictor_code="zero_variance_predictor_ranks",
-            )
-        else:
-            statistic_value, variance_code = _pearson_coefficient(
-                outcome_values,
-                predictor_values,
-                zero_outcome_code="zero_variance_outcome",
-                zero_predictor_code="zero_variance_predictor",
-            )
-        if variance_code is not None:
-            code = variance_code
-            errors.append(f"{variance_code}: correlation is undefined when one variable has zero variance.")
+        if rank:
+            outcome_values, tie_count_outcome, tie_group_count_outcome = _average_ranks(outcome_values)
+            predictor_values, tie_count_predictor, tie_group_count_predictor = _average_ranks(predictor_values)
+        statistic_value, error = _association_pearson(
+            outcome_values,
+            predictor_values,
+            zero_outcome_code="zero_variance_outcome_ranks" if rank else "zero_variance_outcome",
+            zero_predictor_code="zero_variance_predictor_ranks" if rank else "zero_variance_predictor",
+        )
+        if error:
+            code, detail = error
+            errors.append(f"{code}: {detail}")
 
     status = "error" if errors else ("warning" if warnings else "ok")
     message = _correlation_qc_message(code, status)
@@ -12588,7 +12583,9 @@ def _correlation_numeric_pair_counts(
     *,
     outcome_column: str,
     predictor_column: str,
-) -> tuple[dict[str, int], tuple[float, ...], tuple[float, ...]]:
+    rank: bool,
+) -> tuple[dict[str, int], list, list]:
+    """Collect complete pairs as binary floats for Pearson or decimals for ranking."""
     counts = {
         "n_total": len(rows),
         "n_used": 0,
@@ -12599,11 +12596,12 @@ def _correlation_numeric_pair_counts(
         "n_invalid_numeric": 0,
         "n_bool_numeric": 0,
     }
-    outcome_values: list[float] = []
-    predictor_values: list[float] = []
+    outcome_values = []
+    predictor_values = []
     for row in rows:
-        outcome_status, outcome_number = _finite_float_or_missing(row.get(outcome_column))
-        predictor_status, predictor_number = _finite_float_or_missing(row.get(predictor_column))
+        outcome, predictor = row.get(outcome_column), row.get(predictor_column)
+        outcome_status, outcome_number = _finite_float_or_missing(outcome)
+        predictor_status, predictor_number = _finite_float_or_missing(predictor)
         if outcome_status == "missing":
             counts["n_missing_outcome"] += 1
         if predictor_status == "missing":
@@ -12619,11 +12617,12 @@ def _correlation_numeric_pair_counts(
                 counts["n_invalid_numeric"] += 1
             elif status == "invalid":
                 counts["n_invalid_numeric"] += 1
-        if outcome_status == "valid" and predictor_status == "valid" and outcome_number is not None and predictor_number is not None:
-            outcome_values.append(outcome_number)
-            predictor_values.append(predictor_number)
+        if outcome_number is not None and predictor_number is not None:
+            # Validate both methods in binary64, but rank the original measurements.
+            outcome_values.append(_qc_decimal(outcome) if rank else outcome_number)
+            predictor_values.append(_qc_decimal(predictor) if rank else predictor_number)
             counts["n_used"] += 1
-    return counts, tuple(outcome_values), tuple(predictor_values)
+    return counts, outcome_values, predictor_values
 
 
 def _finite_float_or_missing(value: Any) -> tuple[str, float | None]:
@@ -12690,53 +12689,26 @@ def _association_exclusion_messages(
     return warnings, errors
 
 
-def _pearson_coefficient(
+def _association_pearson(
     outcome_values: Sequence[float],
     predictor_values: Sequence[float],
     *,
     zero_outcome_code: str,
     zero_predictor_code: str,
-) -> tuple[float | None, str | None]:
-    n = len(outcome_values)
-    outcome_mean = sum(outcome_values) / n
-    predictor_mean = sum(predictor_values) / n
-    outcome_centered = tuple(value - outcome_mean for value in outcome_values)
-    predictor_centered = tuple(value - predictor_mean for value in predictor_values)
-    outcome_ss = sum(value * value for value in outcome_centered)
-    predictor_ss = sum(value * value for value in predictor_centered)
-    if outcome_ss == 0.0:
-        return None, zero_outcome_code
-    if predictor_ss == 0.0:
-        return None, zero_predictor_code
-    coefficient = sum(outcome * predictor for outcome, predictor in zip(outcome_centered, predictor_centered)) / math.sqrt(
-        outcome_ss * predictor_ss
-    )
-    if coefficient > 1.0 and coefficient <= 1.0 + 1e-12:
-        coefficient = 1.0
-    elif coefficient < -1.0 and coefficient >= -1.0 - 1e-12:
-        coefficient = -1.0
+) -> tuple[float | None, tuple[str, str] | None]:
+    try:
+        coefficient = _pearson(outcome_values, predictor_values)
+    except ValueError as exc:
+        if not all(map(math.isfinite, outcome_values)) or not all(map(math.isfinite, predictor_values)):
+            return None, ("invalid_residuals", "covariate adjustment produced nonfinite residuals.")
+        if all(value == outcome_values[0] for value in outcome_values):
+            return None, (zero_outcome_code, str(exc))
+        if all(value == predictor_values[0] for value in predictor_values):
+            return None, (zero_predictor_code, str(exc))
+        return None, ("correlation_not_representable", str(exc))
+    if not -1 <= coefficient <= 1:
+        return None, ("correlation_not_representable", "correlation outside [-1, 1].")
     return coefficient, None
-
-
-def _average_ranks(values: Sequence[float]) -> tuple[tuple[float, ...], int, int]:
-    indexed_values = sorted(enumerate(values), key=lambda item: item[1])
-    ranks = [0.0 for _ in values]
-    tie_count = 0
-    tie_group_count = 0
-    index = 0
-    while index < len(indexed_values):
-        end = index + 1
-        while end < len(indexed_values) and indexed_values[end][1] == indexed_values[index][1]:
-            end += 1
-        average_rank = ((index + 1) + end) / 2.0
-        for original_index, _value in indexed_values[index:end]:
-            ranks[original_index] = average_rank
-        group_size = end - index
-        if group_size > 1:
-            tie_count += group_size
-            tie_group_count += 1
-        index = end
-    return tuple(ranks), tie_count, tie_group_count
 
 
 def _correlation_statistic_name(method_name: str) -> str:

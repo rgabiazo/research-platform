@@ -1,6 +1,7 @@
-"""Integer scaling for comparisons, differences, correlations and FDR."""
+"""Numeric helpers for comparisons, differences, correlations and FDR."""
 
 from collections.abc import Sequence
+from decimal import Decimal
 from fractions import Fraction
 from math import isqrt, lcm, ldexp
 from sys import float_info
@@ -26,6 +27,25 @@ def benjamini_hochberg(p_values: Sequence[float]) -> list[float]:
         running_min = min(running_min, (numerator * size) / (denominator * rank))
         adjusted[index] = running_min
     return adjusted
+
+
+def average_ranks(values: Sequence[Decimal]) -> tuple[list[float], int, int]:
+    """Return one-based midranks, number of tied observations and number of tie groups."""
+    order = sorted(range(len(values)), key=values.__getitem__)
+    ranks = [0.0] * len(values)
+    tied = groups = start = 0
+    while start < len(order):
+        end = start + 1
+        while end < len(order) and values[order[end]] == values[order[start]]:
+            end += 1
+        rank = (start + 1 + end) / 2
+        for index in range(start, end):
+            ranks[order[index]] = rank
+        if end - start > 1:
+            tied += end - start
+            groups += 1
+        start = end
+    return ranks, tied, groups
 
 
 def pearson(x_values: Sequence[float], y_values: Sequence[float]) -> float:
