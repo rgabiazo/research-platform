@@ -902,8 +902,10 @@ map requires recomputation in a fresh location or explicit managed
 replacement. The example removes the runtime cache after publication.
 
 The Python FLAME1 runner requires unused design, merge, log and result
-paths. An empty working directory is fine. After interruption, preserve
-the old tree and choose fresh paths. Use only one writer per output set.
+paths. An empty working directory is fine. Direct calls to
+`execute_loso_build_action` require fresh ROI mask and sidecar paths even
+when the group map is reusable. After interruption, preserve the old tree
+and choose fresh paths. Use only one writer per output set.
 Managed replacement stages a new fit separately from the prior results.
 A successful exit alone cannot publish a map. The runner compares the
 merged volumes with the input order and values on mask support and requires

@@ -472,6 +472,9 @@ def execute_loso_build_action(
     else:
         cache_status = "reused_existing" if _can_reuse_group_map(job) else None
 
+    # Managed replacements supply fresh staged paths here, even on a cache hit.
+    _require_fresh_output(action.mask_path)
+    _require_fresh_output(action.sidecar_path)
     if cache_status is None:
         _require_fresh_output(sidecar_path)
         _require_fresh_output(zstat_path)

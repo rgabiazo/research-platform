@@ -981,6 +981,28 @@ class RoiLosoPhase4Tests(unittest.TestCase):
                 self.assertEqual(runner.call_count, 3)
 
     @unittest.skipIf(nib is None or np is None, "numpy and nibabel are needed")
+    def test_direct_loso_preserves_existing_roi_products_even_with_valid_cache(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            context = _context(root)
+            document = _loso_document(two_rois=True)
+            _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
+            first, second = plan_roi_build(document, context=context).actions
+            rois = load_loso_roi_set_config(document).rois
+            with mock.patch("research_platform.neuro.fsl.flame._subprocess_runner", return_value=_fake_flame1) as runner:
+                execute_loso_build_action(first, rois[0], context=context)
+                original = first.mask_path.read_bytes(), first.sidecar_path.read_bytes()
+                with self.assertRaises(ValueError):
+                    execute_loso_build_action(first, rois[0], context=context)
+                self.assertEqual((first.mask_path.read_bytes(), first.sidecar_path.read_bytes()), original)
+                second.sidecar_path.write_bytes(b"prior")
+                with self.assertRaises(ValueError):
+                    execute_loso_build_action(second, rois[1], context=context)
+                self.assertEqual(second.sidecar_path.read_bytes(), b"prior")
+                self.assertFalse(second.mask_path.exists())
+                self.assertEqual(runner.call_count, 1)
+
+    @unittest.skipIf(nib is None or np is None, "numpy and nibabel are needed")
     def test_memory_cache_requires_current_training_data(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -1036,6 +1058,8 @@ class RoiLosoPhase4Tests(unittest.TestCase):
                             nib.save(_image(altered), mask)
                         else:
                             sidecar.write_text("{}")
+                        second.mask_path.unlink()
+                        second.sidecar_path.unlink()
                         for state in (cache, {}):
                             with self.assertRaises(ValueError):
                                 execute_loso_build_action(second, rois[1], context=context, cache_state=state)
