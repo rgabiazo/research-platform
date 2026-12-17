@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from fractions import Fraction
 import math
 from pathlib import Path
 from typing import Any, Literal
@@ -196,30 +195,82 @@ def _check_integer_codes(values: np.ndarray, slope: float, offset: float, label:
     raise ValueError(f"{label} integer scaling exceeds binary64 precision before the offset.")
 
 
+def _scaling_ratio(slope: float, offset: float) -> tuple[int, int, int]:
+    """Express the stored slope and offset over one common denominator."""
+    a, b = slope.as_integer_ratio()
+    c, d = offset.as_integer_ratio()
+    return a * d, c * b, b * d
+
+
+def _check_integer_offset(
+    raw: np.ndarray, decoded: np.ndarray, slope: float, offset: float, label: str,
+) -> None:
+    spacing = math.ulp(max(abs(float(decoded.min())), abs(float(decoded.max()))))
+    step = abs(slope)
+    if spacing > step:
+        raise ValueError(f"{label} scaling loses binary64 precision. Check the stored slope and offset.")
+    # At this spacing, rounding the sum consumes at most half the error
+    # budget. Checked wide products are exact and narrower codes use at most 32 bits.
+    if spacing * 2**20 <= step:
+        return
+    if raw.itemsize == 8 and slope % spacing == 0 and offset % spacing == 0:
+        return
+
+    # Compare actual error in stored steps without rounding the threshold.
+    multiplier, intercept, denominator = _scaling_ratio(slope, offset)
+    for code, value in zip(raw.flat, decoded.flat, strict=True):
+        n, m = float(value).as_integer_ratio()
+        error = n * denominator - (int(code) * multiplier + intercept) * m
+        if abs(error) * 2**20 > abs(multiplier) * m:
+            raise ValueError(
+                f"{label} binary64 rounding exceeds 2^-20 of one integer step. "
+                "Check the stored slope and offset."
+            )
+
+
 def _scaled_values(raw: np.ndarray, slope: float, offset: float, label: str) -> np.ndarray:
     message = f"{label} scaling loses binary64 precision. Check the stored slope and offset."
-    try:
-        with np.errstate(over="raise", under="ignore", invalid="ignore"):
-            # Check the selected codes without probing the storage type's full range.
-            decoded = np.multiply(raw, slope, dtype=np.float64)
-            if offset:
-                decoded += offset
-    except FloatingPointError as exc:
-        raise ValueError(message) from exc
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        decoded = np.multiply(raw, slope, dtype=np.float64)
+        if offset:
+            decoded += offset
+        if np.any((decoded == offset) & (raw != 0)):
+            raise ValueError(message)
+        if not offset:
+            if np.any(np.isfinite(raw) & ~np.isfinite(decoded)):
+                raise ValueError(message)
+            return decoded
 
-    if raw.dtype.kind in "iu" and offset:
-        magnitude = max(abs(float(decoded.min())), abs(float(decoded.max())))
-        if abs(slope) < math.ulp(magnitude):
-            raise ValueError(message)
-    if np.any((decoded == offset) & (raw != 0)):
-        raise ValueError(message)
-    if offset:
-        # Distinguish exact cancellation from a rounded product yielding zero.
-        zeros = raw[decoded == 0]
-        if zeros.size and (
-            zeros.min() != zeros.max() or Fraction(float(zeros[0])) * Fraction(slope) != -offset
-        ):
-            raise ValueError(message)
+        # Recheck the upper range, including overflowing products that a
+        # subsequent offset can bring back into range.
+        limits = np.finfo(np.float64)
+        refine = (decoded >= limits.max / 2) | (decoded <= -limits.max / 2)
+        # Cancellation can amplify product rounding. Two binary32 operands
+        # multiply exactly in binary64 and integer products are checked separately.
+        if raw.dtype.kind == "f" and (raw.itemsize > 4 or float(np.float32(slope)) != slope):
+            threshold = max(abs(offset) / 2, limits.tiny)
+            refine |= (decoded >= -threshold) & (decoded <= threshold)
+        refine &= np.isfinite(raw)
+
+    if np.any(refine):
+        # Combine stored ratios over a common denominator and round only once.
+        multiplier, intercept, denominator = _scaling_ratio(slope, offset)
+        codes, output = raw.flat, decoded.flat
+        for index in np.flatnonzero(refine):
+            n, m = float(codes[index]).as_integer_ratio()
+            numerator = n * multiplier + m * intercept
+            try:
+                value = numerator / (m * denominator)
+            except OverflowError as exc:
+                raise ValueError(message) from exc
+            if numerator and (output[index] == 0 or value == 0):
+                raise ValueError(message)
+            if n and value == offset:
+                raise ValueError(message)
+            output[index] = value
+
+    if raw.dtype.kind in "iu":
+        _check_integer_offset(raw, decoded, slope, offset, label)
     return decoded
 
 
@@ -246,7 +297,9 @@ def _image_values(image: Any, *, label: str, mask: np.ndarray | None = None) -> 
         _check_integer_codes(values, slope, offset, label)
     if values.size and scaled:
         values = _scaled_values(values, slope, offset, label)
-    return values if mask is None else np.asarray(values, dtype=np.float64)
+    # Widening a signaling NaN leaves a missing value for the caller's QC.
+    with np.errstate(invalid="ignore"):
+        return values if mask is None else np.asarray(values, dtype=np.float64)
 
 
 def _read_image_values(

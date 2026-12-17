@@ -415,10 +415,14 @@ available without noise normalization. Check registration independently.
 
 Use real scalar 3D images and finite binary masks. Extraction checks
 the selected PE and variance voxels separately. Complex images and
-integer encodings that exceed the [regional extraction precision limits](roi-workflows.md#example-generic-nifti-extraction)
+integer encodings that exceed the [regional extraction precision limits](roi-workflows.md#example-generic-nifti-extraction),
+including the rounding limit for integer images with a nonzero offset,
 fail the corresponding check. A failed variance check leaves the
 pattern usable without diagonal normalization. For a precision error,
 review the original storage type and scaling before re-exporting.
+If the stored offset nearly cancels the scaled voxel values, regenerate
+both PE and noise vectors from the source images. Rounding the product
+before adding the offset can change the remaining signal.
 
 Across runs, compare only patterns with matching `voxel_index_hash` values.
 Image extraction binds the ordered C-flat voxel indices to the PE shape,

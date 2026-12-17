@@ -50,6 +50,20 @@ def test_valid_pe_and_roi_mask_extracts_deterministic_pattern(tmp_path: Path) ->
     assert result.provenance["noise_status_counts"] == {"not_requested": 1}
 
 
+@pytest.mark.parametrize("version", [nib.Nifti1Image, nib.Nifti2Image])
+def test_scaled_pe_and_noise_keep_signal_after_cancellation(tmp_path, version) -> None:
+    x = 1 / 3 + 2**-53
+    y = x + 2**-54
+    image = version(np.array([[[x, y, y]]]), np.eye(4))
+    image.header.set_slope_inter(3 * 2**52, -(2**52))
+    path = tmp_path / "scaled.nii.gz"
+    nib.save(image, path)
+    mask = _write_image(tmp_path / "mask.nii.gz", np.ones(image.shape))
+    result = extract_mvpa_patterns_from_discovery_plan(_plan(path, mask, noise_path=path), load_noise=True)
+    row = result.pattern_rows[0]
+    assert row.feature_values == row.noise_values == (1.25, 2.0, 2.0)
+
+
 def test_load_noise_true_extracts_noise_in_same_c_flat_voxel_order(tmp_path: Path) -> None:
     pe_path = _write_image(tmp_path / "pe.nii.gz", np.arange(27, dtype=float).reshape((3, 3, 3)))
     mask_data = np.zeros((3, 3, 3), dtype=np.uint8)
@@ -817,12 +831,12 @@ def test_incomplete_voxel_data_has_image_specific_qc(tmp_path: Path, role: str, 
 
 
 @pytest.mark.parametrize("role", ["pe", "noise"])
-def test_narrow_integer_scaling_loss_keeps_input_specific_qc(tmp_path, role) -> None:
+@pytest.mark.parametrize("slope,offset", [(1 + 2**-52, -5 * (1 + 2**-52)), (1.5, 2**52)])
+def test_narrow_integer_scaling_loss_keeps_input_specific_qc(tmp_path, role, slope, offset) -> None:
     valid = _write_image(tmp_path / "valid.nii", np.ones((1, 1, 2)))
     invalid = tmp_path / "invalid.nii"
     image = nib.Nifti2Image(np.full((1, 1, 2), 5, dtype=np.int16), np.eye(4))
-    slope = 1 + 2**-52
-    image.header.set_slope_inter(slope, -5 * slope)
+    image.header.set_slope_inter(slope, offset)
     nib.save(image, invalid)
     plan = _plan(invalid if role == "pe" else valid, valid, noise_path=invalid if role == "noise" else valid)
     result = extract_mvpa_patterns_from_discovery_plan(plan, load_noise=True)

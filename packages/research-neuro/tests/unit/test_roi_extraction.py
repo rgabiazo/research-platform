@@ -186,10 +186,74 @@ def test_empty_support_retains_standalone_missing_indicator(mask, voxel_count) -
 
 def _scaled_image(path, values, slope, offset, *, dtype=np.float64, version=nib.Nifti2Image):
     data = np.asarray(values, dtype=dtype).reshape(1, 1, -1)
-    image = version(data, np.eye(4))
+    image = version(data, np.eye(4), dtype=data.dtype)
     image.header.set_slope_inter(slope, offset)
     nib.save(image, path)
     return nib.load(path)
+
+
+@pytest.mark.parametrize("version", [nib.Nifti1Image, nib.Nifti2Image])
+@pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+@pytest.mark.parametrize("start,slope", [(2**52 + 1, 0.5), (2**51, -1.5)])
+def test_integer_offset_cannot_collapse_or_inflate_adjacent_steps(tmp_path, version, dtype, start, slope) -> None:
+    path = tmp_path / "neighbors.nii"
+    codes = [start, start + 1]
+    exact = _scaled_image(path, codes, slope, 0.5, dtype=dtype, version=version)
+    assert extract_roi_metrics(exact, _image([1, 1]))["std"] == abs(slope) / 2
+    rounded = _scaled_image(path, codes, slope, math.copysign(0.25, slope), dtype=dtype, version=version)
+    with pytest.raises(ValueError, match="binary64"):
+        extract_roi_metrics(rounded, _image([1, 1]))
+
+
+def test_integer_offset_error_limit_is_inclusive_and_local_to_the_mask(tmp_path) -> None:
+    codes = [1, 2**52 + 1]
+    path = tmp_path / "step.nii"
+    image = _scaled_image(path, codes, 1, 2**-20, dtype=np.int64)
+    assert extract_roi_metrics(image, _image([0, 1]))["mean"] == codes[1]
+    image = _scaled_image(path, codes, 1, math.nextafter(2**-20, 1), dtype=np.int64)
+    assert extract_roi_metrics(image, _image([1, 0]))["mean"] == 1 + 2**-20
+    with pytest.raises(ValueError, match="binary64"):
+        extract_roi_metrics(image, _image([1, 1]))
+
+
+@pytest.mark.parametrize("version", [nib.Nifti1Image, nib.Nifti2Image])
+@pytest.mark.parametrize("scale", [2**52, -(2**52)])
+def test_selected_signal_survives_large_opposing_offset(tmp_path, version, scale) -> None:
+    # Adjacent binary64 codes decode to 1.25 and 2 (or their negatives).
+    x = 1 / 3 + 2**-53
+    y = x + 2**-54
+    image = _scaled_image(tmp_path / "signal.nii", [x, y, y, MAX], 3 * scale, -scale, version=version)
+    result = extract_roi_metrics(image, _image([1, 1, 1, 0]))
+    assert result["mean"] == math.copysign(1.75, scale)
+    with pytest.raises(ValueError, match="binary64"):
+        extract_roi_metrics(image, _image([1, 1, 1, 1]))
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("code,offset", [(1, -1), (5, -7)])
+def test_scaled_half_subnormal_rounds_to_zero_and_must_fail(tmp_path, sign, code, offset) -> None:
+    image = _scaled_image(tmp_path / "tie.nii", [sign * code * TINY], 1.5, sign * offset * TINY)
+    with pytest.raises(ValueError, match="binary64"):
+        extract_roi_metrics(image, _image([1]))
+
+
+def test_scaled_product_can_overflow_with_finite_final_signal(tmp_path) -> None:
+    image = _scaled_image(tmp_path / "range.nii", [2, 3, np.inf], MAX, -MAX)
+    assert extract_roi_metrics(image, _image([1, 0, 1]), metrics=["mean"]) == {"mean": MAX}
+    with pytest.raises(ValueError, match="binary64"):
+        extract_roi_metrics(image, _image([0, 1, 1]))
+
+
+@pytest.mark.parametrize("version", [nib.Nifti1Image, nib.Nifti2Image])
+@pytest.mark.parametrize("slope", [1, 2])
+def test_signaling_nan_stays_missing_under_strict_numpy_policy(tmp_path, version, slope) -> None:
+    codes = np.array([0x7F800001, 0x3F800000], dtype=np.uint32).view(np.float32)
+    image = _scaled_image(tmp_path / "nan.nii", codes, slope, 0, dtype=np.float32, version=version)
+    with np.errstate(invalid="raise"):
+        result = extract_roi_metrics(image, _image([1, 1]))
+        assert np.geterr()["invalid"] == "raise"
+    assert result["valid_voxel_count"] == 1
+    assert result["mean"] == slope
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.int16, np.float64])

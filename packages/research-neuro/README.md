@@ -213,6 +213,11 @@ Generic ROI extraction, image-backed MVPA and localizer fixed effects
 check handedness across coded transforms and selected affines. In addition
 to absolute affine tolerance `1e-5`, displacement must stay within `0.01`
 voxel per axis across the full field in both grids.
+When decoding selected voxels, extraction rechecks signals at risk of
+precision loss from cancellation between the scaled value and stored
+offset. For integer images with a nonzero offset, it also checks rounding
+error against the size of one stored step. Recompute affected summaries
+and patterns from the original images.
 
 The evidence verifies two nonempty seven-voxel masks on a synthetic regular
 grid. It does not establish anatomical validity, atlas validity, registration

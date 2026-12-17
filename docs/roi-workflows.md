@@ -1377,14 +1377,22 @@ blank in QC and excludes the row from values. Count-only requests keep
 zero counts. Recheck older tables for empty masks, nonfinite summaries and
 differences between the two voxel counts.
 
-Extraction uses NiBabel's slope and offset with binary64 precision.
-Checks cover the mask and selected values. They reject overflow, a
+Extraction applies the stored slope and offset to the mask and selected
+values. When the offset nearly cancels a rounded product, extraction
+rechecks the combined signal using exact ratios before rounding to
+binary64. A product can exceed the binary64 range if the offset brings
+the signal back into range. Checks reject final overflow, a
 nonzero contribution lost entirely to the offset and spurious zeros
 from underflow or cancellation. Ordinary rounding can still occur.
-For integer images, one stored step must cover the binary64 spacing
-after applying a nonzero offset. Selected 64-bit integer codes must
-lie within ±`2^53`. For those codes, and for narrower integers at risk
-of cancellation, the largest absolute code times the odd part of the
+
+For integer images with a nonzero offset, one stored step (the absolute
+slope) must cover the binary64 spacing across the selected values.
+Each decoded intensity must differ from its exact scaled value by at
+most `2^-20 × abs(slope)`. Larger rounding errors can erase or exaggerate
+differences between neighboring codes.
+Selected 64-bit integer codes must lie within ±`2^53`.
+For those codes, and for narrower integers at risk of cancellation,
+the largest absolute code times the odd part of the
 slope's binary fraction numerator must also be at most `2^53`. This
 conservative check can reject some exactly representable products.
 
