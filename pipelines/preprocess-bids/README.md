@@ -16,6 +16,12 @@ It does not own tool-specific scientific or command semantics:
 - `research-hpc` owns generic remote transfer and scheduler mechanics; and
 - this directory owns workflow definitions, profiles, and thin runners.
 
+Before execution, each unit must match its ordered steps, count and
+planned marker path. A single fMRIPost-AROMA subject can have several
+steps. If an older plan lacks a `unit_id` on any top-level workflow step
+or fails these checks, build a fresh plan in a new run and review it
+against the intended inputs.
+
 The runners can skip container preparation when a preparation marker
 exists. Check the image, expected derivatives and reports separately.
 Process exit checks cannot establish whether an earlier marker is current.

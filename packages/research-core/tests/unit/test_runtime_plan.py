@@ -26,6 +26,25 @@ from research_platform.core.runtime_plan import (
 )
 
 
+def _runner_plan(root, tool, commands, *, prepare=False):
+    output = root / "outputs"
+    markers = output / "runtime-plan-markers" / tool
+    steps = [{"unit_id": name, "command": command} for name, command in commands.items()]
+    plan = {
+        "tool": tool, "output_root": str(output), "plan_path": str(root / "plan.json"),
+        "command_script": str(root / "run.sh"), "steps": steps,
+        "units": [
+            {"unit_id": name, "step_count": 1, "marker_path": str(markers / f"{name}.txt"), "steps": [step]}
+            for name, step in zip(commands, steps)
+        ],
+    }
+    if prepare:
+        plan["container_prep"] = {
+            "command": ["bash", "-lc", "echo prep"], "marker_path": str(markers / "_container-ready.txt"),
+        }
+    return plan
+
+
 class RuntimePlanTests(unittest.TestCase):
     def setUp(self) -> None:
         self.run_mock = self.enterContext(mock.patch.object(subprocess, "run"))
@@ -307,15 +326,17 @@ class RuntimePlanTests(unittest.TestCase):
 
     def test_all_runners_require_confirmed_preparation_before_writing_marker(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        prep = {"command": ["prep"], "env": {"CHECK": "  kept  "}, "marker_path": str(root / "ready")}
+        plan = _runner_plan(root, "example", {"A": ["first"]}, prepare=True)
+        prep = plan["container_prep"]
+        prep.update(command=["prep"], env={"CHECK": "  kept  "})
         for script, runner in self._runners():
             for args, status in ((["other"], 0), (["prep"], False), (["prep"], 256), (["prep"], None)):
                 self.run_mock.reset_mock()
                 self.run_mock.side_effect = [subprocess.CompletedProcess(args, status)]
                 with self.subTest(script=script, args=args, status=status), mock.patch("sys.stderr", new_callable=io.StringIO):
-                    code = runner._prepare_runtime_container({"container_prep": prep}, cwd=root)
+                    code = runner._prepare_runtime_container(plan, cwd=root)
                     self.assertIn(code, range(1, 256))
-                    self.assertFalse((root / "ready").exists())
+                    self.assertFalse(Path(prep["marker_path"]).exists())
                     self.run_mock.assert_called_once()
                     self.assertEqual(self.run_mock.call_args.kwargs["env"]["CHECK"], "  kept  ")
 
@@ -328,13 +349,9 @@ class RuntimePlanTests(unittest.TestCase):
             "execution": {"mode": "local", "dry_run": False, "output_dir": str(root), "work_dir": str(root)},
             "outputs": {"runtime_plan": str(root / "plan.json"), "command_script": str(root / "commands.sh")},
         }
-        steps = [{"command": [name]} for name in ("first", "second")]
-        plan = {
-            "container_prep": {"command": ["prep"]},
-            "steps": steps,
-            "units": [{"unit_id": step["command"][0], "steps": [step]} for step in steps],
-        }
         for script, runner in self._runners():
+            plan = _runner_plan(root, Path(script).stem, {"A": ["first"], "B": ["second"]}, prepare=True)
+            plan["container_prep"]["command"] = ["prep"]
             marker = root / (Path(script).stem + ".txt")
             self.run_mock.reset_mock()
             with (
@@ -367,7 +384,8 @@ class RuntimePlanTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runner, "load_yaml", side_effect=lambda path: (
             manifest if path.name == "manifest.yaml" else {"tool": {}}
         )))
-        build = self.enterContext(mock.patch.object(runner, "_load_or_build_plan", return_value={"steps": [{}]}))
+        plan = _runner_plan(root, "example", {"A": ["first"]})
+        build = self.enterContext(mock.patch.object(runner, "_load_or_build_plan", return_value=plan))
         args = ["--run-manifest", str(root / "manifest.yaml"), "--plan-only"]
         for changes in ({"row_count": 2}, {"source_sha256": "x" * 64}):
             manifest["batch"] = saved | changes
@@ -392,29 +410,8 @@ class RuntimePlanTests(unittest.TestCase):
             batch_path = tmp_root / "batch.tsv"
             batch_path.write_text("subject_id\tsession_id\ttask_id\trun_id\nsub-001\tses-01\ttask-rest\trun-01\n", encoding="utf-8")
             plan_path = tmp_root / "plan.json"
-            plan_path.write_text(
-                json.dumps(
-                    {
-                        "steps": [{"command": ["echo", "sub-001"]}, {"command": ["echo", "sub-002"]}],
-                        "units": [
-                            {
-                                "unit_id": "sub-001",
-                                "step_count": 1,
-                                "marker_path": str(tmp_root / "outputs" / "runtime-plan-markers" / "fmripost_aroma" / "sub-001.txt"),
-                                "steps": [{"command": ["echo", "sub-001"]}],
-                            },
-                            {
-                                "unit_id": "sub-002",
-                                "step_count": 1,
-                                "marker_path": str(tmp_root / "outputs" / "runtime-plan-markers" / "fmripost_aroma" / "sub-002.txt"),
-                                "steps": [{"command": ["echo", "sub-002"]}],
-                            },
-                        ],
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+            plan = _runner_plan(tmp_root, "fmripost_aroma", {"sub-001": ["echo", "sub-001"], "sub-002": ["echo", "sub-002"]})
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
             manifest_path = tmp_root / "run-manifest.yaml"
             manifest_path.write_text(
                 "\n".join(
@@ -474,23 +471,8 @@ class RuntimePlanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_root = Path(tmp_dir)
             plan_path = tmp_root / "plan.json"
-            plan_path.write_text(
-                json.dumps(
-                    {
-                        "steps": [{"command": ["echo", "sub-synthetic02"]}],
-                        "units": [
-                            {
-                                "unit_id": "sub-synthetic02-exampletask",
-                                "step_count": 1,
-                                "marker_path": str(tmp_root / "outputs" / "runtime-plan-markers" / "deepprep" / "sub-synthetic02-exampletask.txt"),
-                                "steps": [{"command": ["echo", "sub-synthetic02"]}],
-                            }
-                        ],
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+            plan = _runner_plan(tmp_root, "deepprep", {"sub-synthetic02-exampletask": ["echo", "sub-synthetic02"]})
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
             manifest_path = tmp_root / "run-manifest.yaml"
             manifest_path.write_text(
                 "\n".join(
@@ -502,7 +484,7 @@ class RuntimePlanTests(unittest.TestCase):
                         f"  work_dir: {tmp_root / 'work'}",
                         "outputs:",
                         f"  runtime_plan: {plan_path}",
-                        f"  command_script: {tmp_root / 'run-deepprep.sh'}",
+                        f"  command_script: {tmp_root / 'run.sh'}",
                         "tool:",
                         "  name: deepprep",
                         "  adapter: research_platform.neuro.deepprep.adapter:DeepPrepAdapter",
@@ -548,27 +530,8 @@ class RuntimePlanTests(unittest.TestCase):
             batch_path.write_text("subject_id\tsession_id\ttask_id\trun_id\nsub-002\tses-01\ttask-rest\trun-01\n", encoding="utf-8")
             prep_marker_path = tmp_root / "outputs" / "runtime-plan-markers" / "fmripost_aroma" / "_container-ready.txt"
             plan_path = tmp_root / "plan.json"
-            plan_path.write_text(
-                json.dumps(
-                    {
-                        "container_prep": {
-                            "marker_path": str(prep_marker_path),
-                            "command": ["bash", "-lc", "echo prep"],
-                        },
-                        "steps": [{"command": ["echo", "sub-002"]}],
-                        "units": [
-                            {
-                                "unit_id": "sub-002",
-                                "step_count": 1,
-                                "marker_path": str(tmp_root / "outputs" / "runtime-plan-markers" / "fmripost_aroma" / "sub-002.txt"),
-                                "steps": [{"command": ["echo", "sub-002"]}],
-                            },
-                        ],
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+            plan = _runner_plan(tmp_root, "fmripost_aroma", {"sub-002": ["echo", "sub-002"]}, prepare=True)
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
             manifest_path = tmp_root / "run-manifest.yaml"
             manifest_path.write_text(
                 "\n".join(
@@ -630,19 +593,10 @@ class RuntimePlanTests(unittest.TestCase):
             tmp_root = Path(tmp_dir)
             batch_path = tmp_root / "batch.tsv"
             batch_path.write_text("subject_id\tsession_id\ttask_id\trun_id\nsub-006\tses-01\ttask-rest\trun-01\n", encoding="utf-8")
-            marker_path = tmp_root / "container-ready.txt"
             plan_path = tmp_root / "plan.json"
-            plan_path.write_text(
-                json.dumps(
-                    {
-                        "container_prep": {"marker_path": str(marker_path), "command": ["bash", "-lc", "echo prep"]},
-                        "steps": [{"command": ["echo", "sub-006"]}],
-                        "units": [{"unit_id": "sub-006", "step_count": 1, "marker_path": str(tmp_root / "sub-006.txt"), "steps": []}],
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+            plan = _runner_plan(tmp_root, "fmripost_aroma", {"sub-006": ["echo", "sub-006"]}, prepare=True)
+            marker_path = Path(plan["container_prep"]["marker_path"])
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
             manifest_path = tmp_root / "run-manifest.yaml"
             manifest_path.write_text(
                 "\n".join(
@@ -700,27 +654,8 @@ class RuntimePlanTests(unittest.TestCase):
             batch_path.write_text("subject_id\tsession_id\ttask_id\trun_id\nsub-002\tses-01\ttask-rest\trun-01\n", encoding="utf-8")
             prep_marker_path = tmp_root / "outputs" / "runtime-plan-markers" / "feat" / "_container-ready.txt"
             plan_path = tmp_root / "plan.json"
-            plan_path.write_text(
-                json.dumps(
-                    {
-                        "container_prep": {
-                            "marker_path": str(prep_marker_path),
-                            "command": ["bash", "-lc", "echo prep"],
-                        },
-                        "steps": [{"command": ["echo", "sub-002"]}],
-                        "units": [
-                            {
-                                "unit_id": "sub-002",
-                                "step_count": 1,
-                                "marker_path": str(tmp_root / "outputs" / "runtime-plan-markers" / "feat" / "sub-002.txt"),
-                                "steps": [{"command": ["echo", "sub-002"]}],
-                            },
-                        ],
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+            plan = _runner_plan(tmp_root, "feat", {"sub-002": ["echo", "sub-002"]}, prepare=True)
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
             manifest_path = tmp_root / "run-manifest.yaml"
             manifest_path.write_text(
                 "\n".join(
@@ -781,19 +716,10 @@ class RuntimePlanTests(unittest.TestCase):
             tmp_root = Path(tmp_dir)
             batch_path = tmp_root / "batch.tsv"
             batch_path.write_text("subject_id\tsession_id\ttask_id\trun_id\nsub-006\tses-01\ttask-rest\trun-01\n", encoding="utf-8")
-            marker_path = tmp_root / "container-ready.txt"
             plan_path = tmp_root / "plan.json"
-            plan_path.write_text(
-                json.dumps(
-                    {
-                        "container_prep": {"marker_path": str(marker_path), "command": ["bash", "-lc", "echo prep"]},
-                        "steps": [{"command": ["echo", "sub-006"]}],
-                        "units": [{"unit_id": "sub-006", "step_count": 1, "marker_path": str(tmp_root / "sub-006.txt"), "steps": []}],
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+            plan = _runner_plan(tmp_root, "feat", {"sub-006": ["echo", "sub-006"]}, prepare=True)
+            marker_path = Path(plan["container_prep"]["marker_path"])
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
             manifest_path = tmp_root / "run-manifest.yaml"
             manifest_path.write_text(
                 "\n".join(
@@ -850,47 +776,12 @@ class RuntimePlanTests(unittest.TestCase):
             batch_path.write_text("subject_id\tsession_id\ttask_id\trun_id\nsub-007\tses-01\ttask-rest\trun-01\n", encoding="utf-8")
             plan_path = tmp_root / "plan.json"
             unit_marker_path = tmp_root / "outputs" / "runtime-plan-markers" / "fmripost_aroma" / "sub-007.txt"
-            plan_path.write_text(
-                json.dumps(
-                    {
-                        "steps": [
-                            {
-                                "command": [
-                                    "apptainer",
-                                    "run",
-                                    "docker://nipreps/fmripost-aroma:0.0.12",
-                                    "/data",
-                                    "/out",
-                                    "participant",
-                                ],
-                                "success_markers": ["fMRIPost-AROMA finished successfully!"],
-                            }
-                        ],
-                        "units": [
-                            {
-                                "unit_id": "sub-007",
-                                "step_count": 1,
-                                "marker_path": str(unit_marker_path),
-                                "steps": [
-                                    {
-                                        "command": [
-                                            "apptainer",
-                                            "run",
-                                            "docker://nipreps/fmripost-aroma:0.0.12",
-                                            "/data",
-                                            "/out",
-                                            "participant",
-                                        ],
-                                        "success_markers": ["fMRIPost-AROMA finished successfully!"],
-                                    }
-                                ],
-                            }
-                        ],
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+            command = [
+                "apptainer", "run", "docker://nipreps/fmripost-aroma:0.0.12", "/data", "/out", "participant",
+            ]
+            plan = _runner_plan(tmp_root, "fmripost_aroma", {"sub-007": command})
+            plan["steps"][0]["success_markers"] = ["fMRIPost-AROMA finished successfully!"]
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
             manifest_path = tmp_root / "run-manifest.yaml"
             manifest_path.write_text(
                 "\n".join(

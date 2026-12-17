@@ -13,6 +13,7 @@ from typing import Any, Mapping, Sequence
 from research_platform.core import container_runtime as cache
 from research_platform.core.bids_batches import read_runtime_table
 from research_platform.core.config import resolve_env_value
+from research_platform.core.runtime_plan import runtime_plan_units
 
 from .._container import apptainer_options, docker_command, mount_arguments
 from .scope import option_enabled, resolve_scope, runtime_units as _runtime_units_from_rows
@@ -160,8 +161,6 @@ def build_runtime_plan(
     for path in map(Path, markers):
         if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
             raise ValueError(f"Use a regular, unlinked DeepPrep marker: {path}")
-    for directory in directories:
-        directory.mkdir(parents=True, exist_ok=True)
     plan = {
         "tool": "deepprep",
         "scope": scope.description,
@@ -189,6 +188,9 @@ def build_runtime_plan(
         "units": units,
         "skipped_rows": [],
     }
+    runtime_plan_units(plan, require_generated=True)
+    for directory in directories:
+        directory.mkdir(parents=True, exist_ok=True)
     write_runtime_plan(plan, plan_path_obj)
     write_command_script(plan, command_script_path_obj)
     return plan

@@ -13,7 +13,7 @@ from research_platform.utils.text import optional_text as _optional_text
 
 from ....core.bids_batches import read_runtime_table
 from ....core.manifests import filter_manifest_rows, normalize_filter_values
-from ....core.runtime_plan import execute_runtime_plan_steps
+from ....core.runtime_plan import execute_runtime_plan as execute_runtime_plan, runtime_plan_units
 from ..._bold import RUN_FIELDS
 from .models import (
     FeatFirstLevelPlan,
@@ -266,6 +266,7 @@ def build_runtime_plan(
         "units": units,
         "skipped_rows": skipped_rows,
     }
+    runtime_plan_units(plan, require_generated=True)
     # A later input or host preflight failure must leave earlier designs untouched.
     output_data_root.mkdir(parents=True, exist_ok=True)
     fsf_root.mkdir(parents=True, exist_ok=True)
@@ -353,11 +354,6 @@ def write_command_script(plan: Mapping[str, Any], command_script_path: str | Pat
     path.chmod(0o755)
     return path
 
-
-def execute_runtime_plan(plan: Mapping[str, Any], *, cwd: str | Path) -> int:
-    if not isinstance(plan, Mapping):
-        raise ValueError("Runtime plan must be an object.")
-    return execute_runtime_plan_steps(plan.get("steps", []), cwd=cwd, container_prep=plan.get("container_prep"))
 
 def _resolve_manifest_path(workspace_root: str | Path, value: Any) -> Path:
     candidate = Path(str(value))

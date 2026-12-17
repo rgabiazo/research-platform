@@ -19,9 +19,11 @@ for package_src in (CORE_SRC, NEURO_SRC, UTILS_SRC):
 from research_platform.core.config import load_yaml  # noqa: E402
 from research_platform.core.runtime_plan import (  # noqa: E402
     _prepare_runtime_container,
+    execute_runtime_plan_steps,
     execute_runtime_plan_unit,
     load_runtime_plan,
     runtime_plan_unit_ids,
+    runtime_plan_units,
     write_runtime_plan_marker,
 )
 from research_platform.core.tool_adapters import load_bids_tool_adapter  # noqa: E402
@@ -94,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
         return prep_exit_code
     exit_code = _execute_runtime_plan_steps(plan, cwd=WORKSPACE_ROOT)
     if exit_code == 0:
-        write_runtime_plan_marker(marker_path, step_count=len(plan["steps"]), unit_count=len(runtime_plan_unit_ids(plan)))
+        write_runtime_plan_marker(marker_path, step_count=len(plan["steps"]), unit_count=len(plan["units"]))
     return exit_code
 
 
@@ -122,11 +124,8 @@ def _load_or_build_plan(
 
 
 def _execute_runtime_plan_steps(plan: Mapping[str, Any], *, cwd: Path) -> int:
-    for unit_id in runtime_plan_unit_ids(plan):
-        exit_code = execute_runtime_plan_unit(plan, unit_id, cwd=cwd)
-        if exit_code != 0:
-            return exit_code
-    return 0
+    units = runtime_plan_units(plan, require_generated=True)
+    return execute_runtime_plan_steps([step for unit in units for step in unit["steps"]], cwd=cwd)
 
 
 def _validate_local_plan_only_manifest(

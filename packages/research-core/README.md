@@ -135,6 +135,16 @@ policy.
 
 ## Runtime plan commands
 
+Load generated BIDS plans with `load_runtime_plan`. Each workflow step
+needs a `unit_id`. Several steps may share a unit. Each unit repeats its
+steps in order with the exact arguments, environment and metadata. Its
+positive integer `step_count` must equal the number of steps in the unit.
+Units may appear in a different order from the first occurrence of their
+steps. Marker paths must match the tool and unit under
+`<output_root>/runtime-plan-markers/`. Core checks the whole plan before
+unit selection. These checks establish internal consistency only. Review
+the plan against the intended manifest and inputs before use.
+
 Core checks the full sequence of commands and explicit environment overrides
 for each call to `execute_runtime_plan_steps` before starting a process.
 Each command inherits the process environment at launch. Execution stops
@@ -150,7 +160,8 @@ The bounded contracts are exercised by:
 - [`test_tabular_output_transaction.py`](tests/unit/test_tabular_output_transaction.py);
 - [`test_tabular_transaction_review_regressions.py`](tests/unit/test_tabular_transaction_review_regressions.py);
 - [`test_cli.py`](tests/unit/test_cli.py);
-- [`test_runtime_plan.py`](tests/unit/test_runtime_plan.py).
+- [`test_runtime_plan.py`](tests/unit/test_runtime_plan.py) and
+  [`test_runtime_plan_identity.py`](tests/unit/test_runtime_plan_identity.py).
 
 ## Limitations
 

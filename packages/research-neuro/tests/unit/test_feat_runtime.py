@@ -28,6 +28,17 @@ class FeatRuntimeBackendTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch("shutil.which", return_value=None))
 
+    def test_direct_execution_rejects_a_changed_unit_before_any_command(self):
+        from research_platform.neuro.fsl.feat.runtime import execute_runtime_plan
+
+        args, _, _ = self.timing_batch()
+        with mock.patch("subprocess.run") as run, mock.patch("subprocess.Popen"):
+            plan = build_runtime_plan(**args)
+            plan["units"][-1]["step_count"] = True
+            with self.assertRaises(ValueError):
+                execute_runtime_plan(plan, cwd=args["workspace_root"])
+            run.assert_not_called()
+
     def test_direct_execution_validates_prep_and_all_steps_before_dispatch(self):
         from research_platform.neuro.fsl.feat.runtime import execute_runtime_plan
 

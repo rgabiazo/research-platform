@@ -14,7 +14,7 @@ import tempfile
 from typing import Any, Mapping, Sequence
 
 from research_platform.core import container_runtime as cache
-from research_platform.core.runtime_plan import execute_runtime_plan_steps, runtime_plan_unit_ids
+from research_platform.core.runtime_plan import execute_runtime_plan as execute_runtime_plan, runtime_plan_units
 
 from .._container import apptainer_options, docker_command, mount_arguments
 from .selection import (
@@ -237,19 +237,7 @@ def build_batch_runtime_plan(
         )
 
     units = _build_runtime_units(selected_steps, marker_root=unit_marker_root)
-    runtime_plan_unit_ids({"units": units})
-    verify_raw_inputs(raw_root_path, derivative_root_path, selected_steps)
-    directories = [output_data_root, unit_marker_root.parent, unit_marker_root]
-    directories.extend(Path(step["work_dir"]) for step in selected_steps)
-    for directory in directories:
-        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
-            raise ValueError(f"Choose real runtime directories without symlinks: {directory}")
-    pending = _pending_filters(selected_steps, filter_root, plan_path_obj, command_script_path_obj)
-    for directory in (*directories, templateflow_root):
-        directory.mkdir(parents=True, exist_ok=True)
-    _publish_filters(filter_root, pending)
-
-    return {
+    plan = {
         "tool": "fmripost_aroma",
         "backend": resolved_backend,
         "image": {
@@ -276,6 +264,18 @@ def build_batch_runtime_plan(
         "units": units,
         "skipped_rows": [],
     }
+    runtime_plan_units(plan, require_generated=True)
+    verify_raw_inputs(raw_root_path, derivative_root_path, selected_steps)
+    directories = [output_data_root, unit_marker_root.parent, unit_marker_root]
+    directories.extend(Path(step["work_dir"]) for step in selected_steps)
+    for directory in directories:
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            raise ValueError(f"Choose real runtime directories without symlinks: {directory}")
+    pending = _pending_filters(selected_steps, filter_root, plan_path_obj, command_script_path_obj)
+    for directory in (*directories, templateflow_root):
+        directory.mkdir(parents=True, exist_ok=True)
+    _publish_filters(filter_root, pending)
+    return plan
 
 
 def _pending_filters(
@@ -358,11 +358,6 @@ def write_command_script(plan: Mapping[str, Any], command_script_path: str | Pat
     return path
 
 
-def execute_runtime_plan(plan: Mapping[str, Any], *, cwd: str | Path) -> int:
-    if not isinstance(plan, Mapping):
-        raise ValueError("Runtime plan must be an object.")
-    return execute_runtime_plan_steps(plan.get("steps", []), cwd=cwd, container_prep=plan.get("container_prep"))
-
 def _resolve_templateflow_home(plan_path: Path, override: str | Path | None) -> Path:
     if override is not None and str(override).strip():
         return Path(override).expanduser().resolve()
@@ -392,10 +387,11 @@ def _run_label(
     return "_".join(parts)
 
 
-def _build_runtime_units(steps: Sequence[Mapping[str, Any]], *, marker_root: Path) -> list[dict[str, Any]]:
+def _build_runtime_units(steps: Sequence[dict[str, Any]], *, marker_root: Path) -> list[dict[str, Any]]:
     grouped_steps: dict[str, list[dict[str, Any]]] = {}
     for step in steps:
         unit_id = _runtime_unit_id(step)
+        step["unit_id"] = unit_id
         grouped_steps.setdefault(unit_id, []).append(dict(step))
 
     units: list[dict[str, Any]] = []

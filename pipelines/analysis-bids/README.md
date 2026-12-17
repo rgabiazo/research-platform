@@ -10,6 +10,10 @@ implemented path is first-level FSL FEAT: the pipeline loads a reviewed run
 manifest, asks the configured adapter to build a runtime plan, fans out plan
 units, and aggregates completion markers.
 
+Before execution, each FEAT unit must match its steps, count and planned
+marker path. If any unit is inconsistent, build a fresh plan in a new
+run and review it against the intended inputs.
+
 The runner can skip container preparation when a preparation marker
 exists. Check the actual image and expected FEAT outputs separately.
 Process exit checks cannot establish whether an earlier marker is current.

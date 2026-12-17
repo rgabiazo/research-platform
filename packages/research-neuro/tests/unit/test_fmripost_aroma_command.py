@@ -53,6 +53,20 @@ class AcquisitionTests(unittest.TestCase):
     def plan(self, **kwargs):
         return build_batch_runtime_plan(**(self.options | kwargs))
 
+    def test_direct_execution_requires_all_subject_steps_in_order(self):
+        from research_platform.neuro.fmripost_aroma.command import execute_runtime_plan
+
+        self.add("task-A_run-01")
+        self.add("task-A_run-02")
+        plan = self.plan(tool_options={"runtime_grouping": "row"})
+        self.assertEqual([step.get("unit_id") for step in plan["steps"]], ["sub-A", "sub-A"])
+        self.assertEqual(plan["units"][0]["steps"], plan["steps"])
+        plan["units"][0]["steps"].reverse()
+        with patch("subprocess.run") as run, patch("subprocess.Popen"):
+            with self.assertRaises(ValueError):
+                execute_runtime_plan(plan, cwd=self.raw.parent)
+            run.assert_not_called()
+
     def test_direct_execution_keeps_steps_and_environments_checked_before_prep(self):
         import subprocess
         from research_platform.neuro.fmripost_aroma.command import execute_runtime_plan
