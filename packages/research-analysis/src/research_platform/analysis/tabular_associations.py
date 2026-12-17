@@ -12,12 +12,12 @@ backends.
 
 from __future__ import annotations
 
-import csv
 import hashlib
+import inspect
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 import math
 from pathlib import Path
 from typing import Any, ClassVar
@@ -27,6 +27,8 @@ from research_platform.utils.text import (
     non_empty_text as _non_empty_text,
 )
 
+from ._identity import validate_header
+from ._tabular import _rows_from_bytes, _unique_object, finite_float, read_input_bytes
 from .publication_tables import (
     NumericFormatSpec,
     PValueFormatSpec,
@@ -275,8 +277,8 @@ class TabularSchemaSpec:
 class TabularSourceSpec:
     """Declared source table metadata.
 
-    ``path`` and ``root_ref`` are metadata only. They are not resolved, opened,
-    checked for existence, or written by this module.
+    Planning does not open paths. Execution uses a supplied path when
+    records are absent. Root references remain unresolved metadata.
     """
 
     source_id: str
@@ -291,11 +293,15 @@ class TabularSourceSpec:
         object.__setattr__(self, "source_id", _non_empty_text(self.source_id, field_name="source_id"))
         object.__setattr__(self, "schema", _coerce_schema_spec(self.schema))
         object.__setattr__(self, "format", _optional_text(self.format))
-        object.__setattr__(self, "path", _optional_text(self.path))
+        object.__setattr__(self, "path", _source_setting({"path": self.path}, "path"))
         object.__setattr__(self, "root_ref", _optional_text(self.root_ref))
         backend = _normalized_choice(self.backend, field_name="backend", supported=SUPPORTED_TABULAR_ASSOCIATION_BACKENDS)
         object.__setattr__(self, "backend", backend)
-        object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
+        metadata = _json_safe_mapping(self.metadata)
+        row_key = _source_setting(metadata, "row_key", "rows_key")
+        if row_key:
+            metadata["row_key"] = row_key
+        object.__setattr__(self, "metadata", metadata)
 
     def to_dict(self) -> dict[str, Any]:
         return _json_safe_dataclass(self)
@@ -1686,9 +1692,9 @@ class TabularSourceInventorySpec:
         object.__setattr__(self, "source_id", _non_empty_text(self.source_id, field_name="source_id"))
         source_format = _optional_text(self.source_format)
         object.__setattr__(self, "source_format", source_format.lower() if source_format else None)
-        object.__setattr__(self, "path", _optional_text(self.path))
+        object.__setattr__(self, "path", _source_setting({"path": self.path}, "path"))
         object.__setattr__(self, "required", bool(self.required))
-        object.__setattr__(self, "row_key", _optional_text(self.row_key))
+        object.__setattr__(self, "row_key", _declared_row_key({"row_key": self.row_key}, self.metadata))
         object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
 
     def to_dict(self) -> dict[str, Any]:
@@ -5100,16 +5106,10 @@ def plan_tabular_association_qc(
 
     try:
         workflow = _coerce_workflow_spec(_unwrap_tabular_association_workflow_document(document))
-        inventory_specs = _coerce_source_inventory_specs(source_inventory_specs)
+        spec_by_id, _ = _source_inputs(workflow, source_inventory_specs)
     except (TypeError, ValueError) as exc:
         workflow_id = _best_effort_qc_workflow_id(document)
-        error_row = AssociationValidationRow(
-            level="error",
-            status="error",
-            code="workflow_parse_error",
-            message=str(exc),
-            location="workflow",
-        )
+        error_row = _source_input_error(exc)
         return TabularAssociationQcPlan(
             schema_version=SCHEMA_VERSION,
             workflow_id=workflow_id,
@@ -5130,7 +5130,7 @@ def plan_tabular_association_qc(
     validation_rows = _validate_workflow(workflow)
     source_inventory_rows = _planned_source_inventory_rows(
         workflow,
-        spec_by_id=_source_inventory_specs_by_id(inventory_specs),
+        spec_by_id=spec_by_id,
     )
     warnings = tuple(row.message for row in validation_rows if row.status == "warning")
     errors = tuple(row.message for row in validation_rows if row.status == "error")
@@ -5146,7 +5146,7 @@ def plan_tabular_association_qc(
         warnings=warnings,
         errors=errors,
         workflow_validation_rows=validation_rows,
-        source_inventory_specs=inventory_specs,
+        source_inventory_specs=tuple(spec_by_id.values()),
         source_inventory_rows=source_inventory_rows,
         provenance_rows=_qc_provenance_rows(
             workflow,
@@ -5171,17 +5171,10 @@ def run_tabular_association_qc(
 
     try:
         workflow = _coerce_workflow_spec(_unwrap_tabular_association_workflow_document(document))
-        inventory_specs = _coerce_source_inventory_specs(source_inventory_specs)
-        rows_by_id = _coerce_source_rows_by_id(source_rows_by_id)
+        spec_by_id, rows_by_id = _source_inputs(workflow, source_inventory_specs, source_rows_by_id)
     except (TypeError, ValueError) as exc:
         workflow_id = _best_effort_qc_workflow_id(document)
-        error_row = AssociationValidationRow(
-            level="error",
-            status="error",
-            code="workflow_parse_error",
-            message=str(exc),
-            location="workflow",
-        )
+        error_row = _source_input_error(exc)
         return TabularAssociationQcResult(
             schema_version=SCHEMA_VERSION,
             workflow_id=workflow_id,
@@ -5208,7 +5201,6 @@ def run_tabular_association_qc(
         )
 
     workflow_validation_rows = _validate_workflow(workflow)
-    spec_by_id = _source_inventory_specs_by_id(inventory_specs)
 
     source_inventory_rows: list[TabularSourceInventoryRow] = []
     source_load_rows: list[TabularSourceLoadRow] = []
@@ -5386,17 +5378,10 @@ def run_tabular_association_correlations(
 
     try:
         workflow = _coerce_workflow_spec(_unwrap_tabular_association_workflow_document(document))
-        inventory_specs = _coerce_source_inventory_specs(source_inventory_specs)
-        rows_by_id = _coerce_source_rows_by_id(source_rows_by_id)
+        spec_by_id, rows_by_id = _source_inputs(workflow, source_inventory_specs, source_rows_by_id)
     except (TypeError, ValueError) as exc:
         workflow_id = _best_effort_qc_workflow_id(document)
-        error_row = AssociationValidationRow(
-            level="error",
-            status="error",
-            code="workflow_parse_error",
-            message=str(exc),
-            location="workflow",
-        )
+        error_row = _source_input_error(exc)
         return TabularAssociationCorrelationResult(
             schema_version=SCHEMA_VERSION,
             workflow_id=workflow_id,
@@ -5426,7 +5411,6 @@ def run_tabular_association_correlations(
 
     workflow_validation_rows = _validate_workflow(workflow)
     pair_plan_rows = _correlation_pair_plan_rows(workflow)
-    spec_by_id = _source_inventory_specs_by_id(inventory_specs)
     qc_mode = "supplied" if qc_result is not None else "run_inline"
 
     loaded_by_id: dict[str, dict[str, Any]] = {}
@@ -5614,17 +5598,10 @@ def run_tabular_association_adjusted(
 
     try:
         workflow = _coerce_workflow_spec(_unwrap_tabular_association_workflow_document(document))
-        inventory_specs = _coerce_source_inventory_specs(source_inventory_specs)
-        rows_by_id = _coerce_source_rows_by_id(source_rows_by_id)
+        spec_by_id, rows_by_id = _source_inputs(workflow, source_inventory_specs, source_rows_by_id)
     except (TypeError, ValueError) as exc:
         workflow_id = _best_effort_qc_workflow_id(document)
-        error_row = AssociationValidationRow(
-            level="error",
-            status="error",
-            code="workflow_parse_error",
-            message=str(exc),
-            location="workflow",
-        )
+        error_row = _source_input_error(exc)
         return TabularAssociationAdjustedResult(
             schema_version=SCHEMA_VERSION,
             workflow_id=workflow_id,
@@ -5656,7 +5633,6 @@ def run_tabular_association_adjusted(
 
     workflow_validation_rows = _validate_workflow(workflow)
     pair_plan_rows = _adjusted_pair_plan_rows(workflow)
-    spec_by_id = _source_inventory_specs_by_id(inventory_specs)
     qc_mode = "supplied" if qc_result is not None else "run_inline"
 
     loaded_by_id: dict[str, dict[str, Any]] = {}
@@ -5849,17 +5825,10 @@ def run_tabular_association_repeated_measures_design_qc(
 
     try:
         workflow = _coerce_workflow_spec(_unwrap_tabular_association_workflow_document(document))
-        inventory_specs = _coerce_source_inventory_specs(source_inventory_specs)
-        rows_by_id = _coerce_source_rows_by_id(source_rows_by_id)
+        spec_by_id, rows_by_id = _source_inputs(workflow, source_inventory_specs, source_rows_by_id)
     except (TypeError, ValueError) as exc:
         workflow_id = _best_effort_qc_workflow_id(document)
-        error_row = AssociationValidationRow(
-            level="error",
-            status="error",
-            code="workflow_parse_error",
-            message=str(exc),
-            location="workflow",
-        )
+        error_row = _source_input_error(exc)
         return TabularAssociationRepeatedMeasuresDesignQcResult(
             schema_version=SCHEMA_VERSION,
             repeated_measures_plan_version=TABULAR_ASSOCIATION_REPEATED_MEASURES_PLAN_VERSION,
@@ -5891,7 +5860,6 @@ def run_tabular_association_repeated_measures_design_qc(
 
     workflow_validation_rows = _validate_workflow(workflow)
     model_plan_rows = _repeated_measures_model_plan_rows(workflow)
-    spec_by_id = _source_inventory_specs_by_id(inventory_specs)
     qc_mode = "supplied" if qc_result is not None else "run_inline"
 
     source_inventory_rows: list[TabularSourceInventoryRow] = []
@@ -13731,57 +13699,114 @@ def _best_effort_qc_workflow_id(document: Any) -> str:
     return _best_effort_workflow_id(document)
 
 
+def _source_setting(mapping: Mapping[str, Any], *keys: str) -> str | None:
+    """Resolve synonymous fields within one declaration, before applying overrides."""
+    values: set[str] = set()
+    for key in keys:
+        raw = mapping.get(key)
+        if raw is None:
+            continue
+        if key in {"path", "source_path"} and isinstance(raw, Path):
+            raw = str(raw)
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"Source {key} must be nonblank text.")
+        text = raw.strip()
+        if key in {"path", "source_path"} and raw != text:
+            raise ValueError("Source paths cannot start or end with whitespace. Check the filename and path.")
+        if key in {"row_key", "rows_key"} and raw != text:
+            raise ValueError("Remove surrounding whitespace from the JSON row_key and its object key.")
+        values.add(text.lower() if key in {"format", "source_format"} else text)
+    if len(values) > 1:
+        raise ValueError(f"Conflicting source settings for {', '.join(keys)}.")
+    return next(iter(values), None)
+
+
+def _declared_row_key(mapping: Mapping[str, Any], metadata: Mapping[str, Any]) -> str | None:
+    direct = _source_setting(mapping, "row_key", "rows_key")
+    nested = _source_setting(metadata, "row_key", "rows_key")
+    if direct and nested and direct != nested:
+        raise ValueError("Source row_key conflicts with the selector in metadata.")
+    return direct or nested
+
+
+def _keyed_source(source_id: str, item: Any) -> dict[str, Any]:
+    mapping = dict(_as_mapping(item, field_name="source"))
+    declared = _source_setting(mapping, "source_id", "id", "source")
+    if declared and declared != _optional_text(source_id):
+        raise ValueError(f"Source key {source_id!r} conflicts with declared source_id {declared!r}.")
+    mapping["source_id"] = source_id
+    return mapping
+
+
+def _source_declarations(value: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...]:
+    if any(key in value and not isinstance(value[key], Mapping) for key in ("source_id", "id", "source")):
+        return (value,)
+    return tuple(_keyed_source(key, item) for key, item in value.items())
+
+
 def _source_inventory_spec_from_mapping(value: Mapping[str, Any] | TabularSourceInventorySpec) -> TabularSourceInventorySpec:
     if isinstance(value, TabularSourceInventorySpec):
         return value
     mapping = _as_mapping(value, field_name="source inventory spec")
     return TabularSourceInventorySpec(
-        source_id=_first_present(mapping, "source_id", "id", "source", default=""),
-        source_format=_first_present(mapping, "source_format", "format"),
-        path=_first_present(mapping, "path", "source_path"),
+        source_id=_source_setting(mapping, "source_id", "id", "source") or "",
+        source_format=_source_setting(mapping, "source_format", "format"),
+        path=_source_setting(mapping, "path", "source_path"),
         required=bool(_first_present(mapping, "required", default=True)),
-        row_key=_first_present(mapping, "row_key", "rows_key"),
+        row_key=_source_setting(mapping, "row_key", "rows_key"),
         metadata=_as_metadata(mapping.get("metadata", {})),
     )
 
 
-def _coerce_source_inventory_specs(
-    value: Mapping[str, Any] | Sequence[Mapping[str, Any] | TabularSourceInventorySpec],
-) -> tuple[TabularSourceInventorySpec, ...]:
-    if value is None:
-        return ()
-    if isinstance(value, TabularSourceInventorySpec):
-        return (value,)
-    if isinstance(value, Mapping):
-        if any(key in value for key in ("source_id", "id", "source")):
-            return (_source_inventory_spec_from_mapping(value),)
-        specs: list[TabularSourceInventorySpec] = []
-        for source_id, item in value.items():
-            item_mapping = dict(_as_mapping(item, field_name="source inventory spec"))
-            item_mapping.setdefault("source_id", source_id)
-            specs.append(_source_inventory_spec_from_mapping(item_mapping))
-        return tuple(specs)
-    if isinstance(value, (str, bytes)):
+class _DuplicateSourceId(ValueError):
+    """Workflow or runtime inventory would select the same ID more than once."""
+
+
+def _source_input_error(exc: Exception) -> AssociationValidationRow:
+    duplicate = isinstance(exc, _DuplicateSourceId)
+    return AssociationValidationRow(
+        level="error",
+        status="error",
+        code="duplicate_source_id" if duplicate else "workflow_parse_error",
+        message=str(exc),
+        location="sources" if duplicate else "workflow",
+    )
+
+
+def _source_inputs(
+    workflow: TabularAssociationWorkflowSpec,
+    specs: Mapping[str, Any] | Sequence[Mapping[str, Any] | TabularSourceInventorySpec] | TabularSourceInventorySpec,
+    source_rows_by_id: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, TabularSourceInventorySpec], Mapping[str, Any]]:
+    declared: set[str] = set()
+    for source in workflow.sources:
+        if source.source_id in declared:
+            raise _DuplicateSourceId(f"Source ids must be unique: {source.source_id}.")
+        declared.add(source.source_id)
+
+    if specs is None:
+        specs = ()
+    elif isinstance(specs, TabularSourceInventorySpec):
+        specs = (specs,)
+    elif isinstance(specs, Mapping):
+        specs = _source_declarations(specs)
+    elif isinstance(specs, (str, bytes)):
         raise TypeError("source_inventory_specs must be mappings, not strings.")
-    try:
-        return tuple(_source_inventory_spec_from_mapping(item) for item in value)
-    except TypeError as exc:
-        raise TypeError("source_inventory_specs must be a mapping or sequence of mappings.") from exc
-
-
-def _source_inventory_specs_by_id(
-    specs: Sequence[TabularSourceInventorySpec],
-) -> dict[str, TabularSourceInventorySpec]:
     by_id: dict[str, TabularSourceInventorySpec] = {}
-    for spec in specs:
+    for item in specs:
+        spec = _source_inventory_spec_from_mapping(item)
+        if spec.source_id in by_id:
+            raise _DuplicateSourceId(f"Duplicate source inventory entry for {spec.source_id!r}.")
         by_id[spec.source_id] = spec
-    return by_id
 
-
-def _coerce_source_rows_by_id(value: Any) -> Mapping[str, Any]:
-    if value is None:
-        return {}
-    return _as_mapping(value, field_name="source_rows_by_id")
+    rows = {} if source_rows_by_id is None else _as_mapping(source_rows_by_id, field_name="source_rows_by_id")
+    for field_name, supplied in (("source_inventory_specs", by_id), ("source_rows_by_id", rows)):
+        for source_id in supplied:
+            if source_id not in declared:
+                raise ValueError(
+                    f"Unknown source ID {source_id!r} in {field_name}. Use a declared workflow ID or remove this entry."
+                )
+    return by_id, rows
 
 
 def _coerce_row_source_adapter_spec(value: Any) -> TabularAssociationRowSourceAdapterSpec:
@@ -13803,38 +13828,45 @@ def _coerce_row_source_adapter_spec(value: Any) -> TabularAssociationRowSourceAd
     )
 
 
+def _check_inventory_names(names: Sequence[str]) -> None:
+    # Inventory rows trim names. Distinct source fields must remain distinguishable.
+    if names:
+        validate_header([name.strip() for name in names])
+
+
 def _coerce_row_source_records(
     row_source: Any,
     *,
     spec: TabularAssociationRowSourceAdapterSpec,
 ) -> TabularAssociationRowSourceResult:
-    row_source_kind, row_values, protocol_errors = _row_source_values(row_source)
-    observed_metadata_columns = _row_source_columns(row_source)
-    rows: tuple[dict[str, Any], ...] = ()
-    row_errors: tuple[str, ...] = ()
-    if not protocol_errors:
-        rows, row_errors = _records_from_row_values(row_values, row_source_kind=row_source_kind)
-    errors = (*protocol_errors, *row_errors)
-    observed_columns = _observed_columns_from_rows(rows, initial_columns=observed_metadata_columns)
-    if spec.include_input_row_index and not errors:
-        collision = any(spec.input_row_index_field in row for row in rows)
-        if collision:
-            errors = (
-                f"Input row index field {spec.input_row_index_field!r} already exists in at least one input record.",
-            )
-        else:
-            indexed_rows: list[dict[str, Any]] = []
-            for row_index, row in enumerate(rows):
-                copied = dict(row)
-                copied[spec.input_row_index_field] = row_index
-                indexed_rows.append(copied)
-            rows = tuple(indexed_rows)
-            observed_columns = _observed_columns_from_rows(rows, initial_columns=observed_columns)
+    row_source_kind = SOURCE_KIND_UNSUPPORTED
+    errors: tuple[str, ...] = ()
+    result_records: tuple[dict[str, Any], ...] = ()
+    result_observed_columns: tuple[str, ...] = ()
+    collision = False
+    try:
+        columns = _row_source_columns(row_source)
+        row_source_kind, row_values, errors = _row_source_values(row_source)
+        if not errors:
+            records = _records_from_row_values(row_values, columns)
+            if spec.include_input_row_index:
+                if any(spec.input_row_index_field == name.strip() for name in columns):
+                    collision = True
+                    raise ValueError(f"Input row index field {spec.input_row_index_field!r} already exists.")
+                if records:
+                    for index, record in enumerate(records):
+                        record[spec.input_row_index_field] = index
+                    columns[spec.input_row_index_field] = spec.input_row_index_field
+            result_observed_columns = tuple(columns)
+            _check_inventory_names(result_observed_columns)
+            result_records = records
+    except Exception as exc:
+        # User-supplied properties, iterators and conversions may raise arbitrary exceptions.
+        result_observed_columns = ()
+        errors = (f"Could not read row source: {exc}",)
     valid = not errors
     status = "ok" if valid else "error"
-    result_records: tuple[dict[str, Any], ...] = rows if valid else ()
     result_row_count = len(result_records)
-    result_observed_columns = _observed_columns_from_rows(result_records, initial_columns=observed_columns)
     result_spec = TabularAssociationRowSourceAdapterSpec(
         adapter_id=spec.adapter_id,
         requested_backend=spec.requested_backend,
@@ -13857,7 +13889,7 @@ def _coerce_row_source_records(
         else "Could not coerce row source into mapping records."
     )
     qc_code = "row_source_records_coerced" if valid else "row_source_records_unsupported"
-    if spec.include_input_row_index and errors and "already exists" in errors[0]:
+    if collision:
         qc_code = "row_source_input_row_index_collision"
     qc_rows = (
         TabularAssociationRowSourceQcRow(
@@ -13953,6 +13985,16 @@ def _row_source_error_result(
     )
 
 
+def _row_source_attribute(row_source: Any, name: str) -> Any:
+    try:
+        return getattr(row_source, name)
+    except AttributeError:
+        # A declared property that failed is not an absent protocol.
+        if inspect.getattr_static(row_source, name, None) is not None:
+            raise
+        return None
+
+
 def _row_source_values(row_source: Any) -> tuple[str, Any, tuple[str, ...]]:
     if row_source is None:
         return SOURCE_KIND_UNSUPPORTED, (), ("Row source is required.",)
@@ -13964,123 +14006,95 @@ def _row_source_values(row_source: Any) -> tuple[str, Any, tuple[str, ...]]:
         return "mapping_sequence", row_source, ()
 
     for method_name in ("to_dicts", "to_records"):
-        method = _safe_row_source_attr(row_source, method_name)
-        if method is None:
-            continue
-        if not callable(method):
-            continue
-        try:
-            return method_name, method(), ()
-        except Exception as exc:
-            return method_name, (), (f"Row source method {method_name}() failed: {exc}",)
+        method = _row_source_attribute(row_source, method_name)
+        if callable(method):
+            try:
+                return method_name, method(), ()
+            except Exception as exc:
+                return method_name, (), (f"Row source method {method_name}() failed: {exc}",)
 
-    iter_rows = _safe_row_source_attr(row_source, "iter_rows")
+    iter_rows = _row_source_attribute(row_source, "iter_rows")
     if callable(iter_rows):
         try:
             return "iter_rows_named", iter_rows(named=True), ()
-        except TypeError:
+        except TypeError as exc:
+            signature = inspect.signature(iter_rows)
             try:
+                signature.bind(named=True)
+            except TypeError:
                 return "iter_rows", iter_rows(), ()
-            except Exception as exc:
-                return "iter_rows", (), (f"Row source method iter_rows() failed: {exc}",)
-        except Exception as exc:
             return "iter_rows_named", (), (f"Row source method iter_rows(named=True) failed: {exc}",)
 
     for attr_name in ("rows", "records"):
-        value = _safe_row_source_attr(row_source, attr_name)
-        if value is None:
-            continue
-        if callable(value):
-            try:
-                value = value()
-            except Exception as exc:
-                return attr_name, (), (f"Row source {attr_name}() failed: {exc}",)
-        return attr_name, value, ()
+        value = _row_source_attribute(row_source, attr_name)
+        if value is not None:
+            return attr_name, value() if callable(value) else value, ()
 
     return SOURCE_KIND_UNSUPPORTED, (), ("Unsupported row source; expected mapping records or a generic record-producing protocol.",)
 
 
-def _safe_row_source_attr(row_source: Any, attr_name: str) -> Any:
-    try:
-        return getattr(row_source, attr_name)
-    except Exception:
-        return None
+def _row_source_columns(row_source: Any) -> dict[str, Any]:
+    columns = _row_source_attribute(row_source, "columns")
+    if columns is None or callable(columns):
+        return {}
+    if isinstance(columns, (str, bytes)):
+        raise ValueError("Expected a sequence of column names.")
+    labels = list(columns)
+    names = [str(label) for label in labels]
+    _check_inventory_names(names)
+    return dict(zip(names, labels, strict=True))
 
 
-def _records_from_row_values(row_values: Any, *, row_source_kind: str) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
-    if row_values is None:
-        return (), (f"Row-source protocol {row_source_kind!r} returned None.",)
-    if isinstance(row_values, (str, bytes)):
-        return (), (f"Row-source protocol {row_source_kind!r} returned a string or bytes value.",)
-    if isinstance(row_values, Mapping):
-        return (), (f"Row-source protocol {row_source_kind!r} returned a single mapping instead of rows.",)
-    try:
-        iterator = iter(row_values)
-    except TypeError:
-        return (), (f"Row-source protocol {row_source_kind!r} did not return iterable rows.",)
-
+def _records_from_row_values(row_values: Any, columns: dict[str, Any]) -> tuple[dict[str, Any], ...]:
+    if row_values is None or isinstance(row_values, (str, bytes, Mapping)):
+        raise ValueError("Expected an iterable of records.")
     rows: list[dict[str, Any]] = []
-    errors: list[str] = []
-    row_index = 0
-    try:
-        for row_index, row in enumerate(iterator, start=1):
-            record, error = _record_from_row_object(row)
-            if error:
-                errors.append(f"Row-source protocol {row_source_kind!r} produced unsupported row {row_index}: {error}")
-            else:
-                rows.append(record)
-    except Exception as exc:
-        errors.append(f"Row-source protocol {row_source_kind!r} failed while yielding row {row_index + 1}: {exc}")
-    return tuple(rows), tuple(errors)
-
-
-def _record_from_row_object(row: Any) -> tuple[dict[str, Any], str | None]:
-    if isinstance(row, Mapping):
-        return _json_safe_record_mapping(row), None
-    if is_dataclass(row) and not isinstance(row, type):
-        return _json_safe_record_mapping({field_.name: getattr(row, field_.name) for field_ in fields(row)}), None
-    row_to_dict = _safe_row_source_attr(row, "to_dict")
-    if callable(row_to_dict):
+    for index, row in enumerate(row_values, start=1):
         try:
-            row_mapping = row_to_dict()
+            if not isinstance(row, Mapping):
+                if is_dataclass(row) and not isinstance(row, type):
+                    row = {field_.name: getattr(row, field_.name) for field_ in fields(row)}
+                else:
+                    to_dict = getattr(row, "to_dict", None)
+                    if not callable(to_dict):
+                        raise ValueError("expected a mapping, dataclass or row with to_dict()")
+                    row = to_dict()
+                    if not isinstance(row, Mapping):
+                        raise ValueError("to_dict() did not return a mapping")
+            rows.append(_json_safe_record_mapping(row, columns))
         except Exception as exc:
-            return {}, f"to_dict() failed: {exc}"
-        if not isinstance(row_mapping, Mapping):
-            return {}, "to_dict() did not return a mapping"
-        return _json_safe_record_mapping(row_mapping), None
-    return {}, "row is not a mapping, dataclass, or to_dict()-mapping object"
+            raise ValueError(f"unsupported row {index}: {exc}") from exc
+    return tuple(rows)
 
 
-def _json_safe_record_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
-    return {str(key): _row_source_json_safe(item) for key, item in value.items()}
+def _json_safe_record_mapping(value: Mapping[Any, Any], columns: dict[str, Any] | None = None) -> dict[str, Any]:
+    record: dict[str, Any] = {}
+    for key, item in value.items():
+        name = str(key)
+        if not name.strip() or name in record:
+            raise ValueError("Mapping keys must be nonblank and unique as text.")
+        if columns is not None:
+            original = columns.setdefault(name, key)
+            if original is not key and (type(original) is not type(key) or original != key):
+                raise ValueError(f"Distinct column labels map to the same name {name!r}.")
+        record[name] = _row_source_json_safe(item)
+    return record
 
 
 def _row_source_json_safe(value: Any) -> Any:
+    if value is None or type(value) in (str, int, bool):
+        return value
+    if isinstance(value, float):
+        return _nonfinite_token(value) or value
     if is_dataclass(value) and not isinstance(value, type):
         return {field_.name: _row_source_json_safe(getattr(value, field_.name)) for field_ in fields(value)}
     if isinstance(value, Mapping):
-        return {str(key): _row_source_json_safe(item) for key, item in value.items()}
+        return _json_safe_record_mapping(value)
     if isinstance(value, (tuple, list)):
         return [_row_source_json_safe(item) for item in value]
-    if isinstance(value, float):
-        if math.isfinite(value):
-            return value
-        if math.isnan(value):
-            return "nan"
-        return "inf" if value > 0 else "-inf"
-    if isinstance(value, (str, int, bool)) or value is None:
+    if isinstance(value, (str, int, bool)):
         return value
     return str(value)
-
-
-def _row_source_columns(row_source: Any) -> tuple[str, ...]:
-    columns = _safe_row_source_attr(row_source, "columns")
-    if columns is None or callable(columns) or isinstance(columns, (str, bytes)):
-        return ()
-    try:
-        return _unique_texts(tuple(str(column) for column in columns if str(column)))
-    except TypeError:
-        return ()
 
 
 def _row_source_provenance_rows(
@@ -14275,7 +14289,7 @@ def _load_in_memory_qc_source(
         metadata={"source_id": source.source_id, "row_source": "source_rows_by_id"},
     )
     errors = [f"In-memory rows for source {source.source_id!r}: {error}" for error in adapter_result.errors]
-    rows = list(adapter_result.records)
+    rows = adapter_result.records
     observed_columns = tuple(adapter_result.observed_columns)
     warnings: list[str] = []
     load_status = "loaded"
@@ -14324,52 +14338,30 @@ def _load_file_qc_source(
     source_path = Path(path)
     source_kind = _source_kind_from_format(source_format)
     provenance: dict[str, Any] = {"root_ref_resolved": False}
-    if not source_path.exists():
-        message = f"Source path for {source.source_id!r} does not exist."
-        warnings = (message,) if not required else ()
-        errors = () if not required else (message,)
-        return _loaded_source_payload(
-            source_kind=SOURCE_KIND_MISSING,
-            source_format=source_format,
-            path=path,
-            required=required,
-            load_status="missing",
-            rows=(),
-            observed_columns=(),
-            warnings=warnings,
-            errors=errors,
-            message=message,
-            provenance=provenance,
-        )
-    if source_path.is_dir():
-        message = f"Source path for {source.source_id!r} is a directory, not a file."
-        warnings = (message,) if not required else ()
-        errors = () if not required else (message,)
-        return _loaded_source_payload(
-            source_kind=source_kind,
-            source_format=source_format,
-            path=path,
-            required=required,
-            load_status="error",
-            rows=(),
-            observed_columns=(),
-            warnings=warnings,
-            errors=errors,
-            message=message,
-            provenance=provenance,
-        )
-    file_hash = _file_sha256(source_path)
-    if file_hash:
-        provenance["sha256"] = file_hash
     try:
-        if source_format == "tsv":
-            rows, observed_columns = _read_delimited_rows(source_path, delimiter="\t")
-        elif source_format == "csv":
-            rows, observed_columns = _read_delimited_rows(source_path, delimiter=",")
+        payload = read_input_bytes(source_path)
+        provenance["sha256"] = hashlib.sha256(payload).hexdigest()
+        if source_format == "json":
+            if row_key is not None:
+                provenance["row_key"] = row_key
+            rows, observed_columns = _read_json_rows(payload, row_key=row_key)
         else:
-            rows, observed_columns = _read_json_rows(source_path, row_key=row_key)
-    except (OSError, UnicodeDecodeError, csv.Error, json.JSONDecodeError, TypeError, ValueError) as exc:
-        message = f"Could not load source {source.source_id!r}: {exc}"
+            if row_key is not None:
+                raise ValueError("row_key requires a JSON object source.")
+            observed_columns, rows = _rows_from_bytes(
+                payload, path=source_path, delimiter="\t" if source_format == "tsv" else ","
+            )
+        _check_inventory_names(observed_columns)
+    except (OSError, ValueError, RecursionError) as exc:
+        load_status = "error"
+        if isinstance(exc, FileNotFoundError):
+            source_kind = SOURCE_KIND_MISSING
+            load_status = "missing"
+            message = f"Source path for {source.source_id!r} does not exist."
+        elif isinstance(exc, IsADirectoryError):
+            message = f"Source path for {source.source_id!r} is a directory, not a file."
+        else:
+            message = f"Could not load source {source.source_id!r}: {exc}"
         warnings = (message,) if not required else ()
         errors = () if not required else (message,)
         return _loaded_source_payload(
@@ -14377,7 +14369,7 @@ def _load_file_qc_source(
             source_format=source_format,
             path=path,
             required=required,
-            load_status="error",
+            load_status=load_status,
             rows=(),
             observed_columns=(),
             warnings=warnings,
@@ -14436,20 +14428,26 @@ def _loaded_source_payload(
     }
 
 
-def _read_delimited_rows(path: Path, *, delimiter: str) -> tuple[tuple[Mapping[str, Any], ...], tuple[str, ...]]:
-    rows: list[Mapping[str, Any]] = []
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter=delimiter)
-        header_columns = tuple(str(column) for column in (reader.fieldnames or ()) if column is not None and str(column))
-        for raw_row in reader:
-            rows.append({str(key): value for key, value in raw_row.items() if key is not None})
-    return tuple(rows), _observed_columns_from_rows(rows, initial_columns=header_columns)
+def _association_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = _unique_object(pairs)
+    if any(not key.strip() for key in result):
+        raise ValueError("JSON keys must be nonblank.")
+    return result
 
 
-def _read_json_rows(path: Path, *, row_key: str | None) -> tuple[tuple[Mapping[str, Any], ...], tuple[str, ...]]:
-    with path.open("r", encoding="utf-8") as handle:
-        payload = json.load(handle)
+def _read_json_rows(data: bytes, *, row_key: str | None) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
+    with localcontext() as context:
+        context.traps[InvalidOperation] = True
+        try:
+            payload = json.loads(
+                data.decode("utf-8"), object_pairs_hook=_association_json_object,
+                parse_float=Decimal, parse_constant=finite_float,
+            )
+        except InvalidOperation as exc:
+            raise ValueError("JSON number outside the supported decimal range.") from exc
     if isinstance(payload, list):
+        if row_key is not None:
+            raise ValueError("row_key requires a JSON object source.")
         row_values = payload
     elif isinstance(payload, Mapping):
         if not row_key:
@@ -14461,23 +14459,13 @@ def _read_json_rows(path: Path, *, row_key: str | None) -> tuple[tuple[Mapping[s
         raise ValueError("JSON sources must be a list of row objects or an object containing row_key rows.")
     if not isinstance(row_values, list):
         raise ValueError("JSON row source must be a list of row objects.")
-    rows: list[Mapping[str, Any]] = []
+    columns: dict[str, None] = {}
     for row_index, row in enumerate(row_values, start=1):
-        if not isinstance(row, Mapping):
+        if not isinstance(row, dict):
             raise ValueError(f"JSON row {row_index} is not an object.")
-        rows.append(row)
-    return tuple(rows), _observed_columns_from_rows(rows)
-
-
-def _file_sha256(path: Path) -> str | None:
-    digest = hashlib.sha256()
-    try:
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-    except OSError:
-        return None
-    return digest.hexdigest()
+        for name in row:
+            columns.setdefault(name)
+    return row_values, tuple(columns)
 
 
 def _source_format(source: TabularSourceSpec, inventory_spec: TabularSourceInventorySpec | None) -> str | None:
@@ -15111,27 +15099,6 @@ def _missingness_status(
     return "warning", "missing_values_policy_deferred", f"Column {column.column_name!r} has missing values."
 
 
-def _observed_columns_from_rows(
-    rows: Sequence[Mapping[str, Any]],
-    *,
-    initial_columns: Sequence[str] = (),
-) -> tuple[str, ...]:
-    columns: list[str] = []
-    seen: set[str] = set()
-    for column in initial_columns:
-        text = str(column)
-        if text and text not in seen:
-            columns.append(text)
-            seen.add(text)
-    for row in rows:
-        for key in row.keys():
-            text = str(key)
-            if text and text not in seen:
-                columns.append(text)
-                seen.add(text)
-    return tuple(columns)
-
-
 def _is_missing_value(value: Any) -> bool:
     return value is None or (isinstance(value, str) and value.strip() == "")
 
@@ -15216,9 +15183,14 @@ def _column_policy_number(
         return None
     if isinstance(value, bool):
         return default
-    if isinstance(value, (float, int)) and math.isfinite(value):
+    if isinstance(value, int) or (isinstance(value, float) and math.isfinite(value)):
         return value
     return default
+
+
+def _qc_decimal(value: Decimal | str | int | float) -> Decimal:
+    # Compare floats by their shortest decimal spelling, including policy bounds.
+    return Decimal(str(float(value))) if isinstance(value, float) else Decimal(value)
 
 
 def _numeric_counts(
@@ -15240,12 +15212,14 @@ def _numeric_counts(
         "above_max_count": 0,
         "noninteger_count": 0,
     }
+    lower = _qc_decimal(min_value) if min_value is not None else None
+    upper = _qc_decimal(max_value) if max_value is not None else None
     for row in rows:
         value = row.get(column_name)
         if _is_missing_value(value):
             counts["missing_count"] += 1
             continue
-        number_status, number = _finite_float(value)
+        number_status, _ = _finite_float(value)
         if number_status == "bool":
             counts["bool_count"] += 1
             counts["invalid_numeric_count"] += 1
@@ -15258,11 +15232,15 @@ def _numeric_counts(
             counts["invalid_numeric_count"] += 1
             continue
         counts["valid_numeric_count"] += 1
-        if min_value is not None and number is not None and number < min_value:
+        if lower is None and upper is None and not integer_only:
+            continue
+        # Binary64 can round away fractions or cross an exact policy boundary.
+        exact = _qc_decimal(value)
+        if lower is not None and exact < lower:
             counts["below_min_count"] += 1
-        if max_value is not None and number is not None and number > max_value:
+        if upper is not None and exact > upper:
             counts["above_max_count"] += 1
-        if integer_only and number is not None and not float(number).is_integer():
+        if integer_only and exact != exact.to_integral_value():
             counts["noninteger_count"] += 1
     return counts
 
@@ -15272,6 +15250,13 @@ def _finite_float(value: Any) -> tuple[str, float | None]:
         return "bool", None
     if _nonfinite_token(value) is not None:
         return "nonfinite", None
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return "nonfinite", None
+        number = float(value)
+        if not math.isfinite(number) or (number == 0 and not value.is_zero()):
+            return "nonfinite", None
+        return "valid", number
     if isinstance(value, (float, int)):
         try:
             return "valid", float(value)
@@ -15279,10 +15264,13 @@ def _finite_float(value: Any) -> tuple[str, float | None]:
             return "nonfinite", None
     if isinstance(value, str):
         try:
-            number = float(value.strip())
+            return "valid", finite_float(value)
         except ValueError:
-            return "invalid", None
-        return ("valid", number) if math.isfinite(number) else ("nonfinite", None)
+            try:
+                float(value)
+            except ValueError:
+                return "invalid", None
+            return "nonfinite", None
     return "invalid", None
 
 
@@ -15374,14 +15362,18 @@ def _source_from_mapping(value: Mapping[str, Any]) -> TabularSourceSpec:
     for key in ("subject_id_column", "subject_column", "session_column", "timepoint_column", "columns"):
         if key in mapping and key not in merged_schema:
             merged_schema[key] = mapping[key]
+    metadata = dict(_as_metadata(mapping.get("metadata", {})))
+    row_key = _declared_row_key(mapping, metadata)
+    if row_key:
+        metadata["row_key"] = row_key
     return TabularSourceSpec(
-        source_id=_first_present(mapping, "source_id", "id", default=""),
-        format=_first_present(mapping, "format", "source_format"),
-        path=_first_present(mapping, "path", "source_path"),
+        source_id=_source_setting(mapping, "source_id", "id", "source") or "",
+        format=_source_setting(mapping, "format", "source_format"),
+        path=_source_setting(mapping, "path", "source_path"),
         root_ref=_first_present(mapping, "root_ref", "source_root_ref"),
         backend=_first_present(mapping, "backend", default=BACKEND_RECORDS),
         schema=_schema_from_mapping(merged_schema),
-        metadata=_as_metadata(mapping.get("metadata", {})),
+        metadata=metadata,
     )
 
 
@@ -15631,6 +15623,8 @@ def _mapping_or_sequence_items(value: Any, id_field: str) -> tuple[Mapping[str, 
     if value is None:
         return ()
     if isinstance(value, Mapping):
+        if id_field == "source_id":
+            return _source_declarations(value)
         if any(key in value for key in (id_field, "id", "column_name", "method", "method_name")):
             return (_as_mapping(value, field_name=id_field),)
         items: list[Mapping[str, Any]] = []

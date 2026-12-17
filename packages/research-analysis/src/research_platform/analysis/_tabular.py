@@ -92,8 +92,11 @@ def read_input_bytes(path: str | Path, *, expected_sha256: str | None = None) ->
     return payload
 
 
-def _rows_from_bytes(payload: bytes, *, path: str | Path) -> tuple[list[str], list[dict[str, str]]]:
-    delimiter = infer_delimiter(path)
+def _rows_from_bytes(
+    payload: bytes, *, path: str | Path, delimiter: str | None = None
+) -> tuple[list[str], list[dict[str, str]]]:
+    if delimiter is None:
+        delimiter = infer_delimiter(path)
     rows = []
     with io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8", newline="") as stream:
         reader = csv.reader(stream, delimiter=delimiter, strict=True)

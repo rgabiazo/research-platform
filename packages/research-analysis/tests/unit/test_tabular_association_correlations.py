@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import math
 import re
@@ -12,6 +13,7 @@ import pytest
 import research_platform.analysis.tabular_associations as tabular_associations
 from research_platform.analysis.tabular_associations import (
     CorrelationAssociationResultRow,
+    TabularSourceInventorySpec,
     plan_tabular_association_correlations,
     run_tabular_association_correlations,
 )
@@ -493,6 +495,135 @@ def test_tsv_source_loading_path_is_supported_without_writing_outputs(tmp_path: 
     assert payload["will_write"] is False
     assert payload["output_written"] is False
     assert source_path.exists()
+
+
+@pytest.mark.parametrize("inventory", [False, True])
+@pytest.mark.parametrize("as_path", [False, True])
+def test_padded_file_names_never_select_a_sibling(tmp_path: Path, inventory: bool, as_path: bool) -> None:
+    path = tmp_path / "source data.json"
+    padded = tmp_path / "source data.json "
+    for target, sign in ((path, 1), (padded, -1)):
+        rows = [{"outcome-alpha": n, "predictor-alpha": sign * n} for n in range(6)]
+        target.write_text(json.dumps(rows), encoding="utf-8")
+    workflow = _workflow_doc(source_path=str(path), source_format="json")
+    baseline = run_tabular_association_correlations(workflow).to_dict()
+    assert _result_row(baseline)["statistic_value"] == pytest.approx(1)
+    assert baseline["source_load_rows"][0]["path"] == str(path)
+    for candidate in (padded, tmp_path / "source data.json  "):
+        override = candidate if as_path else str(candidate)
+        specs = {}
+        if inventory:
+            specs = {"source-alpha": {"source_path": override}}
+        else:
+            workflow["sources"][0]["path"] = override
+        result = run_tabular_association_correlations(workflow, source_inventory_specs=specs)
+        assert not result.valid and not result.source_load_rows and not result.result_rows
+        assert "whitespace" in result.errors[0]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"source_inventory_specs": TabularSourceInventorySpec("sourc-alpha")},
+        {"source_inventory_specs": {"sourc-alpha": {"path": "other.json"}}},
+        {"source_inventory_specs": [{"id": "source-alpha"}, {"id": "sourc-alpha"}]},
+        {"source_rows_by_id": {"sourc-alpha": [{"predictor-alpha": -n, "outcome-alpha": n} for n in range(6)]}},
+        {"source_rows_by_id": {"source-alpha": [], "sourc-alpha": []}},
+    ],
+)
+def test_unknown_runtime_ids_fail_before_loading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overrides) -> None:
+    path = tmp_path / "source.json"
+    path.write_text(json.dumps(_clean_rows()), encoding="utf-8")
+    workflow = _workflow_doc(source_path=str(path), source_format="json")
+    monkeypatch.setattr(Path, "open", lambda *args: pytest.fail("unexpected file access"))
+    result = run_tabular_association_correlations(workflow, **overrides)
+    assert not result.valid and not result.source_load_rows and not result.result_rows
+    assert "sourc-alpha" in result.errors[0]
+
+
+def test_json_selection_is_unambiguous_and_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "source.json"
+    asc = [{"outcome-alpha": n, "predictor-alpha": n} for n in range(6)]
+    desc = [dict(row, **{"predictor-alpha": -row["predictor-alpha"]}) for row in asc]
+    data = json.dumps({"asc": asc, " asc ": desc, "desc": desc}).encode()
+    path.write_bytes(data)
+    workflow = _workflow_doc(source_path=str(path), source_format="json")
+    workflow["sources"][0]["row_key"] = "asc"
+    override = {"source": "source-alpha", "rows_key": "desc", "format": "JSON", "source_format": "json"}
+    for specs, key, expected in [((), "asc", 1), ([override], "desc", -1)]:
+        result = run_tabular_association_correlations(workflow, source_inventory_specs=specs).to_dict()
+        assert _result_row(result)["statistic_value"] == pytest.approx(expected)
+        for name in ("source_inventory_rows", "source_load_rows"):
+            provenance = result[name][0]["provenance"]
+            assert provenance["row_key"] == key
+            assert provenance["sha256"] == hashlib.sha256(data).hexdigest()
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("Ambiguous declarations must fail before opening a file")
+
+    monkeypatch.setattr(Path, "open", unexpected_open)
+    first = {"id": "source-alpha", "row_key": "asc"}
+    padded = {"id": "source-alpha", "row_key": " asc "}
+    for specs in ([first, override], [override, first], [padded]):
+        invalid = run_tabular_association_correlations(workflow, source_inventory_specs=specs)
+        assert not invalid.valid and invalid.errors and not invalid.result_rows
+    workflow["sources"][0]["metadata"] = {"row_key": "desc"}
+    invalid = run_tabular_association_correlations(workflow)
+    assert not invalid.valid and invalid.errors and not invalid.result_rows
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_source_hash_and_correlation_use_the_same_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_first: bool
+) -> None:
+    path = tmp_path / "source.tsv"
+    header = "participant-id,outcome-alpha,predictor-alpha\r\n"
+    original = (header + '"ún,\r\nuno",1,1\r\nb,2,2\r\nc,3,3\r\n').encode()
+    path.write_bytes(original)
+    real_open = Path.open
+    reads = 0
+
+    def changing_open(self, *args, **kwargs):
+        nonlocal reads
+        if self == path:
+            reads += 1
+            if fail_first and reads == 1:
+                raise OSError("read failure")
+            if reads == 2:
+                with real_open(path, "w") as stream:
+                    stream.write(header + "a,1,3\nb,2,2\nc,3,1\n")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", changing_open)
+    payload = run_tabular_association_correlations(
+        _workflow_doc(source_path=str(path), source_format="csv")
+    ).to_dict()
+    load = payload["source_load_rows"][0]
+    result = _result_row(payload)
+    if fail_first:
+        assert load["load_status"] == "error" and "sha256" not in load["provenance"]
+        assert result["status"] == "error" and result["statistic_value"] is None
+    else:
+        assert load["provenance"]["sha256"] == hashlib.sha256(original).hexdigest()
+        assert result["statistic_value"] == pytest.approx(1.0)
+    assert reads == 1
+
+
+@pytest.mark.parametrize("number", ["1.5", "1e400", "1e-400"])
+def test_json_decimal_measurements_require_finite_float_range(tmp_path: Path, number: str) -> None:
+    path = tmp_path / "source.data"
+    path.write_text(
+        '[{"outcome-alpha":1,"predictor-alpha":1.0},{"outcome-alpha":2,"predictor-alpha":2.0},'
+        '{"outcome-alpha":3,"predictor-alpha":3.0},{"outcome-alpha":1.5,"predictor-alpha":' + number + "}]",
+        encoding="utf-8",
+    )
+    payload = run_tabular_association_correlations(
+        _workflow_doc(source_path=str(path), source_format="json")
+    ).to_dict()
+    result = _result_row(payload)
+    assert result["n_used"] == (4 if number == "1.5" else 3)
+    assert result["statistic_value"] == pytest.approx(1.0)
+    json.dumps(payload, allow_nan=False)
 
 
 def test_supplied_qc_result_marks_provenance_mode_without_dataframe_backend() -> None:

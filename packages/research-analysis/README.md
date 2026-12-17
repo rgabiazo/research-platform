@@ -650,6 +650,58 @@ Retain the printed precision of reported Student intervals. Publication
 checks their consistency with the mean, sample size, level and dispersion
 when provided. Choose distinct figure identifiers and output filenames.
 
+## Loading association sources
+
+Supply records by source ID in `source_rows_by_id` or configure a small
+UTF-8 CSV, TSV or JSON file. Supplied records take precedence over the
+file. Declare the format when the filename has a different suffix. Paths
+may contain spaces but cannot begin or end with whitespace. Check the
+actual filename before correcting a padded path. If the filename itself
+ends with a space, rename the file and update the configured path.
+
+For a workflow source named `scores` with a configured file path, select
+the `rows` array in a JSON object with this runtime override.
+
+```python
+from research_platform.analysis.tabular_associations import run_tabular_association_qc
+
+qc = run_tabular_association_qc(
+    workflow,
+    source_inventory_specs=[{"source_id": "scores", "source_format": "json", "row_key": "rows"}],
+)
+```
+
+For a persistent selection, set `row_key` on the workflow source or in
+its `metadata`. Declare each source ID once per workflow and at most once
+in `source_inventory_specs`. Both `source_rows_by_id` and
+`source_inventory_specs` accept only IDs declared by this workflow.
+Filter shared inputs to those IDs before calling the analysis. A runtime
+entry can override the source path, format or selector. Aliases within a
+declaration must agree. Inspect
+`source_load_rows[*].provenance` for the `sha256` of the parsed bytes
+and the effective `row_key` when selecting an array.
+
+- Trim headers and record keys before use. Records retain whitespace,
+  while inventory names are trimmed and must stay unique and nonblank.
+  CSV and TSV need a header and the same number of fields
+  on every data row. A header alone describes an empty table. Blank rows
+  fail loading. Quote fields containing delimiters or line breaks.
+- Supply JSON as an array of row objects, or set `row_key` to select an
+  array inside a top-level object. Only the latter accepts `row_key`.
+  Remove surrounding whitespace from the selector and its object key.
+  Rows can omit fields. Keys must be nonblank and unique in each object,
+  including nested objects. Use standard JSON numbers. Quote identifiers
+  if their spelling matters, such as `"001"`.
+- Use consistent labels across record keys and optional `columns`
+  metadata. For example, `1` and `"1"` cannot both name fields in the same
+  source. Reserve the generated index name when requesting a row index.
+
+Check `errors` and `source_load_rows` for declaration errors, read errors
+and optional-source warnings. A failed source contributes no partial
+records or statistics. Numeric QC checks bounds and integrality before
+rounding can hide violations. Values that overflow or round from nonzero
+to zero in floating-point conversion are invalid measurements.
+
 ## Publishing adjusted association rows
 
 Give each hypothesis a stable text identifier before running

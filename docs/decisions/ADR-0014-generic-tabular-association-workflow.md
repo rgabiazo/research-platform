@@ -61,11 +61,13 @@ standard library only and without output writes:
   `validate_tabular_association_workflow_document` and
   `plan_tabular_association_workflow` validate a workflow document and preview
   its plan;
-- `plan_tabular_association_row_source_adapter` coerces copied records and
+- `plan_tabular_association_row_source_adapter` plans input conversion and
+  `coerce_tabular_association_records` copies records from
   generic record-producing protocols (mapping-row sequences, row-level
   dataclasses or `to_dict()` mappings, `to_dicts()`, mapping-like
-  `to_records()`, named `iter_rows(...)`, `rows`, `records`); this is duck
-  typing, not pandas or Polars support;
+  `to_records()`, `iter_rows(named=True)`, zero-argument `iter_rows()`,
+  and `rows` or `records` as attributes or zero-argument methods). These
+  generic protocols require no dataframe imports.
 - `plan_tabular_association_qc` and `run_tabular_association_qc`: source
   inventory, schema validation, missingness, duplicate, non-finite, and
   categorical/numeric QC;
@@ -123,6 +125,28 @@ adapter calls (Polars Series and LazyFrames are rejected without collecting);
 pandas, or Polars sources into a no-write `source_rows_by_id` mapping for the
 `research-analysis` functions above without importing `research-analysis` or
 auto-detecting dataframe objects.
+
+## Source identity
+
+Association QC and computations share the same [source rules](../../packages/research-analysis/README.md#loading-association-sources).
+They reject unknown runtime source IDs and paths with surrounding
+whitespace before opening files to avoid selecting a different input.
+Each file load hashes and parses one in-memory byte sequence. The digest
+identifies that input for provenance. JSON objects also record the
+effective array selector because one file can contain multiple tables.
+Separate calls read the file anew.
+Delimited files use the declared separator and strict CSV parsing.
+The records adapter checks label identity before copying keys to text
+and discards partial results after a protocol failure.
+
+The JSON loader keeps integer tokens as integers and fractional or
+exponent tokens as decimal numbers. This preserves numeric precision
+and distinguishes numbers from text at load time. QC checks bounds
+and integrality using exact decimals, with the shortest decimal spelling
+for floating-point bounds and values. Measurements for
+floating-point calculations still round to binary64. Conversion rejects
+overflow and nonzero decimals that would round to zero. The source
+loader does not assign categorical codes or change missing-data policy.
 
 ## Correction identity
 

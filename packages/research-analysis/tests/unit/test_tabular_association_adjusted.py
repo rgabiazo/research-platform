@@ -444,6 +444,29 @@ def test_tsv_source_loading_path_is_supported_without_writing_outputs(tmp_path: 
     assert source_path.exists()
 
 
+def test_repeated_inventory_specs_prevent_adjusted_statistics() -> None:
+    result = run_tabular_association_adjusted(
+        _workflow_doc(methods=[_methods()[0]]),
+        source_rows_by_id={"source-alpha": _partial_rows()},
+        source_inventory_specs=[{"source": "source-alpha"}, {"source_id": "source-alpha"}],
+    )
+    assert not result.valid and result.errors and not result.source_load_rows and not result.result_rows
+
+
+def test_duplicate_covariate_header_prevents_adjusted_statistics(tmp_path: Path) -> None:
+    path = tmp_path / "source.tsv"
+    path.write_text(
+        "outcome-alpha\tpredictor-alpha\tcovariate-alpha\tcovariate-alpha\n"
+        "12\t-4\t9\t0\n12\t-5\t8\t1\n14\t1\t7\t2\n18\t-1\t6\t3\n24\t4\t5\t4\n",
+        encoding="utf-8",
+    )
+    payload = run_tabular_association_adjusted(
+        _workflow_doc(methods=[_methods()[0]], source_path=str(path))
+    ).to_dict()
+    assert payload["source_load_rows"][0]["load_status"] == "error"
+    assert not payload["valid"] and _result_row(payload)["statistic_value"] is None
+
+
 def test_deferred_cross_source_and_unsupported_adjusted_regression_behavior() -> None:
     methods = [
         {

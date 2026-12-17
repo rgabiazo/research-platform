@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from decimal import Decimal, InvalidOperation, localcontext
 import json
 import re
 import sys
@@ -11,6 +12,8 @@ import pytest
 import research_platform.analysis.tabular_associations as tabular_associations
 from research_platform.analysis.tabular_associations import (
     TabularMissingnessRow,
+    TabularSourceInventorySpec,
+    TabularSourceSpec,
     plan_tabular_association_qc,
     run_tabular_association_qc,
 )
@@ -320,6 +323,167 @@ def test_stdlib_source_loaders_support_tsv_csv_json_list_and_json_row_key(
     assert payload["source_inventory_rows"][0]["source_kind"] == source_format
     assert payload["source_inventory_rows"][0]["provenance"]["sha256"]
     json.dumps(payload, sort_keys=True, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    ("source_format", "contents", "row_key"),
+    [
+        ("csv", b"x,x\n1,2\n", None),
+        ("csv", b"x, x\n1,2\n", None),
+        ("tsv", b"x\tx\n1\t2\n", None),
+        ("tsv", b"x\t \n1\t2\n", None),
+        ("csv", b"x,y\n1\n", None),
+        ("csv", b"x,y\n1,2,3\n", None),
+        ("tsv", b"x\ty\n1\t2\n\n", None),
+        ("csv", b"x,y\n, \n", None),
+        ("csv", b'x,y\n1,"2\n', None),
+        ("tsv", b'x\ty\n1\t"2"3\n', None),
+        ("csv", b"x\n\xff", None),
+        ("csv", b"x\n1\n", "rows"),
+        ("json", b'[{"x":1}]', "rows"),
+        ("json", b'{"items":[]}', "rows"),
+        ("json", b'{"rows":[],"rows":[]}', "rows"),
+        ("json", b'[{"x":1,"\\u0078":2}]', None),
+        ("json", b'[{"x":1},{"x ":2}]', None),
+        ("json", b'[{"data":{"x":1,"x":2}}]', None),
+        ("json", b'[{" ":1}]', None),
+        ("json", b'[{"data":{"":2}}]', None),
+        ("json", b'[{"x":NaN}]', None),
+        ("json", b'[{"x":Infinity}]', None),
+        ("json", b'[{"x":1e99999999999999999999}]', None),
+    ],
+)
+def test_malformed_files_fail_without_partial_rows(
+    tmp_path: Path, source_format: str, contents: bytes, row_key: str | None
+) -> None:
+    path = tmp_path / "source.data"
+    path.write_bytes(contents)
+    payload = run_tabular_association_qc(
+        _workflow_doc(path=str(path), source_format=source_format),
+        source_inventory_specs=[{"source_id": "source-alpha", "row_key": row_key}],
+    ).to_dict()
+    load = payload["source_load_rows"][0]
+    assert load["load_status"] == "error" and load["errors"]
+    assert not load["row_count"] and not load["observed_column_count"]
+    assert not payload["valid"]
+
+
+def test_declared_header_only_and_optional_malformed_file(tmp_path: Path) -> None:
+    path = tmp_path / "source.data"
+    workflow = _workflow_doc(path=str(path))
+    path.write_bytes(b"x\ty\r\n")
+    inventory = run_tabular_association_qc(workflow).to_dict()["source_inventory_rows"][0]
+    assert inventory["load_status"] == "empty" and inventory["observed_columns"] == ["x", "y"]
+    path.write_bytes(b"x\tx\r\n")
+    load = run_tabular_association_qc(
+        workflow, source_inventory_specs=[{"source_id": "source-alpha", "required": False}]
+    ).to_dict()["source_load_rows"][0]
+    assert load["load_status"] == "error" and load["warnings"] and not load["errors"]
+
+
+def test_json_input_retains_exact_numeric_tokens_and_uneven_rows() -> None:
+    rows, names = tabular_associations._read_json_rows(
+        b'[{"id":1,"x":1.00000000000000001},{"id":1.0},{"id":"1.0","other":1e400}]',
+        row_key=None,
+    )
+    assert names == ("id", "x", "other")
+    assert type(rows[0]["id"]) is int and rows[0]["x"] == Decimal("1.00000000000000001")
+    assert rows[1] == {"id": Decimal("1.0")} and isinstance(rows[1]["id"], Decimal)
+    assert rows[2] == {"id": "1.0", "other": Decimal("1e400")}
+
+
+def test_invalid_json_exponent_fails_even_when_decimal_traps_are_disabled(tmp_path: Path) -> None:
+    path = tmp_path / "source.json"
+    path.write_bytes(b'[{"x":1e99999999999999999999}]')
+    with localcontext() as context:
+        context.traps[InvalidOperation] = False
+        result = run_tabular_association_qc(_workflow_doc(path=str(path), source_format="json"))
+    assert result.source_load_rows[0]["load_status"] == "error"
+
+
+@pytest.mark.parametrize(
+    "specs",
+    [
+        [{"source_id": "source-alpha"}, {"id": " source-alpha "}],
+        {"source-alpha": {"source_id": "other"}},
+        {"source-alpha": {"source": "other"}},
+        {"id": "source-alpha", "source": "other"},
+        {"id": "source-alpha", "format": "tsv", "source_format": "csv"},
+        {"id": "source-alpha", "path": "a.json", "source_path": "b.json"},
+        {"id": "source-alpha", "path": "a.json", "source_path": "a.json "},
+        TabularSourceInventorySpec("sourc-alpha"),
+        {"id": "source-alpha", "row_key": "asc", "rows_key": "desc"},
+        {"id": "source-alpha", "row_key": " asc "},
+    ],
+)
+def test_conflicting_inventory_specs_fail_in_planning_and_qc(specs) -> None:
+    for function in (plan_tabular_association_qc, run_tabular_association_qc):
+        result = function(_workflow_doc(), source_inventory_specs=specs)
+        assert not result.valid and result.errors and not result.source_inventory_rows
+
+
+@pytest.mark.parametrize("path", [" data.json", Path("data.json ")])
+def test_typed_source_paths_reject_surrounding_whitespace(path) -> None:
+    with pytest.raises(ValueError, match="whitespace"):
+        TabularSourceSpec("source-alpha", schema=_source_alpha()["schema"], path=path)
+    with pytest.raises(ValueError, match="whitespace"):
+        TabularSourceInventorySpec("source-alpha", path=path)
+
+
+def test_duplicate_workflow_source_ids_prevent_loading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workflow = _workflow_doc(path=str(tmp_path / "source.tsv"))
+    workflow["sources"] *= 2
+    monkeypatch.setattr(Path, "open", lambda *args: pytest.fail("unexpected file access"))
+    result = run_tabular_association_qc(workflow).to_dict()
+    assert "duplicate_source_id" in _codes(result, "workflow_validation_rows")
+    assert not result["source_load_rows"]
+
+
+def test_runtime_inventory_can_override_path_and_declared_selector(tmp_path: Path) -> None:
+    path = tmp_path / "replacement.data"
+    path.write_text(json.dumps({"rows": _clean_rows()}), encoding="utf-8")
+    workflow = _workflow_doc(path=str(tmp_path / "original.json"), source_format="json")
+    workflow["sources"][0]["metadata"] = {"row_key": "original"}
+    specs = {"source-alpha": {"source_path": str(path), "format": "json", "row_key": "rows"}}
+    load = run_tabular_association_qc(workflow, source_inventory_specs=specs).source_load_rows[0]
+    assert load["path"] == str(path) and load["row_count"] == 2
+    assert load["provenance"]["row_key"] == "rows"
+
+
+@pytest.mark.parametrize("source_format", ["csv", "tsv", "json", "records"])
+def test_strict_qc_uses_exact_values_and_detects_underflow(tmp_path: Path, source_format: str) -> None:
+    columns = ("outcome-alpha", "predictor-alpha", "covariate-alpha")
+    tokens = [
+        ("100.0000000000000001", "9007199254740993", "0.10000000000000001"),
+        ("1e2", "9007199254740992", "0.1"),
+        ("1.2e1", "-1e-800", "5e-324"),
+        ("-0", "0", "0"),
+    ]
+    rows = [dict(zip(columns, values, strict=True)) for values in tokens]
+    path = tmp_path / "source.data"
+    if source_format == "json":
+        contents = ["{" + ",".join(f'"{key}":{value}' for key, value in row.items()) + "}" for row in rows]
+        path.write_text("[" + ",".join(contents) + "]", encoding="utf-8")
+    elif source_format != "records":
+        delimiter = "," if source_format == "csv" else "\t"
+        path.write_text("\n".join(delimiter.join(values) for values in [columns, *tokens]), encoding="utf-8")
+    else:
+        rows[0]["predictor-alpha"] = 9007199254740993
+    workflow = _workflow_doc(path=str(path), source_format=source_format)
+    declarations = {item["column_name"]: item for item in workflow["sources"][0]["schema"]["columns"]}
+    declarations["predictor-alpha"]["metadata"] = {"max_value": 9007199254740992}
+    declarations["covariate-alpha"]["metadata"] = {"max_value": 0.1, "integer_only": False}
+    with localcontext() as context:
+        context.prec = 4
+        result = run_tabular_association_qc(
+            workflow, source_rows_by_id={"source-alpha": rows} if source_format == "records" else {}
+        ).to_dict()
+    qc = _rows_by_column(result, "numeric_qc_rows")
+    assert [qc[name]["above_max_count"] for name in columns] == [1, 1, 1]
+    assert [qc[name]["noninteger_count"] for name in columns] == [1, 0, 0]
+    assert [qc[name]["valid_numeric_count"] for name in columns] == [4, 3, 4]
+    assert qc["predictor-alpha"]["nonfinite_count"] == 1
+    assert all(qc[name]["status"] == "error" for name in columns)
 
 
 def test_missing_required_and_optional_sources_report_errors_or_warnings(tmp_path: Path) -> None:
