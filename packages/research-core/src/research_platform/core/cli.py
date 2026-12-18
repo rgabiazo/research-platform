@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 
 from research_platform.hpc import attempts, jobs, workspace as hpc_workspace
 from research_platform.hpc.bootstrap import build_bootstrap_execution_plan, execute_bootstrap_plan
-from research_platform.hpc.connection import build_manifest_hpc_connection_hint, resolve_hpc_connection
+from research_platform.hpc.connection import resolve_hpc_connection
 from research_platform.hpc.manifest import read_status, read_run_manifest, write_run_manifest, write_status
 from research_platform.hpc.offline_validation import (
     render_hpc_validation_report,
@@ -44,7 +44,6 @@ from research_platform.hpc.remote import (
     execute_pull_plan,
     execute_stage_plan,
     execute_submit_plan,
-    resolve_remote_run_root,
     stage_failure_code,
     stage_recovery,
     transfer_succeeded,
@@ -63,26 +62,40 @@ from research_platform.hpc.ssh_profiles import (
 )
 from research_platform.hpc.sync import build_rsync_push_command as build_basic_rsync_push_command
 from research_platform.hpc.slurm import (
-    build_slurm_command_script,
-    build_slurm_jobspec,
     build_slurm_setup_commands,
-    normalize_slurm_batch_script,
     normalize_modules as normalize_slurm_modules,
     normalize_prepare_directories as normalize_slurm_prepare_directories,
     normalize_shell_commands as normalize_slurm_shell_commands,
-    render_slurm_script,
     verify_slurm_command,
     verify_slurm_time,
 )
 
 from . import container_runtime
-from .bootstrap import build_bootstrap_manifest
-from .compute import resolve_resource_plan
+from ._run_planning import (
+    _build_repo_activate_command,
+    _build_repo_bootstrap_command,
+    _build_repo_slurm_setup_commands,
+    _complete_run_manifest,
+    _compute_notebook_bootstrap_stamp,
+    _default_run_id,
+    _execution_block,
+    _render_run_shell_script,
+    _resolve_execution_workspace_root,
+    _resolve_manifest_hpc_connection_hint,
+    _resolve_run_resources,
+    _resolve_slurm_environment,
+    _resolve_slurm_prepare_directories,
+    _resolve_slurm_run_paths,
+    _run_paths,
+    _run_resource_workload_key,
+    _tabular_planned_output_path,
+    _tabular_transaction_plan,
+    _timestamp,
+)
 from .config import (
     ConfigurationParseError,
     ProjectOverlayNotFoundError,
     WorkspaceRootNotFoundError,
-    _ENV_PATTERN,
     _require_project_overlay,
     analysis_default_stage,
     analysis_inline_root_declarations,
@@ -136,9 +149,12 @@ from .hpc_projects import (
     selected_source_identity,
     selected_sync_entries,
 )
-from . import bids_batches, bids_run, manifests, notebook_submit, remote_run
+from . import bids_batches, bids_run, manifests, notebook_submit, remote_run, statistics_planning
 from .manifests import filter_manifest_rows, normalize_filter_values
-from .paths import dataset_path, ensure_dir, pipeline_path, project_path, run_path, to_workspace_relative, workspace_paths
+from .paths import (
+    ScaffoldNameError, dataset_path, ensure_dir, pipeline_path, project_path, run_path,
+    to_workspace_relative, validate_scaffold_name, workspace_paths,
+)
 from .publish_back import build_publish_back_plan, build_publish_back_scaffold
 from .run_lifecycle import (
     ExecutionClaim,
@@ -165,7 +181,6 @@ from .tabular_status import (
 )
 from .tabular_output_transaction import (
     FINAL_OUTPUT_DIRECTORY as TABULAR_FINAL_OUTPUT_DIRECTORY,
-    TRANSACTION_MANIFEST_NAME as TABULAR_TRANSACTION_MANIFEST_NAME,
     OutputRecord as TabularOutputRecord,
     OutputSpec as TabularOutputSpec,
     OwnedStaging as TabularOwnedStaging,
@@ -174,7 +189,6 @@ from .tabular_output_transaction import (
     _validate_finite_text as _validate_tabular_tsv_cell,
     _validate_json_bytes as _validate_tabular_json_bytes,
     atomic_no_replace_support_error as tabular_atomic_no_replace_support_error,
-    build_transaction_plan as build_tabular_transaction_plan,
     cleanup_owned_staging as cleanup_tabular_staging,
     create_owned_staging as create_tabular_staging,
     output_specs_from_plan as tabular_output_specs_from_plan,
@@ -187,7 +201,7 @@ from .tabular_output_transaction import (
     validate_sealed_transaction as validate_sealed_tabular_transaction,
     validate_staged_outputs as validate_tabular_staged_outputs,
 )
-from .provision import build_project_data_sync_plan, build_project_sync_plan, build_provision_plan, build_workspace_sync_plan
+from .provision import build_project_data_sync_plan, build_project_sync_plan, build_workspace_sync_plan
 from .tool_adapters import (
     load_bids_tool_adapter,
     load_registered_bids_analysis_tool_adapter,
@@ -237,10 +251,7 @@ _SSH_MUX_SESSION_REFUSED_PATTERNS = (
     "session request failed: session open refused by peer",
     "session open refused by peer",
 )
-_NOTEBOOK_BOOTSTRAP_STAMP_FILENAME = ".rp-notebook-bootstrap.sha256"
-_NOTEBOOK_BOOTSTRAP_METADATA_FILENAMES = ("pyproject.toml", "setup.cfg", "setup.py")
 _TABULAR_OUTPUT_ROOT_VARIABLE = "RP_TABULAR_OUTPUT_ROOT"
-_TABULAR_OUTPUT_ROOT_TOKEN = "${RP_TABULAR_OUTPUT_ROOT}"
 
 
 _ROI_SET_SCAFFOLD_TEMPLATES = (
@@ -1475,7 +1486,10 @@ def _handle_onboard_tabular_analysis() -> int:
     project_name = _prompt_required("Project name")
     input_table = input("Input table path: ")
     analysis_name = _validate_simple_scaffold_name(_prompt_required("Analysis name"), label="analysis name")
-    _check_tabular_analysis_name(analysis_name)
+    try:
+        statistics_planning._check_tabular_analysis_name(analysis_name)
+    except ScaffoldNameError as exc:
+        raise SystemExit(str(exc)) from exc
     kind = _prompt_choice(
         "Analysis kind", ("correlation", "linear_model", "anova", "grouped_summary", "summary_table"),
         default="correlation",
@@ -1497,7 +1511,7 @@ def _handle_onboard_tabular_analysis() -> int:
     elif kind in ("anova", "grouped_summary"):
         analysis["group"] = input("Group column: ")
     run_id = validate_run_id(f"{project_name}-{analysis_name}")
-    spec = _prepare_tabular_statistics(workspace_root(), analysis)
+    spec = statistics_planning._prepare_tabular_statistics(workspace_root(), analysis)
     project = _create_minimal_project_overlay(project_name, notes=f"Scaffolded tabular analysis overlay for {analysis_name}.")
     path = write_yaml(project / "config" / "analysis" / f"{analysis_name}.yaml", {"analysis": spec["analysis"]})
     print(
@@ -6070,26 +6084,6 @@ def _build_notebook_remote_launch_command(
     )
 
 
-def _build_repo_slurm_setup_commands(
-    *,
-    remote_workspace_root: str,
-    workspace_root: Path,
-    modules: list[str],
-    environment: dict[str, str] | None,
-    pre_activate_commands: list[str],
-    prepare_directories: list[str],
-) -> list[str]:
-    return build_slurm_setup_commands(
-        remote_workspace_root=remote_workspace_root,
-        modules=modules,
-        environment=environment,
-        pre_activate_commands=pre_activate_commands,
-        prepare_directories=prepare_directories,
-        bootstrap_command=_build_repo_bootstrap_command(workspace_root),
-        activate_command=_build_repo_activate_command(workspace_root),
-    )
-
-
 def _resolve_project_slurm_environment(project_context: dict[str, Any]) -> dict[str, str]:
     slurm_config = project_context.get("compute", {}).get("slurm", {})
     if not isinstance(slurm_config, dict):
@@ -6097,78 +6091,8 @@ def _resolve_project_slurm_environment(project_context: dict[str, Any]) -> dict[
     return _resolve_slurm_environment(slurm_config)
 
 
-def _build_repo_bootstrap_command(workspace_root: Path) -> str | None:
-    bootstrap_script = workspace_root / "ops" / "envs" / "dev" / "bootstrap.sh"
-    if not bootstrap_script.exists():
-        return None
-    activate_path = ".venv/bin/activate"
-    stamp_path = _NOTEBOOK_BOOTSTRAP_STAMP_FILENAME
-    current_stamp = _compute_notebook_bootstrap_stamp(workspace_root)
-    return "; ".join(
-        [
-            (
-                f"if [ -f {shlex.quote(activate_path)} ] && [ -f {shlex.quote(stamp_path)} ]"
-                f" && [ \"$(tr -d '\\r\\n' < {shlex.quote(stamp_path)})\" = {shlex.quote(current_stamp)} ]"
-            ),
-            f"then printf '%s\\n' {shlex.quote('Bootstrap already current; skipping.')}",
-            (
-                "else "
-                f"bash {shlex.quote(to_workspace_relative(bootstrap_script, workspace_root))}"
-                f" && printf '%s\\n' {shlex.quote(current_stamp)} > {shlex.quote(stamp_path)}"
-            ),
-            "fi",
-        ]
-    )
-
-
-def _build_repo_activate_command(workspace_root: Path) -> str | None:
-    bootstrap_script = workspace_root / "ops" / "envs" / "dev" / "bootstrap.sh"
-    activate_script = workspace_root / ".venv" / "bin" / "activate"
-    if not activate_script.exists() and not bootstrap_script.exists():
-        return None
-    return f"source {shlex.quote(to_workspace_relative(activate_script, workspace_root))}"
-
-
 def _build_notebook_bootstrap_command(project_context: dict[str, Any]) -> str | None:
     return _build_repo_bootstrap_command(Path(project_context["workspace_root"]))
-
-
-def _compute_notebook_bootstrap_stamp(workspace_root: Path) -> str:
-    digest = hashlib.sha256()
-
-    def update_text(value: str) -> None:
-        digest.update(value.encode("utf-8"))
-        digest.update(b"\0")
-
-    def update_file(path: Path) -> None:
-        update_text(str(path.relative_to(workspace_root)))
-        if path.exists():
-            digest.update(path.read_bytes())
-        else:
-            digest.update(b"<missing>")
-        digest.update(b"\0")
-
-    update_text("notebook-bootstrap-stamp:v1")
-    update_file(workspace_root / "ops" / "envs" / "dev" / "bootstrap.sh")
-    update_file(workspace_root / "ops" / "envs" / "dev" / "requirements-notebook.txt")
-    update_file(workspace_root / "ops" / "envs" / "hpc" / "requirements-runtime.txt")
-    update_file(workspace_root / "ops" / "scripts" / "detect_execution_profile.sh")
-
-    packages_root = workspace_root / "packages"
-    for package_dir in sorted(packages_root.glob("research-*")):
-        if not package_dir.is_dir():
-            continue
-        update_text(f"package:{package_dir.relative_to(workspace_root)}")
-        metadata_found = False
-        for filename in _NOTEBOOK_BOOTSTRAP_METADATA_FILENAMES:
-            metadata_path = package_dir / filename
-            if metadata_path.exists():
-                update_file(metadata_path)
-                metadata_found = True
-        if not metadata_found:
-            update_text("metadata:<missing>")
-
-    return digest.hexdigest()
 
 
 def _build_notebook_allocation_proxy_script(
@@ -12614,35 +12538,6 @@ def _tabular_input_predictor_contract(*, run_id: str, manifest: dict[str, Any]) 
     }
 
 
-def _tabular_transaction_plan(
-    *,
-    run_id: str,
-    workflow: dict[str, str],
-    outputs: list[tuple[str, str, str]],
-) -> dict[str, Any]:
-    """Return the stable, reviewed local output-transaction contract."""
-
-    return build_tabular_transaction_plan(
-        run_id=run_id,
-        workflow_action=workflow["action"],
-        workflow_target=workflow["target"],
-        outputs=tuple(
-            TabularOutputSpec(
-                logical_name=logical_name,
-                relative_path=relative_path,
-                content_type=content_type,
-            )
-            for logical_name, relative_path, content_type in outputs
-        ),
-    )
-
-
-def _tabular_planned_output_path(*, mode: str, output_dir: Path | str, filename: str) -> str:
-    if mode == "slurm":
-        return str(PurePosixPath(output_dir) / filename)
-    return f"{_TABULAR_OUTPUT_ROOT_TOKEN}/{filename}"
-
-
 def _tabular_evaluation_input_block(
     *,
     input_run: dict[str, Any],
@@ -13051,250 +12946,48 @@ def _plan_tabular_analysis_run(
     execute: bool,
     quiet: bool = False,
 ) -> int:
-    analysis_name = _validate_simple_scaffold_name(args.analysis, label="--analysis")
-    analysis_spec = _load_tabular_analysis_spec(context=context, analysis_name=analysis_name)
-    run_root_path, manifest, execute_script, slurm_script, command = _render_tabular_analysis(
-        args, context=context, mode=mode, analysis_name=analysis_name, analysis_spec=analysis_spec,
-    )
-    context = dict(context, slice="tabular", feature_table_path=analysis_spec["input_table_path"])
+    try:
+        plan = statistics_planning.plan_configured_statistics(_statistics_request(args, mode=mode), context=context)
+    except ScaffoldNameError as exc:
+        raise SystemExit(str(exc)) from exc
+    context = dict(context, slice="tabular", feature_table_path=plan.input_table_path)
     return _finalize_tabular_run(
         context=context,
         tsv_memo=_TsvParseMemo(),
-        run_root_path=run_root_path,
-        manifest=manifest,
-        execute_script=execute_script,
-        slurm_script=slurm_script,
-        command=command,
+        run_root_path=plan.run_root,
+        manifest=plan.manifest,
+        execute_script=plan.execute_script,
+        slurm_script=plan.slurm_script,
+        command=plan.command,
         mode=mode,
         execute=execute,
         quiet=quiet,
     )
 
 
-def _render_tabular_analysis(
-    args: argparse.Namespace, *, context: dict, mode: str, analysis_name: str, analysis_spec: dict,
-) -> tuple[Path, dict, bytes, bytes | None, list[str]]:
-    context = dict(context, slice="tabular", feature_table_path=analysis_spec["input_table_path"])
-    run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "analysis", "tabular")
-    run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _run_paths(context, run_id)
-    slurm_run_paths = _resolve_slurm_run_paths(context=context, run_id=run_id) if mode == "slurm" else None
-    work_dir_value: Path | str = slurm_run_paths["work_dir"] if slurm_run_paths else work_dir
-    output_dir_value: Path | str = slurm_run_paths["output_dir"] if slurm_run_paths else output_dir
-    log_dir_value: Path | str = slurm_run_paths["log_dir"] if slurm_run_paths else log_dir
-    status_path_value: Path | str = slurm_run_paths["status_path"] if slurm_run_paths else status_path
-    report_filename = f"{analysis_name}.json"
-    report_path_value = _tabular_planned_output_path(
-        mode=mode,
-        output_dir=output_dir_value,
-        filename=report_filename,
+def _statistics_request(args: argparse.Namespace, *, mode: str) -> statistics_planning.StatisticsRequest:
+    return statistics_planning.StatisticsRequest(
+        analysis=args.analysis, mode=mode, run_id=args.run_id, dry_run=args.dry_run,
+        profile=getattr(args, "profile", None), role=getattr(args, "role", None), config=getattr(args, "config", None),
     )
-    source_table_sha256 = analysis_spec["digest"]
-    stats_command = [
-        "python3", "-m", "research_platform.analysis.cli", *analysis_spec["arguments"],
-        "--output", report_path_value, "--expected-table-sha256", source_table_sha256,
-    ]
-    execute_script = _render_run_shell_script(
-        commands=[stats_command],
-        workspace_root_ref=_resolve_execution_workspace_root(context=context, mode=mode),
-    )
-    shell_script_path = run_root_path / "execute.sh"
-    command = (
-        ["bash", str(PurePosixPath(slurm_run_paths["run_root"]) / "execute.sh")]
-        if slurm_run_paths
-        else ["bash", to_workspace_relative(shell_script_path, context["workspace_root"])]
-    )
-    manifest: dict[str, Any] = {
-        "run_id": run_id,
-        "created_at": _timestamp(),
-        "slice": "tabular",
-        "workflow": {"action": "analysis", "target": "tabular"},
-        "project": {"name": context["project"]["name"], "root": to_workspace_relative(context["project_root"], context["workspace_root"])},
-        "analysis": {
-            "name": analysis_name,
-            "path": to_workspace_relative(analysis_spec["path"], context["workspace_root"]),
-            "kind": analysis_spec["analysis"]["kind"],
-        },
-        "batch": {"name": "", "path": "", "row_count": 0, "selected_row": {}},
-        "resources": _resolve_run_resources(context=context, workload=_run_resource_workload_key("analysis", "tabular"), mode=mode),
-        "tool": {"analysis": analysis_spec["analysis"]["kind"]},
-        "source_digests": {"input_table_sha256": source_table_sha256},
-        "plan": {"commands": [list(stats_command)]},
-        "outputs": {
-            "analysis_report": report_path_value if slurm_run_paths else to_workspace_relative(output_dir / report_filename, context["workspace_root"]),
-        },
-        "execution": _execution_block(
-            mode=mode,
-            command=command,
-            work_dir=work_dir_value,
-            output_dir=output_dir_value,
-            log_dir=log_dir_value,
-            status_path=status_path_value,
-            workspace_root=context["workspace_root"],
-            dry_run=bool(args.dry_run or mode == "plan"),
-        ),
-    }
-    manifest["analysis"]["config"] = dict(analysis_spec["analysis"])
-    if mode in {"plan", "local"}:
-        manifest["output_transaction"] = _tabular_transaction_plan(
-            run_id=run_id,
-            workflow=dict(manifest["workflow"]),
-            outputs=[("analysis_report", report_filename, "json")],
-        )
-    manifest, slurm_script = _complete_run_manifest(
-        context=context,
-        run_root_path=run_root_path,
-        manifest=manifest,
-        command=command,
-        mode=mode,
-        job_name=f"analysis-tabular-{run_id}",
-        hpc_connection=_manifest_hpc_connection_hint(args),
-    )
-    return run_root_path, manifest, execute_script, slurm_script, command
 
 
 def _tabular_submission_request(
     args: argparse.Namespace, root: Path, table: remote_run.ReviewedTable | None,
 ) -> tuple[dict, bytes, bytes, remote_run.ReviewedTable]:
     context = _build_project_hpc_context_for_tabular_analysis(_resolve_project_name(args.project))
-    name = _validate_simple_scaffold_name(args.analysis, label="--analysis")
-    spec = _load_tabular_analysis_spec(context=context, analysis_name=name, reviewed=table)
-    if table is None:
-        table = remote_run.ReviewedTable.read(spec["input_table_path"])
-        if table.digest != spec["digest"] or table.revision != spec["revision"]:
-            raise RunLifecycleError("The input table changed during submission review.")
-    requested_root, manifest, script, slurm, _ = _render_tabular_analysis(
-        args, context=context, mode="slurm", analysis_name=name, analysis_spec=spec,
-    )
-    if requested_root != root or slurm is None:
+    try:
+        plan, table = statistics_planning._plan_submission_statistics(
+            _statistics_request(args, mode="slurm"), context=context, reviewed=table,
+        )
+    except ScaffoldNameError as exc:
+        raise SystemExit(str(exc)) from exc
+    if plan.run_root != root or plan.slurm_script is None:
         raise RunLifecycleError.for_reuse(root.name, "the requested SLURM run changed")
-    manifest["plan_identity"] = build_plan_identity(manifest, execute_script=script, slurm_script=slurm)
-    return manifest, script, slurm, table
-
-
-def _check_tabular_analysis_name(name: str) -> None:
-    if f"{name}.json".casefold() == TABULAR_TRANSACTION_MANIFEST_NAME.casefold():
-        raise SystemExit(f"Analysis name {name!r} is reserved. Choose a different name.")
-
-
-def _load_tabular_analysis_spec(
-    *, context: dict[str, Any], analysis_name: str, reviewed: remote_run.ReviewedTable | None = None,
-) -> dict[str, Any]:
-    _check_tabular_analysis_name(analysis_name)
-    spec_path = context["project_root"] / "config" / "analysis" / f"{analysis_name}.yaml"
-    if not spec_path.exists():
-        raise RunLifecycleError(f"Analysis spec was not found: {spec_path}")
-    try:
-        document = load_yaml(spec_path, resolve_env=False)
-    except (OSError, ValueError) as exc:
-        raise RunLifecycleError(f"Cannot read analysis spec {spec_path}. {exc}") from exc
-    if not isinstance(document, dict) or not isinstance(document.get("analysis"), dict):
-        raise RunLifecycleError(f"Analysis spec must define an analysis mapping: {spec_path}")
-    if set(document) != {"analysis"}:
-        raise RunLifecycleError("Place all tabular analysis settings inside the analysis mapping.")
-    return {"path": spec_path, **_prepare_tabular_statistics(context["workspace_root"], document["analysis"], reviewed)}
-
-
-def _statistics_path_value(match: re.Match[str]) -> str:
-    name, _, fallback = match.groups()
-    value = os.environ.get(name, fallback)
-    if not value or value.strip() != value:
-        raise RunLifecycleError(f"Set {name} to a nonempty, unpadded path for analysis.input_table.")
-    return value
-
-
-def _prepare_tabular_statistics(
-    root: Path, analysis: dict[str, Any], reviewed: remote_run.ReviewedTable | None = None,
-) -> dict[str, Any]:
-    try:
-        from research_platform.analysis.statistics import plan_statistics
-    except ImportError as exc:
-        raise RunLifecycleError("Install research-analysis to plan tabular statistics.") from exc
-    table = analysis.get("input_table")
-    if isinstance(table, str):
-        table = _ENV_PATTERN.sub(_statistics_path_value, table)
-    if not isinstance(table, str) or not table or table.strip() != table or "\0" in table or "${" in table:
-        raise RunLifecycleError("Supply analysis.input_table as a text path without leading or trailing spaces.")
-    try:
-        path = (root / table).resolve(strict=True)
-        if reviewed is None:
-            revision = _tabular_file_revision(path.lstat())
-            source = _stable_regular_file_bytes(path, label="Tabular input table")
-            digest = hashlib.sha256(source).hexdigest()
-        else:
-            # Repeated submission checks compare the full request to the header-checked plan.
-            reviewed.verify(path)
-            revision = reviewed.revision
-            source = None
-            digest = reviewed.digest
-        config, arguments = plan_statistics(source, dict(analysis, input_table=to_workspace_relative(path, root)))
-    except (OSError, RuntimeError) as exc:
-        raise RunLifecycleError("Cannot open analysis.input_table. Check the path and permissions.") from exc
-    except ValueError as exc:
-        raise RunLifecycleError(str(exc)) from exc
-    return {"analysis": config, "input_table_path": path, "digest": digest, "arguments": arguments, "revision": revision}
-
-
-def _run_paths(context: dict[str, Any], run_id: str) -> tuple[Path, Path, Path, Path, Path, Path]:
-    validate_run_id(run_id)
-    run_root_path = run_path(context["paths"]["artifacts_root"], run_id)
-    work_dir = run_root_path / "work"
-    output_dir = run_root_path / "outputs"
-    log_dir = run_root_path / "logs"
-    return run_root_path, work_dir, output_dir, log_dir, run_root_path / "status.yaml", run_root_path / "run-manifest.yaml"
-
-
-def _execution_block(
-    *,
-    mode: str,
-    command: list[str],
-    work_dir: Path | str,
-    output_dir: Path | str,
-    log_dir: Path | str,
-    status_path: Path | str,
-    workspace_root: Path,
-    dry_run: bool,
-) -> dict[str, Any]:
-    work_dir_value = str(work_dir) if isinstance(work_dir, str) else to_workspace_relative(work_dir, workspace_root)
-    output_dir_value = str(output_dir) if isinstance(output_dir, str) else to_workspace_relative(output_dir, workspace_root)
-    log_dir_value = str(log_dir) if isinstance(log_dir, str) else to_workspace_relative(log_dir, workspace_root)
-    status_path_value = str(status_path) if isinstance(status_path, str) else to_workspace_relative(status_path, workspace_root)
-    return {
-        "mode": mode,
-        "dry_run": dry_run,
-        "cwd": ".",
-        "command": command,
-        "work_dir": work_dir_value,
-        "output_dir": output_dir_value,
-        "log_dir": log_dir_value,
-        "status_path": status_path_value,
-    }
-
-
-def _infer_slurm_required_executables(command: list[str]) -> list[str]:
-    if not command:
-        return []
-    executable = str(command[0]).strip()
-    if not executable or "/" in executable:
-        return []
-    return [executable]
-
-
-def _resolve_slurm_run_paths(*, context: dict[str, Any], run_id: str) -> dict[str, str]:
-    remote_run_root = resolve_remote_run_root(
-        run_id=run_id,
-        remote_workspace_root=context["compute"]["slurm"].get("remote_workspace_root"),
-        remote_artifacts_root=context["compute"]["slurm"].get("remote_artifacts_root"),
+    plan.manifest["plan_identity"] = build_plan_identity(
+        plan.manifest, execute_script=plan.execute_script, slurm_script=plan.slurm_script,
     )
-    if not remote_run_root:
-        raise SystemExit(json.dumps({"error": "SLURM planning requires a remote run root."}, indent=2))
-    return {
-        "run_root": remote_run_root,
-        "work_dir": str(PurePosixPath(remote_run_root) / "work"),
-        "output_dir": str(PurePosixPath(remote_run_root) / "outputs"),
-        "log_dir": str(PurePosixPath(remote_run_root) / "logs"),
-        "status_path": str(PurePosixPath(remote_run_root) / "status.yaml"),
-        "manifest_path": str(PurePosixPath(remote_run_root) / "run-manifest.yaml"),
-    }
+    return plan.manifest, plan.execute_script, plan.slurm_script, table
 
 
 def _resolve_bids_execution_paths(*, context: dict[str, Any], mode: str) -> dict[str, str]:
@@ -13331,150 +13024,6 @@ def _resolve_bids_execution_paths(*, context: dict[str, Any], mode: str) -> dict
         "dataset_root": remote_dataset_root or local_dataset_root,
         "input_derivative_root": remote_input_derivative_root or local_input_derivative_root,
     }
-
-
-def _render_run_shell_script(
-    *,
-    commands: list[list[str]],
-    workspace_root_ref: str | Path,
-) -> bytes:
-    package_srcs = [
-        "packages/research-analysis/src",
-        "packages/research-ml/src",
-        "packages/research-utils/src",
-    ]
-    lines = [
-        "#!/usr/bin/env bash",
-        "set -euo pipefail",
-        f"cd {shlex.quote(str(workspace_root_ref))}",
-        f'export PYTHONPATH="{":".join(package_srcs)}:${{PYTHONPATH:-}}"',
-        "",
-    ]
-    lines.extend(" ".join(_quote_reviewed_command_part(part) for part in command) for command in commands)
-    return ("\n".join(lines) + "\n").encode("utf-8")
-
-
-def _quote_reviewed_command_part(part: str) -> str:
-    """Quote a reviewed command argument while retaining the logical output root."""
-
-    prefix = f"{_TABULAR_OUTPUT_ROOT_TOKEN}/"
-    if part.startswith(prefix):
-        relative = part.removeprefix(prefix)
-        candidate = PurePosixPath(relative)
-        if not relative or candidate.is_absolute() or any(value in {"", ".", ".."} for value in candidate.parts):
-            raise RunLifecycleError("Tabular output arguments must remain beneath the logical output root.")
-        return f'"{_TABULAR_OUTPUT_ROOT_TOKEN}/{candidate.as_posix()}"'
-    return shlex.quote(part)
-
-
-def _resolve_execution_workspace_root(*, context: dict[str, Any], mode: str) -> str | Path:
-    if mode != "slurm":
-        return context["workspace_root"]
-    return str(context["compute"]["slurm"].get("remote_workspace_root", ""))
-
-
-def _resolve_slurm_environment(slurm_config: dict[str, Any]) -> dict[str, str]:
-    environment = slurm_config.get("environment")
-    if not isinstance(environment, dict):
-        return {}
-    return {
-        str(key).strip(): str(value).strip()
-        for key, value in environment.items()
-        if str(key).strip() and isinstance(value, str) and str(value).strip()
-    }
-
-
-def _resolve_slurm_prepare_directories(slurm_config: dict[str, Any]) -> list[str]:
-    return normalize_slurm_prepare_directories(slurm_config.get("prepare_directories"))
-
-
-def _complete_run_manifest(
-    *,
-    context: dict[str, Any],
-    run_root_path: Path,
-    manifest: dict[str, Any],
-    command: list[str],
-    mode: str,
-    job_name: str,
-    hpc_connection: dict[str, str] | None = None,
-) -> tuple[dict[str, Any], bytes | None]:
-    completed_manifest = dict(manifest)
-    slurm_script_bytes: bytes | None = None
-    if mode == "slurm":
-        remote_run_root = _resolve_slurm_run_paths(context=context, run_id=completed_manifest["run_id"])["run_root"]
-        slurm_config = context["compute"]["slurm"]
-        setup_commands = _build_repo_slurm_setup_commands(
-            remote_workspace_root=str(slurm_config.get("remote_workspace_root", "")),
-            workspace_root=Path(context["workspace_root"]),
-            modules=_normalize_notebook_modules(slurm_config.get("modules")),
-            environment=_resolve_slurm_environment(slurm_config),
-            pre_activate_commands=_normalize_notebook_shell_commands(slurm_config.get("pre_activate_commands")),
-            prepare_directories=_resolve_slurm_prepare_directories(slurm_config),
-        )
-        jobspec = build_slurm_jobspec(
-            resources=completed_manifest.get("resources", {}),
-            job_name=job_name,
-            time=str(slurm_config.get("time", "02:00:00")),
-            log_out=str(PurePosixPath(completed_manifest["execution"]["log_dir"]) / "slurm.out"),
-            log_err=str(PurePosixPath(completed_manifest["execution"]["log_dir"]) / "slurm.err"),
-            command=build_slurm_command_script(
-                setup_commands=setup_commands,
-                required_executables=_infer_slurm_required_executables(command),
-                workflow_command=" ".join(shlex.quote(part) for part in command),
-            ),
-            slurm_site=resolve_hpc_slurm_site_settings(slurm_config),
-        )
-        script_path = run_root_path / "submit.sbatch"
-        template = context["paths"]["ops_root"] / "slurm" / "job_templates" / "sbatch.job.sh"
-        try:
-            render = normalize_slurm_batch_script(render_slurm_script(template_path=template, jobspec=jobspec))
-            if completed_manifest.get("slice") == "bids":
-                verify_slurm_time(render, jobspec["time"])
-        except (OSError, ValueError) as exc:
-            raise RunLifecycleError(f"Cannot render SLURM template {template}. {exc}") from exc
-        slurm_script_bytes = render.encode("utf-8")
-        completed_manifest["slurm"] = {"script_path": to_workspace_relative(script_path, context["workspace_root"]), "jobspec": jobspec, "job_id": ""}
-        completed_manifest["hpc"] = {
-            "target": (context.get("hpc_target") or {}).get("name", ""),
-            "ssh_host": slurm_config.get("ssh_host", ""),
-            "remote_workspace_root": slurm_config.get("remote_workspace_root", ""),
-            "remote_artifacts_root": slurm_config.get("remote_artifacts_root", ""),
-            "remote_run_root": remote_run_root,
-            "site": {"slurm": resolve_hpc_slurm_site_settings(slurm_config)},
-        }
-        if hpc_connection is not None:
-            completed_manifest["hpc"]["connection"] = dict(hpc_connection)
-        completed_manifest["provision"] = build_provision_plan(
-            context=context, manifest=completed_manifest, review_exclusions=True,
-        )
-        bootstrap = build_bootstrap_manifest(context=context, manifest=completed_manifest)
-        if bootstrap is not None:
-            completed_manifest["bootstrap"] = bootstrap
-        try:
-            remote_run.bind_commands(context["workspace_root"], run_root_path, completed_manifest)
-        except (OSError, ValueError) as exc:
-            raise RunLifecycleError(f"Cannot review the SLURM connection. {exc}") from exc
-
-    publish_back_payload = dict(context.get("preprocessing", {}).get("publish_back", {}))
-    if not publish_back_payload:
-        publish_back_payload = dict(context.get("analysis", {}).get("publish_back", {}))
-    if completed_manifest.get("slice") == "bids":
-        adapter_scaffold = context["tool_adapter"].build_publish_back_scaffold(
-            manifest=completed_manifest,
-            run_root=str(run_root_path),
-            workspace_root=str(context["workspace_root"]),
-        )
-        if adapter_scaffold.get("default_policy") and not publish_back_payload.get("default_policy"):
-            publish_back_payload["default_policy"] = adapter_scaffold["default_policy"]
-        if adapter_scaffold.get("items"):
-            publish_back_payload["items"] = list(adapter_scaffold["items"])
-
-    completed_manifest["publish_back"] = build_publish_back_scaffold(
-        workspace_root=context["workspace_root"],
-        run_root=run_root_path,
-        publish_back=publish_back_payload,
-    )
-    return completed_manifest, slurm_script_bytes
 
 
 def _require_real_directory(path: Path, *, run_id: str, label: str) -> None:
@@ -14671,25 +14220,6 @@ def _revalidate_tabular_source_inputs(*, context: dict[str, Any], manifest: dict
             raise RunLifecycleError("The tabular batch manifest changed after planning; choose a new run id.")
 
 
-def _resolve_run_resources(*, context: dict[str, Any], workload: str, mode: str) -> dict[str, Any]:
-    try:
-        return resolve_resource_plan(compute_config=context["compute"], workload=workload, mode=mode)
-    except ValueError as exc:
-        raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
-
-
-def _run_resource_workload_key(action: str, target: str) -> str:
-    mapping = {
-        ("preprocess", "bids"): "bids_preprocess",
-        ("analysis", "bids"): "bids_analysis_first_level",
-        ("analysis", "tabular"): "tabular_analysis",
-        ("preprocess", "tabular"): "tabular_preprocess",
-        ("train", "model"): "tabular_train_model",
-        ("evaluate", "model"): "tabular_evaluate_model",
-    }
-    return mapping[(action, target)]
-
-
 def _resolve_reference_path(workspace_root: Path, value: str) -> Path:
     candidate = Path(value)
     if candidate.is_absolute():
@@ -14819,14 +14349,9 @@ def _discover_analysis_bids_batch_for_submit(
 
 
 def _manifest_hpc_connection_hint(args: argparse.Namespace) -> dict[str, str] | None:
-    role = getattr(args, "role", None)
-    config = getattr(args, "config", None)
-    connection = build_manifest_hpc_connection_hint(
-        profile_name=getattr(args, "profile", None), role=role, config_path=config,
+    return _resolve_manifest_hpc_connection_hint(
+        profile=getattr(args, "profile", None), role=getattr(args, "role", None), config=getattr(args, "config", None),
     )
-    if connection is None and (role is not None or config is not None):
-        raise RunLifecycleError("--role and --config require --profile or a configured SSH profile.")
-    return connection
 
 
 def _validate_project_init_name(value: str) -> str:
@@ -14839,12 +14364,10 @@ def _validate_project_init_name(value: str) -> str:
 
 
 def _validate_simple_scaffold_name(value: str, *, label: str) -> str:
-    normalized = str(value).strip()
-    if not normalized:
-        raise SystemExit(f"{label} must not be empty.")
-    if normalized in {".", ".."} or "/" in normalized or "\\" in normalized:
-        raise SystemExit(f"{label} must be a simple name, not a path.")
-    return normalized
+    try:
+        return validate_scaffold_name(str(value), label=label)
+    except ScaffoldNameError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def _validate_relative_scaffold_subpath(value: str, *, label: str) -> PurePosixPath:
@@ -15015,11 +14538,6 @@ def _read_tsv(path: Path) -> list[dict[str, str]]:
     ]
 
 
-def _default_run_id(mode: str, action: str, target: str) -> str:
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    return f"{timestamp}-{mode}-{action}-{target}"
-
-
 def _file_sha256(path: str | Path) -> str:
     digest = hashlib.sha256()
     with Path(path).open("rb") as handle:
@@ -15030,7 +14548,3 @@ def _file_sha256(path: str | Path) -> str:
 
 def _notebook_submit_timestamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-
-
-def _timestamp() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()

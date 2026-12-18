@@ -53,6 +53,12 @@ configuration validation, planning, and the bounded workflows listed in the
 capability matrix. Package-specific commands remain available for advanced or
 specialized work.
 
+New reusable workflow decisions belong in their owning modules, outside CLI
+handlers unless a specific reason is documented. Use explicit requests and
+results, with distinct inspection, persistence, remote contact, execution, and
+recovery responsibilities as described in
+[ADR-0026](docs/decisions/ADR-0026-reusable-application-operations.md).
+
 The underlying packages contain importable modules and package-level interfaces.
 Those interfaces have package-specific maturity and compatibility expectations;
 together they are not one frozen unified SDK, and no stable high-level platform

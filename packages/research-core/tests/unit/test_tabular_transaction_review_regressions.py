@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import stat
 import subprocess
 import sys
@@ -2082,6 +2083,104 @@ def _statistics_command(root, *, mode="local", name="stats"):
     if mode == "local":
         args.append("--execute")
     return _run_cli(args, workspace_root=root, artifact_root=root / "artifacts")
+
+
+@pytest.mark.parametrize("mode", ["plan", "local", "slurm"])
+def test_statistics_managed_run_rendering(tmp_path: Path, mode: str) -> None:
+    workspace = tmp_path.resolve() / "workspace with spaces"
+    artifacts = workspace / "artifacts"
+    _, _, table = _write_workspace(workspace)
+    bootstrap = workspace / "ops/envs/dev/bootstrap.sh"
+    bootstrap.parent.mkdir(parents=True)
+    bootstrap.write_text("#!/usr/bin/env bash\ntrue\n", encoding="utf-8")
+    run_id = "reviewed-correlation"
+    args = ["run", mode, "analysis", "tabular", "--project", "test-tabular",
+            "--analysis", "feature-correlation", "--run-id", run_id]
+    if mode == "local":
+        args.append("--dry-run")
+    with mock.patch.object(core_cli.subprocess, "run") as process:
+        code, output = _run_cli(args, workspace_root=workspace, artifact_root=artifacts)
+    process.assert_not_called()
+    assert code == 0, output
+
+    remote = mode == "slurm"
+    run = artifacts / "runs" / run_id
+    local_ref = f"artifacts/runs/{run_id}"
+    run_ref = f"remote/workspace/{local_ref}" if remote else local_ref
+    report_ref = f"{run_ref}/outputs/feature-correlation.json"
+    planned_report = report_ref if remote else "${RP_TABULAR_OUTPUT_ROOT}/feature-correlation.json"
+    table_ref = table.relative_to(workspace).as_posix()
+    digest = hashlib.sha256(table.read_bytes()).hexdigest()
+    stats_command = [
+        "python3", "-m", "research_platform.analysis.cli", "stats", "correlation",
+        "--table", table_ref, "--x", "feature_a", "--y", "binary_target", "--method", "pearson",
+        "--output", planned_report, "--expected-table-sha256", digest,
+    ]
+    command = ["bash", f"{run_ref}/execute.sh"]
+    assert json.loads(output) == {"run_id": run_id, "manifest": str(run / "run-manifest.yaml"), "command": command}
+    manifest = load_yaml(run / "run-manifest.yaml", resolve_env=False)
+    assert manifest["workflow"] == {"action": "analysis", "target": "tabular"}
+    assert manifest["plan"] == {"commands": [stats_command]}
+    assert manifest["source_digests"] == {"input_table_sha256": digest}
+    assert manifest["outputs"] == {"analysis_report": report_ref}
+    assert manifest["execution"] == {
+        "mode": mode, "dry_run": not remote, "cwd": ".", "command": command,
+        "work_dir": f"{run_ref}/work", "output_dir": f"{run_ref}/outputs",
+        "log_dir": f"{run_ref}/logs", "status_path": f"{run_ref}/status.yaml",
+    }
+    assert manifest["resources"] == {
+        "cpus": 1, "ram_gb": 4, "threads": 1, "n_jobs": 1,
+        "workload": "tabular_analysis", "preset": "legacy",
+    }
+    assert load_yaml(run / "status.yaml")["state"] == "planned"
+    quoted_report = planned_report if remote else f'"{planned_report}"'
+    shell_command = " ".join(quoted_report if part == planned_report else part for part in stats_command)
+    assert (run / "execute.sh").read_text(encoding="utf-8") == (
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        f"cd {shlex.quote('remote/workspace' if remote else str(workspace))}\n"
+        'export PYTHONPATH="packages/research-analysis/src:packages/research-ml/src:'
+        'packages/research-utils/src:${PYTHONPATH:-}"\n\n'
+        f"{shell_command}\n"
+    )
+    if remote:
+        assert "output_transaction" not in manifest
+        assert manifest["hpc"]["remote_run_root"] == run_ref
+        assert len(manifest["hpc"]["commands_sha256"]) == 64
+        assert manifest["slurm"]["script_path"] == f"{local_ref}/submit.sbatch"
+        job_command = manifest["slurm"]["jobspec"]["command"]
+        assert job_command.startswith("cd remote/workspace; if [ -f .venv/bin/activate ]")
+        assert "bash ops/envs/dev/bootstrap.sh" in job_command
+        assert "; source .venv/bin/activate; command -v bash >/dev/null 2>&1" in job_command
+        assert job_command.endswith(f"; bash {run_ref}/execute.sh")
+        assert (run / "submit.sbatch").read_text(encoding="utf-8") == (
+            "#!/usr/bin/env bash\n"
+            f"#SBATCH --job-name=analysis-tabular-{run_id}\n"
+            "#SBATCH --cpus-per-task=1\n#SBATCH --mem=4G\n#SBATCH --time=00:30:00\n"
+            f"#SBATCH --output={run_ref}/logs/slurm.out\n#SBATCH --error={run_ref}/logs/slurm.err\n\n"
+            f"{job_command}\n"
+        )
+        assert not list((run / "outputs").iterdir())
+    else:
+        assert manifest["output_transaction"]["outputs"] == [
+            {"logical_name": "analysis_report", "relative_path": "feature-correlation.json", "content_type": "json"},
+        ]
+        assert "slurm" not in manifest
+        assert not (run / "submit.sbatch").exists()
+        assert not (run / "outputs").exists()
+
+
+def test_statistics_managed_run_invalid_resources(tmp_path: Path) -> None:
+    project, _, _ = _write_workspace(tmp_path)
+    compute_path = project / "config/compute.yaml"
+    compute = load_yaml(compute_path, resolve_env=False)
+    compute["compute"]["slurm"]["mem"] = "invalid"
+    write_yaml(compute_path, compute)
+    with mock.patch.object(core_cli.subprocess, "run") as process:
+        code, output = _statistics_command(tmp_path, mode="slurm", name="feature-correlation")
+    process.assert_not_called()
+    assert code != 0
+    assert "Unsupported RAM value: invalid" in output
+    assert not (tmp_path / "artifacts/runs/feature-correlation").exists()
 
 
 @pytest.mark.parametrize("settings", [
