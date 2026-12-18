@@ -28,7 +28,7 @@ from research_platform.utils.text import (
 )
 
 from . import _least_squares
-from ._family_membership import Membership, family_membership
+from ._family_membership import Membership, family_eligibility, family_membership
 from ._identity import validate_header
 from ._numeric import average_ranks as _average_ranks, benjamini_hochberg, pearson as _pearson
 from ._tabular import _rows_from_bytes, _unique_object, finite_float, read_input_bytes
@@ -8538,59 +8538,43 @@ def _multiplicity_family_plan_rows(
         method_ids = family.method_ids if family is not None else ()
         multiple_testing_method = spec.method if spec is not None else None
         correction_method = _multiplicity_correction_method(multiple_testing_method)
-        warnings: tuple[str, ...] = ()
-        errors: tuple[str, ...] = ()
         group = counts.get(family_id, {})
         members = membership.get(family_id)
-        executable = False
-        if spec is None:
-            code = "missing_multiple_testing_spec"
-            warnings = (f"{code}: family {family_id!r} has no MultipleTestingSpec declaration.",)
-        elif correction_method != "benjamini_hochberg":
-            code = "multiple_testing_method_deferred"
-            warnings = (f"{code}: {multiple_testing_method!r} is not enabled for family {family_id!r}.",)
-        elif supplied and not group:
-            code = "no_supplied_rows"
-            if not counts:
-                warnings = (f"{code}: supply the intended results for family {family_id!r}.",)
-        elif unresolved:
-            code = "unresolved_membership"
-            warnings = (f"{code}: resolve every supplied family ID before adjusting family {family_id!r}.",)
-        elif group and (group["n_ineligible"] or group["n_valid_p"] != group["n_family_total"]):
-            code = "incomplete_family"
+        decision = family_eligibility(
+            group, members, has_spec=spec is not None, correction_method=correction_method,
+            supplied=supplied, has_supplied_families=bool(counts), unresolved=unresolved,
+            p_value_policy=p_value_policy,
+        )
+        code = decision.code
+        reason = decision.reason
+        message = None
+        if reason == "missing_multiple_testing_spec":
+            message = f"{code}: family {family_id!r} has no MultipleTestingSpec declaration."
+        elif reason == "multiple_testing_method_deferred":
+            message = f"{code}: {multiple_testing_method!r} is not enabled for family {family_id!r}."
+        elif reason == "no_supplied_rows":
+            message = f"{code}: supply the intended results for family {family_id!r}."
+        elif reason == "unresolved_membership":
+            message = f"{code}: resolve every supplied family ID before adjusting family {family_id!r}."
+        elif reason == "ineligible_or_invalid_results":
             message = f"{code}: supply successful results and valid p-values for every member of {family_id!r}."
-            if group["n_ineligible"] or p_value_policy == "error":
-                errors = (message,)
-            else:
-                warnings = (message,)
-        elif group and members and members.missing_methods:
-            code = "incomplete_family"
+        elif reason == "missing_methods":
+            assert members is not None
             missing = ", ".join(repr(method_id) for method_id in members.missing_methods)
             message = f"{code}: {family_id!r} has no identified results for declared methods {missing}."
-            if p_value_policy == "error":
-                errors = (message,)
-            else:
-                warnings = (message,)
-        elif members and (
-            members.mixed_scope
-            or (members.planned is not None and group and not members.complete(group["n_family_total"]))
-        ):
-            code = "incomplete_family"
+        elif reason == "incomplete_membership":
+            assert members is not None
             message = (
                 f"{code}: {family_id!r} matched {members.matched} of {members.planned} planned pairs "
                 f"across {group.get('n_family_total', 0)} supplied results. Supply each method, outcome, predictor "
                 "and adjustment exactly once. Separate externally defined families."
             )
-            if p_value_policy == "error":
-                errors = (message,)
-            else:
-                warnings = (message,)
-        else:
-            executable = True
-            code = "multiple_testing_family_planned"
-            if members is None or members.planned is None:
-                code = "supplied_family_only"
-                warnings = (_SUPPLIED_ONLY,)
+        elif reason == "supplied_family_only":
+            message = _SUPPLIED_ONLY
+        elif reason is not None:
+            raise AssertionError(f"Unknown family eligibility reason: {reason!r}")
+        warnings = (message,) if message and not decision.error else ()
+        errors = (message,) if message and decision.error else ()
         rows.append(
             AssociationMultiplicityFamilyPlanRow(
                 workflow_id=workflow.workflow_id,
@@ -8602,9 +8586,9 @@ def _multiplicity_family_plan_rows(
                 n_matched=members.matched if members and supplied else None,
                 declared_in_families=family is not None,
                 declared_in_multiple_testing=spec is not None,
-                executable=executable,
-                deferred=not executable,
-                status="planned" if executable else ("error" if errors else "deferred"),
+                executable=decision.executable,
+                deferred=not decision.executable,
+                status="planned" if decision.executable else ("error" if decision.error else "deferred"),
                 code=code,
                 warnings=warnings,
                 errors=errors,
