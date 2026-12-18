@@ -26,11 +26,11 @@ CORE_LOWER_FILES = frozenset(
 # Each exception counts an imported name at its owning source file. Retire the
 # entry with the source change that removes the dependency.
 TEMPORARY_IMPORTS = Counter({
-    # Neuro/Core: replace private helpers with narrow checked runtime operations.
-    ("neuro/_runtime_controls.py", "research_platform.core.runtime_plan._checked_step"): 1,
-    ("neuro/_runtime_controls.py", "research_platform.core.runtime_plan._is_sequence"): 1,
-    ("neuro/_runtime_controls.py", "research_platform.core.runtime_plan._runtime_plan_bytes"): 1,
-    ("neuro/_runtime_files.py", "research_platform.core.runtime_plan._comparison_path"): 1,
+    # Neuro/Core: preview and control files share Core's checked runtime plan
+    # operations until runtime contract ownership can be separated.
+    ("neuro/_runtime_controls.py", "research_platform.core.runtime_plan.iter_runtime_preview_steps"): 1,
+    ("neuro/_runtime_controls.py", "research_platform.core.runtime_plan.runtime_plan_bytes"): 1,
+    ("neuro/_runtime_files.py", "research_platform.core.runtime_plan.runtime_path_key"): 1,
     # Neuro/Core: container cache, plan execution and runtime tables remain Core
     # contracts until their owners can be separated without changing tool execution.
     ("neuro/deepprep/command.py", "research_platform.core.container_runtime"): 1,
@@ -137,7 +137,6 @@ def _forbidden_import(item: ImportName) -> str | None:
         return "wildcard imports cannot expose unknown names across package boundaries"
     if parts[1].startswith("_"):
         return "private shared namespace imports are forbidden"
-    # Private Neuro/Core edges have one exception each, under this rule.
     if sibling and any(part.startswith("_") for part in parts[2:]):
         return "private sibling imports are forbidden"
     if item.owner == "neuro" and parts[1] == "core":
