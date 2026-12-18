@@ -40,7 +40,7 @@ sys.path.insert(0, str(CORE_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(HPC_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(NEURO_PACKAGE_ROOT / "src"))
 
-from research_platform.core import cli as core_cli
+from research_platform.core import _run_planning, cli as core_cli
 from research_platform.core.bids_run import _snakemake_core_args, _snakemake_resource_args, rule_runtime
 from research_platform.core.cli import (
     _compute_notebook_bootstrap_stamp,
@@ -4138,8 +4138,10 @@ class CoreCliTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 # A previous renderer could review a template with no active workflow.
                 legacy = "#!/bin/sh\n#SBATCH --time=02:00:00\ntrue\n"
-                with mock.patch.object(core_cli, "render_slurm_script", return_value=legacy):
+                with mock.patch.object(_run_planning, "render_slurm_script", return_value=legacy) as renderer:
                     cli("slurm", mode)
+                renderer.assert_called_once()
+                self.assertEqual((runs / mode / "submit.sbatch").read_text(encoding="utf-8"), legacy)
                 with self.assertRaisesRegex(SystemExit, "template"):
                     if mode == "stage":
                         self._run_cli_for_workspace(

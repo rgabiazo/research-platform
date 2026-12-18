@@ -38,6 +38,12 @@ The direct `research-hpc` dependency supports CLI composition. It does not make
 the complete remote lifecycle supported. `research-core` also depends on
 `research-utils` for text helpers and YAML writing.
 
+The internal `_run_planning` module composes resource plans, run paths,
+commands, manifests and SLURM script bytes from resolved context. It reads
+configuration-owned planning material and raises `RunLifecycleError` for
+invalid run plans. Callers handle argument parsing, run reservation,
+publication and execution separately.
+
 ## Configuration files
 
 Core reads an indented YAML subset and JSON-style documents. Define each
