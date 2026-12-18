@@ -688,14 +688,24 @@ recursion and copying links, devices and special files. If an older plan
 lacks these safeguards, reconcile prior activity and replan with a fresh ID.
 
 Shared transfers still use their own `--exclude-from` files under
-`ops/sync/rsync/`. Review the rules for any required code or data they
-might omit. Keep these files unchanged and free of links. Separate staging
-checks project inputs and local controls before and after transfer.
+`ops/sync/rsync/`. `exclude.txt` and the raw-dataset `exclude.neuro-bids.txt`
+are required wherever selected. The built-in common, overlay and tabular/ML
+defaults may be absent during scope selection. Explicitly declared filters,
+`exclude.workspace.txt` and active temporary Git filters must exist and be
+readable regular files. Empty files supply no rules. Review the rules for any
+required code or data they might omit. Keep these files unchanged and free of
+links. Repeat `--extra-exclude-file` to add several workspace filters in order.
+Workspace sync stops if Git status fails in a marked checkout while Git
+exclusions are requested, or an excluded Git path cannot be represented safely
+as a literal rule. Separate staging checks project inputs and local controls
+before and after transfer.
 `rp run submit` checks the reviewed rules before shared transfers and rechecks the local batch
 or table, scripts, manifest, staging files, commands and rules before
 submission. Each planned transfer step must report success in order.
-Checks cover local files at those points. They do not evaluate filter
-patterns, verify remote contents or identify the host behind an SSH alias.
+Checks cover local files at those points. Keep them stable until the transfer
+finishes as rsync opens the rule paths after each local check. Local checks do
+not evaluate filter patterns, verify remote contents or identify the host
+behind an SSH alias.
 
 `rp run submit`, `rp hpc notebook submit` and generated `research-hpc submit`
 plans use `sbatch --parsable`. During execution, these commands reserve
@@ -817,6 +827,9 @@ env PATH="/tmp/research-platform-venv/bin:$PATH" \
 ```
 
 The full pull publishes to `artifacts/runs/demo-submit/hpc/pulled`.
+Both `rp hpc pull` and `research-hpc pull` require the workspace's
+`ops/sync/rsync/exclude.txt`. The separate profile command `research-hpc rsync`
+accepts repeated `--exclude-file` options and has no implicit exclusion file.
 With `--subpath` and no `--destination`, the files appear at that subpath
 inside a fresh `hpc/pulled` tree. The command uses merge-oriented `rsync -az`
 only in private staging. Before transfer, it tests native no-replace rename

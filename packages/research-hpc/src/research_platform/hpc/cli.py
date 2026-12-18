@@ -29,6 +29,7 @@ from .ssh_profiles import (
     upsert_ssh_profile_document,
 )
 from . import jobs, staging
+from .exclusions import capture_exclusions, verify_exclusions
 from .transfers import build_rsync_pull_command, build_rsync_push_command, run_rsync_command
 from ._yaml import dump_yaml, load_yaml, parse_yaml
 
@@ -125,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--mode", choices=("batch", "interactive"), default="batch")
         command.add_argument("--source", required=True)
         command.add_argument("--destination", required=True)
-        command.add_argument("--exclude-file", default=None)
+        command.add_argument("--exclude-file", action="append")
         command.add_argument("--progress", action="store_true")
         command.add_argument("--itemize-changes", action="store_true")
         command.add_argument("--delete", action="store_true")
@@ -139,7 +140,10 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "ssh":
         report = _handle_ssh_command(args)
     else:
-        report = _handle_rsync_command(args)
+        try:
+            report = _handle_rsync_command(args)
+        except (OSError, ValueError) as exc:
+            report = {"error": str(exc), "returncode": 1, "executed": False}
 
     print(json.dumps(report, indent=2))
     return int(report.get("returncode", 0))
@@ -207,7 +211,7 @@ def _handle_run_manifest_command(args: argparse.Namespace) -> dict[str, Any]:
                 report["returncode"] = report["execution"]["returncode"]
             return report
         raise ValueError("Unsupported run operation.")
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         return {"error": str(exc), "returncode": 1}
 
 
@@ -301,13 +305,14 @@ def _handle_ssh_command(args: argparse.Namespace) -> dict[str, Any]:
 def _handle_rsync_command(args: argparse.Namespace) -> dict[str, Any]:
     config_path = resolve_ssh_profile_config_path(args.config)
     profile = load_ssh_profile(config_path, args.profile, role=args.role)
+    exclusions = capture_exclusions(args.exclude_file or [])
     if args.rsync_command == "push":
         command = build_rsync_push_command(
             source=args.source,
             profile=profile,
             destination=args.destination,
             mode=args.mode,
-            exclude_file=args.exclude_file,
+            exclude_files=args.exclude_file,
             dry_run=args.dry_run,
             progress=args.progress,
             itemize_changes=args.itemize_changes,
@@ -319,7 +324,7 @@ def _handle_rsync_command(args: argparse.Namespace) -> dict[str, Any]:
             source=args.source,
             destination=args.destination,
             mode=args.mode,
-            exclude_file=args.exclude_file,
+            exclude_files=args.exclude_file,
             dry_run=args.dry_run,
             progress=args.progress,
             itemize_changes=args.itemize_changes,
@@ -340,8 +345,9 @@ def _handle_rsync_command(args: argparse.Namespace) -> dict[str, Any]:
         "executed": bool(args.execute),
         "returncode": 0,
     }
+    verify_exclusions(command, exclusions)
     if args.execute:
-        completed = run_rsync_command(command)
+        completed = run_rsync_command(command, exclude_evidence=exclusions)
         report["returncode"] = completed.returncode
         report["ok"] = completed.returncode == 0
     return report

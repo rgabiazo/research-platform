@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import subprocess
 
+from .exclusions import capture_exclusions, command_exclusions, verify_exclusions
 from .ssh import render_ssh_shell
 from .ssh_profiles import SshProfile
 from .sync import _normalize_exclude_files
@@ -76,7 +77,13 @@ def build_rsync_pull_command(
     return command
 
 
-def run_rsync_command(command: list[str]) -> subprocess.CompletedProcess[str]:
+def run_rsync_command(
+    command: list[str], *, exclude_evidence: list[dict] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if exclude_evidence is None:
+        capture_exclusions(command_exclusions(command))
+    else:
+        verify_exclusions(command, exclude_evidence)
     return subprocess.run(command, check=False, text=True)
 
 

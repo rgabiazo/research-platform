@@ -1,6 +1,7 @@
 """Characterize sync effects through the CLI with every child intercepted."""
 
 from copy import deepcopy
+import hashlib
 from pathlib import Path
 import shlex
 import subprocess
@@ -46,16 +47,28 @@ def claim(action, checks=""):
     return action | {"mkdir_command": [*command[:-1], f"{checks}{ACQUIRE} && {command[-1]}"]}
 
 
+def exclusion_evidence(paths):
+    result = []
+    for path in paths:
+        path = Path(path)
+        info = path.stat()
+        result.append({"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                       "identity": [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]})
+    return result
+
+
 def transfer(action, *, mkdir_needed=True):
     commands = [("child", action["mkdir_command"])] if mkdir_needed else []
     return [*commands, ("guard", action), ("child", action["rsync_command"])]
 
 
 def action(entry, destination, prepare, rsync):
+    paths = [value for flag, value in zip(rsync, rsync[1:]) if flag == "--exclude-from"]
     return {
         "label": entry["label"], "source": entry["source"], "destination_path": destination,
         "exclude_files": entry.get("exclude_files", []), "mkdir_command": prepare,
         "rsync_command": rsync,
+        **({"exclude_evidence": exclusion_evidence(paths)} if paths else {}),
         **({"source_identity": entry["source_identity"]} if "source_identity" in entry else {}),
     }
 
@@ -89,6 +102,7 @@ def sync(monkeypatch, tmp_path):
     children = []
     effects = {}
     filter_text = []
+    auto_evidence = []
 
     def temporary_directory(*, prefix):
         assert prefix == "rp-workspace-sync-"
@@ -106,6 +120,7 @@ def sync(monkeypatch, tmp_path):
         children.append(command.copy())
         events.append(("child", command.copy()))
         filter_text.append(auto.read_text() if auto.exists() else None)
+        auto_evidence.append(exclusion_evidence([auto]) if auto.exists() else [])
         return effects.get(index, lambda argv: subprocess.CompletedProcess(argv, 0))(command)
 
     real_guard = cli._check_selected_source
@@ -128,7 +143,8 @@ def sync(monkeypatch, tmp_path):
     monkeypatch.setattr(subprocess, "run", run)
     assert cli.subprocess.run is workspace.subprocess.run is run
     return SimpleNamespace(root=root, plan=plan, selected=selected, events=events,
-                           children=children, effects=effects, auto=auto, filter_text=filter_text)
+                           children=children, effects=effects, auto=auto, filter_text=filter_text,
+                           auto_evidence=auto_evidence)
 
 
 def argv(kind, alias, *flags):
@@ -237,6 +253,7 @@ def workspace_filters(sync):
                                       ("--include-untracked", "--include-ignored")])
 def test_workspace_sync_keeps_filters_through_children(sync, capsys, alias, mode, include):
     excludes = workspace_filters(sync)
+    evidence = exclusion_evidence(excludes)
     untracked = "--include-untracked" not in include
     ignored = "--include-ignored" not in include
     active = int(untracked) + int(ignored)
@@ -259,7 +276,9 @@ def test_workspace_sync_keeps_filters_through_children(sync, capsys, alias, mode
     lines.extend(["", f"Remote mkdir command: {shlex.join(mkdir(REMOTE))}",
                   f"Rsync command: {shlex.join(command)}"])
     if mode == "--execute":
-        item = claim({"mkdir_command": mkdir(REMOTE), "rsync_command": command, "destination_path": REMOTE})
+        item = claim({"mkdir_command": mkdir(REMOTE), "rsync_command": command, "destination_path": REMOTE,
+                      "exclude_evidence": [*evidence, *sync.auto_evidence[0]],
+                      "exclude_files": [str(path) for path in excludes + ([sync.auto] if active else [])]})
         expected.extend([*transfer(item), ("child", RELEASE)])
         text = ("local-note.txt\n" if untracked else "") + ("cache/\n" if ignored else "")
         assert sync.filter_text == [text or None] * 3
@@ -433,3 +452,159 @@ def test_workspace_filters_are_cleaned_after_failed_child(sync, capsys, failure,
                                    "0 earlier rsync commands exited successfully, 0 unattempted actions.\n" + UNCERTAIN)
     else:
         assert output.out.endswith(f"Rsync command: {shlex.join(sync.children[1])}\n")
+
+
+def _refused_sync(args, capsys, expected):
+    try:
+        code = cli.main(args)
+    except SystemExit as exc:
+        assert exc.code != 0 and expected in str(exc)
+    else:
+        assert code != 0
+        output = capsys.readouterr()
+        assert expected in output.out + output.err
+
+
+@pytest.mark.parametrize("kind", ["project", "data"])
+@pytest.mark.parametrize("change", ["missing", "before-contact", "after-prepare", "after-transfer", "omit"])
+def test_sync_refuses_missing_or_changed_exclusions(sync, ordinary_actions, capsys, monkeypatch, kind, change):
+    policy = sync.root / "filter.txt"
+    entry = sync.plan["entries"][-1]
+    sync.plan["entries"] = [entry, entry | {"destination": "/external/another"}]
+    if change == "missing":
+        policy.unlink()
+    elif change in ("before-contact", "omit"):
+        execute = cli._execute_sync_actions
+
+        def changed(actions, workspace):
+            if change == "before-contact":
+                replace_source(policy)
+            else:
+                command = actions[0]["rsync_command"]
+                index = command.index("--exclude-from")
+                del command[index:index + 2]
+            return execute(actions, workspace)
+
+        monkeypatch.setattr(cli, "_execute_sync_actions", changed)
+    else:
+        def mutate(command):
+            policy.write_bytes(b"")
+            return subprocess.CompletedProcess(command, 0)
+
+        sync.effects[0 if change == "after-prepare" else 1] = mutate
+    _refused_sync(argv(kind, False, "--execute"), capsys, "exclu" if change == "omit" else policy.name)
+    rsyncs = [command for command in sync.children if command[0] == "rsync"]
+    if change in ("missing", "before-contact", "omit"):
+        assert not sync.children
+    elif change == "after-prepare":
+        assert len(sync.children) == 1 and not rsyncs
+    else:
+        assert len(rsyncs) == 1
+    assert RELEASE not in sync.children
+
+
+def test_workspace_sync_preserves_every_extra_exclusion(sync, capsys):
+    tracked, extra = workspace_filters(sync)
+    first = sync.root / "earlier.txt"
+    args = argv("workspace", False, "--execute", "--include-untracked", "--include-ignored",
+                "--extra-exclude-file", str(first), "--extra-exclude-file", str(extra))
+    _refused_sync(args, capsys, first.name)
+    assert not sync.children
+    first.write_text("first/\n")
+    assert cli.main(args) == 0
+    command = sync.children[1]
+    assert [value for flag, value in zip(command, command[1:]) if flag == "--exclude-from"] == [
+        str(tracked), str(first), str(extra),
+    ]
+    assert sync.children[-1] == RELEASE
+
+
+@pytest.mark.parametrize("target", ["workspace", "extra", "git"])
+def test_workspace_sync_rechecks_every_filter_after_preparation(sync, capsys, target):
+    tracked, extra = workspace_filters(sync)
+    policy = {"workspace": tracked, "extra": extra, "git": sync.auto}[target]
+
+    def change(command):
+        policy.unlink()
+        return subprocess.CompletedProcess(command, 0)
+
+    sync.effects[0] = change
+    assert cli.main(argv("workspace", False, "--execute", "--extra-exclude-file", str(extra))) == 1
+    assert len(sync.children) == 1 and sync.children[0][0] == "ssh"
+    assert policy.name in capsys.readouterr().out
+    assert not sync.auto.parent.exists()
+
+
+def test_filtered_sync_rechecks_exclusions_after_the_source_guard(sync, ordinary_actions, capsys, monkeypatch):
+    sync.plan["entries"] = sync.plan["entries"][-1:]
+    guard = cli._check_selected_source
+
+    def change(action):
+        guard(action)
+        (sync.root / "filter.txt").write_bytes(b"")
+
+    monkeypatch.setattr(cli, "_check_selected_source", change)
+    assert cli.main(argv("project", False, "--execute")) == 1
+    assert len(sync.children) == 1 and sync.children[0][0] == "ssh"
+    assert "filter.txt" in capsys.readouterr().out
+
+
+def test_raw_sync_action_detects_exclusion_change_after_mkdir(sync):
+    policy = sync.root / "rules.txt"
+    policy.write_text("private/\n")
+    action = {"mkdir_command": mkdir(REMOTE), "rsync_command": push("data/", "/workspace/", excludes=[policy]),
+              "destination_path": REMOTE}
+
+    def change(command):
+        policy.write_bytes(b"")
+        return subprocess.CompletedProcess(command, 0)
+
+    sync.effects[0] = change
+    result = workspace.transfer_sync_entries([action], check_source=lambda item: None)
+    assert result is not None and result.operation == "rsync"
+    assert policy.name in result.reason
+    assert sync.children == [action["mkdir_command"]]
+
+
+def test_workspace_sync_rejects_a_redirected_filter_directory(sync, capsys):
+    tracked, extra = workspace_filters(sync)
+    original = tracked.parent.rename(sync.root / "outside-policy")
+    tracked.parent.symlink_to(original, target_is_directory=True)
+    _refused_sync(argv("workspace", False, "--execute", "--extra-exclude-file", str(extra)), capsys, "rsync")
+    assert not sync.events
+
+
+def test_core_run_pull_requires_global_exclusions(sync, capsys, monkeypatch):
+    run = sync.root / "run"
+    run.mkdir()
+    manifest = {"run_id": "example", "hpc": {"ssh_host": HOST, "remote_run_root": "/remote/run"}}
+    monkeypatch.setattr(cli, "_workspace_context", lambda: {"workspace_root": sync.root})
+    monkeypatch.setattr(cli, "_load_run", lambda *args: (manifest, {}, run))
+    for flags in ([], ["--execute"]):
+        _refused_sync(["hpc", "pull", "--run-id", "example", *flags], capsys, "exclude.txt")
+        assert not sync.events
+        assert not (run / "hpc").exists()
+
+
+@pytest.mark.parametrize("problem", ["missing-git", "failed-status", b"?? #notes\0", b"!! !\0", b"?? path[1]\0",
+                                     b"!! newline\npath\0", b"?? bad\xff\0", b"?? - rule\0"])
+def test_requested_git_exclusions_fail_closed(sync, capsys, monkeypatch, problem):
+    workspace_filters(sync)
+    (sync.root / ".git").mkdir()
+    child = subprocess.run
+
+    def run(command, **kwargs):
+        if command[0] != "git":
+            return child(command, **kwargs)
+        sync.events.append(("git", command))
+        if problem == "missing-git":
+            raise FileNotFoundError("git unavailable")
+        return subprocess.CompletedProcess(command, 128 if problem == "failed-status" else 0,
+                                           stdout=problem if isinstance(problem, bytes) else b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    _refused_sync(argv("workspace", False, "--execute"), capsys, "Git")
+    assert len(sync.events) == 1 and sync.events[0][0] == "git"
+    assert not sync.children and not sync.auto.parent.exists()
+    assert cli.main(argv("workspace", False, "--execute", "--include-untracked", "--include-ignored")) == 0
+    assert [command[0] for command in sync.children] == ["ssh", "rsync", "ssh"]

@@ -444,6 +444,8 @@ class CoreCliTests(unittest.TestCase):
             workspace_root / "ops" / "sync" / "rsync",
         ):
             path.mkdir(parents=True, exist_ok=True)
+        (workspace_root / "ops/sync/rsync/exclude.txt").write_text(".git/\n")
+        (workspace_root / "ops/sync/rsync/exclude.common.txt").write_text("tests/\n")
 
         workspace_config: dict[str, object] = {
             "paths": {
@@ -662,6 +664,8 @@ class CoreCliTests(unittest.TestCase):
         write_yaml(pipeline_root / "profiles" / "local" / "config.yaml", {"profile": {"name": "local"}})
         write_yaml(pipeline_root / "profiles" / "slurm" / "config.yaml", {"profile": {"name": "slurm"}})
         (workspace_root / "ops" / "sync" / "rsync" / "exclude.txt").write_text("", encoding="utf-8")
+        (workspace_root / "ops/sync/rsync/exclude.common.txt").write_text("tests/\n")
+        (workspace_root / "ops/sync/rsync/exclude.neuro-bids.txt").write_text("derivatives/\n")
         (workspace_root / "ops" / "slurm" / "job_templates" / "sbatch.job.sh").write_text(
             "\n".join(
                 [
@@ -4312,7 +4316,7 @@ class CoreCliTests(unittest.TestCase):
     def test_bids_submission_checks_only_applicable_new_filters(self):
         runs, _, cli = self._bids_submission_fixture()
         policies = runs.parents[1] / "ops/sync/rsync"
-        for name in ("exclude.common.txt", "exclude.workspace.txt", "exclude.tabular-ml.txt"):
+        for name in ("exclude.project-overlay.txt", "exclude.workspace.txt", "exclude.tabular-ml.txt"):
             cli("submit", name)
             (policies / name).write_text("*.tsv\n")
             with (
@@ -4320,7 +4324,7 @@ class CoreCliTests(unittest.TestCase):
                 mock.patch.object(core_cli, "execute_stage_plan", side_effect=_successful_stage) as stage,
                 mock.patch.object(core_cli, "execute_submit_plan", side_effect=_successful_submit),
             ):
-                if name == "exclude.common.txt":
+                if name == "exclude.project-overlay.txt":
                     with self.assertRaises(SystemExit):
                         cli("submit", name, "--execute")
                     stage.assert_not_called()

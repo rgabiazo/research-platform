@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -260,6 +261,8 @@ class ProvisionPlanTests(unittest.TestCase):
                 "packages/research-utils",
             ):
                 (workspace_root / relative_path).mkdir(parents=True, exist_ok=True)
+            (workspace_root / "ops/sync/rsync/exclude.txt").write_text(".git/\n")
+            (workspace_root / "ops/sync/rsync/exclude.common.txt").write_text("tests/\n")
 
             with mock.patch.dict(
                 os.environ,
@@ -404,6 +407,83 @@ class ProvisionPlanTests(unittest.TestCase):
                 self.assertEqual(entries["feature-table"]["exclude_candidates"], [global_rule])
             else:
                 self.assertTrue(all("exclude_candidates" not in entry for entry in entries.values()))
+
+    def test_built_in_global_and_raw_dataset_rules_are_required_for_selected_entries(self):
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        project = workspace / "project/example"
+        project.mkdir(parents=True)
+        table = workspace / "table.tsv"
+        table.touch()
+        raw = workspace / "raw"
+        raw.mkdir()
+        data_roots = [{"label": "raw-dataset-root", "path": raw}]
+        context = {"workspace_root": workspace, "project_root": project,
+                   "feature_table_path": table, "data_roots": data_roots}
+        for name, plan in (
+            ("project", lambda: build_project_sync_plan(context=context)),
+            ("data", lambda: build_project_data_sync_plan(context=context)),
+            ("provision", lambda: build_provision_plan(context=context, manifest={"slice": "tabular"})),
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex((OSError, ValueError), "exclude.txt"):
+                plan()
+        filters = workspace / "ops/sync/rsync"
+        filters.mkdir(parents=True)
+        (filters / "exclude.txt").touch()
+        with self.assertRaisesRegex((OSError, ValueError), "exclude.neuro-bids.txt"):
+            build_project_data_sync_plan(context=context)
+        (filters / "exclude.neuro-bids.txt").write_text("derivatives/\n")
+        plan = build_project_data_sync_plan(context=context)
+        self.assertEqual(plan["entries"][0]["exclude_files"], [
+            "ops/sync/rsync/exclude.txt", "ops/sync/rsync/exclude.neuro-bids.txt",
+        ])
+        plan = build_project_sync_plan(context=context)
+        overlay = next(entry for entry in plan["entries"] if entry["label"] == "project-overlay")
+        self.assertEqual(overlay["exclude_files"], ["ops/sync/rsync/exclude.txt"])
+
+    def test_explicit_adapter_filter_is_required_even_with_an_optional_default_name(self):
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        project = workspace / "project/example"
+        project.mkdir(parents=True)
+        filters = workspace / "ops/sync/rsync"
+        filters.mkdir(parents=True)
+        (filters / "exclude.txt").touch()
+        name = "ops/sync/rsync/exclude.common.txt"
+        global_rule = "ops/sync/rsync/exclude.txt"
+        declared = {"label": "adapter-payload", "source": str(project), "exclude_files": [global_rule, name]}
+        adapter = SimpleNamespace(sync_entries=lambda **kwargs: [declared])
+        context = {"workspace_root": workspace, "project_root": project, "slice": "bids", "tool_adapter": adapter,
+                   "remote_dataset_root": "/remote/raw", "remote_input_derivative_root": "/remote/derivatives"}
+        with self.assertRaisesRegex((OSError, ValueError), "exclude.common.txt"):
+            build_project_sync_plan(context=context)
+        (workspace / name).touch()
+        entries = build_project_sync_plan(context=context)["entries"]
+        entry = next(item for item in entries if item["label"] == "adapter-payload")
+        self.assertEqual(entry["exclude_files"], [global_rule, name])
+        declared["exclude_files"] = [name]
+        with self.assertRaisesRegex(ValueError, "exclude.txt"):
+            build_project_sync_plan(context=context)
+
+    def test_legacy_core_stage_options_require_mandatory_exclusion_selections(self):
+        from research_platform.core.remote_run import stage_options
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        global_rule = "ops/sync/rsync/exclude.txt"
+        raw_rule = "ops/sync/rsync/exclude.neuro-bids.txt"
+        common_rule = "ops/sync/rsync/exclude.common.txt"
+        manifest = {"slice": "bids", "batch": {}}
+        for scope, label, candidates, active, missing in (
+            ("common", "ops-root", [common_rule], [], global_rule),
+            ("neuro-bids", "raw-dataset-root", [global_rule], [global_rule], raw_rule),
+            ("neuro-bids", "pipeline-root", [global_rule, common_rule], [global_rule], common_rule),
+            ("common", "ops-root", [global_rule, common_rule], [], global_rule),
+        ):
+            entry = {"label": label, "exclude_candidates": candidates, "exclude_files": active}
+            manifest["provision"] = {"kind": "workspace-sync-plan", "scopes": [{"name": scope, "entries": [entry]}]}
+            with self.subTest(label=label, missing=missing), self.assertRaisesRegex(ValueError, Path(missing).name):
+                stage_options(root, root / "run", manifest)
+        entry["exclude_files"] = [global_rule]
+        options = stage_options(root, root / "run", manifest)
+        self.assertEqual(options["run_files"], ("run-manifest.yaml", "submit.sbatch"))
 
     def test_project_sync_plan_uses_project_overlay_excludes_for_project_entry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

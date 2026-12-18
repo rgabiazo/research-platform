@@ -31,6 +31,7 @@ from urllib.parse import urlsplit
 from research_platform.hpc import attempts, jobs, workspace as hpc_workspace
 from research_platform.hpc.bootstrap import build_bootstrap_execution_plan, execute_bootstrap_plan
 from research_platform.hpc.connection import resolve_hpc_connection
+from research_platform.hpc.exclusions import capture_exclusions, exclusion_path, exclusion_values, verify_exclusions
 from research_platform.hpc.manifest import read_status, read_run_manifest, write_run_manifest, write_status
 from research_platform.hpc.offline_validation import (
     render_hpc_validation_report,
@@ -4736,7 +4737,7 @@ def _handle_hpc_pull(args: argparse.Namespace) -> int:
             role=getattr(args, "role", None),
             config_path=getattr(args, "config", None),
         )
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
     report = dict(plan["report"])
     if getattr(args, "execute", False):
@@ -5591,20 +5592,23 @@ def _handle_hpc_sync_workspace(args: argparse.Namespace) -> int:
         plan = build_workspace_sync_plan(
             workspace_root=workspace_root,
             remote_workspace_root=remote_workspace_root,
-            extra_exclude_file=getattr(args, "extra_exclude_file", None),
+            extra_exclude_files=getattr(args, "extra_exclude_file", None),
         )
-    except FileNotFoundError as exc:
+        git_safety = _build_git_workspace_safety_excludes(
+            workspace_root,
+            include_untracked=bool(getattr(args, "include_untracked", False)),
+            include_ignored=bool(getattr(args, "include_ignored", False)),
+        )
+    except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
-    git_safety = _build_git_workspace_safety_excludes(
-        workspace_root,
-        include_untracked=bool(getattr(args, "include_untracked", False)),
-        include_ignored=bool(getattr(args, "include_ignored", False)),
-    )
     tracked_exclude_files = [Path(path) for path in plan["exclude_files"]]
     rsync_exclude_files = list(tracked_exclude_files)
     if git_safety.exclude_file is not None:
         rsync_exclude_files.append(git_safety.exclude_file)
     try:
+        exclusions = plan["exclude_evidence"].copy()
+        if git_safety.exclude_file is not None:
+            exclusions.extend(capture_exclusions([git_safety.exclude_file]))
         mode = _hpc_profile_mode(role)
         mkdir_command = build_ssh_command(
             profile,
@@ -5621,6 +5625,7 @@ def _handle_hpc_sync_workspace(args: argparse.Namespace) -> int:
             dry_run=bool(args.dry_run),
             source_is_directory=True,
         )
+        verify_exclusions(rsync_command, exclusions)
         lines = _render_workspace_sync_plan_report(
             workspace_root=workspace_root,
             remote_workspace_root=remote_workspace_root,
@@ -5637,8 +5642,11 @@ def _handle_hpc_sync_workspace(args: argparse.Namespace) -> int:
 
         return _execute_sync_actions([{
             "mkdir_command": mkdir_command, "rsync_command": rsync_command,
-            "destination_path": remote_workspace_root,
+            "destination_path": remote_workspace_root, "exclude_evidence": exclusions,
+            "exclude_files": [str(path) for path in rsync_exclude_files],
         }], remote_workspace_root)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
     finally:
         git_safety.cleanup()
 
@@ -5649,15 +5657,18 @@ def _handle_hpc_sync_project(args: argparse.Namespace) -> int:
     profile, config_path, role = _load_hpc_profile(args)
     remote_workspace_root = _require_remote_workspace_root(project_context)
     mode = _hpc_profile_mode(role)
-    plan = build_project_sync_plan(context=project_context)
-    actions = _build_sync_plan_actions(
-        plan=plan,
-        workspace_root=Path(project_context["workspace_root"]),
-        remote_workspace_root=remote_workspace_root,
-        profile=profile,
-        mode=mode,
-        dry_run=bool(args.dry_run),
-    )
+    try:
+        plan = build_project_sync_plan(context=project_context)
+        actions = _build_sync_plan_actions(
+            plan=plan,
+            workspace_root=Path(project_context["workspace_root"]),
+            remote_workspace_root=remote_workspace_root,
+            profile=profile,
+            mode=mode,
+            dry_run=bool(args.dry_run),
+        )
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
     lines = _render_sync_plan_report(
         title=f"Project sync plan for {project_name}",
         actions=actions,
@@ -5695,18 +5706,24 @@ def _handle_hpc_sync_data(args: argparse.Namespace) -> int:
         if getattr(args, "workflow", None) or getattr(args, "batch", None):
             raise SystemExit("To limit data sync by --batch or --workflow, use --selected-only with --batch.")
         project_context = build_project_hpc_context(project_name)
-        plan = build_project_data_sync_plan(context=project_context)
+        try:
+            plan = build_project_data_sync_plan(context=project_context)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
     profile, config_path, role = _load_hpc_profile(args)
     remote_workspace_root = _require_remote_workspace_root(project_context)
     mode = _hpc_profile_mode(role)
-    actions = _build_sync_plan_actions(
-        plan=plan,
-        workspace_root=Path(project_context["workspace_root"]),
-        remote_workspace_root=remote_workspace_root,
-        profile=profile,
-        mode=mode,
-        dry_run=bool(args.dry_run),
-    )
+    try:
+        actions = _build_sync_plan_actions(
+            plan=plan,
+            workspace_root=Path(project_context["workspace_root"]),
+            remote_workspace_root=remote_workspace_root,
+            profile=profile,
+            mode=mode,
+            dry_run=bool(args.dry_run),
+        )
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
     lines = _render_sync_plan_report(
         title=f"Data sync plan for {project_name}",
         actions=actions,
@@ -9168,8 +9185,8 @@ def _add_hpc_sync_workspace_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--extra-exclude-file",
-        default=None,
-        help="Optional extra local rsync exclude file, resolved relative to the workspace root when not absolute.",
+        action="append",
+        help="Extra local rsync exclude file, relative to the workspace root or absolute. May be repeated.",
     )
     authorization.add_argument("--execute", action="store_true", help="Create the remote root and run rsync.")
 
@@ -9909,15 +9926,20 @@ def _build_sync_plan_actions(
             remote_command=f"mkdir -p {shlex.quote(mkdir_target)}",
             allocate_tty=False,
         )
+        filters = [workspace_root / exclusion_path(path) for path in exclusion_values(entry.get("exclude_files"))]
+        exclusions = entry.get("exclude_evidence")
+        if exclusions is None:
+            exclusions = capture_exclusions(filters)
         rsync_command = _build_profile_push_command(
             source=source_path,
             destination=destination_path,
             profile=profile,
             mode=mode,
-            exclude_files=[workspace_root / path for path in entry.get("exclude_files", [])],
+            exclude_files=filters,
             dry_run=dry_run,
             source_is_directory=source_is_directory,
         )
+        verify_exclusions(rsync_command, exclusions)
         actions.append(
             {
                 "label": entry["label"],
@@ -9926,6 +9948,7 @@ def _build_sync_plan_actions(
                 "exclude_files": list(entry.get("exclude_files", [])),
                 "mkdir_command": mkdir_command,
                 "rsync_command": rsync_command,
+                **({"exclude_evidence": exclusions} if exclusions else {}),
                 **({"source_identity": entry["source_identity"]} if "source_identity" in entry else {}),
             }
         )
@@ -9933,7 +9956,11 @@ def _build_sync_plan_actions(
 
 
 def _execute_sync_actions(actions: list[dict[str, Any]], workspace: str) -> int:
-    return hpc_workspace.run_sync(workspace, actions, _transfer_sync_entries)
+    try:
+        return hpc_workspace.run_sync(workspace, actions, _transfer_sync_entries)
+    except (OSError, ValueError) as exc:
+        print(str(exc))
+        return 1
 
 
 def _transfer_sync_entries(actions: list[dict[str, Any]]) -> int:
@@ -10446,9 +10473,15 @@ def _build_git_workspace_safety_excludes(
     exclude_file: Path | None = None
     temporary_root: Path | None = None
     if combined_paths:
-        temporary_root = Path(tempfile.mkdtemp(prefix="rp-workspace-sync-"))
-        exclude_file = temporary_root / "exclude.git-auto.txt"
-        exclude_file.write_text("".join(f"{path}\n" for path in combined_paths), encoding="utf-8")
+        created = Path(tempfile.mkdtemp(prefix="rp-workspace-sync-"))
+        try:
+            temporary_root = created.parent.resolve(strict=True) / created.name
+            exclude_file = temporary_root / "exclude.git-auto.txt"
+            with exclude_file.open("x", encoding="utf-8") as stream:
+                stream.write("".join(f"{path}\n" for path in combined_paths))
+        except (OSError, ValueError):
+            shutil.rmtree(temporary_root or created, ignore_errors=True)
+            raise
     return _WorkspaceGitSafetyExcludes(
         untracked=_GitWorkspaceExcludeLayer(active=not include_untracked, paths=untracked_paths),
         ignored=_GitWorkspaceExcludeLayer(active=not include_ignored, paths=ignored_paths),
@@ -10468,13 +10501,29 @@ def _read_git_workspace_status_entries(workspace_root: Path) -> list[str] | None
         "--untracked-files=normal",
         "--ignored=matching",
     ]
+    marked_checkout = os.path.lexists(workspace_root / ".git")
     try:
         result = subprocess.run(command, check=False, capture_output=True)
-    except FileNotFoundError:
+    except OSError as exc:
+        if marked_checkout:
+            raise ValueError("Cannot determine requested Git workspace exclusions. Check git status before syncing.") from exc
         return None
-    if result.returncode != 0:
+    if type(result.returncode) is not int or result.returncode != 0:
+        if marked_checkout:
+            raise ValueError("Cannot determine requested Git workspace exclusions. Check git status before syncing.")
         return None
-    return [entry.decode("utf-8", errors="surrogateescape") for entry in result.stdout.split(b"\0") if entry]
+    if not isinstance(result.stdout, bytes) or (result.stdout and not result.stdout.endswith(b"\0")):
+        raise ValueError("Cannot read Git workspace exclusions from an invalid git status reply.")
+    entries = iter(result.stdout.split(b"\0")[:-1])
+    status = []
+    for entry in entries:
+        if (len(entry) < 4 or entry[2:3] != b" " or
+            (entry[:2] not in (b"??", b"!!") and any(flag not in b" MTADRCU" for flag in entry[:2]))):
+            raise ValueError("Cannot read Git workspace exclusions from an invalid git status reply.")
+        status.append(entry.decode("utf-8", errors="surrogateescape"))
+        if any(flag in entry[:2] for flag in (b"R", b"C")) and not next(entries, b""):
+            raise ValueError("Cannot read Git workspace exclusions from an invalid git status reply.")
+    return status
 
 
 def _select_git_workspace_status_paths(entries: list[str], prefix: str) -> tuple[str, ...]:
@@ -10483,6 +10532,15 @@ def _select_git_workspace_status_paths(entries: list[str], prefix: str) -> tuple
         if not entry.startswith(prefix):
             continue
         candidate = entry[len(prefix) :]
+        if (
+            not candidate or candidate != candidate.strip() or candidate.startswith(("#", ";", "!", "+ ", "- "))
+            or any(char in candidate for char in "\r\n*?[\\")
+        ):
+            raise ValueError("An excluded Git path cannot be represented safely in an rsync exclusion file.")
+        try:
+            candidate.encode("utf-8")
+        except UnicodeError as exc:
+            raise ValueError("An excluded Git path cannot be represented safely in an rsync exclusion file.") from exc
         if candidate and candidate not in selected:
             selected.append(candidate)
     return tuple(selected)

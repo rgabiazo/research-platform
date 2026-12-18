@@ -3,6 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -125,13 +126,100 @@ class ProvisionSyncTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "lacks per-transfer exclusion"):
             render_stage_commands(**options)
         entry["exclude_candidates"] = [*names, "ops/sync/rsync/exclude.optional.txt"]
-        for incorrect in (names[:1], names[::-1], entry["exclude_candidates"]):
+        for incorrect in (names[:1], names[::-1]):
             entry["exclude_files"] = incorrect
             with self.subTest(incorrect=incorrect), self.assertRaisesRegex(ValueError, "exclusion files changed"):
                 render_stage_commands(**options)
+        entry["exclude_files"] = entry["exclude_candidates"]
+        with self.assertRaisesRegex((OSError, ValueError), "exclude.optional.txt"):
+            render_stage_commands(**options)
         entry["exclude_files"] = names
         commands = render_stage_commands(**options)
         self.assertEqual(commands["push_commands"][1]["exclude_files"], names)
+        self.assertIn({"path": str(workspace / entry["exclude_candidates"][-1]), "sha256": ""},
+                      commands["exclude_policies"])
+
+    def test_reviewed_stage_refuses_orphaned_active_rule_before_preparation(self):
+        from research_platform.hpc.remote import execute_stage_plan
+
+        _, manifest, local, _ = self._filtered_batch()
+        run = local.parents[1]
+        workspace = run.parents[2]
+        policy = workspace / "ops/sync/rsync/exclude.txt"
+        policy.parent.mkdir(parents=True)
+        policy.write_text("private/\n")
+        name = str(policy.relative_to(workspace))
+        entry = {"label": "shared", "source": "ops", "destination": "ops", "kind": "directory",
+                 "exclude_candidates": [name], "exclude_files": [name]}
+        manifest["hpc"]["remote_run_root"] = "/remote/runs/example"
+        manifest["provision"] = {"remote_workspace_root": "/remote", "scopes": [{"name": "shared", "entries": [entry]}]}
+        plan = render_stage_commands(workspace_root=workspace, run_root=run, manifest=manifest, exclude_file=None,
+                                     run_files=("run-manifest.yaml",))
+        with mock.patch("subprocess.run", side_effect=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0)) as child:
+            self.assertTrue(execute_stage_plan(plan)["ok"])
+            self.assertEqual(child.call_count, 3)
+            child.reset_mock()
+            shared = plan["push_commands"][1]
+            shared["exclude_files"] = []
+            command = shared["command"]
+            index = command.index("--exclude-from")
+            del command[index:index + 2]
+            result = execute_stage_plan(plan)
+            self.assertFalse(result["ok"], result)
+            self.assertIn("exclusion files", result["error"])
+            child.assert_not_called()
+
+    def test_explicit_stage_exclusions_are_required_and_bound_to_the_issued_command(self):
+        _, manifest, local, _ = self._filtered_batch()
+        run = local.parents[1]
+        workspace = run.parents[2]
+        source = workspace / "source"
+        source.mkdir()
+        policy = workspace / "rules.txt"
+        entry = {"label": "shared", "kind": "directory", "source": "source", "destination": "shared",
+                 "exclude_files": [policy.name]}
+        manifest["hpc"]["remote_run_root"] = "/remote/runs/example"
+        manifest["provision"] = {"remote_workspace_root": "/remote", "scopes": [{"name": "shared", "entries": [entry]}]}
+        options = dict(workspace_root=workspace, run_root=run, manifest=manifest, exclude_file=None)
+        from research_platform.hpc.remote import execute_stage_plan
+
+        with self.subTest(change="missing"), self.assertRaisesRegex((OSError, ValueError), policy.name):
+            render_stage_commands(**options)
+        for change in ("replacement", "truncation", "omission", "after-prepare", "after-run", "unchanged"):
+            with self.subTest(change=change):
+                policy.write_text("private/\n")
+                plan = render_stage_commands(**options)
+                command = plan["push_commands"][1]["command"]
+                self.assertIn(str(policy), command)
+                if change == "replacement":
+                    replacement = policy.with_suffix(".new")
+                    replacement.write_text("private/\n")
+                    replacement.replace(policy)
+                elif change == "truncation":
+                    policy.write_bytes(b"")
+                elif change == "omission":
+                    index = command.index("--exclude-from")
+                    del command[index:index + 2]
+                calls = []
+
+                def child(argv, **kwargs):
+                    calls.append(argv)
+                    if (change == "after-prepare" and len(calls) == 1) or (change == "after-run" and len(calls) == 2):
+                        policy.write_bytes(b"")
+                    return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+                with mock.patch("subprocess.run", side_effect=child):
+                    result = execute_stage_plan(plan)
+                if change == "unchanged":
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(calls[-1], command)
+                    self.assertEqual(len(calls), 3)
+                else:
+                    self.assertFalse(result["ok"], result)
+                    self.assertIn("recovery", result)
+                    self.assertNotIn(command, calls)
+                    if change in ("replacement", "truncation", "omission"):
+                        self.assertEqual(calls, [])
 
     def test_reviewed_stage_limits_sources_and_exclusion_paths(self):
         _, manifest, local, _ = self._filtered_batch()
@@ -293,7 +381,7 @@ class ProvisionSyncTests(unittest.TestCase):
 
     def test_stage_plan_renders_push_commands_per_scope_with_scope_excludes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            workspace_root = Path(tmp_dir)
+            workspace_root = Path(tmp_dir).resolve()
             run_root = workspace_root / "artifacts" / "runs" / "unit"
             (workspace_root / "project" / "demo").mkdir(parents=True, exist_ok=True)
             (workspace_root / "packages" / "research-core").mkdir(parents=True, exist_ok=True)
@@ -398,7 +486,7 @@ class ProvisionSyncTests(unittest.TestCase):
 
     def test_stage_plan_preserves_workspace_relative_destinations_for_file_and_directory_entries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            workspace_root = Path(tmp_dir)
+            workspace_root = Path(tmp_dir).resolve()
             run_root = workspace_root / "artifacts" / "runs" / "unit"
             (workspace_root / "WORKSPACE.yaml").write_text("workspace:\n  name: demo\n", encoding="utf-8")
             (workspace_root / "packages" / "research-ml").mkdir(parents=True, exist_ok=True)
@@ -458,7 +546,7 @@ class ProvisionSyncTests(unittest.TestCase):
 
     def test_stage_plan_renders_push_commands_for_ops_root_and_research_hpc_payload(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            workspace_root = Path(tmp_dir)
+            workspace_root = Path(tmp_dir).resolve()
             run_root = workspace_root / "artifacts" / "runs" / "unit"
             (workspace_root / "ops" / "envs" / "dev").mkdir(parents=True, exist_ok=True)
             (workspace_root / "ops" / "scripts").mkdir(parents=True, exist_ok=True)
@@ -523,7 +611,7 @@ class ProvisionSyncTests(unittest.TestCase):
 
     def test_pull_plan_remains_artifact_only_for_phase_2a(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            workspace_root = Path(tmp_dir)
+            workspace_root = Path(tmp_dir).resolve()
             run_root = workspace_root / "artifacts" / "runs" / "unit"
             (workspace_root / "ops" / "sync" / "rsync").mkdir(parents=True, exist_ok=True)
             (workspace_root / "ops" / "sync" / "rsync" / "exclude.txt").write_text(".git/\n", encoding="utf-8")

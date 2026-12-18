@@ -224,9 +224,12 @@ def _complete_run_manifest(
         }
         if hpc_connection is not None:
             completed_manifest["hpc"]["connection"] = dict(hpc_connection)
-        completed_manifest["provision"] = build_provision_plan(
-            context=context, manifest=completed_manifest, review_exclusions=True,
-        )
+        try:
+            completed_manifest["provision"] = build_provision_plan(
+                context=context, manifest=completed_manifest, review_exclusions=True,
+            )
+        except (OSError, ValueError) as exc:
+            raise RunLifecycleError(f"Cannot review transfer exclusions. {exc}") from exc
         bootstrap = build_bootstrap_manifest(context=context, manifest=completed_manifest)
         if bootstrap is not None:
             completed_manifest["bootstrap"] = bootstrap

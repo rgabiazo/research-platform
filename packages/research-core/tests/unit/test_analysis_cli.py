@@ -114,6 +114,9 @@ class AnalysisCliTests(unittest.TestCase):
             workspace_root / "ops" / "slurm" / "job_templates",
         ):
             path.mkdir(parents=True, exist_ok=True)
+        (workspace_root / "ops/sync/rsync/exclude.txt").write_text(".git/\n")
+        (workspace_root / "ops/sync/rsync/exclude.common.txt").write_text("tests/\n")
+        (workspace_root / "ops/sync/rsync/exclude.neuro-bids.txt").write_text("derivatives/\n")
 
         workspace_config: dict[str, object] = {
             "paths": {

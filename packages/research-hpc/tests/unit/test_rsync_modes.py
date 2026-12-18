@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PACKAGE_ROOT / "src"))
@@ -11,19 +13,21 @@ sys.path.insert(0, str(PACKAGE_ROOT / "src"))
 from research_platform.hpc.ssh_profiles import SshProfile
 from research_platform.hpc.sync import build_rsync_pull_command as build_host_rsync_pull_command
 from research_platform.hpc.sync import build_rsync_push_command as build_host_rsync_push_command
-from research_platform.hpc.transfers import build_rsync_pull_command, build_rsync_push_command
+from research_platform.hpc.transfers import build_rsync_pull_command, build_rsync_push_command, run_rsync_command
 
 
 class RsyncModeTests(unittest.TestCase):
     def test_push_and_pull_recheck_ordered_exclude_files_for_host_and_profile(self) -> None:
         profile = SshProfile(name="automation", host="cluster.example", user="runner")
         with tempfile.TemporaryDirectory() as tmp_dir:
-            primary = Path(tmp_dir) / "primary exclude.txt"
-            zebra = Path(tmp_dir) / "zebra.txt"
-            alpha = Path(tmp_dir) / "alpha.txt"
-            missing = Path(tmp_dir) / "missing.txt"
-            for path in (primary, zebra, alpha):
-                path.write_text("scratch/\n", encoding="utf-8")
+            root = Path(tmp_dir).resolve()
+            primary = root / "primary exclude.txt"
+            zebra = root / "zebra.txt"
+            alpha = root / "alpha.txt"
+            missing = root / "missing.txt"
+            primary.write_text("scratch/\n", encoding="utf-8")
+            zebra.write_text("# comment only\n", encoding="utf-8")
+            alpha.touch()
 
             exclusions = {
                 "exclude_file": primary,
@@ -68,14 +72,57 @@ class RsyncModeTests(unittest.TestCase):
             original_filters = ["--exclude-from", str(primary), "--exclude-from", str(zebra), "--exclude-from", str(alpha)]
             for builder, arguments, prefix, endpoints in cases:
                 with self.subTest(builder=builder, state="original"):
-                    self.assertEqual(builder(**arguments, **exclusions), [*prefix, *original_filters, *endpoints])
+                    with self.assertRaises((OSError, ValueError)):
+                        builder(**arguments, **exclusions)
+                    valid = exclusions | {"exclude_files": [str(zebra), str(primary), alpha, zebra]}
+                    self.assertEqual(builder(**arguments, **valid), [*prefix, *original_filters, *endpoints])
+                    self.assertEqual(builder(**arguments, exclude_file=None, exclude_files=[]), [*prefix, *endpoints])
 
             primary.unlink()
             missing.write_text("generated/\n", encoding="utf-8")
-            updated_filters = ["--exclude-from", str(zebra), "--exclude-from", str(missing), "--exclude-from", str(alpha)]
+            updated_filters = ["--exclude-from", str(primary), "--exclude-from", str(zebra),
+                               "--exclude-from", str(missing), "--exclude-from", str(alpha)]
             for builder, arguments, prefix, endpoints in cases:
                 with self.subTest(builder=builder, state="updated"):
+                    with self.assertRaises((OSError, ValueError)):
+                        builder(**arguments, **exclusions)
+            primary.write_text("protected/\n", encoding="utf-8")
+            for builder, arguments, prefix, endpoints in cases:
+                with self.subTest(builder=builder, state="restored"):
                     self.assertEqual(builder(**arguments, **exclusions), [*prefix, *updated_filters, *endpoints])
+
+    def test_explicit_exclusion_requires_an_accessible_regular_file(self) -> None:
+        profile = SshProfile(name="automation", host="cluster.example", user="runner")
+        arguments = dict(source="source", destination="destination")
+        cases = (
+            (build_host_rsync_push_command, arguments | {"ssh_host": "example"}),
+            (build_host_rsync_pull_command, arguments | {"ssh_host": "example"}),
+            (build_rsync_push_command, arguments | {"profile": profile, "mode": "batch"}),
+            (build_rsync_pull_command, arguments | {"profile": profile, "mode": "batch"}),
+        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir).resolve()
+            valid = root / "valid.txt"
+            valid.write_text("private/\n")
+            link = root / "link.txt"
+            link.symlink_to(valid)
+            fifo = root / "fifo.txt"
+            os.mkfifo(fifo)
+            nul = root / "bad.txt"
+            nul.write_bytes(b"private/\x00\n")
+            restricted = root / "restricted.txt"
+            restricted.touch(mode=0o000)
+            redirected = root / "redirected"
+            redirected.symlink_to(root, target_is_directory=True)
+            invalid = [root / "missing.txt", root, valid / "child", link, fifo, nul,
+                       redirected / valid.name, "-", "bad\x00path", ""]
+            if not os.access(restricted, os.R_OK):
+                invalid.append(restricted)
+            for builder, kwargs in cases:
+                for path in invalid:
+                    for filters in ({"exclude_file": path}, {"exclude_file": valid, "exclude_files": [path]}):
+                        with self.subTest(builder=builder, filters=filters), self.assertRaises((OSError, ValueError)):
+                            builder(**kwargs, **filters)
 
     def test_alias_plus_user_is_preserved_in_push_and_pull_remote_endpoints(self) -> None:
         profile = SshProfile(
@@ -100,10 +147,22 @@ class RsyncModeTests(unittest.TestCase):
         self.assertEqual(push[-1], "configured-user@configured-alias:remote/run/")
         self.assertEqual(pull[-2], "configured-user@configured-alias:remote/run/")
 
+    def test_raw_runner_checks_exclusion_arguments_before_starting_child(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            policy = Path(tmp_dir).resolve() / "rules.txt"
+            command = ["rsync", "-az", "--delete", f"--exclude-from={policy}", "source/", "host:destination/"]
+            with mock.patch("subprocess.run") as child:
+                with self.assertRaises((OSError, ValueError)):
+                    run_rsync_command(command)
+                child.assert_not_called()
+                policy.write_text("private/\n")
+                run_rsync_command(command)
+                child.assert_called_once_with(command, check=False, text=True)
+
     def test_batch_push_command_uses_batch_safe_ssh_shell_and_excludes(self) -> None:
         profile = SshProfile(name="automation", host="cluster.example", user="runner", options={"ConnectTimeout": "10"})
         with tempfile.TemporaryDirectory() as tmp_dir:
-            exclude_path = Path(tmp_dir) / "exclude.txt"
+            exclude_path = Path(tmp_dir).resolve() / "exclude.txt"
             exclude_path.write_text("scratch/\n", encoding="utf-8")
 
             command = build_rsync_push_command(

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .exclusions import capture_exclusions, exclusion_values
+
 
 def build_rsync_push_command(
     *,
@@ -53,15 +55,8 @@ def _normalize_exclude_files(
     candidates: list[str | Path] = []
     if exclude_file is not None:
         candidates.append(exclude_file)
-    candidates.extend(exclude_files or [])
-    normalized: list[str] = []
-    for candidate in candidates:
-        path = Path(candidate)
-        if path.exists():
-            rendered = str(path)
-            if rendered not in normalized:
-                normalized.append(rendered)
-    return normalized
+    candidates.extend(exclusion_values(exclude_files))
+    return [record["path"] for record in capture_exclusions(candidates)]
 
 
 def _format_local_path(value: str | Path, *, is_directory: bool) -> str:
