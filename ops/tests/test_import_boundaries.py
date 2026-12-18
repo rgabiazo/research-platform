@@ -17,7 +17,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NAMESPACE = "research_platform"
 CORE_CONTRACTS = frozenset({
-    "runtime_plan", "manifests", "bids_batches", "compute", "version", "container_runtime",
+    "runtime_plan", "manifests", "bids_batches", "compute", "version", "container_runtime", "config_values",
 })
 CORE_LOWER_FILES = frozenset(
     f"core/{name}.py" for name in CORE_CONTRACTS | {"__init__", "config", "paths", "run_lifecycle"}
@@ -57,15 +57,12 @@ TEMPORARY_IMPORTS = Counter({
     ("neuro/deepprep/selection.py", "research_platform.core.tool_adapters.project_remote_inputs"): 1,
     ("neuro/fmripost_aroma/selection.py", "research_platform.core.tool_adapters.project_remote_inputs"): 1,
     ("neuro/fsl/feat/selection.py", "research_platform.core.tool_adapters.project_remote_inputs"): 1,
-    # Neuro/Core: retire when environment substitution has an independent owner.
-    ("neuro/deepprep/command.py", "research_platform.core.config.resolve_env_value"): 1,
-    ("neuro/deepprep/adapter.py", "research_platform.core.config.resolve_env_value"): 1,
+    # Neuro/Core: DeepPrep uses the standalone value resolver until runtime
+    # configuration can reach Neuro through its own contracts.
+    ("neuro/deepprep/command.py", "research_platform.core.config_values.resolve_env_value"): 1,
+    ("neuro/deepprep/adapter.py", "research_platform.core.config_values.resolve_env_value"): 1,
     # IO: retire when the Polars adapter owns preview settings and formatting.
     ("io/dataframe/_preview.py", "polars"): 2,
-    # Core: the runtime decoder uses config's JSON validation. Retire when the
-    # decoder can load those hooks without the application configuration.
-    ("core/runtime_plan.py", "research_platform.core.config._configuration_float"): 1,
-    ("core/runtime_plan.py", "research_platform.core.config._unique_json_mapping"): 1,
     # Core: config discovery, workspace paths and run custody still couple
     # application and infrastructure. Retire each edge as ownership separates.
     ("core/config.py", "research_platform.core.paths.dataset_path"): 1,
@@ -125,6 +122,8 @@ def _core_lower_target(parts: list[str]) -> bool:
 
 def _forbidden_import(item: ImportName) -> str | None:
     parts = item.target.split(".")
+    if item.caller == "core/config_values.py" and parts[0] not in sys.stdlib_module_names:
+        return "Core configuration values may only depend on the standard library"
     if item.owner == "io" and parts[0] in {"polars", "pandas"}:
         if item.caller != f"io/dataframe/{parts[0]}_ops.py":
             return "IO must import each dataframe backend in its owning adapter"
@@ -239,6 +238,10 @@ def test_resolves_every_imported_name_with_statement_location() -> None:
     ("core/container_runtime.py", "from .config import resolve_env_value", "Core lower"),
     ("core/version.py", "from . import cli", "Core lower"),
     ("core/bids_batches.py", "from . import tool_adapters", "Core lower"),
+    ("core/config_values.py", "from .runtime_plan import load_runtime_plan", "standard library"),
+    ("core/config_values.py", "from ..utils import text", "standard library"),
+    ("core/config_values.py", "import polars", "standard library"),
+    ("neuro/command.py", "from ..core.config_values import resolve_env_value", "Neuro"),
 ])
 def test_forbidden_imports(caller: str, source: str, reason: str) -> None:
     path = _source_path(caller)
@@ -259,6 +262,8 @@ def test_forbidden_imports(caller: str, source: str, reason: str) -> None:
     ("core/bids_batches.py", "from . import manifests"),
     ("core/manifests.py", "from .compute import _positive_int"),
     ("core/runtime_plan.py", "from ..utils import text"),
+    ("core/runtime_plan.py", "from .config_values import _configuration_float"),
+    ("core/config_values.py", "import math"),
     ("core/cli.py", "from ..hpc import attempts"),
 ])
 def test_allowed_imports(caller: str, source: str) -> None:
@@ -310,3 +315,50 @@ def test_lower_core_initial_import_is_independent(module: str) -> None:
         if name != f"{NAMESPACE}.core" and not _core_lower_target(name.split(".")[1:])
     ]
     assert not unexpected, f"Importing {module} loaded {unexpected}"
+    if module == "core.config_values":
+        assert loaded == [f"{NAMESPACE}.core", f"{NAMESPACE}.core.config_values"]
+
+
+def test_runtime_plan_decoder_loads_values_before_application_configuration(tmp_path: Path) -> None:
+    plan = {
+        "tool": "example", "output_root": "/example/output", "plan_path": "/example/plan.json",
+        "command_script": "/example/run.sh", "steps": [], "units": [],
+    }
+    valid = tmp_path / "valid.json"
+    valid.write_text(json.dumps(plan), encoding="utf-8")
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text('{"nested": [1e-400]}', encoding="utf-8")
+    src_paths = [str(path) for path in sorted(REPO_ROOT.glob("packages/*/src"))]
+    script = """
+import sys
+sys.path[:0] = sys.argv[3:]
+from research_platform.core import runtime_plan
+
+assert runtime_plan.load_runtime_plan(sys.argv[1])["tool"] == "example"
+try:
+    runtime_plan.load_runtime_plan(sys.argv[2])
+except ValueError as exc:
+    cause_type = type(exc.__cause__)
+else:
+    raise AssertionError("Expected invalid plan rejection")
+
+from research_platform.core import config_values
+assert cause_type is config_values.ConfigurationParseError
+loaded = {name for name in sys.modules if name.startswith("research_platform.")}
+assert loaded == {"research_platform.core", "research_platform.core.runtime_plan",
+                  "research_platform.core.config_values"}, loaded
+
+from research_platform.core import config
+for name in ("ConfigurationParseError", "resolve_env_value", "_ENV_PATTERN", "_resolve_env",
+             "_configuration_float", "_unique_json_mapping"):
+    assert getattr(config, name) is getattr(config_values, name), name
+"""
+    result = subprocess.run(
+        [sys.executable, "-ISB", "-c", script, str(valid), str(invalid), *src_paths],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

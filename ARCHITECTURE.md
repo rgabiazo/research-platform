@@ -90,6 +90,9 @@ as one unrestricted import graph:
   semantics remain in their owning packages.
 - Core may compose and orchestrate another package through generic wrappers, but
   it should not absorb scientific or tool semantics owned by that package.
+- Core's `config_values` provides environment substitution and parsing checks
+  using only the standard library. Runtime plan decoding uses these checks
+  independently of workspace discovery and application configuration.
 - Neuro may depend on BIDS-owned entities, portable paths, and naming
   contracts. BIDS must not depend on Neuro-specific types or scientific
   semantics.

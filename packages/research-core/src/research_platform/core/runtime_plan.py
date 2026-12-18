@@ -12,6 +12,8 @@ import sys
 from typing import Any, Callable, Mapping, Sequence
 import unicodedata
 
+from .config_values import _configuration_float, _unique_json_mapping
+
 
 def managed_workflow_paths(workspace: Path, config: Mapping[str, Any]) -> tuple[Path, Path]:
     """Check Snakemake's parsed config against its independent --directory argument."""
@@ -33,8 +35,6 @@ def _runtime_plan_bytes(plan: Mapping[str, Any]) -> bytes:
 
 
 def _parse_runtime_plan(raw: bytes) -> dict[str, Any]:
-    from .config import _configuration_float, _unique_json_mapping
-
     try:
         plan = json.loads(
             raw.decode("utf-8"),

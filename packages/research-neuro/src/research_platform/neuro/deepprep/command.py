@@ -10,7 +10,7 @@ from typing import Any, Mapping, Sequence
 
 from research_platform.core import container_runtime as cache
 from research_platform.core.bids_batches import read_runtime_table
-from research_platform.core.config import resolve_env_value
+from research_platform.core.config_values import resolve_env_value
 from research_platform.core.runtime_plan import runtime_plan_units
 
 from .._container import (
