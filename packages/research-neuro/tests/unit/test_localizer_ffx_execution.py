@@ -858,7 +858,7 @@ class LocalizerImageAndPublicationTests(unittest.TestCase):
 class LocalizerFfxExecutionTests(unittest.TestCase):
     def test_existing_plan_mode_still_writes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             feat_root = root / "feat"
             output_root = root / "output"
             _write_feat(feat_root, "run-a")
@@ -876,7 +876,7 @@ class LocalizerFfxExecutionTests(unittest.TestCase):
 
     def test_successful_mocked_execution_from_plan_dict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             plan = _plan(root)
             runner = FakeRunner()
 
@@ -903,7 +903,7 @@ class LocalizerFfxExecutionTests(unittest.TestCase):
 
     def test_command_vectors_are_passed_exactly_as_argv_lists_with_spaces(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             plan = _plan(root, spaces=True)
             runner = FakeRunner()
 
@@ -918,7 +918,7 @@ class LocalizerFfxExecutionTests(unittest.TestCase):
 
     def test_design_files_are_written_only_during_execution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             plan = _plan(root)
             design_mat = _path_by_kind(plan, "design_file")
             design_con = _path_by_kind(plan, "t_contrast_file")
@@ -933,7 +933,7 @@ class LocalizerFfxExecutionTests(unittest.TestCase):
 
     def test_existing_outputs_refuse_overwrite_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             plan = _plan(root)
             output_cope = _path_by_kind(plan, "output_cope")
             output_cope.parent.mkdir(parents=True)
@@ -950,7 +950,7 @@ class LocalizerFfxExecutionTests(unittest.TestCase):
 
     def test_overwrite_replaces_only_planned_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             plan = _plan(root)
             output_cope = _path_by_kind(plan, "output_cope")
             output_dir = _path_by_kind(plan, "output_dir")
@@ -972,7 +972,7 @@ class LocalizerFfxExecutionTests(unittest.TestCase):
 
     def test_missing_inputs_fail_or_skip_according_to_policy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             plan = _plan(root)
             Path(plan.ffx_job_rows[0].cope_inputs[0]).unlink()
             fail_runner = FakeRunner()
@@ -1016,7 +1016,7 @@ class LocalizerFfxExecutionTests(unittest.TestCase):
 
     def test_successful_commands_with_missing_expected_outputs_mark_job_failed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             plan = _plan(root)
             runner = FakeRunner(write_expected_outputs=False)
 
@@ -1028,7 +1028,7 @@ class LocalizerFfxExecutionTests(unittest.TestCase):
 
     def test_execution_writes_files_only_under_planned_work_and_output_dirs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             plan = _plan(root)
             before = {path.resolve() for path in root.rglob("*") if path.is_file()}
             work_dir = _path_by_kind(plan, "work_dir").resolve()
@@ -1045,7 +1045,7 @@ class LocalizerFfxExecutionTests(unittest.TestCase):
 
     def test_validation_and_selection_are_read_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             plan = _plan(root)
             before = _snapshot(root)
 
@@ -1193,7 +1193,7 @@ class LocalizerFfxExecutionTests(unittest.TestCase):
 
     def _execute_with_failed_command(self, *, fail_at: int) -> tuple[dict[str, object], FakeRunner]:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             plan = _plan(root)
             runner = FakeRunner(fail_at=fail_at)
 

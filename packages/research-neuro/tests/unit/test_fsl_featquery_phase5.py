@@ -2331,7 +2331,7 @@ class FslFeatqueryPhase5Tests(unittest.TestCase):
         return row
 
     def _workspace_context(self, tmpdir: str) -> tuple[Path, Path, RoiExecutionContext]:
-        root = Path(tmpdir)
+        root = Path(tmpdir).resolve(strict=True)
         project_root = root / "project" / "project-demo"
         artifacts_root = root / "artifacts"
         project_root.mkdir(parents=True, exist_ok=True)

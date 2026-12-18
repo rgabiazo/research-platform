@@ -768,7 +768,7 @@ class RoiLosoPhase4Tests(unittest.TestCase):
     def test_direct_flame1_validates_and_publishes_fresh_zstat_in_both_layouts(self) -> None:
         for wrapper, nested in ((False, False), (True, False), (False, True), (True, True)):
             with self.subTest(wrapper=wrapper, nested=nested), tempfile.TemporaryDirectory() as tmpdir:
-                root = Path(tmpdir)
+                root = Path(tmpdir).resolve(strict=True)
                 output = root / ("work/flame1/zstat1.nii.gz" if nested else "out/zstat.nii.gz")
                 plan = _direct_flame1_plan(root, output=output)
                 plan.work_dir.mkdir()
@@ -809,7 +809,7 @@ class RoiLosoPhase4Tests(unittest.TestCase):
             ("changed merge", ValueError),
         ):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmpdir:
-                root = Path(tmpdir)
+                root = Path(tmpdir).resolve(strict=True)
                 plan = _direct_flame1_plan(root)
                 plan.work_dir.mkdir()
                 keep = plan.work_dir / "keep.txt"
@@ -893,7 +893,7 @@ class RoiLosoPhase4Tests(unittest.TestCase):
 
     def test_direct_flame1_rejects_prior_products_before_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
+            root = Path(tmpdir).resolve(strict=True)
             plan = build_flame1_command_plan(
                 cope_inputs=[root / "cope1.nii.gz"],
                 varcope_inputs=[root / "varcope1.nii.gz"],
@@ -914,9 +914,17 @@ class RoiLosoPhase4Tests(unittest.TestCase):
             self.assertEqual(stale.read_bytes(), b"prior statistic")
 
     def test_direct_flame1_preserves_owned_products_and_protected_paths(self) -> None:
-        for obstruction in ("design", "merge", "final", "work link", "output link", "input alias", "traversal"):
+        for obstruction, reason in (
+            ("design", "already exists"),
+            ("merge", "already exists"),
+            ("final", "already exists"),
+            ("work link", "symbolic link"),
+            ("output link", "symbolic link"),
+            ("input alias", "overlaps an input"),
+            ("traversal", "parent traversal"),
+        ):
             with self.subTest(obstruction=obstruction), tempfile.TemporaryDirectory() as tmpdir:
-                root = Path(tmpdir)
+                root = Path(tmpdir).resolve(strict=True)
                 plan = build_flame1_command_plan(
                     cope_inputs=[root / "cope1.nii.gz"],
                     varcope_inputs=[root / "varcope1.nii.gz"],
@@ -944,7 +952,7 @@ class RoiLosoPhase4Tests(unittest.TestCase):
                 runner = mock.Mock(return_value=0)
 
                 with self.assertRaisesRegex(
-                    (OSError, RuntimeError, ValueError), "already exists|symbolic link|overlaps an input|parent traversal",
+                    (OSError, RuntimeError, ValueError), reason,
                 ):
                     execute_flame1_command_plan(plan, runner=runner)
 
@@ -1110,7 +1118,7 @@ class RoiLosoPhase4Tests(unittest.TestCase):
     @unittest.skipIf(nib is None or np is None, "numpy and nibabel are needed")
     def test_flame_rejects_reversed_participant_order_before_fit(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
+            root = Path(tmpdir).resolve(strict=True)
             base = _direct_flame1_plan(root)
             extra = [root / "cope2.nii.gz", root / "varcope2.nii.gz"]
             for path in extra:

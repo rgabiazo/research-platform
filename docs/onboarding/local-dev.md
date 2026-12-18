@@ -63,17 +63,35 @@ After activation, run the read-only installation smoke check:
 bash ops/envs/dev/smoke-check.sh
 ```
 
-The Makefile exposes the same focused workflow:
+The Makefile exposes the same focused workflow. After activating the `dev`
+or `full` profile, select the environment's interpreter explicitly for tests.
+The Makefile defaults to `python3`.
 
 ```bash
 make bootstrap-plan
 make install-smoke
-make test-bootstrap
+make test-bootstrap PYTHON="$VIRTUAL_ENV/bin/python"
 ```
 
 `make test-bootstrap` requires the `dev` or `full` profile. It disables Python
-bytecode and pytest's cache provider. Set `PYTHON` if the selected development
-interpreter is not the active `python3`.
+bytecode and pytest's cache provider.
+
+For the package-by-package suite, follow the
+[CI setup](../../ops/ci/README.md#package-by-package-tests) for the `dev`
+profile plus an editable `research-viz` install. Set `PYTHON_BIN` because the
+test runner defaults to `python`.
+
+```bash
+PYTHON_BIN="$VIRTUAL_ENV/bin/python" bash ops/ci/run-package-tests.sh
+```
+
+The `dev` profile also supports focused LOSO tests. Run the test module with
+the same interpreter from the repository root.
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$VIRTUAL_ENV/bin/python" -B -m pytest -p no:cacheprovider \
+  packages/research-neuro/tests/unit/test_roi_loso_phase4.py
+```
 
 Useful installed entry-point checks include:
 
