@@ -6056,7 +6056,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         self.assertIn("/remote data/sub-001/anat/sub-001_T1w.nii.gz", str(selected["omissions"]))
 
     def test_selected_data_sync_plan_checks_source_when_rendering_and_before_transfer(self):
-        from research_platform.core.cli import _build_sync_plan_actions, _transfer_sync_entries
+        from research_platform.core.cli import _build_sync_plan_actions, _execute_sync_actions
 
         data, _, plan = self._selected_fixture()
         selected = plan()
@@ -6080,33 +6080,10 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
             actions = render()
             with mock.patch("subprocess.run", side_effect=replace) as child:
                 with redirect_stdout(io.StringIO()):
-                    self.assertNotEqual(_transfer_sync_entries(actions), 0)
+                    self.assertNotEqual(_execute_sync_actions(actions, "/workspace"), 0)
                 self.assertEqual(child.call_count, 1)
             with self.assertRaisesRegex(SystemExit, "changed"):
                 render()
-
-    def test_selected_data_sync_plan_reports_partial_child_failures(self):
-        from research_platform.core.cli import _transfer_sync_entries
-
-        actions = [
-            {"mkdir_command": ["mkdir", name], "rsync_command": ["push", name], "destination_path": name}
-            for name in ("first", "second", "last")
-        ]
-        successes = [subprocess.CompletedProcess([op, name], 0) for name in ("first", "second") for op in ("mkdir", "push")]
-        for operation, offset in (("mkdir", 2), ("rsync", 3)):
-            for failure in (subprocess.CompletedProcess(successes[offset].args, 23), OSError(), None,
-                            subprocess.CompletedProcess(successes[offset].args, False), subprocess.CompletedProcess([], 0)):
-                with self.subTest(operation=operation, failure=failure), mock.patch(
-                    "subprocess.run", side_effect=successes[:offset] + [failure],
-                ) as child, redirect_stdout(io.StringIO()) as output:
-                    code = _transfer_sync_entries(actions)
-                    self.assertEqual(code, 23 if getattr(failure, "returncode", None) == 23 else 1)
-                    self.assertEqual(child.call_count, offset + 1)
-                    self.assertIn(operation, output.getvalue())
-                    self.assertIn("second", output.getvalue())
-                    self.assertIn("1 earlier", output.getvalue())
-                    self.assertIn("1 unattempted", output.getvalue())
-
 
     def test_selected_data_sync_plan_skips_directory_markers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

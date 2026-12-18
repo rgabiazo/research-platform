@@ -37,6 +37,16 @@ The top-level `rp hpc` surface is the guided workspace interface.
 `research-hpc` exposes lower-level package commands for advanced inspection and
 explicitly authorized operations.
 
+For repository developers, Core supplies the source check to HPC's internal
+`workspace.transfer_sync_entries` operation through the integer callback of
+`workspace.run_sync`. Each rendered action supplies `mkdir_command`,
+`rsync_command` and `destination_path`. HPC coordinates the reservation,
+transfer ordering and exact child results. After mkdir handling, it calls the
+source check on the complete guarded action immediately before each rsync.
+The check is a Core no-op for ordinary entries. The transfer operation returns
+the first failure record or `None` on success. Core owns source selection,
+source identity, temporary Git filters and transfer diagnostics.
+
 ## Staging a remote run
 
 Use `rp hpc stage` for project plans created with `rp run slurm`. Plans

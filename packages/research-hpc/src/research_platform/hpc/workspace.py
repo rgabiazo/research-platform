@@ -1,5 +1,6 @@
 """Cooperative exclusion for transfers to a remote workspace."""
 
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import PurePosixPath
 import shlex
@@ -56,3 +57,44 @@ def run_sync(workspace: str, actions: list[dict], transfer: Callable[[list[dict]
             pass
     print(f"Sync incomplete or workspace release uncertain. Inspect {owner.parent} and active jobs before retrying.")
     return code or 1
+
+
+@dataclass(frozen=True)
+class _SyncFailure:
+    operation: str
+    destination: str
+    reason: str | None
+    status: int
+    completed: int
+    unattempted: int
+
+
+def transfer_sync_entries(
+    actions: list[dict], *, check_source: Callable[[dict], None],
+) -> _SyncFailure | None:
+    """Execute guarded sync actions in order and return the first failure."""
+    created_targets: set[tuple[str, ...]] = set()
+    for index, action in enumerate(actions):
+        for operation in ("mkdir", "rsync"):
+            command = action[f"{operation}_command"]
+            if operation == "mkdir" and tuple(command) in created_targets:
+                continue
+            try:
+                if operation == "rsync":
+                    check_source(action)
+                result = subprocess.run(command.copy(), check=False, text=True)
+                code = getattr(result, "returncode", None)
+                if getattr(result, "args", None) != command or type(code) is not int or not 0 <= code <= 255:
+                    raise ValueError("incorrect child command or invalid exit status")
+                if not code:
+                    if operation == "mkdir":
+                        created_targets.add(tuple(command))
+                    continue
+                reason = None
+            except (OSError, ValueError) as exc:
+                code, reason = 1, str(exc)
+            return _SyncFailure(
+                operation=operation, destination=action["destination_path"], reason=reason,
+                status=code, completed=index, unattempted=len(actions) - index - 1,
+            )
+    return None
