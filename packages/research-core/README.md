@@ -57,18 +57,28 @@ context = build_project_hpc_context("my-study")
 plan = plan_configured_statistics(StatisticsRequest("summary", "plan", "review"), context=context)
 ```
 
-The operation supports `plan`, `local` and `slurm` rendering, reads the
-configured inputs, and returns the manifest before publication, command,
-script bytes, table path and digest of the opened table snapshot. File revision
-checks remain internal to submission. The operation performs no file writes or
-remote contact. Environment placeholders in the analysis specification
-are expanded only in `input_table`. Analysis names and explicit connection values
-must be nonempty text without outer whitespace. Connection overrides require
-`slurm` mode, roles are `login` or `robot`, and `dry_run` is a boolean. Invalid
-names raise `ScaffoldNameError`, and invalid planning inputs raise
+The operation supports `plan`, `local` and `slurm` rendering. Supply the
+resolved context with absolute `Path` values for `workspace_root`,
+`project_root` and `paths.artifacts_root`, a `project` mapping with a nonblank
+`name`, and a `compute` mapping. SLURM rendering also requires
+`paths.ops_root` as an absolute `Path` and a remote workspace or artifacts
+root in `compute.slurm`.
+Present compute sections and optional settings used by the planner must have
+the expected mappings and values.
+
+The returned plan contains the manifest before publication, command, script
+bytes, table path and digest of the opened table snapshot. Each access to
+`plan.manifest` or `plan.command` returns a fresh, independently mutable
+dictionary or list. Editing these values leaves the plan and its identity
+intact. The operation performs no file writes or remote contact. Environment
+placeholders in the analysis specification are expanded only in `input_table`.
+Analysis names and explicit connection values must be nonempty text without
+outer whitespace or control characters. Connection overrides require `slurm`
+mode, roles are `login` or `robot`, and `dry_run` is a boolean. Invalid names
+raise `ScaffoldNameError`, and invalid planning inputs raise
 `RunLifecycleError`. The managed CLI remains responsible for run identity,
-persistence, execution and recovery, including rechecking
-reviewed inputs. This is an internal application operation.
+persistence, execution and recovery, including rechecking reviewed inputs.
+This is an internal application operation.
 
 ## Configuration files
 
