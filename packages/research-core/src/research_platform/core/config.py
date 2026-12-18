@@ -6,7 +6,6 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 from typing import Any
 import json
-import math
 import os
 import re
 
@@ -14,6 +13,10 @@ from research_platform.utils.text import optional_text as _optional_text
 from research_platform.utils.yaml_writer import dump_yaml, write_yaml
 
 from . import bids_batches
+from .config_values import (
+    ConfigurationParseError, _ENV_PATTERN, _configuration_float, _resolve_env,
+    _unique_json_mapping, resolve_env_value,
+)
 from .paths import dataset_path, pipeline_path, project_path, resolve_path, workspace_paths
 from .tool_adapters import (
     load_bids_analysis_tool_adapter,
@@ -21,7 +24,6 @@ from .tool_adapters import (
     validate_tool_options_shape,
 )
 
-_ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([^}]*))?\}")
 _ENVIRONMENT_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _LOCAL_HPC_DEFAULT_KEYS = (
     "ALLIANCE_USER",
@@ -82,10 +84,6 @@ _HPC_TARGET_SLURM_DIRECTIVE_FIELDS = (
 )
 _PLACEHOLDER_PATTERN = re.compile(r"(<[^>\s]+>|\$\{[A-Za-z_][A-Za-z0-9_]*[^}]*\})")
 _TABULAR_RESERVED_FEATURE_COLUMNS = frozenset({"split_set"})
-
-
-class ConfigurationParseError(ValueError):
-    """A configuration error that can be reported without exposing source text."""
 
 
 class WorkspaceRootNotFoundError(FileNotFoundError):
@@ -472,28 +470,6 @@ def load_yaml(path: str | Path, *, resolve_env: bool = True) -> Any:
     return parse_yaml(file_path.read_text(encoding="utf-8"), resolve_env=resolve_env)
 
 
-def _unique_json_mapping(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    mapping = {}
-    for index, (key, value) in enumerate(pairs, start=1):
-        if key in mapping:
-            raise ConfigurationParseError(
-                f"Duplicate key at entry {index} of a JSON object. Define each key only once per object."
-            )
-        mapping[key] = value
-    return mapping
-
-
-def _configuration_float(token: str) -> float:
-    number = float(token)
-    if not math.isfinite(number):
-        raise ConfigurationParseError("Configuration number is outside the finite floating-point range.")
-    if number == 0.0:
-        mantissa = token.lower().partition("e")[0]
-        if any(char.isdecimal() and int(char) != 0 for char in mantissa):
-            raise ConfigurationParseError("Configuration number is too small to represent without rounding to zero.")
-    return number
-
-
 def parse_yaml(text: str, *, resolve_env: bool = True) -> Any:
     stripped = text.strip()
     if stripped.startswith(("{", "[")):
@@ -692,13 +668,6 @@ def default_project_name(workspace_config: dict[str, Any]) -> str:
     if not project_name:
         raise ValueError("WORKSPACE.yaml must define projects.default for the rp workspace CLI.")
     return str(project_name)
-
-
-def resolve_env_value(value: Any) -> str | None:
-    if value is None:
-        return None
-    text = _resolve_env(str(value)).strip()
-    return text or None
 
 
 def resolve_bids_dataset_root(bundle: dict[str, Any], *, root: str | Path | None = None) -> Path:
@@ -1844,15 +1813,6 @@ def _parse_scalar(value: str, *, resolve_env: bool) -> Any:
         return _configuration_float(value)
 
     return _resolve_env(value) if resolve_env else value
-
-
-def _resolve_env(value: str) -> str:
-    def replace(match: re.Match[str]) -> str:
-        variable = match.group(1)
-        default = match.group(3) or ""
-        return os.environ.get(variable, default)
-
-    return _ENV_PATTERN.sub(replace, value)
 
 
 def _resolve_env_in_data(value: Any) -> Any:

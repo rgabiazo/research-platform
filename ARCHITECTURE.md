@@ -90,6 +90,13 @@ as one unrestricted import graph:
   semantics remain in their owning packages.
 - Core may compose and orchestrate another package through generic wrappers, but
   it should not absorb scientific or tool semantics owned by that package.
+- Core's `config_values` provides environment substitution and parsing checks
+  using only the standard library. Runtime plan decoding uses these checks
+  independently of workspace discovery and application configuration.
+- Core's `runtime_plan` provides checked preview steps, canonical plan JSON
+  bytes and lexical Unicode path comparison for Neuro runtime controls. Neuro
+  owns shell rendering, platform path aliases, filesystem identity checks and
+  control publication. Runtime plan execution validates its own inputs.
 - Neuro may depend on BIDS-owned entities, portable paths, and naming
   contracts. BIDS must not depend on Neuro-specific types or scientific
   semantics.

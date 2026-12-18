@@ -9,8 +9,10 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 import unicodedata
+
+from .config_values import _configuration_float, _unique_json_mapping
 
 
 def managed_workflow_paths(workspace: Path, config: Mapping[str, Any]) -> tuple[Path, Path]:
@@ -28,13 +30,19 @@ def load_runtime_plan(path: str | Path) -> dict[str, Any]:
     return _parse_runtime_plan(Path(path).read_bytes())
 
 
-def _runtime_plan_bytes(plan: Mapping[str, Any]) -> bytes:
+def runtime_plan_bytes(plan: Mapping[str, Any]) -> bytes:
+    """Encode plan JSON as UTF-8 with ASCII escapes, input key order and a final newline.
+
+    Use two-space indentation and reject nonfinite values. Full plan validation
+    is the responsibility of the loader and execution entry points.
+    """
     return (json.dumps(plan, indent=2, allow_nan=False) + "\n").encode()
 
 
-def _parse_runtime_plan(raw: bytes) -> dict[str, Any]:
-    from .config import _configuration_float, _unique_json_mapping
+_runtime_plan_bytes = runtime_plan_bytes
 
+
+def _parse_runtime_plan(raw: bytes) -> dict[str, Any]:
     try:
         plan = json.loads(
             raw.decode("utf-8"),
@@ -155,6 +163,26 @@ def _checked_step(step: object, field: str) -> tuple[str, tuple[str, ...], dict[
     return field, command, overrides
 
 
+def iter_runtime_preview_steps(
+    plan: Mapping[str, Any],
+) -> Iterator[tuple[str, tuple[str, ...], dict[str, str] | None]]:
+    """Yield checked field names, commands and explicit environment overrides.
+
+    Check command and environment fields as each entry is requested, starting
+    with optional preparation and then the top-level step sequence. Missing
+    overrides yield None; explicit overrides are copied. Shell rendering and
+    complete execution-plan validation belong to their respective callers.
+    """
+    prep = plan.get("container_prep")
+    if prep is not None:
+        yield _checked_step(prep, "container_prep")
+    steps = plan.get("steps", ())
+    if not _is_sequence(steps):
+        raise ValueError("Runtime plan steps must be a sequence of objects.")
+    for index, step in enumerate(steps):
+        yield _checked_step(step, f"steps[{index}]")
+
+
 def _same_value(left: Any, right: Any) -> bool:
     # Plain equality treats True, 1 and 1.0 as interchangeable, even inside lists.
     if type(left) is not type(right):
@@ -179,11 +207,19 @@ def _plan_path(plan: Mapping[str, Any], field: str) -> Path:
     raise ValueError(f"Runtime plan {field} needs an absolute path without aliases.")
 
 
-def _comparison_path(path: Path) -> Path:
+def runtime_path_key(path: Path) -> Path:
+    """Return a canonical caseless comparison key using filesystem spelling.
+
+    Callers handle absolute path validation, platform aliases and filesystem
+    identity separately from this lexical Unicode comparison.
+    """
     # Unicode canonical caseless matching orders combining marks before case folding.
     spelling = os.fsdecode(os.fsencode(path))
     decomposed = unicodedata.normalize("NFD", spelling)
     return Path(unicodedata.normalize("NFD", decomposed.casefold()))
+
+
+_comparison_path = runtime_path_key
 
 
 def _check_plan_files(plan: Mapping[str, Any], marker_root: Path, units: Mapping[str, Any]) -> None:

@@ -42,6 +42,33 @@ def _load_pandas_api_types() -> Any:
     return pandas_api_types
 
 
+def _format_pandas(table: Any, *, width: int | None = None, max_rows: int | None = None, max_cols: int | None = None) -> str:
+    to_string = table.to_string
+    kwargs = {"index": False}
+    if max_rows is not None:
+        kwargs["max_rows"] = max_rows
+    if max_cols is not None:
+        kwargs["max_cols"] = max_cols
+    # Use full column width for preview windows unless caller explicitly requests truncation.
+    kwargs["max_colwidth"] = None
+
+    try:
+        return str(to_string(**kwargs))
+    except TypeError:
+        kwargs_without_row_col_limits: dict[str, Any] = {k: v for k, v in kwargs.items() if k not in {"max_rows", "max_cols", "max_colwidth"}}
+        try:
+            return str(to_string(**kwargs_without_row_col_limits))
+        except TypeError:
+            if width is not None:
+                kwargs_without_width = dict(kwargs_without_row_col_limits)
+                kwargs_without_width.pop("max_colwidth", None)
+                try:
+                    return str(to_string(**kwargs_without_width))
+                except TypeError:
+                    pass
+            return str(to_string())
+
+
 def _normalize_string_columns(value: Any) -> list[str]:
     if value is None:
         return []

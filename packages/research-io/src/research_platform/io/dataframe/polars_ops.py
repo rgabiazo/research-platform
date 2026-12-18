@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -30,6 +31,69 @@ def _load_polars() -> Any:
     except ModuleNotFoundError as exc:  # pragma: no cover
         raise ModuleNotFoundError(f"polars backend is unavailable: {exc}") from exc
     return pl
+
+
+@contextmanager
+def _configured_polars_display(max_rows: int | None, max_cols: int | None, width: int | None) -> Iterator[None]:
+    try:
+        import polars as pl  # type: ignore[import-not-found]
+    except ModuleNotFoundError:  # pragma: no cover - backend optional
+        yield
+        return
+
+    config = getattr(pl, "Config", None)
+    if config is None:
+        yield
+        return
+
+    with config() as cfg:
+        if max_rows is not None:
+            try:
+                cfg.set_tbl_rows(max_rows)
+            except AttributeError:
+                pass
+        if max_cols is not None:
+            try:
+                cfg.set_tbl_cols(max_cols)
+            except AttributeError:
+                pass
+        if width is not None:
+            try:
+                cfg.set_tbl_width_chars(width)
+            except AttributeError:
+                pass
+        yield
+
+
+def _format_polars(
+    table: Any,
+    *,
+    width: int | None = None,
+    max_rows: int | None = None,
+    max_cols: int | None = None,
+) -> str:
+    # Check availability even when the operational backend has been cached.
+    try:
+        import polars as pl  # type: ignore[import-not-found]
+    except ModuleNotFoundError:  # pragma: no cover - backend optional
+        return str(table.to_string())
+
+    if width is None:
+        width = 10_000
+
+    to_string_kwargs = {"width": width}
+    to_string = getattr(table, "to_string", None)
+
+    with _configured_polars_display(max_rows=max_rows, max_cols=max_cols, width=width):
+        if callable(to_string):
+            try:
+                return str(to_string(**to_string_kwargs, truncate=False))
+            except TypeError:
+                try:
+                    return str(to_string(**to_string_kwargs))
+                except TypeError:
+                    pass
+        return str(table)
 
 
 def _normalize_string_columns(value: Any) -> list[str]:

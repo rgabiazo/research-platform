@@ -11,14 +11,13 @@ import stat
 import tempfile
 from typing import Any, Iterable, Mapping
 
-from research_platform.core.runtime_plan import _checked_step, _is_sequence, _runtime_plan_bytes as _json
+from research_platform.core.runtime_plan import iter_runtime_preview_steps, runtime_plan_bytes as _json
 
 from ._container import ENV_NAME
 from ._runtime_files import output_path, reserve_targets, runtime_directory
 
 
-def _preview_command(step: object, field: str) -> str:
-    _, command, env = _checked_step(step, field)
+def _preview_command(field: str, command: tuple[str, ...], env: dict[str, str] | None) -> str:
     if not env:
         return shlex.join(command)
     if not all(map(ENV_NAME.fullmatch, env)):
@@ -29,14 +28,8 @@ def _preview_command(step: object, field: str) -> str:
 
 def _preview(plan: Mapping[str, Any], tool: str) -> bytes:
     lines = ["#!/usr/bin/env bash", "set -euo pipefail", ""]
-    prep = plan.get("container_prep")
-    if prep is not None:
-        lines.append(_preview_command(prep, "container_prep"))
-    steps = plan.get("steps", ())
-    if not _is_sequence(steps):
-        raise ValueError("Runtime plan steps must be a sequence of objects.")
-    for index, step in enumerate(steps):
-        lines.append(_preview_command(step, f"steps[{index}]"))
+    for field, command, env in iter_runtime_preview_steps(plan):
+        lines.append(_preview_command(field, command, env))
     if len(lines) == 3:
         label = {"feat": "FEAT runs", "deepprep": "DeepPrep units", "fmripost_aroma": "derivative-backed runs"}
         lines.extend([f"printf 'No {label[tool]} were selected.\\n' >&2", "exit 1"])

@@ -324,7 +324,7 @@ def _resolve_env_text(value: Any) -> str | None:
     if value is None:
         return None
     try:
-        from research_platform.core.config import resolve_env_value
+        from research_platform.core.config_values import resolve_env_value
     except Exception:  # pragma: no cover - defensive
         return _optional_text(value)
     return resolve_env_value(value)

@@ -8,7 +8,7 @@ import stat
 import sys
 from typing import Any, Iterable, Mapping
 
-from research_platform.core.runtime_plan import _comparison_path
+from research_platform.core.runtime_plan import runtime_path_key
 
 
 def output_path(value: str | Path) -> Path:
@@ -58,7 +58,7 @@ class _Targets:
 
     def check_inputs(self, paths: Iterable[Path]) -> None:
         for path in paths:
-            key = _comparison_path(output_path(path))
+            key = runtime_path_key(output_path(path))
             if key in self.directories or key in self.occupied or any(p in self.occupied for p in key.parents):
                 raise ValueError(f"Input collision: {path}. Keep inputs separate from runtime outputs.")
             if self.identities and path.exists():
@@ -82,7 +82,7 @@ def reserve_targets(*, files: Iterable[Path], results: Iterable[Path], roots: It
     for paths, fresh in ((files, False), (results, True)):
         for target in paths:
             path = output_path(target)
-            key = _comparison_path(path)
+            key = runtime_path_key(path)
             if key in targets:
                 raise ValueError(f"Output collision: {path} and {targets[key][0]}. Choose distinct targets.")
             targets[key] = (path, fresh)
@@ -90,7 +90,7 @@ def reserve_targets(*, files: Iterable[Path], results: Iterable[Path], roots: It
 
     keys = set()
     for directory in sorted(directories, key=lambda p: len(p.parts)):
-        key = _comparison_path(directory)
+        key = runtime_path_key(directory)
         if key in targets:
             raise ValueError(f"Directory collision: {directory}. Choose separate files and output directories.")
         keys.add(key)

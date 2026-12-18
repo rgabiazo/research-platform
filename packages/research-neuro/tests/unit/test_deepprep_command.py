@@ -482,7 +482,7 @@ class DeepPrepScopeTests(unittest.TestCase):
         from unittest.mock import patch
         from research_platform.neuro.deepprep.command import resolve_container_profile, validate_runtime_profile
 
-        with patch("research_platform.core.config.os") as config_os:
+        with patch("research_platform.core.config_values.os") as config_os:
             settings = {"environment": {"NXF_HOME": "${HOME_IN_IMAGE}", "LABEL": "inside"}}
             config_os.environ = {"HOME_IN_IMAGE": "/other", "EXTRA": "x,NXF_HOME=/other"}
             validate_runtime_profile(settings, mode="slurm")
@@ -574,7 +574,7 @@ class DeepPrepScopeTests(unittest.TestCase):
 
         profile = {"execution_backend": "apptainer", "nextflow": {"enabled": False}}
         self.manifest["tool"]["runtime_profile"] = {"config": {"local": profile}}
-        with patch("research_platform.core.config.os") as config_os:
+        with patch("research_platform.core.config_values.os") as config_os:
             config_os.environ = {"SETTING": "two words=ok", "MULTIPLE": "x,NXF_HOME=/other"}
             for index, value in enumerate(("${MULTIPLE}", "${UNSET}")):
                 profile["environment"] = {"LABEL": value}
@@ -585,6 +585,22 @@ class DeepPrepScopeTests(unittest.TestCase):
             self.assertEqual(step["container_env"]["LABEL"], "two words=ok")
             self.assertEqual(step["container_env"]["NXF_HOME"], "/unstaged")
             self.assertEqual(step["container_env"]["COUNT"], "3")
+
+    def test_adapter_resolves_remote_auxiliary_path_with_import_fallback(self):
+        from unittest.mock import patch
+        from research_platform.neuro.deepprep.adapter import DeepPrepAdapter
+
+        adapter = DeepPrepAdapter()
+        inputs = {"remote_fs_license_file": "${LICENSE_FILE:-fallback.txt}"}
+        context = {"preprocessing": {"inputs": inputs}}
+        with patch.dict(os.environ, {"LICENSE_FILE": "  example.txt  "}):
+            self.assertEqual(adapter.expected_remote_auxiliary_files(context=context), ["example.txt"])
+            os.environ["LICENSE_FILE"] = ""
+            self.assertEqual(adapter.expected_remote_auxiliary_files(context=context), [])
+            del os.environ["LICENSE_FILE"]
+            self.assertEqual(adapter.expected_remote_auxiliary_files(context=context), ["fallback.txt"])
+        with patch.dict(sys.modules, {"research_platform.core.config_values": None}):
+            self.assertEqual(adapter.expected_remote_auxiliary_files(context=context), [inputs["remote_fs_license_file"]])
 
     def test_command_labels_survive_both_backends(self):
         for mode in ("local", "slurm"):

@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from research_platform.core.runtime_plan import (
     _prepare_runtime_container, execute_runtime_plan, execute_runtime_plan_unit, find_runtime_plan_unit,
-    load_runtime_plan, runtime_plan_unit_ids,
+    iter_runtime_preview_steps, load_runtime_plan, runtime_path_key, runtime_plan_bytes, runtime_plan_unit_ids,
 )
 
 
@@ -43,6 +43,57 @@ class RuntimePlanIdentityTests(unittest.TestCase):
             "container_prep": {"command": ["prepare"], "marker_path": str(markers / "_container-ready.txt")},
             "steps": steps, "units": units,
         }
+
+    def test_preview_steps_return_explicit_process_values_in_order(self):
+        env = {"X": "", "-i": "a b"}
+        plan = {"container_prep": {"command": ["prepare"], "env": env}, "steps": (
+            {"command": ("first", "λ", ""), "env": {}}, {"command": ["second"]},
+        )}
+        checked = list(iter_runtime_preview_steps(plan))
+        self.assertEqual(checked, [
+            ("container_prep", ("prepare",), env),
+            ("steps[0]", ("first", "λ", ""), {}),
+            ("steps[1]", ("second",), None),
+        ])
+        checked[0][2].clear()
+        self.assertEqual(env, {"X": "", "-i": "a b"})
+        for empty in ({}, {"container_prep": None}, {"steps": ()}):
+            self.assertEqual(list(iter_runtime_preview_steps(empty)), [])
+        self.assertEqual(list(iter_runtime_preview_steps({"container_prep": {"command": ["prep"]}})),
+                         [("container_prep", ("prep",), None)])
+        self.run.assert_not_called()
+
+    def test_preview_steps_check_only_as_requested(self):
+        prep = {"command": ["prepare"]}
+        for value in (None, {}, "tool", b"tool", bytearray(b"tool")):
+            checked = iter_runtime_preview_steps({"container_prep": prep, "steps": value})
+            self.assertEqual(next(checked), ("container_prep", ("prepare",), None))
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "steps must be a sequence"):
+                next(checked)
+        steps = iter_runtime_preview_steps({"steps": [{"command": ["first"]}, {"command": [""]}]})
+        self.assertEqual(next(steps), ("steps[0]", ("first",), None))
+        with self.assertRaisesRegex(ValueError, r"steps\[1\]\.command"):
+            next(steps)
+        self.run.assert_not_called()
+
+    def test_runtime_plan_bytes_encode_partial_plans_in_input_order(self):
+        self.assertEqual(runtime_plan_bytes({"z": ("é", ""), "a": -0.0}),
+                         b'{\n  "z": [\n    "\\u00e9",\n    ""\n  ],\n  "a": -0.0\n}\n')
+        for value in (float("nan"), float("inf"), -float("inf")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                runtime_plan_bytes({"z": [value]})
+
+    def test_runtime_path_key_compares_spelling_and_retains_path_structure(self):
+        key = runtime_path_key(Path("Straße/CAFE\u0301"))
+        self.assertEqual(key, Path("strasse/cafe\u0301"))
+        self.assertEqual(key, runtime_path_key(Path("STRASSE/caf\udcc3\udca9")))
+        self.assertEqual(runtime_path_key(Path("α\u0345\u0300")), runtime_path_key(Path("α\u0300\u0345")))
+        self.assertEqual(runtime_path_key(Path("A/../B")), Path("a/../b"))
+        target = self.root / "control"
+        target.touch()
+        alias = self.root / "alias"
+        alias.symlink_to(target)
+        self.assertNotEqual(runtime_path_key(target), runtime_path_key(alias))
 
     def test_interleaved_steps_keep_unit_order_and_exact_values(self):
         plan = self.plan()
