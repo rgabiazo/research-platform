@@ -9,10 +9,74 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PACKAGE_ROOT / "src"))
 
 from research_platform.hpc.ssh_profiles import SshProfile
+from research_platform.hpc.sync import build_rsync_pull_command as build_host_rsync_pull_command
+from research_platform.hpc.sync import build_rsync_push_command as build_host_rsync_push_command
 from research_platform.hpc.transfers import build_rsync_pull_command, build_rsync_push_command
 
 
 class RsyncModeTests(unittest.TestCase):
+    def test_push_and_pull_recheck_ordered_exclude_files_for_host_and_profile(self) -> None:
+        profile = SshProfile(name="automation", host="cluster.example", user="runner")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            primary = Path(tmp_dir) / "primary exclude.txt"
+            zebra = Path(tmp_dir) / "zebra.txt"
+            alpha = Path(tmp_dir) / "alpha.txt"
+            missing = Path(tmp_dir) / "missing.txt"
+            for path in (primary, zebra, alpha):
+                path.write_text("scratch/\n", encoding="utf-8")
+
+            exclusions = {
+                "exclude_file": primary,
+                "exclude_files": [str(zebra), missing, str(primary), alpha, zebra],
+            }
+            flags = dict(dry_run=True, progress=True, itemize_changes=True, delete=True)
+            profile_flags = ["--dry-run", "--progress", "--itemize-changes", "--delete"]
+            push_paths = ["local/run/", "runner@cluster.example:remote/run/"]
+            pull_paths = ["runner@cluster.example:remote/run", "local/run"]
+            cases = (
+                (
+                    build_host_rsync_push_command,
+                    dict(ssh_host="runner@cluster.example", source=Path("local/run"), destination="remote/run"),
+                    ["rsync", "-az"],
+                    push_paths,
+                ),
+                (
+                    build_host_rsync_pull_command,
+                    dict(
+                        ssh_host="runner@cluster.example", source="remote/run", destination=Path("local/run"),
+                        progress=True, source_is_directory=False,
+                    ),
+                    ["rsync", "-az", "--progress"],
+                    pull_paths,
+                ),
+                (
+                    build_rsync_push_command,
+                    dict(profile=profile, source=Path("local/run"), destination="remote/run", mode="batch", **flags),
+                    ["rsync", "-az", "-e", "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes", *profile_flags],
+                    push_paths,
+                ),
+                (
+                    build_rsync_pull_command,
+                    dict(
+                        profile=profile, source="remote/run", destination=Path("local/run"),
+                        mode="interactive", source_is_directory=False, **flags,
+                    ),
+                    ["rsync", "-az", "-e", "ssh -o BatchMode=no -o StrictHostKeyChecking=ask", *profile_flags],
+                    pull_paths,
+                ),
+            )
+            original_filters = ["--exclude-from", str(primary), "--exclude-from", str(zebra), "--exclude-from", str(alpha)]
+            for builder, arguments, prefix, endpoints in cases:
+                with self.subTest(builder=builder, state="original"):
+                    self.assertEqual(builder(**arguments, **exclusions), [*prefix, *original_filters, *endpoints])
+
+            primary.unlink()
+            missing.write_text("generated/\n", encoding="utf-8")
+            updated_filters = ["--exclude-from", str(zebra), "--exclude-from", str(missing), "--exclude-from", str(alpha)]
+            for builder, arguments, prefix, endpoints in cases:
+                with self.subTest(builder=builder, state="updated"):
+                    self.assertEqual(builder(**arguments, **exclusions), [*prefix, *updated_filters, *endpoints])
+
     def test_alias_plus_user_is_preserved_in_push_and_pull_remote_endpoints(self) -> None:
         profile = SshProfile(
             name="alias",
