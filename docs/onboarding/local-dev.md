@@ -108,6 +108,33 @@ The analysis package has no separate console alias; use its module entry point.
 Set `RESEARCH_PLATFORM_ROOT` to the workspace root when running workspace-aware
 commands from outside the checkout.
 
+## Keep package revisions matched
+
+All nine workspace distributions are coordinated. Install only the packages and
+optional features needed for your workflow together from one clean revision.
+`research-neuro` relies on configuration and runtime helpers in `research-core`.
+Core needs optional `research-neuro` for relevant imaging workflows and
+separately requires `research-analysis` for configured statistics. Core passes
+reviewed transfer commands and exclusion file evidence to its declared
+`research-hpc` dependency for execution checks. Equal distribution versions
+and a passing `python -m pip check` cannot establish a shared source revision.
+
+Record the checkout and commit SHA, Python interpreter and version, profile,
+selected optional features, and resolved dependency versions. For wheels,
+verify their source revision and record the SHA-256 hashes.
+Test an upgrade from a separate candidate checkout in a fresh isolated virtual
+environment. Retain the original checkout and environment because editable
+installs follow source changes. Verify import origins and exercise selected
+features alongside the smoke check and `python -m pip check`. For remote work,
+match the workstation and staged runtime revisions and retain the previous
+staged set.
+
+Before rolling back, inspect in-flight processes, reservations and scheduler
+jobs. Preserve plans, status records, receipts, logs and outputs. Switch back
+to the previous matched checkout and environments together. Reassess plans
+before proceeding. Do not replay runs with uncertain outcomes. Use fresh run
+IDs for new work.
+
 ## Local-only data and outputs
 
 - Confidential data must stay out of Git.
