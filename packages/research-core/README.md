@@ -93,6 +93,8 @@ indented YAML, where exponent notation is read as text.
 Follow the repository [quickstart](../../docs/onboarding/quickstart.md) to build
 a coordinated environment. The packages are not currently published on PyPI
 and should not be treated as independently versioned public services.
+See [matched package revisions](../../docs/onboarding/local-dev.md#keep-package-revisions-matched)
+for compatibility checks, upgrades and rollback.
 
 After activating the source-checkout environment:
 

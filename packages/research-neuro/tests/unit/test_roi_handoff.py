@@ -642,7 +642,7 @@ class MatchedHandoffTests(unittest.TestCase):
 class RoiHandoffTests(unittest.TestCase):
     def test_completed_ffx_outputs_map_to_existing_loso_fixed_effects_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             plan = _plan(root)
             execution = _materialize_subject_ffx_outputs(plan)
             _write_group_mask(root)
@@ -671,7 +671,7 @@ class RoiHandoffTests(unittest.TestCase):
 
     def test_missing_completed_ffx_output_produces_error_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             plan = _plan(root)
             first_job = plan.ffx_job_rows[0].job_id
             execution = _materialize_subject_ffx_outputs(plan, missing={(first_job, "output_mask")})
@@ -728,7 +728,7 @@ class RoiHandoffTests(unittest.TestCase):
 
     def test_handoff_reuses_existing_roi_build_planner(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             plan, execution, document = _simulated_ffx(root)
             with mock.patch.object(roi_execution, "plan_roi_build", wraps=roi_execution.plan_roi_build) as planner:
                 handoff = plan_loso_roi_handoff(

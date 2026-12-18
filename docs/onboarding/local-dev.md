@@ -63,17 +63,35 @@ After activation, run the read-only installation smoke check:
 bash ops/envs/dev/smoke-check.sh
 ```
 
-The Makefile exposes the same focused workflow:
+The Makefile exposes the same focused workflow. After activating the `dev`
+or `full` profile, select the environment's interpreter explicitly for tests.
+The Makefile defaults to `python3`.
 
 ```bash
 make bootstrap-plan
 make install-smoke
-make test-bootstrap
+make test-bootstrap PYTHON="$VIRTUAL_ENV/bin/python"
 ```
 
 `make test-bootstrap` requires the `dev` or `full` profile. It disables Python
-bytecode and pytest's cache provider. Set `PYTHON` if the selected development
-interpreter is not the active `python3`.
+bytecode and pytest's cache provider.
+
+For the package-by-package suite, follow the
+[CI setup](../../ops/ci/README.md#package-by-package-tests) for the `dev`
+profile plus an editable `research-viz` install. Set `PYTHON_BIN` because the
+test runner defaults to `python`.
+
+```bash
+PYTHON_BIN="$VIRTUAL_ENV/bin/python" bash ops/ci/run-package-tests.sh
+```
+
+The `dev` profile also supports focused LOSO tests. Run the test module with
+the same interpreter from the repository root.
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$VIRTUAL_ENV/bin/python" -B -m pytest -p no:cacheprovider \
+  packages/research-neuro/tests/unit/test_roi_loso_phase4.py
+```
 
 Useful installed entry-point checks include:
 
@@ -89,6 +107,33 @@ rp config validate --project project-pilot-tabular
 The analysis package has no separate console alias; use its module entry point.
 Set `RESEARCH_PLATFORM_ROOT` to the workspace root when running workspace-aware
 commands from outside the checkout.
+
+## Keep package revisions matched
+
+All nine workspace distributions are coordinated. Install only the packages and
+optional features needed for your workflow together from one clean revision.
+`research-neuro` relies on configuration and runtime helpers in `research-core`.
+Core needs optional `research-neuro` for relevant imaging workflows and
+separately requires `research-analysis` for configured statistics. Core passes
+reviewed transfer commands and exclusion file evidence to its declared
+`research-hpc` dependency for execution checks. Equal distribution versions
+and a passing `python -m pip check` cannot establish a shared source revision.
+
+Record the checkout and commit SHA, Python interpreter and version, profile,
+selected optional features, and resolved dependency versions. For wheels,
+verify their source revision and record the SHA-256 hashes.
+Test an upgrade from a separate candidate checkout in a fresh isolated virtual
+environment. Retain the original checkout and environment because editable
+installs follow source changes. Verify import origins and exercise selected
+features alongside the smoke check and `python -m pip check`. For remote work,
+match the workstation and staged runtime revisions and retain the previous
+staged set.
+
+Before rolling back, inspect in-flight processes, reservations and scheduler
+jobs. Preserve plans, status records, receipts, logs and outputs. Switch back
+to the previous matched checkout and environments together. Reassess plans
+before proceeding. Do not replay runs with uncertain outcomes. Use fresh run
+IDs for new work.
 
 ## Local-only data and outputs
 

@@ -496,7 +496,7 @@ class LocalizerSelectionTests(unittest.TestCase):
 
 class LocalizerFfxPlanTests(unittest.TestCase):
     def test_localizer_contrast_aliases_take_priority_over_legacy_pe_fallback(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve(strict=True)
         _write_feat(root, "run-a")
         doc = _generic_workflow_document()
         mvpa = doc["analysis_workflow"]["extensions"]["mvpa"]
@@ -531,7 +531,7 @@ class LocalizerFfxPlanTests(unittest.TestCase):
 
     def test_complete_run_inventory_plans_subject_level_ffx_job(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             feat_root = root / "feat root with spaces"
             output_root = root / "output root with spaces"
             _write_feat(feat_root, "run-a")
@@ -558,7 +558,7 @@ class LocalizerFfxPlanTests(unittest.TestCase):
 
     def test_raw_generic_analysis_workflow_document_is_accepted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             feat_root = root / "feat"
             output_root = root / "output"
             _write_feat(feat_root, "run-a")
@@ -707,7 +707,7 @@ class LocalizerFfxPlanTests(unittest.TestCase):
             }
         ]
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             feat_root = root / "feat"
             run_a = _write_feat(feat_root, "run-a")
             run_b = _write_feat(feat_root, "run-b")
@@ -741,7 +741,7 @@ class LocalizerFfxPlanTests(unittest.TestCase):
 
     def test_planned_output_paths_include_expected_fixed_effects_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             feat_root = root / "feat"
             _write_feat(feat_root, "run-a")
             _write_feat(feat_root, "run-b")
@@ -774,7 +774,7 @@ class LocalizerFfxPlanTests(unittest.TestCase):
 
     def test_shell_safe_command_vectors_keep_paths_with_spaces_single_argv_elements(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            root = Path(tmp_dir)
+            root = Path(tmp_dir).resolve(strict=True)
             feat_root = root / "feat root with spaces"
             output_root = root / "output root with spaces"
             run_a = _write_feat(feat_root, "run-a")
