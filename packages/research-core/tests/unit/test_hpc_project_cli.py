@@ -313,6 +313,9 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         bootstrap_script = root / "ops" / "envs" / "dev" / "bootstrap.sh"
         bootstrap_script.parent.mkdir(parents=True, exist_ok=True)
         bootstrap_script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        filters = root / "ops/sync/rsync"
+        filters.mkdir(parents=True, exist_ok=True)
+        (filters / "exclude.txt").write_text(".git/\n")
         slurm_template = root / "ops" / "slurm" / "job_templates" / "sbatch.job.sh"
         slurm_template.parent.mkdir(parents=True, exist_ok=True)
         slurm_template.write_text(
@@ -483,6 +486,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         write_yaml(pipeline_root / "profiles" / "local" / "config.yaml", {"profile": {"name": "local"}})
         write_yaml(pipeline_root / "profiles" / "slurm" / "config.yaml", {"profile": {"name": "slurm"}})
         (root / "ops" / "sync" / "rsync" / "exclude.txt").write_text("", encoding="utf-8")
+        (root / "ops/sync/rsync/exclude.common.txt").write_text("tests/\n")
         (root / "ops" / "sync" / "rsync" / "exclude.neuro-bids.txt").write_text("", encoding="utf-8")
 
     def _write_structured_tabular_workspace(
@@ -498,6 +502,9 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         data_root.mkdir(parents=True, exist_ok=True)
         (project_root / "config").mkdir(parents=True, exist_ok=True)
         (project_root / "manifests" / "batches").mkdir(parents=True, exist_ok=True)
+        filters = root / "ops/sync/rsync"
+        filters.mkdir(parents=True, exist_ok=True)
+        (filters / "exclude.txt").write_text(".git/\n")
 
         write_yaml(
             root / "WORKSPACE.yaml",
@@ -2084,7 +2091,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
 
     def test_hpc_sync_workspace_execute_runs_remote_mkdir_before_rsync(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            temp_root = Path(tmp_dir)
+            temp_root = Path(tmp_dir).resolve()
             artifact_root = temp_root / "artifacts"
             self._write_sync_workspace_git_repo(temp_root)
             ssh_config = self._write_external_ssh_config(temp_root)

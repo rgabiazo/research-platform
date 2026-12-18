@@ -12,6 +12,7 @@ from research_platform.hpc import staging
 from research_platform.hpc.remote import render_stage_commands, validate_stage_destinations
 
 from .config import dump_yaml
+from .provision import require_provision_exclusions
 from .run_lifecycle import RunLifecycleError, validate_run_id, verify_plan_identity
 
 
@@ -47,6 +48,7 @@ class ReviewedTable:
 
 
 def stage_options(workspace: Path, root: Path, manifest: dict) -> dict:
+    require_provision_exclusions(manifest.get("provision", {}))
     files = _run_files(manifest)
     if "filters" in manifest["batch"]:
         files.add("inputs/" + Path(manifest["batch"]["local_path"]).name)

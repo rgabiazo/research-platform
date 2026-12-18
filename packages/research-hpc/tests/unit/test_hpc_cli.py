@@ -1052,6 +1052,75 @@ class HpcCliTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, 2)
                 self.assertIn("not allowed with argument", stderr.getvalue())
 
+    def test_rsync_checks_every_explicit_exclusion_before_execution(self) -> None:
+        for operation in ("push", "pull"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as tmp_dir:
+                root = Path(tmp_dir).resolve()
+                config = self._write_ssh_config(root)
+                first = root / "first.txt"
+                last = root / "last.txt"
+                last.write_text("private/\n")
+                args = ["rsync", operation, "--profile", "cluster-a", "--config", str(config),
+                        "--source", "source", "--destination", "destination", "--delete", "--execute",
+                        "--exclude-file", str(first), "--exclude-file", str(last)]
+                stdout = io.StringIO()
+                with self.subTest(state="missing"):
+                    with mock.patch("subprocess.run", side_effect=_completed_stage) as child, contextlib.redirect_stdout(stdout):
+                        self.assertNotEqual(main(args), 0)
+                    child.assert_not_called()
+                    self.assertIn(str(first), json.loads(stdout.getvalue())["error"])
+                first.touch()
+                stdout = io.StringIO()
+                with mock.patch("subprocess.run", side_effect=_completed_stage) as child, contextlib.redirect_stdout(stdout):
+                    self.assertEqual(main(args), 0)
+                command = json.loads(stdout.getvalue())["command"]
+                child.assert_called_once_with(command, check=False, text=True)
+                self.assertEqual([value for flag, value in zip(command, command[1:]) if flag == "--exclude-from"],
+                                 [str(first), str(last)])
+
+    def test_rsync_rechecks_reviewed_exclusion_at_runner_entry(self) -> None:
+        from research_platform.hpc.transfers import run_rsync_command
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir).resolve()
+            config = self._write_ssh_config(root)
+            policy = root / "rules.txt"
+            policy.write_text("private/\n")
+            args = ["rsync", "push", "--profile", "cluster-a", "--config", str(config),
+                    "--source", "source", "--destination", "destination", "--delete", "--execute",
+                    "--exclude-file", str(policy)]
+
+            def replace(command, **kwargs):
+                policy.write_bytes(b"")
+                return run_rsync_command(command, **kwargs)
+
+            stdout = io.StringIO()
+            with (mock.patch("research_platform.hpc.cli.run_rsync_command", side_effect=replace) as runner,
+                  mock.patch("subprocess.run", side_effect=_completed_stage) as child,
+                  contextlib.redirect_stdout(stdout)):
+                self.assertNotEqual(main(args), 0)
+            runner.assert_called_once()
+            child.assert_not_called()
+            self.assertIn(policy.name, json.loads(stdout.getvalue())["error"])
+
+    def test_run_pull_requires_the_workspace_exclusion_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            workspace = Path(tmp_dir).resolve()
+            run = workspace / "run"
+            run.mkdir()
+            write_run_manifest(run, {"run_id": "run", "hpc": {"ssh_host": "example-hpc", "remote_run_root": "/remote/run"}})
+            write_status(run, {"state": "planned"})
+            args = ["pull", "--workspace-root", str(workspace), "--run-root", str(run)]
+            for options in ([], ["--execute"]):
+                stdout = io.StringIO()
+                with self.subTest(options=options):
+                    with mock.patch("subprocess.run", side_effect=_completed_stage) as child, contextlib.redirect_stdout(stdout):
+                        code = main([*args, *options])
+                    child.assert_not_called()
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("exclude.txt", json.loads(stdout.getvalue())["error"])
+                    self.assertFalse((run / "hpc").exists())
+
     def test_stage_reports_clean_error_when_connection_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir).resolve() / "workspace"
@@ -1081,6 +1150,9 @@ class HpcCliTests(unittest.TestCase):
     def test_pull_default_plans_without_remote_calls_and_execute_runs_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir) / "workspace"
+            policy = workspace_root / "ops/sync/rsync/exclude.txt"
+            policy.parent.mkdir(parents=True)
+            policy.write_text(".git/\n")
             run_root = workspace_root / "artifacts" / "runs" / "unit-pull"
             destination = Path(tmp_dir) / "exports" / "fmripost_aroma"
             run_root.mkdir(parents=True, exist_ok=True)

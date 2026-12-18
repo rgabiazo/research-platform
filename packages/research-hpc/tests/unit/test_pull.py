@@ -120,6 +120,46 @@ def test_pull_refuses_changed_plan_before_contacting_host(tmp_path, monkeypatch,
     assert not (tmp_path / "export").exists()
 
 
+@pytest.mark.parametrize("change", ["replacement", "truncation", "missing", "during-prepare"])
+def test_pull_rechecks_selected_exclusion_file_and_allows_fresh_plan(tmp_path, monkeypatch, change):
+    root = tmp_path.resolve()
+    policy = root / "rules.txt"
+    policy.write_text("private/\n")
+    destination = root / "export"
+    options = dict(workspace_root=root, run_root=root / "run", exclude_file=policy, destination=destination,
+                   manifest={"run_id": "run", "hpc": {"ssh_host": "host", "remote_run_root": "/remote/run"}}, status={})
+    plan = build_pull_plan(**options)["report"]
+    calls = _record_transfers(monkeypatch)
+    with monkeypatch.context() as patch:
+        if change == "replacement":
+            replacement = policy.with_suffix(".new")
+            replacement.write_text("private/\n")
+            replacement.replace(policy)
+        elif change == "truncation":
+            policy.write_bytes(b"")
+        elif change == "missing":
+            policy.unlink()
+        else:
+            probe = remote._probe_pull_publication
+
+            def mutate(scratch):
+                probe(scratch)
+                policy.write_bytes(b"")
+
+            patch.setattr(remote, "_probe_pull_publication", mutate)
+        result = execute_pull_plan(plan)
+    assert not result["ok"] and policy.name in result["error"]
+    assert not calls and not destination.exists()
+    assert not result["local_files_written"]
+    assert not list(root.glob(".rp-pull-*"))
+    assert not (root / ".export.rp-pull").exists()
+    policy.write_text("private/\n")
+    fresh = build_pull_plan(**options)["report"]
+    assert execute_pull_plan(fresh)["ok"]
+    assert len(calls) == 1 and str(policy) in calls[0]
+    assert (destination / "result").read_text() == "complete"
+
+
 def test_destination_created_during_transfer_is_preserved(tmp_path, monkeypatch):
     destination = tmp_path / "export"
     plan = pull_plan(tmp_path, destination)

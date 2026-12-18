@@ -8,6 +8,8 @@ import subprocess
 from typing import Callable
 from uuid import uuid4
 
+from .exclusions import command_exclusions, read_exclusion, verify_exclusions
+
 
 def reservation(workspace: str) -> PurePosixPath:
     return PurePosixPath(workspace) / ".rp-workspace-in-use"
@@ -41,6 +43,7 @@ def run_sync(workspace: str, actions: list[dict], transfer: Callable[[list[dict]
     """Hold the same reservation as staged jobs through the last sync transfer."""
     if not actions:
         return 0
+    actions = [_review_exclusions(action) for action in actions]
     owner = reservation(workspace) / f"sync-{uuid4().hex}"
     first, *rest = actions
     *ssh, prepare = first["mkdir_command"]
@@ -69,19 +72,43 @@ class _SyncFailure:
     unattempted: int
 
 
+def _review_exclusions(action: dict) -> dict:
+    command = action.get("rsync_command")
+    if command is None:
+        return action
+    evidence = action.get("exclude_evidence")
+    if evidence is None:
+        if action.get("exclude_files"):
+            raise ValueError("Missing reviewed transfer exclusion files. Review the workspace and replan.")
+        evidence = [read_exclusion(path) for path in command_exclusions(command)]
+    verified = verify_exclusions(command, evidence)
+    return action | {"exclude_evidence": verified} if verified else action
+
+
 def transfer_sync_entries(
     actions: list[dict], *, check_source: Callable[[dict], None],
 ) -> _SyncFailure | None:
     """Execute guarded sync actions in order and return the first failure."""
     created_targets: set[tuple[str, ...]] = set()
+    reviewed = []
     for index, action in enumerate(actions):
+        try:
+            reviewed.append(_review_exclusions(action))
+        except (OSError, ValueError) as exc:
+            return _SyncFailure("rsync", action["destination_path"], str(exc), 1, 0, len(actions) - index - 1)
+    for index, action in enumerate(reviewed):
         for operation in ("mkdir", "rsync"):
             command = action[f"{operation}_command"]
             if operation == "mkdir" and tuple(command) in created_targets:
                 continue
             try:
                 if operation == "rsync":
+                    evidence = action.get("exclude_evidence", [])
+                    if not evidence:
+                        verify_exclusions(command, [])
                     check_source(action)
+                    if evidence:
+                        verify_exclusions(command, evidence)
                 result = subprocess.run(command.copy(), check=False, text=True)
                 code = getattr(result, "returncode", None)
                 if getattr(result, "args", None) != command or type(code) is not int or not 0 <= code <= 255:

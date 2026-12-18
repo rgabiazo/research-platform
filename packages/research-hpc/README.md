@@ -42,15 +42,22 @@ For repository developers, Core supplies the source check to HPC's internal
 `workspace.run_sync`. Each rendered action supplies `mkdir_command`,
 `rsync_command` and `destination_path`. HPC coordinates the reservation,
 transfer ordering and exact child results. After mkdir handling, it calls the
-source check on the complete guarded action immediately before each rsync.
-The check is a Core no-op for ordinary entries. The transfer operation returns
-the first failure record or `None` on success. Core owns source selection,
+source check on the complete guarded action and rechecks any selected filters
+before each rsync. The source check is a Core no-op for ordinary entries. The
+transfer operation returns the first failure record or `None` on success. Core owns source selection,
 source identity, temporary Git filters and transfer diagnostics.
 
 The host and profile rsync builders consider `exclude_file` first, then
-`exclude_files` in list order. Each command rendering checks path existence,
-omits missing paths and emits only the first occurrence of each rendered path.
-Callers are responsible for verifying that required exclusion files exist.
+`exclude_files` in list order, keeping the first occurrence of each rendered
+path. Every supplied file must be readable, regular and free of links and NUL
+bytes. A missing or invalid file stops the transfer, including a preview.
+An empty or comment-only file is valid and supplies no exclusion rules.
+Use repeated `--exclude-file` options to specify several files in order with
+`research-hpc rsync`. These profile commands have no implicit exclusion file.
+Reviewed sync, stage and pull operations check the selected paths and their
+content before remote contact and again before the relevant rsync invocation.
+Keep filter files and their parent directories stable during a transfer,
+because rsync itself opens the files by name after the local check.
 
 ## Staging a remote run
 
@@ -484,8 +491,10 @@ rp hpc pull \
 ```
 
 Without `--execute`, both `rp hpc pull` and `research-hpc pull` print an
-advisory plan and leave the run record untouched. Execute through the CLI
-to use merge-oriented `rsync -az` only in private staging. The CLI tests
+advisory plan and leave the run record untouched. Both require the workspace's
+`ops/sync/rsync/exclude.txt` for run retrieval. The separate low-level profile
+rsync command checks the files supplied to that invocation. Execute through
+the CLI to use merge-oriented `rsync -az` only in private staging. The CLI tests
 native no-replace rename on the destination filesystem before transfer.
 Use absolute remote paths. Legacy `~/` sources need site-assisted retrieval.
 On success the CLI
