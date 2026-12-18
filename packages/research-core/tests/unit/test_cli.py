@@ -4640,6 +4640,88 @@ class CoreCliTests(unittest.TestCase):
                 submit.assert_called_once_with({"run_id": name, "submit_command": staged.call_args.args[0]["submit_command"]})
                 self.assertFalse(claim.exists())
 
+    def test_tabular_submit_rejects_table_replacement_before_reviewed_hash(self):
+        from research_platform.analysis import statistics
+
+        runs, table, _, cli = self._tabular_submit_fixture()
+        original = table.read_bytes()
+        read = core_cli.remote_run.ReviewedTable.read
+        for name, content in (("same-bytes", original), ("different-bytes", original.replace(b"\t1\t0\n", b"\t8\t0\n"))):
+            table.write_bytes(original)
+            before = _filesystem_snapshot(runs.parent)
+            inode = table.stat().st_ino
+            reviewed = []
+
+            def replace_and_read(path):
+                planned.assert_called_once()
+                self.assertEqual(planned.call_args.args[0], original)
+                self.assertEqual(path, table)
+                replacement = table.with_suffix(".new")
+                replacement.write_bytes(content)
+                replacement.replace(table)
+                self.assertNotEqual(table.stat().st_ino, inode)
+                result = read(path)
+                reviewed.append(result)
+                return result
+
+            with (
+                self.subTest(name=name),
+                mock.patch.object(statistics, "plan_statistics", wraps=statistics.plan_statistics) as planned,
+                mock.patch.object(core_cli.remote_run.ReviewedTable, "read", side_effect=replace_and_read) as hashed,
+                mock.patch.object(core_cli, "acquire_execution_claim", side_effect=AssertionError) as claim,
+                mock.patch.object(core_cli, "execute_stage_plan", side_effect=AssertionError) as staged,
+                mock.patch.object(core_cli, "execute_submit_plan", side_effect=AssertionError) as submit,
+            ):
+                with self.assertRaisesRegex(SystemExit, "The input table changed during submission review"):
+                    cli(name, "--execute")
+                hashed.assert_called_once_with(table)
+                self.assertEqual(len(reviewed), 1)
+                self.assertEqual(reviewed[0].digest, hashlib.sha256(content).hexdigest())
+                claim.assert_not_called()
+                staged.assert_not_called()
+                submit.assert_not_called()
+                self.assertEqual(_filesystem_snapshot(runs.parent), before)
+
+    def test_tabular_submit_rejects_table_replacement_after_successful_stage(self):
+        from research_platform.hpc.remote import execute_stage_plan, transfer_succeeded
+
+        runs, table, _, cli = self._tabular_submit_fixture()
+        original = table.read_bytes()
+        for name, content in (("same-bytes", original), ("different-bytes", original.replace(b"\t1\t0\n", b"\t8\t0\n"))):
+            table.write_bytes(original)
+            run = runs / name
+            inode = table.stat().st_ino
+
+            def transfer(plan):
+                result = execute_stage_plan(plan)
+                self.assertTrue(transfer_succeeded(plan, result))
+                replacement = table.with_suffix(".new")
+                replacement.write_bytes(content)
+                replacement.replace(table)
+                self.assertNotEqual(table.stat().st_ino, inode)
+                return result
+
+            with (
+                self.subTest(name=name),
+                mock.patch("subprocess.run", side_effect=lambda argv, **_: subprocess.CompletedProcess(argv, 0)) as child,
+                mock.patch.object(core_cli, "execute_stage_plan", side_effect=transfer) as stage,
+                mock.patch.object(core_cli, "execute_submit_plan", side_effect=AssertionError) as submit,
+            ):
+                with self.assertRaisesRegex(SystemExit, "Reviewed input table changed.*Choose a new run id"):
+                    cli(name, "--execute")
+                stage.assert_called_once()
+                plan = stage.call_args.args[0]
+                self.assertEqual(
+                    [call.args[0] for call in child.call_args_list],
+                    [*plan["prepare_commands"], *(entry["command"] for entry in plan["push_commands"])],
+                )
+                submit.assert_not_called()
+                status = load_yaml(run / "status.yaml")
+                self.assertEqual((status["state"], status["job_id"]), ("planned", ""))
+                self.assertTrue((run / "hpc/stage-plan.yaml").is_file())
+                self.assertFalse((runs / f".{name}.claim").exists())
+                self.assertFalse((runs / f".{name}.job").exists())
+
     def test_tabular_submit_rejects_unreviewed_stage_or_job(self):
         runs, _, _, cli = self._tabular_submit_fixture()
         for name in ("dry", "stage-link", "changed-host"):

@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import shlex
 from typing import Any
 
+from research_platform.hpc.connection import build_manifest_hpc_connection_hint
 from research_platform.hpc.remote import resolve_remote_run_root
 from research_platform.hpc.slurm import (
     build_slurm_command_script,
@@ -38,6 +39,15 @@ from .tabular_output_transaction import (
 _NOTEBOOK_BOOTSTRAP_STAMP_FILENAME = ".rp-notebook-bootstrap.sha256"
 _NOTEBOOK_BOOTSTRAP_METADATA_FILENAMES = ("pyproject.toml", "setup.cfg", "setup.py")
 _TABULAR_OUTPUT_ROOT_TOKEN = "${RP_TABULAR_OUTPUT_ROOT}"
+
+
+def _resolve_manifest_hpc_connection_hint(
+    *, profile: str | None, role: str | None, config: str | None,
+) -> dict[str, str] | None:
+    connection = build_manifest_hpc_connection_hint(profile_name=profile, role=role, config_path=config)
+    if connection is None and (role is not None or config is not None):
+        raise RunLifecycleError("--role and --config require --profile or a configured SSH profile.")
+    return connection
 
 
 def _run_paths(context: dict[str, Any], run_id: str) -> tuple[Path, Path, Path, Path, Path, Path]:

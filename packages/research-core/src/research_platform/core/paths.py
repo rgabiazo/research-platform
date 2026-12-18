@@ -8,6 +8,21 @@ from pathlib import Path
 from .run_lifecycle import resolved_run_path
 
 
+class ScaffoldNameError(ValueError):
+    """A scaffold name is invalid or reserved."""
+
+
+def validate_scaffold_name(value: str, *, label: str) -> str:
+    if not isinstance(value, str):
+        raise ScaffoldNameError(f"{label} must be a text name.")
+    normalized = value.strip()
+    if not normalized:
+        raise ScaffoldNameError(f"{label} must not be empty.")
+    if normalized in {".", ".."} or "/" in normalized or "\\" in normalized:
+        raise ScaffoldNameError(f"{label} must be a simple name, not a path.")
+    return normalized
+
+
 def ensure_dir(path: str | Path) -> Path:
     resolved = Path(path)
     resolved.mkdir(parents=True, exist_ok=True)

@@ -44,6 +44,32 @@ configuration-owned planning material and raises `RunLifecycleError` for
 invalid run plans. Callers handle argument parsing, run reservation,
 publication and execution separately.
 
+For internal Python clients, `statistics_planning.plan_configured_statistics`
+renders a configured tabular analysis from a resolved project context. This
+example requires `research-analysis`, a project with
+`config/analysis/summary.yaml` and its input table.
+
+```python
+from research_platform.core.hpc_projects import build_project_hpc_context
+from research_platform.core.statistics_planning import StatisticsRequest, plan_configured_statistics
+
+context = build_project_hpc_context("my-study")
+plan = plan_configured_statistics(StatisticsRequest("summary", "plan", "review"), context=context)
+```
+
+The operation supports `plan`, `local` and `slurm` rendering, reads the
+configured inputs, and returns the manifest before publication, command,
+script bytes, table path and digest of the opened table snapshot. File revision
+checks remain internal to submission. The operation performs no file writes or
+remote contact. Environment placeholders in the analysis specification
+are expanded only in `input_table`. Analysis names and explicit connection values
+must be nonempty text without outer whitespace. Connection overrides require
+`slurm` mode, roles are `login` or `robot`, and `dry_run` is a boolean. Invalid
+names raise `ScaffoldNameError`, and invalid planning inputs raise
+`RunLifecycleError`. The managed CLI remains responsible for run identity,
+persistence, execution and recovery, including rechecking
+reviewed inputs. This is an internal application operation.
+
 ## Configuration files
 
 Core reads an indented YAML subset and JSON-style documents. Define each

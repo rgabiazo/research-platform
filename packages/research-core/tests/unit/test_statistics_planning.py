@@ -1,0 +1,233 @@
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+import test_cli as cli_fixtures
+
+from research_platform.core import _run_planning, cli, statistics_planning
+from research_platform.core.config import load_yaml, write_yaml
+from research_platform.core.hpc_projects import build_project_hpc_context
+from research_platform.core.paths import ScaffoldNameError
+from research_platform.core.run_lifecycle import RunLifecycleError, build_plan_identity
+from research_platform.core.statistics_planning import StatisticsRequest, plan_configured_statistics
+
+
+@pytest.fixture
+def configured_workspace():
+    harness = cli_fixtures.CoreCliTests()
+    try:
+        runs, table, spec, _ = harness._tabular_submit_fixture()
+        workspace = runs.parents[1]
+        environment = {
+            "RESEARCH_PLATFORM_ROOT": str(workspace),
+            "ARTIFACTS_ROOT": str(runs.parent),
+            "RP_HPC_HOST": "example-hpc",
+            **cli_fixtures.SLURM_ROOTS,
+        }
+        with mock.patch.dict(os.environ, environment, clear=True):
+            context = build_project_hpc_context("test-tabular")
+            yield harness, context, runs, table, spec
+    finally:
+        harness.doCleanups()
+
+
+@pytest.mark.parametrize("mode,dry_run", [("plan", False), ("local", False), ("local", True), ("slurm", False)])
+def test_configured_plan_matches_cli_publication(configured_workspace, mode, dry_run):
+    harness, context, runs, table, _ = configured_workspace
+    workspace = runs.parents[1]
+    options = {}
+    flags = ["--dry-run"] if dry_run else []
+    if mode == "slurm":
+        write_yaml(workspace / "site.yaml", {"profiles": {"site": {"host": "cluster.example"}}})
+        options = {"profile": "site", "role": "login", "config": "site.yaml"}
+        flags.extend(["--profile", "site", "--role", "login", "--config", "site.yaml"])
+    request = StatisticsRequest("summary", mode, "review", dry_run, **options)
+    context_before = deepcopy(context)
+    before = cli_fixtures._filesystem_snapshot(workspace)
+
+    with (
+        mock.patch.object(statistics_planning, "stable_regular_file_bytes", wraps=statistics_planning.stable_regular_file_bytes) as read,
+        mock.patch.object(statistics_planning.remote_run.ReviewedTable, "read", side_effect=AssertionError),
+        mock.patch.object(cli, "main", side_effect=AssertionError),
+        mock.patch.object(cli, "_finalize_tabular_run", side_effect=AssertionError),
+        mock.patch.object(Path, "mkdir", side_effect=AssertionError),
+        mock.patch.object(Path, "write_bytes", side_effect=AssertionError),
+        mock.patch.object(Path, "write_text", side_effect=AssertionError),
+    ):
+        plan = plan_configured_statistics(request, context=context)
+        read.assert_called_once_with(table, label="Tabular input table")
+
+    assert context == context_before
+    assert cli_fixtures._filesystem_snapshot(workspace) == before
+    assert plan.run_root == runs / "review"
+    assert plan.input_table_path == table
+    assert plan.input_table_digest == hashlib.sha256(table.read_bytes()).hexdigest()
+    assert plan.command == plan.manifest["execution"]["command"]
+    assert plan.manifest["execution"]["dry_run"] is (dry_run or mode == "plan")
+
+    with mock.patch.object(statistics_planning, "plan_configured_statistics", wraps=plan_configured_statistics) as operation:
+        code, output = harness._run_cli_for_workspace(
+            ["run", mode, "analysis", "tabular", "--analysis", "summary", "--run-id", "review", *flags],
+            workspace_root=workspace, artifact_root=runs.parent, extra_env=cli_fixtures.SLURM_ROOTS,
+        )
+        operation.assert_called_once()
+        assert operation.call_args.args[0] == request
+
+    assert code == 0
+    assert json.loads(output)["command"] == plan.command
+    assert (plan.run_root / "execute.sh").read_bytes() == plan.execute_script
+    slurm_file = plan.run_root / "submit.sbatch"
+    if mode == "slurm":
+        assert slurm_file.read_bytes() == plan.slurm_script
+    else:
+        assert plan.slurm_script is None
+        assert not slurm_file.exists()
+    actual = load_yaml(plan.run_root / "run-manifest.yaml", resolve_env=False)
+    identity = build_plan_identity(plan.manifest, execute_script=plan.execute_script, slurm_script=plan.slurm_script)
+    assert actual == {**plan.manifest, "created_at": actual["created_at"], "plan_identity": identity}
+
+
+@pytest.mark.parametrize("submit", [False, True])
+def test_table_replaced_before_open_binds_snapshot_or_refuses_submission(configured_workspace, submit):
+    harness, context, runs, table, _ = configured_workspace
+    workspace = runs.parents[1]
+    original = table.read_bytes()
+    content = original if submit else original.replace(b"\t1\t0\n", b"\t8\t0\n")
+    if not submit:
+        assert content != original
+    replacement = table.with_suffix(".new")
+    replacement.write_bytes(content)
+    before_inode = table.stat().st_ino
+    expected = cli_fixtures._filesystem_snapshot(workspace)
+    expected[str(table.relative_to(workspace))] = expected.pop(str(replacement.relative_to(workspace)))
+    real_open = os.open
+    replaced = False
+
+    def replace_then_open(path, *args, **kwargs):
+        nonlocal replaced
+        if path == table and not replaced:
+            replacement.replace(table)
+            replaced = True
+        return real_open(path, *args, **kwargs)
+
+    with (
+        mock.patch.object(os, "open", side_effect=replace_then_open),
+        mock.patch.object(cli, "acquire_execution_claim", side_effect=AssertionError) as claim,
+        mock.patch.object(cli, "execute_stage_plan", side_effect=AssertionError) as stage,
+        mock.patch.object(cli, "execute_submit_plan", side_effect=AssertionError) as dispatch,
+    ):
+        if submit:
+            with pytest.raises(SystemExit, match="The input table changed during submission review"):
+                harness._run_cli_for_workspace(
+                    ["run", "submit", "analysis", "tabular", "--analysis", "summary", "--run-id", "review", "--execute"],
+                    workspace_root=workspace, artifact_root=runs.parent, extra_env=cli_fixtures.SLURM_ROOTS,
+                )
+        else:
+            plan = plan_configured_statistics(StatisticsRequest("summary", "plan", "review"), context=context)
+            digest = hashlib.sha256(content).hexdigest()
+            assert plan.input_table_digest == digest
+            assert plan.manifest["source_digests"]["input_table_sha256"] == digest
+            command, = plan.manifest["plan"]["commands"]
+            assert command[command.index("--expected-table-sha256") + 1] == digest
+        claim.assert_not_called()
+        stage.assert_not_called()
+        dispatch.assert_not_called()
+
+    assert replaced
+    assert table.stat().st_ino != before_inode
+    assert cli_fixtures._filesystem_snapshot(workspace) == expected
+    assert not runs.exists()
+
+
+def test_configured_plan_checks_names_and_mode_before_loading_spec(configured_workspace):
+    _, context, runs, _, _ = configured_workspace
+    before = cli_fixtures._filesystem_snapshot(runs.parents[1])
+    for name in ("", "../summary", None, "transaction-manifest", " summary", "summary "):
+        with pytest.raises(ScaffoldNameError):
+            plan_configured_statistics(StatisticsRequest(name, "plan"), context=context)
+    for mode in ("submit", None, []):
+        with pytest.raises(RunLifecycleError, match="Unsupported statistics planning mode"):
+            plan_configured_statistics(StatisticsRequest("../summary", mode), context=context)
+    assert cli_fixtures._filesystem_snapshot(runs.parents[1]) == before
+    assert not runs.exists()
+
+
+def test_configured_plan_rejects_invalid_explicit_options(configured_workspace):
+    _, context, runs, _, _ = configured_workspace
+    workspace = runs.parents[1]
+    write_yaml(workspace / "site.yaml", {"profiles": {"site": {"host": "cluster.example"}}})
+    before = cli_fixtures._filesystem_snapshot(workspace)
+    for options, message in (
+        ({"profile": " site"}, "--profile must be nonempty text"),
+        ({"profile": ""}, "--profile must be nonempty text"),
+        ({"profile": 1}, "--profile must be nonempty text"),
+        ({"profile": "site", "config": "site.yaml "}, "--config must be nonempty text"),
+        ({"config": ""}, "--config must be nonempty text"),
+        ({"config": Path("site.yaml")}, "--config must be nonempty text"),
+        ({"role": " login"}, "--role must be nonempty text"),
+        ({"role": ""}, "--role must be nonempty text"),
+        ({"role": 1}, "--role must be nonempty text"),
+        ({"profile": "site", "config": "site.yaml", "role": "compute"}, "--role must be login or robot"),
+        ({"mode": "plan", "profile": "site", "config": "site.yaml", "role": "login"}, "only in SLURM planning"),
+        ({"mode": "local", "profile": "site"}, "only in SLURM planning"),
+        ({"mode": "local", "config": "site.yaml"}, "only in SLURM planning"),
+        ({"mode": "plan", "role": "login"}, "only in SLURM planning"),
+        ({"dry_run": "false"}, "dry_run must be a boolean"),
+        ({"dry_run": 1}, "dry_run must be a boolean"),
+    ):
+        request = StatisticsRequest("summary", **({"mode": "slurm"} | options))
+        with pytest.raises(RunLifecycleError, match=message):
+            plan_configured_statistics(request, context=context)
+    assert cli_fixtures._filesystem_snapshot(workspace) == before
+    assert not runs.exists()
+
+
+def test_configured_plan_preserves_input_and_option_validation_order(configured_workspace):
+    _, context, runs, table, spec = configured_workspace
+    valid = load_yaml(spec, resolve_env=False)["analysis"]
+    with pytest.raises(RunLifecycleError, match="Analysis spec was not found"):
+        plan_configured_statistics(StatisticsRequest("missing", "slurm", "../bad", role="login"), context=context)
+
+    for invalid, message in (
+        ({"input_table": " ${TABLE_PATH}"}, "Set TABLE_PATH to a nonempty, unpadded path"),
+        ({"input_table": "missing.tsv"}, "Cannot open analysis.input_table"),
+        ({"input_table": "${MISSING_TABLE_PATH}"}, "Set MISSING_TABLE_PATH"),
+        ({"columns": ["missing"]}, "Unknown column"),
+    ):
+        write_yaml(spec, {"analysis": {**valid, **invalid}})
+        with pytest.raises(RunLifecycleError, match=message):
+            plan_configured_statistics(StatisticsRequest("summary", "slurm", "../bad", role="login"), context=context)
+
+    with mock.patch.dict(os.environ, {"TABLE_PATH": str(table), "FEATURE_COLUMN": "feature_a"}):
+        write_yaml(spec, {"analysis": {**valid, "input_table": "${TABLE_PATH}", "columns": ["${FEATURE_COLUMN}"]}})
+        with pytest.raises(RunLifecycleError, match="Use literal column names without environment placeholders"):
+            plan_configured_statistics(StatisticsRequest("summary", "plan"), context=context)
+        write_yaml(spec, {"analysis": {**valid, "input_table": "${TABLE_PATH}"}})
+        with pytest.raises(RunLifecycleError, match="Run id"):
+            plan_configured_statistics(StatisticsRequest("summary", "slurm", "../bad", role="login"), context=context)
+        with pytest.raises(RunLifecycleError, match="--role and --config require --profile"):
+            plan_configured_statistics(StatisticsRequest("summary", "slurm", "valid", role="login"), context=context)
+        plan = plan_configured_statistics(StatisticsRequest("summary", "plan", "valid"), context=context)
+        assert plan.input_table_path == table
+        assert plan.manifest["analysis"]["config"]["input_table"] == table.relative_to(context["workspace_root"]).as_posix()
+    assert not runs.exists()
+
+
+def test_configured_plan_uses_default_run_id_before_manifest_timestamp(configured_workspace):
+    _, context, runs, _, _ = configured_workspace
+    first = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    second = datetime(2026, 1, 2, 3, 4, 6, tzinfo=timezone.utc)
+    with mock.patch.object(_run_planning, "datetime", wraps=datetime) as clock:
+        clock.now.side_effect = [first, second]
+        plan = plan_configured_statistics(StatisticsRequest("summary", "plan"), context=context)
+    assert plan.run_root == runs / "20260102T030405Z-plan-analysis-tabular"
+    assert plan.manifest["created_at"] == second.isoformat()
+    assert not runs.exists()
