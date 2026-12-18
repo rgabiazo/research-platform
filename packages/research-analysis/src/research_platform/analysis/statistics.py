@@ -1,210 +1,238 @@
-"""Reusable pure-Python statistics helpers for tabular analysis specs."""
+"""Reusable, equally row-weighted statistics for named tabular measurements."""
 
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from fractions import Fraction
+from itertools import zip_longest
 import math
+from statistics import mean, stdev
+from typing import Any
+
+from . import _least_squares
+from ._identity import _CANONICAL
+from ._numeric import average_ranks as _average_ranks, integer_weights as _integer_weights, pearson as _pearson
+from ._statistics import MIGRATION, REPEATED, ROLES, complete_rows, named_rows, number, positions, settings
+from ._tabular import _table_records
+
+
+def plan_statistics(source_bytes: bytes | None, config: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Check a managed plan. Omit the snapshot only when rebuilding a previously checked request."""
+    options = dict(config)
+    table = options.pop("input_table", None)
+    if not isinstance(table, str) or not table or table.strip() != table:
+        raise ValueError("Set analysis.input_table to an unpadded text path.")
+    resolved, names = settings(options, project=True)
+    if source_bytes is not None:
+        positions(next(_table_records(source_bytes, path=table)), names)
+    kind = resolved["kind"]
+    args = ["stats", kind]
+    fields = {"table": table, **{key: resolved[key] for key in ROLES[kind]}}
+    for key, value in fields.items():
+        flag = "--" + REPEATED.get(key, key)
+        for item in value if isinstance(value, list) else (value,):
+            if item.startswith("-"):
+                args.append(f"{flag}={item}")
+            else:
+                args.extend((flag, item))
+    if "method" in resolved:
+        args.extend(("--method", resolved["method"]))
+    return dict(resolved, input_table=table), args
+
+
+def statistics_report(source_bytes: bytes, config: dict[str, Any]) -> dict[str, Any]:
+    """Compute a report from one table snapshot without retaining unselected cells."""
+    options = dict(config)
+    table = options.pop("input_table", None)
+    if not isinstance(table, str) or not table:
+        raise ValueError("Supply an input table path.")
+    resolved, names = settings(options)
+    records = _table_records(source_bytes, path=table)
+    indices = positions(next(records), names)
+    selected = ([row[i] for i in indices] for row in records)
+    return {**_report(resolved, names, selected), "table": table}
+
+
+def validate_statistics_report(source_bytes: bytes, config: dict[str, Any], report: dict[str, Any]) -> None:
+    expected = statistics_report(source_bytes, config)
+    chunks = zip_longest(_CANONICAL.iterencode(report), _CANONICAL.iterencode(expected))
+    if any(actual != wanted for actual, wanted in chunks):
+        raise ValueError("Statistics report differs from the reviewed table or settings.")
 
 
 def numeric_series(rows: list[dict[str, str]], column: str) -> list[float]:
-    values: list[float] = []
-    for row in rows:
-        raw = str(row.get(column, "")).strip()
-        if raw:
-            values.append(float(raw))
-    return values
+    _, names = settings({"kind": "summary_table", "columns": [column]})
+    return [row[0] for row in complete_rows(named_rows(rows, names), names)]
 
 
 def paired_numeric_series(rows: list[dict[str, str]], x_column: str, y_column: str) -> tuple[list[float], list[float]]:
-    x_values: list[float] = []
-    y_values: list[float] = []
-    for row in rows:
-        raw_x = str(row.get(x_column, "")).strip()
-        raw_y = str(row.get(y_column, "")).strip()
-        if not raw_x or not raw_y:
-            continue
-        x_values.append(float(raw_x))
-        y_values.append(float(raw_y))
-    return x_values, y_values
+    _, names = settings({"kind": "correlation", "x": x_column, "y": y_column})
+    return _pairs(named_rows(rows, names), names, rank=False)
 
 
-def correlation_report(rows: list[dict[str, str]], *, x_column: str, y_column: str, method: str) -> dict[str, object]:
-    x_values, y_values = paired_numeric_series(rows, x_column, y_column)
-    if len(x_values) < 2:
-        raise ValueError("Correlation requires at least two complete numeric pairs.")
-    if method == "spearman":
-        x_values = _ranks(x_values)
-        y_values = _ranks(y_values)
-    elif method != "pearson":
-        raise ValueError("Correlation method must be pearson or spearman.")
-    return {
-        "kind": "correlation",
-        "method": method,
-        "x": x_column,
-        "y": y_column,
-        "n": len(x_values),
-        "r": _pearson(x_values, y_values),
-    }
+def _from_rows(rows, **options) -> dict[str, Any]:
+    config, names = settings(options)
+    return _report(config, names, named_rows(rows, names))
+
+
+def correlation_report(
+    rows: list[dict[str, str]], *, x_column: str, y_column: str, method: str = "pearson",
+) -> dict[str, object]:
+    return _from_rows(rows, kind="correlation", x=x_column, y=y_column, method=method)
 
 
 def summary_table_report(rows: list[dict[str, str]], *, columns: list[str]) -> dict[str, object]:
-    summaries: dict[str, dict[str, float | int | None]] = {}
-    for column in columns:
-        values = numeric_series(rows, column)
-        summaries[column] = _summary(values)
-    return {"kind": "summary_table", "columns": columns, "summaries": summaries}
+    return _from_rows(rows, kind="summary_table", columns=columns)
 
 
 def linear_model_report(rows: list[dict[str, str]], *, outcome: str, predictors: list[str]) -> dict[str, object]:
-    if not predictors:
-        raise ValueError("Linear model requires at least one predictor.")
-    matrix: list[list[float]] = []
-    targets: list[float] = []
-    for row in rows:
-        raw_y = str(row.get(outcome, "")).strip()
-        if not raw_y:
-            continue
-        raw_predictors = [str(row.get(column, "")).strip() for column in predictors]
-        if any(not value for value in raw_predictors):
-            continue
-        targets.append(float(raw_y))
-        matrix.append([1.0, *[float(value) for value in raw_predictors]])
-    if len(matrix) <= len(predictors):
-        raise ValueError("Linear model requires more complete rows than coefficients.")
-    coefficients = _least_squares(matrix, targets)
-    return {
-        "kind": "linear_model",
-        "outcome": outcome,
-        "predictors": predictors,
-        "n": len(targets),
-        "coefficients": {"intercept": coefficients[0], **{name: coefficients[index + 1] for index, name in enumerate(predictors)}},
-    }
+    return _from_rows(rows, kind="linear_model", outcome=outcome, predictors=predictors)
 
 
 def anova_report(rows: list[dict[str, str]], *, outcome: str, group: str) -> dict[str, object]:
+    return _from_rows(rows, kind="anova", outcome=outcome, group=group)
+
+
+def grouped_summary_report(rows: list[dict[str, str]], *, outcome: str, group: str) -> dict[str, object]:
+    return _from_rows(rows, kind="grouped_summary", outcome=outcome, group=group)
+
+
+def mixed_effects_report(rows: list[dict[str, str]], *, outcome: str, predictors: list[str], group: str | None):
+    raise ValueError(MIGRATION)
+
+
+def _pairs(records, names, *, rank):
+    xs, ys = [], []
+    for x, y in complete_rows(records, names, rank=rank):
+        xs.append(x)
+        ys.append(y)
+    return xs, ys
+
+
+def _report(
+    config: dict[str, Any], names: list[str], records: Iterable[Sequence[Any]],
+) -> dict[str, Any]:
+    total = 0
+
+    def counted():
+        nonlocal total
+        for row in records:
+            total += 1
+            yield row
+
+    report = _row_statistics(config, names, counted())
+    report.update(
+        n_total=total,
+        n_used=report["n"] if "n" in report else {k: v["n"] for k, v in report["summaries"].items()},
+        participant_count=None,
+        repeated_observation_count=None,
+        weighting="observation",
+        independence_assessed=False,
+        warnings=["Counts refer to observations. No unit identifier was declared, so repeats and independence are unknown."],
+    )
+    return report
+
+
+def _row_statistics(
+    config: dict[str, Any], names: list[str], records: Iterable[Sequence[Any]],
+) -> dict[str, Any]:
+    kind = config["kind"]
+    if kind == "summary_table":
+        columns = {name: [] for name in names}
+        for index, row in enumerate(records, 1):
+            for name, cell in zip(names, row, strict=True):
+                value = number(cell, name, index)
+                if value is not None:
+                    columns[name].append(value)
+        return {**config, "summaries": {name: _summary(values) for name, values in columns.items()}}
+    if kind == "correlation":
+        rank = config["method"] == "spearman"
+        xs, ys = _pairs(records, names, rank=rank)
+        if len(xs) < 2:
+            raise ValueError("Correlation requires at least two complete numeric pairs.")
+        if rank:
+            xs = _average_ranks(xs)[0]
+            ys = _average_ranks(ys)[0]
+        r = _pearson(xs, ys)
+        if not -1 <= r <= 1:
+            raise ValueError("Correlation outside [-1, 1]. Check the input scale.")
+        return {**config, "n": len(xs), "r": r}
+    if kind == "linear_model":
+        matrix, targets = [], []
+        for outcome, *predictors in complete_rows(records, names):
+            targets.append(outcome)
+            matrix.append(predictors)
+        if len(matrix) < len(names):
+            raise ValueError("Linear model requires at least as many complete rows as coefficients.")
+        fit = _least_squares.coefficients(matrix, targets)
+        coefficients = map(_least_squares.reported_value, fit)
+        labels = ["intercept", *config["predictors"]]
+        return {**config, "n": len(targets), "coefficients": dict(zip(labels, coefficients, strict=True))}
+
     groups: dict[str, list[float]] = defaultdict(list)
-    for row in rows:
-        label = str(row.get(group, "")).strip()
-        raw_y = str(row.get(outcome, "")).strip()
-        if label and raw_y:
-            groups[label].append(float(raw_y))
-    groups = {label: values for label, values in groups.items() if values}
+    for index, (raw, label) in enumerate(records, 1):
+        value = number(raw, names[0], index)
+        if label is not None and not isinstance(label, str):
+            raise ValueError(f"Use a text group label for column {names[1]!r} at row {index}.")
+        if value is not None and label and label.strip():
+            groups[label].append(value)
+    summaries = {label: _summary(values) for label, values in groups.items()}
+    report = {**config, "n": sum(map(len, groups.values())), "groups": summaries}
+    if kind == "anova":
+        report.update(_anova(groups))
+    return report
+
+
+def _anova(groups: dict[str, list[float]]) -> dict[str, Any]:
     if len(groups) < 2:
         raise ValueError("ANOVA requires at least two groups.")
-    all_values = [value for values in groups.values() for value in values]
-    grand_mean = _mean(all_values)
-    between = sum(len(values) * (_mean(values) - grand_mean) ** 2 for values in groups.values())
-    within = sum(sum((value - _mean(values)) ** 2 for value in values) for values in groups.values())
+    n = sum(map(len, groups.values()))
     df_between = len(groups) - 1
-    df_within = len(all_values) - len(groups)
-    ms_between = between / df_between
-    ms_within = within / df_within if df_within else float("nan")
-    return {
-        "kind": "anova",
-        "outcome": outcome,
-        "group": group,
-        "n": len(all_values),
-        "groups": {label: _summary(values) for label, values in groups.items()},
-        "f": ms_between / ms_within if ms_within else float("inf"),
-        "df_between": df_between,
-        "df_within": df_within,
-    }
+    df_within = n - len(groups)
+    if not df_within:
+        raise ValueError("ANOVA requires positive residual degrees of freedom. Supply more rows than groups.")
 
-
-def mixed_effects_report(rows: list[dict[str, str]], *, outcome: str, predictors: list[str], group: str | None) -> dict[str, object]:
-    # This v1 framework records a deterministic grouped summary. A full mixed-effects engine can plug into
-    # the same analysis spec without changing the public rp command shape.
-    report: dict[str, object] = {
-        "kind": "mixed_effects",
-        "outcome": outcome,
-        "predictors": predictors,
-        "engine": "summary-only",
-        "n": len(numeric_series(rows, outcome)),
-    }
-    if group:
-        grouped: dict[str, list[float]] = defaultdict(list)
-        for row in rows:
-            label = str(row.get(group, "")).strip()
-            raw_y = str(row.get(outcome, "")).strip()
-            if label and raw_y:
-                grouped[label].append(float(raw_y))
-        report["group"] = group
-        report["groups"] = {label: _summary(values) for label, values in grouped.items()}
-    return report
+    # Keep sums of squares exact so a rounded group mean cannot change the F ratio.
+    total = between = within = Fraction()
+    for values in groups.values():
+        weights, scale = _integer_weights(values)
+        group_total = Fraction(sum(weights), scale)
+        correction = group_total**2 / len(values)
+        total += group_total
+        between += correction
+        within += Fraction(sum(w * w for w in weights), scale**2) - correction
+    if not within:
+        raise ValueError("ANOVA requires positive pooled within-group variation.")
+    between -= total**2 / n
+    try:
+        f = float((between * df_within) / (within * df_between))
+    except OverflowError as exc:
+        raise ValueError("ANOVA F exceeds the finite range of binary64.") from exc
+    if not f and between:
+        raise ValueError("Positive ANOVA F would round to zero in binary64.")
+    return {"f": f, "df_between": df_between, "df_within": df_within}
 
 
 def _summary(values: list[float]) -> dict[str, float | int | None]:
     if not values:
         return {"n": 0, "mean": None, "std": None, "min": None, "max": None}
-    return {
-        "n": len(values),
-        "mean": _mean(values),
-        "std": _std(values),
-        "min": min(values),
-        "max": max(values),
-    }
-
-
-def _mean(values: list[float]) -> float:
-    return sum(values) / len(values)
-
-
-def _std(values: list[float]) -> float:
-    if len(values) < 2:
-        return 0.0
-    mean = _mean(values)
-    return math.sqrt(sum((value - mean) ** 2 for value in values) / (len(values) - 1))
-
-
-def _pearson(x_values: list[float], y_values: list[float]) -> float:
-    x_mean = _mean(x_values)
-    y_mean = _mean(y_values)
-    numerator = sum((x - x_mean) * (y - y_mean) for x, y in zip(x_values, y_values, strict=True))
-    x_denom = math.sqrt(sum((x - x_mean) ** 2 for x in x_values))
-    y_denom = math.sqrt(sum((y - y_mean) ** 2 for y in y_values))
-    if not x_denom or not y_denom:
-        raise ValueError("Correlation is undefined for a constant series.")
-    return numerator / (x_denom * y_denom)
-
-
-def _ranks(values: list[float]) -> list[float]:
-    indexed = sorted((value, index) for index, value in enumerate(values))
-    ranks = [0.0] * len(values)
-    position = 0
-    while position < len(indexed):
-        end = position
-        while end + 1 < len(indexed) and indexed[end + 1][0] == indexed[position][0]:
-            end += 1
-        rank = (position + end + 2) / 2.0
-        for _, original_index in indexed[position : end + 1]:
-            ranks[original_index] = rank
-        position = end + 1
-    return ranks
-
-
-def _least_squares(matrix: list[list[float]], targets: list[float]) -> list[float]:
-    transposed = list(zip(*matrix, strict=True))
-    xtx = [[sum(a * b for a, b in zip(row_a, row_b, strict=True)) for row_b in transposed] for row_a in transposed]
-    xty = [sum(a * y for a, y in zip(row, targets, strict=True)) for row in transposed]
-    return _solve_linear_system(xtx, xty)
-
-
-def _solve_linear_system(matrix: list[list[float]], vector: list[float]) -> list[float]:
-    size = len(vector)
-    augmented = [row[:] + [vector[index]] for index, row in enumerate(matrix)]
-    for pivot_index in range(size):
-        pivot_row = max(range(pivot_index, size), key=lambda row: abs(augmented[row][pivot_index]))
-        if abs(augmented[pivot_row][pivot_index]) < 1e-12:
-            raise ValueError("Linear model design matrix is singular.")
-        augmented[pivot_index], augmented[pivot_row] = augmented[pivot_row], augmented[pivot_index]
-        pivot = augmented[pivot_index][pivot_index]
-        augmented[pivot_index] = [value / pivot for value in augmented[pivot_index]]
-        for row_index in range(size):
-            if row_index == pivot_index:
-                continue
-            factor = augmented[row_index][pivot_index]
-            augmented[row_index] = [
-                value - factor * augmented[pivot_index][column_index]
-                for column_index, value in enumerate(augmented[row_index])
-            ]
-    return [row[-1] for row in augmented]
+    low, high = min(values), max(values)
+    center = low if low == high else mean(values)
+    error = "Cannot represent the sample summary. Please rescale the measurements."
+    sd = None if len(values) == 1 else 0.0
+    if low != high:
+        if center == 0:
+            try:
+                total = math.fsum(values)
+            except OverflowError:
+                total = sum(map(Fraction, values))
+            if total:
+                raise ValueError(error)
+        try:
+            sd = stdev(values)
+        except OverflowError as exc:
+            raise ValueError(error) from exc
+        if not 0 < sd < math.inf:
+            raise ValueError(error)
+    return {"n": len(values), "mean": center, "std": sd, "min": low, "max": high}

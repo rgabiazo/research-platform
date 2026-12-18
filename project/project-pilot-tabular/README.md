@@ -24,11 +24,23 @@ Run outputs stay under `artifacts/runs/`.
 
 ## Predictor contract
 
+The 24 records form 12 synthetic pairs. Each pair shares a `level_id` and
+continuous target and contains one record per binary class. Use the unique
+`record_id` to join measurements to individual records.
+
+The generator deliberately sets the sign of `feature_a` from the binary
+class. Perfect accuracy here only exercises the workflow. For a real study,
+choose predictors available independently of the outcome at prediction time.
+
+In `config/preprocessing.yaml`, `objective: new_groups` with
+`unit_column: level_id` holds out three complete pairs for evaluation.
+The remaining nine pairs supply training data.
+
 The `toy_binary_logreg` batch owns the canonical `feature_table` and selected
 `target_column`. Its ordered predictor contract lives only in
 `config/models.yaml` under `models.default.feature_columns`; public `rp`
 preprocessing and training do not infer predictors. The checked-in list excludes
-`record_id`, the selected `binary_target`, and the alternate outcome
+`record_id`, `level_id`, the selected `binary_target`, and the alternate outcome
 `continuous_target`. Identifiers, targets, group variables, and other
 leakage-prone columns must remain excluded. Predictor order is part of the
 scientific contract, and invalid configuration is rejected before run output is

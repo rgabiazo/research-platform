@@ -34,6 +34,21 @@ class WriteTextAtomicTests(unittest.TestCase):
             write_text_atomic(target, "text")
             self.assertEqual(target.read_text(encoding="utf-8"), "text")
 
+    def test_before_replace_can_abort_after_sync_without_touching_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "out.txt"
+            target.write_text("original")
+
+            def abort():
+                sync.assert_called_once()
+                self.assertEqual(target.read_text(), "original")
+                raise ValueError("changed")
+
+            with mock.patch("os.fsync") as sync, self.assertRaisesRegex(ValueError, "changed"):
+                write_text_atomic(target, "new", before_replace=abort)
+            self.assertEqual(target.read_text(), "original")
+            self.assertEqual(_temp_files(target.parent, target.name), [])
+
     def test_removes_temp_file_when_replace_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

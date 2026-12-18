@@ -354,6 +354,38 @@ def test_planner_hashes_streams_and_does_not_decode_vectors(tmp_path: Path) -> N
     assert any("JSON numeric array" in error for error in loaded.errors)
 
 
+def test_oversized_vector_reports_current_tsv_field_limit(tmp_path: Path) -> None:
+    limit = csv.field_size_limit()
+    vector = "[" + "0," * (limit // 2) + "0]"
+    plan = _plan(tmp_path, [_row("pattern-a", feature_values=vector, feature_count=str(limit // 2 + 1))])
+    assert not plan.valid
+    assert any("field" in error and str(limit) in error for error in plan.errors)
+    assert csv.field_size_limit() == limit
+
+
+@pytest.mark.parametrize("column", ["feature_values", "noise_values"])
+@pytest.mark.parametrize(
+    "token", ["1e-500", "-1.00e-500", "1e500", "9" * 500],
+    ids=["tiny", "negative", "overflow", "integer"],
+)
+def test_unrepresentable_values_fail_only_at_load(tmp_path: Path, column: str, token: str) -> None:
+    row = _row("pattern-a", noise_method="diagonal", **{column: f"[1,{token},2]"})
+    plan = _plan(tmp_path, [row], config=_config(noise_method="diagonal"))
+    assert plan.ready_for_execution
+    result = load_materialized_pattern_table(plan, expected_sha256=plan.source_sha256 or "")
+    assert not result.valid
+    assert result.rows == ()
+    assert any(column in error and token not in error for error in result.errors)
+
+
+def test_loader_preserves_zero_and_representable_subnormals(tmp_path: Path) -> None:
+    row = _row("pattern-a", feature_values="[-0.000e-500,0e9999,5e-324]")
+    plan = _plan(tmp_path, [row])
+    result = load_materialized_pattern_table(plan, expected_sha256=plan.source_sha256 or "")
+    assert result.valid
+    assert result.rows[0]["feature_values"] == (0.0, 0.0, 5e-324)
+
+
 def test_required_header_columns_are_enforced_and_optional_columns_may_be_absent(
     tmp_path: Path,
 ) -> None:
@@ -598,6 +630,7 @@ def test_planner_rejects_identity_coverage_and_cv_contract_failures(
 @pytest.mark.parametrize(
     "overrides,error_fragment",
     [
+        ({"feature_values": "[" * 15000 + "1" + "]" * 15000}, "feature_values"),
         ({"feature_values": "[1.0,true,2.0]"}, "non-numeric"),
         ({"feature_values": '[1.0,"not-a-number",2.0]'}, "non-numeric"),
         ({"feature_values": "[]"}, "non-empty"),

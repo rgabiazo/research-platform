@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -16,13 +17,14 @@ _TABULAR_ML_EXCLUDE = "ops/sync/rsync/exclude.tabular-ml.txt"
 _WORKSPACE_EXCLUDE = "ops/sync/rsync/exclude.workspace.txt"
 
 
-def build_provision_plan(*, context: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
-    workspace_root = Path(context["workspace_root"]).resolve()
-    scopes = [build_common_sync_scope(context=context, manifest=manifest)]
+def build_provision_plan(
+    *, context: dict[str, Any], manifest: dict[str, Any], review_exclusions: bool = False,
+) -> dict[str, Any]:
+    scopes = [build_common_sync_scope(context=context, manifest=manifest, review_exclusions=review_exclusions)]
     if manifest["slice"] == "bids":
-        scopes.append(build_bids_tool_sync_scope(context=context, manifest=manifest))
+        scopes.append(build_bids_tool_sync_scope(context=context, manifest=manifest, review_exclusions=review_exclusions))
     elif manifest["slice"] == "tabular":
-        scopes.append(build_tabular_ml_sync_scope(context=context, manifest=manifest))
+        scopes.append(build_tabular_ml_sync_scope(context=context, manifest=manifest, review_exclusions=review_exclusions))
     else:
         raise ValueError(f"Unsupported provision slice: {manifest['slice']}")
     selected_scopes = [scope for scope in scopes if scope["entries"]]
@@ -46,7 +48,8 @@ def build_project_sync_plan(*, context: dict[str, Any]) -> dict[str, Any]:
             if entry.get("sync_scope") == "project"
         )
     elif slice_name == "tabular":
-        entries.extend(_build_tabular_package_entries(Path(context["workspace_root"]).resolve()))
+        workspace = Path(context["workspace_root"]).resolve()
+        entries.extend(_scope_entries(workspace, _build_tabular_package_entries(workspace), review_exclusions=False))
     return {
         "kind": "project-sync-plan",
         "entries": entries,
@@ -63,7 +66,7 @@ def build_project_data_sync_plan(*, context: dict[str, Any]) -> dict[str, Any]:
             workspace_root=workspace_root,
             source=root_spec["path"],
             remote_root=root_spec.get("remote_root"),
-            exclude_files=_data_sync_exclude_files(label=str(root_spec["label"]), workspace_root=workspace_root),
+            exclude_files=exclude_file_paths(workspace_root, *_data_exclusions(str(root_spec["label"]))),
             label=str(root_spec["label"]),
         )
         if entry:
@@ -92,16 +95,34 @@ def build_workspace_sync_plan(
     }
 
 
-def build_common_sync_scope(*, context: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
+def _scope_entries(
+    workspace: Path, entries: Iterable[dict | None], *, review_exclusions: bool,
+) -> list[dict]:
+    """Keep each managed transfer's declared rules even when a file is absent at planning."""
+    selected = []
+    for entry in entries:
+        if entry is None:
+            continue
+        names = entry["exclude_files"]
+        if review_exclusions:
+            entry["exclude_candidates"] = names
+        entry["exclude_files"] = exclude_file_paths(workspace, *names)
+        selected.append(entry)
+    return selected
+
+
+def build_common_sync_scope(
+    *, context: dict[str, Any], manifest: dict[str, Any], review_exclusions: bool = False,
+) -> dict[str, Any]:
     workspace_root = Path(context["workspace_root"]).resolve()
-    common_excludes = exclude_file_paths(workspace_root, _GLOBAL_EXCLUDE, _COMMON_EXCLUDE)
-    project_overlay_excludes = exclude_file_paths(workspace_root, _GLOBAL_EXCLUDE, _PROJECT_OVERLAY_EXCLUDE)
+    common_excludes = [_GLOBAL_EXCLUDE, _COMMON_EXCLUDE]
+    project_overlay_excludes = [_GLOBAL_EXCLUDE, _PROJECT_OVERLAY_EXCLUDE]
     entries = [
         build_scope_entry(
             workspace_root=workspace_root,
             source=workspace_root / "WORKSPACE.yaml",
             kind="file",
-            exclude_files=exclude_file_paths(workspace_root, _GLOBAL_EXCLUDE),
+            exclude_files=[_GLOBAL_EXCLUDE],
             label="workspace-config",
         ),
         build_scope_entry(
@@ -138,13 +159,14 @@ def build_common_sync_scope(*, context: dict[str, Any], manifest: dict[str, Any]
     return {
         "name": "common",
         "description": "Shared workspace configuration and reusable core package payload.",
-        "entries": [entry for entry in entries if entry],
+        "entries": _scope_entries(workspace_root, entries, review_exclusions=review_exclusions),
     }
 
 
-def build_bids_tool_sync_scope(*, context: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
+def build_bids_tool_sync_scope(
+    *, context: dict[str, Any], manifest: dict[str, Any], review_exclusions: bool = False,
+) -> dict[str, Any]:
     workspace_root = Path(context["workspace_root"]).resolve()
-    dataset_excludes = exclude_file_paths(workspace_root, _GLOBAL_EXCLUDE, _NEURO_BIDS_EXCLUDE)
     remote_dataset_root = context.get("remote_dataset_root")
     remote_input_derivative_root = context.get("remote_input_derivative_root")
     entries = [
@@ -157,7 +179,7 @@ def build_bids_tool_sync_scope(*, context: dict[str, Any], manifest: dict[str, A
             build_scope_entry(
                 workspace_root=workspace_root,
                 source=context["dataset_root"],
-                exclude_files=dataset_excludes,
+                exclude_files=_data_exclusions("raw-dataset-root"),
                 label="raw-dataset-root",
                 sync_scope="data",
             )
@@ -167,7 +189,7 @@ def build_bids_tool_sync_scope(*, context: dict[str, Any], manifest: dict[str, A
             build_scope_entry(
                 workspace_root=workspace_root,
                 source=context["input_derivative_root"],
-                exclude_files=exclude_file_paths(workspace_root, _GLOBAL_EXCLUDE),
+                exclude_files=[_GLOBAL_EXCLUDE],
                 label="input-derivative-root",
                 sync_scope="data",
             )
@@ -177,18 +199,20 @@ def build_bids_tool_sync_scope(*, context: dict[str, Any], manifest: dict[str, A
     return {
         "name": "neuro-bids",
         "description": "Configured BIDS tool code plus dataset and derivative payload.",
-        "entries": [entry for entry in entries if entry],
+        "entries": _scope_entries(workspace_root, entries, review_exclusions=review_exclusions),
     }
 
 
-def build_tabular_ml_sync_scope(*, context: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
+def build_tabular_ml_sync_scope(
+    *, context: dict[str, Any], manifest: dict[str, Any], review_exclusions: bool = False,
+) -> dict[str, Any]:
     workspace_root = Path(context["workspace_root"]).resolve()
     entries = _build_tabular_package_entries(workspace_root)
     feature_table = build_scope_entry(
         workspace_root=workspace_root,
         source=context["feature_table_path"],
         kind="file",
-        exclude_files=exclude_file_paths(workspace_root, _GLOBAL_EXCLUDE),
+        exclude_files=[_GLOBAL_EXCLUDE],
         label="feature-table",
         sync_scope="data",
     )
@@ -197,12 +221,12 @@ def build_tabular_ml_sync_scope(*, context: dict[str, Any], manifest: dict[str, 
     return {
         "name": "tabular-ml",
         "description": "Slice-selected tabular feature table plus analysis and ML package payload.",
-        "entries": entries,
+        "entries": _scope_entries(workspace_root, entries, review_exclusions=review_exclusions),
     }
 
 
 def _build_tabular_package_entries(workspace_root: Path) -> list[dict[str, Any]]:
-    package_excludes = exclude_file_paths(workspace_root, _GLOBAL_EXCLUDE, _TABULAR_ML_EXCLUDE)
+    package_excludes = [_GLOBAL_EXCLUDE, _TABULAR_ML_EXCLUDE]
     entries = [
         build_scope_entry(
             workspace_root=workspace_root,
@@ -290,14 +314,17 @@ def _bids_tool_sync_entries(*, context: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _build_declared_scope_entry(*, workspace_root: Path, entry: dict[str, Any]) -> dict[str, Any] | None:
-    exclude_files = [_resolve_workspace_path(workspace_root, value) for value in entry.get("exclude_files", [])]
+    exclude_files = []
+    for value in entry.get("exclude_files", []):
+        path = Path(value)
+        exclude_files.append(str(path.relative_to(workspace_root) if path.is_relative_to(workspace_root) else path))
     source = _resolve_workspace_path(workspace_root, entry["source"])
     kind = str(entry.get("kind", "directory"))
     return build_scope_entry(
         workspace_root=workspace_root,
         source=source,
         kind=kind,
-        exclude_files=[to_workspace_relative(path, workspace_root) for path in exclude_files if path.exists()],
+        exclude_files=exclude_files,
         label=str(entry["label"]),
         destination=entry.get("destination"),
         sync_scope=str(entry.get("sync_scope", "project")),
@@ -327,7 +354,7 @@ def _analysis_data_root_entries(*, context: dict[str, Any], workspace_root: Path
             workspace_root=workspace_root,
             source=resolved_path,
             remote_root=root_spec.get("remote_root"),
-            exclude_files=_data_sync_exclude_files(label=str(root_spec["label"]), workspace_root=workspace_root),
+            exclude_files=_data_exclusions(str(root_spec["label"])),
             label=str(root_spec["label"]),
         )
         if entry is not None:
@@ -345,10 +372,8 @@ def exclude_file_paths(workspace_root: str | Path, *relative_paths: str) -> list
     return resolved
 
 
-def _data_sync_exclude_files(*, label: str, workspace_root: Path) -> list[str]:
-    if label == "raw-dataset-root":
-        return exclude_file_paths(workspace_root, _GLOBAL_EXCLUDE, _NEURO_BIDS_EXCLUDE)
-    return exclude_file_paths(workspace_root, _GLOBAL_EXCLUDE)
+def _data_exclusions(label: str) -> list[str]:
+    return [_GLOBAL_EXCLUDE, _NEURO_BIDS_EXCLUDE] if label == "raw-dataset-root" else [_GLOBAL_EXCLUDE]
 
 
 def resolve_workspace_sync_exclude_files(

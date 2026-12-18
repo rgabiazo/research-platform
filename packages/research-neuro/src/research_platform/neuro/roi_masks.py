@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 import json
@@ -11,10 +12,12 @@ import json
 import numpy as np
 
 from research_platform.neuro.nifti import (
+    _image_values,
+    _validate_image_grid,
     image_geometry_metadata,
     make_nifti_like,
     save_nifti_image,
-    validate_compatible_geometry,
+    spatial_shape,
 )
 from research_platform.neuro.roi import normalize_sidecar_provenance, validate_roi_sidecar_document
 
@@ -43,10 +46,11 @@ def validate_binary_mask(mask: Any, *, allow_empty: bool = False, label: str = "
     array = np.asarray(mask)
     if array.ndim != 3:
         raise ValueError(f"{label} must be a 3D mask.")
+    if array.dtype.kind not in "biuf":
+        raise ValueError(f"{label} must contain real scalar values.")
     if not np.all(np.isfinite(array)):
         raise ValueError(f"{label} must contain only finite values.")
-    unique_values = np.unique(array)
-    if not np.all(np.isin(unique_values, [0, 1])):
+    if not np.all((array == 0) | (array == 1)):
         raise ValueError(f"{label} must contain only binary values.")
     boolean_mask = array.astype(bool)
     if not allow_empty and not np.any(boolean_mask):
@@ -77,6 +81,7 @@ def apply_coverage_masks(
     subject_mask: Any | None = None,
     run_mask: Any | None = None,
     coverage_masks: Mapping[str, Any] | None = None,
+    reference_image: Any | None = None,
 ) -> CoverageApplication:
     """Apply supplied group, subject, run, and named coverage masks by intersection."""
 
@@ -90,14 +95,19 @@ def apply_coverage_masks(
         named_masks.extend((str(name), value) for name, value in coverage_masks.items())
 
     applied: list[str] = []
-    output = base.copy()
+    output = base
     for name, coverage_mask in named_masks:
         if coverage_mask is None:
             continue
+        if hasattr(coverage_mask, "affine"):
+            if reference_image is None:
+                raise ValueError("Image coverage masks require a reference image.")
+            _validate_image_grid(reference_image, coverage_mask)
+            coverage_mask = _image_values(coverage_mask, label=f"{name}_coverage_mask")
         coverage = validate_binary_mask(coverage_mask, allow_empty=True, label=f"{name}_coverage_mask")
         if coverage.shape != output.shape:
             raise ValueError(f"{name}_coverage_mask shape {coverage.shape} does not match ROI mask shape {output.shape}.")
-        output = np.logical_and(output, coverage)
+        output &= coverage
         applied.append(name)
     return CoverageApplication(mask=output, applied_masks=tuple(applied))
 
@@ -110,12 +120,21 @@ def check_min_voxel_count(
 ) -> VoxelCountQc:
     """Evaluate minimum voxel-count warn/fail thresholds for a mask."""
 
+    for label, minimum in (("min_voxels_warn", min_voxels_warn), ("min_voxels_fail", min_voxels_fail)):
+        if minimum is not None and (
+            isinstance(minimum, bool) or not isinstance(minimum, (int, np.integer)) or minimum < 0
+        ):
+            raise ValueError(f"{label} must be a nonnegative integer.")
     normalized = validate_binary_mask(mask, allow_empty=True)
     voxel_count = int(np.count_nonzero(normalized))
     warnings: list[str] = []
     qc_flags: list[str] = []
     passed = True
 
+    if not voxel_count:
+        passed = False
+        qc_flags.append("fail_empty_mask")
+        warnings.append("ROI mask contains no voxels.")
     if min_voxels_fail is not None and voxel_count < int(min_voxels_fail):
         passed = False
         qc_flags.append("fail_min_voxels")
@@ -142,16 +161,25 @@ def write_roi_nifti_mask(mask: Any, reference_image: Any, output_path: str | Pat
     return save_nifti_image(image, output_path)
 
 
-def write_roi_sidecar(sidecar_path: str | Path, provenance: Mapping[str, Any]) -> Path:
-    """Write and validate an ROI JSON sidecar."""
+def _mask_digest(mask: np.ndarray) -> bytes:
+    return sha256(np.packbits(mask, axis=None)).digest()
 
+
+def _sidecar_text(provenance: Mapping[str, Any]) -> str:
     payload = normalize_sidecar_provenance(provenance)
     errors = validate_roi_sidecar_document(payload)
     if errors:
         raise ValueError("Invalid ROI sidecar provenance: " + "; ".join(errors))
+    return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+
+def write_roi_sidecar(sidecar_path: str | Path, provenance: Mapping[str, Any]) -> Path:
+    """Write and validate an ROI JSON sidecar."""
+
+    text = _sidecar_text(provenance)
     output_path = Path(sidecar_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    output_path.write_text(text, encoding="utf-8")
     return output_path
 
 
@@ -159,11 +187,13 @@ def mask_sidecar_metadata(reference_image: Any, mask: Any) -> dict[str, Any]:
     """Return voxel-count and voxel-volume metadata for a mask sidecar."""
 
     normalized = validate_binary_mask(mask, allow_empty=True)
+    if _validate_image_grid(reference_image, reference_image) == "unknown":
+        return {"shape": list(spatial_shape(reference_image)), "voxel_count": int(np.count_nonzero(normalized))}
     return image_geometry_metadata(reference_image, mask=normalized)
 
 
 def validate_mask_image_geometry(reference_image: Any, mask_image: Any) -> None:
     """Validate that a mask image has compatible shape and affine."""
 
-    validate_compatible_geometry(reference_image, mask_image)
-    validate_binary_mask(mask_image.get_fdata(), allow_empty=True)
+    _validate_image_grid(reference_image, mask_image)
+    validate_binary_mask(_image_values(mask_image, label="mask"), allow_empty=True)

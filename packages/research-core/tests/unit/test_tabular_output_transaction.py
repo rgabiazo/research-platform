@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+import csv
 import json
 import os
+import sys
+from unittest import mock
 
 import pytest
 
@@ -279,6 +283,150 @@ def test_validation_rejects_incomplete_malformed_or_unsafe_inventory(
         validate_staged_outputs(staging, _specs())
 
 
+@pytest.mark.parametrize("field,value", [("row_count", True), ("row_count", 1.0), ("byte_size", 8.0)])
+@pytest.mark.parametrize("boundary", ["build", "seal", "sealed", "expected", "committed"])
+def test_transaction_counts_require_exact_integers(tmp_path: Path, field: str, value: object, boundary: str) -> None:
+    staging = create_owned_staging(tmp_path)
+    specs = (OutputSpec("features", "features.tsv", "tsv"),)
+    (staging.path / "features.tsv").write_bytes(b"x\ty\n1\t2\n")
+    identity = dict(
+        run_id="run-a", workflow_action="train", workflow_target="model",
+        plan_identity_schema=PLAN_IDENTITY["schema_version"], plan_identity_sha256=PLAN_IDENTITY["sha256"],
+    )
+    record, = validate_staged_outputs(staging, specs)
+    altered = replace(record, **{field: value})
+    if boundary in {"build", "seal"}:
+        with pytest.raises(TabularOutputTransactionError):
+            if boundary == "build":
+                transaction.build_transaction_manifest(outputs=[altered], **identity)
+            else:
+                seal_staged_transaction(staging, outputs=specs, expected_records=[altered], **identity)
+        assert not (staging.path / TRANSACTION_MANIFEST_NAME).exists()
+        return
+
+    manifest = seal_staged_transaction(staging, outputs=specs, **identity)
+    manifest["outputs"][0][field] = value
+    if boundary != "expected":
+        (staging.path / TRANSACTION_MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    if boundary == "committed":
+        final = promote_staging_no_replace(staging, tmp_path / FINAL_OUTPUT_DIRECTORY)
+        with pytest.raises(TabularOutputTransactionError):
+            validate_committed_transaction(
+                final, outputs=specs, expected_run_id="run-a", expected_workflow_action="train",
+                expected_workflow_target="model", expected_plan_identity=PLAN_IDENTITY,
+            )
+    else:
+        with pytest.raises(TabularOutputTransactionError):
+            validate_sealed_transaction(staging, outputs=specs, expected_manifest=manifest if boundary == "expected" else None)
+
+
+@pytest.mark.parametrize("payload", [b'"header', b'column\n"unfinished', b'column\n' + b'x' * 100])
+def test_csv_parser_errors_are_transaction_errors(tmp_path: Path, payload: bytes) -> None:
+    staging = create_owned_staging(tmp_path)
+    (staging.path / "features.tsv").write_bytes(payload)
+    limit = csv.field_size_limit(64)
+    try:
+        with pytest.raises(TabularOutputTransactionError, match="TSV"):
+            validate_staged_outputs(staging, [OutputSpec("features", "features.tsv", "tsv")])
+    finally:
+        csv.field_size_limit(limit)
+
+
+@pytest.mark.parametrize("kind", ["json", "tsv"])
+@pytest.mark.parametrize("defect", ["nested", "underflow", "overflow", "duplicate"])
+def test_json_errors_in_outputs_and_tsv_cells(tmp_path: Path, kind: str, defect: str) -> None:
+    staging = create_owned_staging(tmp_path)
+    depth = sys.getrecursionlimit() + 1
+    payload = {
+        "nested": b"[" * depth + b"]" * depth,
+        "underflow": b"[1e-900]",
+        "overflow": b"[-1e900]",
+        "duplicate": b'{"k":0,"k":1}',
+    }[defect]
+    spec = OutputSpec("report", f"report.{kind}", kind)
+    (staging.path / spec.relative_path).write_bytes((b"column\n" if kind == "tsv" else b"") + payload)
+    with pytest.raises(TabularOutputTransactionError, match="JSON"):
+        validate_staged_outputs(staging, [spec])
+
+
+def test_exact_zeros_subnormals_and_plain_tsv_text_are_preserved(tmp_path: Path) -> None:
+    staging = create_owned_staging(tmp_path)
+    _write_outputs(staging.path)
+    numbers = b"[0e900,-0e-99999,0.00E-999,5e-324]"
+    (staging.path / "metadata.json").write_bytes(numbers)
+    (staging.path / "tables/features.tsv").write_bytes(
+        b"record_id\tvalue\n1e-900\t[1e-900 units]\n{label}\t" + numbers + b"\n"
+    )
+    assert validate_staged_outputs(staging, _specs())[1].row_count == 2
+
+
+def test_only_successful_tsv_facts_are_reused_for_identical_bytes(tmp_path: Path) -> None:
+    staging = create_owned_staging(tmp_path)
+    original = _write_outputs(staging.path)["tables/features.tsv"]
+    table = staging.path / "tables/features.tsv"
+    memo = transaction._TsvParseMemo()
+    with (
+        mock.patch.object(transaction, "_validate_tsv_bytes", wraps=transaction._validate_tsv_bytes) as parse,
+        mock.patch.object(transaction, "_validate_json_bytes", wraps=transaction._validate_json_bytes) as parse_json,
+    ):
+        records = validate_staged_outputs(staging, _specs(), _tsv_memo=memo)
+        assert validate_staged_outputs(staging, _specs(), _tsv_memo=memo) == records
+        metadata, features = _specs()
+        with pytest.raises(TabularOutputTransactionError, match="unexpected TSV header"):
+            validate_staged_outputs(
+                staging, (metadata, replace(features, expected_columns=("id", "value"))), _tsv_memo=memo,
+            )
+        assert parse.call_count == 1
+        assert parse_json.call_count == 3
+
+        before = table.stat()
+        table.write_bytes(original.replace(b"1.5", b"NaN"))
+        os.utime(table, ns=(before.st_atime_ns, before.st_mtime_ns))
+        for _ in range(2):
+            with pytest.raises(TabularOutputTransactionError, match="non-finite"):
+                validate_staged_outputs(staging, _specs(), _tsv_memo=memo)
+        assert parse.call_count == 3
+
+
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_reusing_tsv_facts_still_requires_confined_files(tmp_path: Path, link: str) -> None:
+    staging = create_owned_staging(tmp_path)
+    _write_outputs(staging.path)
+    table = staging.path / "tables/features.tsv"
+    memo = transaction._TsvParseMemo()
+    validate_staged_outputs(staging, _specs(), _tsv_memo=memo)
+    moved = table.rename(tmp_path / "copy.tsv")
+    if link == "symlink":
+        table.symlink_to(moved)
+    else:
+        table.hardlink_to(moved)
+    with pytest.raises(TabularOutputTransactionError, match="symbolic links|hard-linked"):
+        validate_staged_outputs(staging, _specs(), _tsv_memo=memo)
+
+
+def test_tsv_facts_respect_current_field_and_json_integer_limits(tmp_path: Path) -> None:
+    staging = create_owned_staging(tmp_path)
+    specs = (OutputSpec("features", "features.tsv", "tsv"),)
+    digits = sys.int_info.str_digits_check_threshold
+    (staging.path / "features.tsv").write_bytes(b"value\n[" + b"1" * (digits + 1) + b"]\n")
+    memo = transaction._TsvParseMemo()
+    int_limit = sys.get_int_max_str_digits()
+    field_limit = csv.field_size_limit(digits * 2)
+    try:
+        sys.set_int_max_str_digits(digits * 2)
+        validate_staged_outputs(staging, specs, _tsv_memo=memo)
+        csv.field_size_limit(digits)
+        with pytest.raises(TabularOutputTransactionError, match="TSV"):
+            validate_staged_outputs(staging, specs, _tsv_memo=memo)
+        csv.field_size_limit(digits * 2)
+        sys.set_int_max_str_digits(digits)
+        with pytest.raises(TabularOutputTransactionError, match="embedded JSON"):
+            validate_staged_outputs(staging, specs, _tsv_memo=memo)
+    finally:
+        csv.field_size_limit(field_limit)
+        sys.set_int_max_str_digits(int_limit)
+
+
 def test_seal_writes_portable_deterministic_manifest_and_flushes(tmp_path: Path) -> None:
     run_root = tmp_path / "run-a"
     run_root.mkdir()
@@ -481,9 +629,11 @@ def test_atomic_promotion_collision_preserves_concurrent_destination(
     assert staging.path.is_dir()
 
 
+@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
 def test_post_promotion_fsync_failure_reports_committed_recovery_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    failure: type[BaseException],
 ) -> None:
     run_root = tmp_path / "run-a"
     run_root.mkdir()
@@ -493,7 +643,7 @@ def test_post_promotion_fsync_failure_reports_committed_recovery_path(
 
     def fail_parent_flush(path: Path) -> None:
         if path == run_root:
-            raise OSError("injected parent fsync failure")
+            raise failure("injected parent fsync failure")
         real_fsync_directory(path)
 
     monkeypatch.setattr(transaction, "_fsync_directory", fail_parent_flush)

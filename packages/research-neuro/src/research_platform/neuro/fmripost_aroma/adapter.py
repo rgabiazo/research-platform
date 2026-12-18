@@ -5,8 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from research_platform.core.bids_batches import read_runtime_table, select_preprocessing_rows
 from research_platform.utils.text import optional_text as _optional_text
 
+from .._runtime_files import completion_markers
 from .command import (
     DEFAULT_APPTAINER_IMAGE_ROOT,
     DEFAULT_APPTAINER_PULL_MODE,
@@ -15,10 +17,9 @@ from .command import (
     DEFAULT_IMAGE_TAG,
     DEFAULT_LOCAL_BACKEND,
     build_batch_runtime_plan,
-    write_command_script,
-    write_runtime_plan,
+    denoising_method,
 )
-from .selection import discover_batch_rows, expected_remote_input_files
+from .selection import discover_batch_rows, expected_remote_input_files, expected_remote_input_pairs, verify_runtime_inputs
 
 _ALLOWED_TOOL_OPTIONS = frozenset(
     {
@@ -30,11 +31,34 @@ _ALLOWED_TOOL_OPTIONS = frozenset(
         "runtime_grouping",
     }
 )
-_ALLOWED_DENOISING_METHODS = frozenset({"aggr", "nonaggr", "orthaggr"})
 _ALLOWED_RUNTIME_GROUPINGS = frozenset({"compatible", "row"})
 
 
 class FmripostAromaAdapter:
+    verify_runtime_inputs = staticmethod(verify_runtime_inputs)
+    fill_blank_batch_fields = ("session_id", "task_id", "run_id")
+    verification_scope_note = (
+        "derivative paths only. Raw BOLD availability is unchecked until runtime planning on the execution host."
+    )
+
+    @staticmethod
+    def compact_batch_columns(tool_options: dict[str, Any]) -> tuple[str, ...]:
+        return ("subject_id", "session_id")
+
+    @staticmethod
+    def validate_runtime_profile(profile: dict[str, Any], *, mode: str) -> None:
+        if profile.get("environment"):
+            raise ValueError(
+                "fMRIPost-AROMA does not support tool profile environment overrides. "
+                "Move SLURM job variables to compute.slurm.environment."
+            )
+        for key in ("execution_backend", "container", "image", "nextflow"):
+            if key in profile and profile[key] != {}:
+                raise ValueError(
+                    f"fMRIPost-AROMA does not use profile {key}. Set RP_FMRIPOST_AROMA_{mode.upper()}_BACKEND "
+                    "and image variables in the execution host environment."
+                )
+
     def tool_name(self) -> str:
         return "fmripost_aroma"
 
@@ -80,12 +104,10 @@ class FmripostAromaAdapter:
                 errors.append(
                     f"Unsupported preprocessing.tool_options for {self.tool_name()}: {', '.join(str(name) for name in unknown)}."
                 )
-            denoising_method = _optional_text(tool_options.get("denoising_method"))
-            if denoising_method and denoising_method not in _ALLOWED_DENOISING_METHODS:
-                allowed_methods = ", ".join(sorted(_ALLOWED_DENOISING_METHODS))
-                errors.append(
-                    f"preprocessing.tool_options.denoising_method must be one of: {allowed_methods}."
-                )
+            try:
+                denoising_method(tool_options.get("denoising_method"))
+            except ValueError as exc:
+                errors.append(str(exc))
             runtime_grouping = _optional_text(tool_options.get("runtime_grouping"))
             if runtime_grouping and runtime_grouping not in _ALLOWED_RUNTIME_GROUPINGS:
                 allowed_groupings = ", ".join(sorted(_ALLOWED_RUNTIME_GROUPINGS))
@@ -130,9 +152,16 @@ class FmripostAromaAdapter:
         self,
         *,
         derivative_root: str,
-        selectors: dict[str, str | None],
+        selectors: dict[str, object],
     ) -> list[dict[str, str]]:
         return discover_batch_rows(derivative_root, selectors=selectors)
+
+    expected_remote_input_pairs = staticmethod(expected_remote_input_pairs)
+
+    def discover_selected_rows(
+        self, *, derivative_root: str, selectors: dict[str, object], tool_options: dict[str, Any],
+    ) -> list[dict[str, str]]:
+        return self.discover_batch_rows(derivative_root=derivative_root, selectors=selectors)
 
     def expected_remote_input_files(
         self,
@@ -199,44 +228,55 @@ class FmripostAromaAdapter:
         workspace_root: str,
         plan_path: str,
         command_script_path: str,
+        legacy_defaults: dict[str, Any] | None = None,
+        managed: bool = False,
     ) -> dict[str, Any]:
-        import csv
         import os
 
-        from research_platform.core.config import resolve_env_value
-
         workspace_root_path = Path(workspace_root).resolve()
-        batch_path = _resolve_manifest_path(workspace_root_path, manifest["batch"]["path"])
-        with batch_path.open("r", encoding="utf-8", newline="") as handle:
-            batch_rows = [
-                {key: resolve_env_value(value) or "" for key, value in row.items()}
-                for row in csv.DictReader(handle, delimiter="\t")
-            ]
+        batch_path = Path(workspace_root) / manifest["batch"]["path"]
+        options = manifest.get("tool", {}).get("options") or {}
+        batch = read_runtime_table(batch_path, manifest["batch"], compact=self.compact_batch_columns(options))
+        rows = list(batch.rows)
+        filters = manifest["batch"].get("filters")
+        if filters and len(select_preprocessing_rows(rows, filters)) != len(rows):
+            raise ValueError("The fMRIPost-AROMA batch contains rows outside its saved filters.")
 
         mode = str(manifest["execution"]["mode"])
-        local_backend = os.environ.get("RP_FMRIPOST_AROMA_LOCAL_BACKEND", DEFAULT_LOCAL_BACKEND)
-        slurm_backend = os.environ.get("RP_FMRIPOST_AROMA_SLURM_BACKEND", DEFAULT_HPC_BACKEND)
-        backend = slurm_backend if mode == "slurm" else local_backend
-        image_repository = os.environ.get("RP_FMRIPOST_AROMA_IMAGE_REPOSITORY", DEFAULT_IMAGE_REPOSITORY)
-        image_tag = os.environ.get("RP_FMRIPOST_AROMA_IMAGE_TAG", DEFAULT_IMAGE_TAG)
+        defaults = legacy_defaults if legacy_defaults is not None else {}
+
+        def choice(key: str, fallback: str) -> str:
+            variable = "RP_FMRIPOST_AROMA_" + key.upper()
+            value = os.environ.get(variable, defaults.get(key, fallback))
+            if not isinstance(value, str) or not value or value != value.strip() or not value.isprintable():
+                raise ValueError(f"Set {variable} or tool.{key} to nonempty text without outer whitespace.")
+            return value
+
+        backend = choice("slurm_backend", DEFAULT_HPC_BACKEND) if mode == "slurm" else choice("local_backend", DEFAULT_LOCAL_BACKEND)
+        image_repository = choice("image_repository", DEFAULT_IMAGE_REPOSITORY)
+        image_tag = choice("image_tag", DEFAULT_IMAGE_TAG)
         container_pull_mode = os.environ.get("RP_FMRIPOST_AROMA_CONTAINER_PULL_MODE")
         if container_pull_mode is None and mode == "slurm" and backend in {"apptainer", "singularity"}:
             container_pull_mode = DEFAULT_APPTAINER_PULL_MODE
         container_image_root = os.environ.get("RP_FMRIPOST_AROMA_IMAGE_ROOT")
         if container_image_root is None and mode == "slurm" and backend in {"apptainer", "singularity"}:
             container_image_root = DEFAULT_APPTAINER_IMAGE_ROOT
-        templateflow_home = _optional_text(
-            os.environ.get("RP_TEMPLATEFLOW_HOME")
-            or os.environ.get("TEMPLATEFLOW_HOME")
-        )
+        home = os.environ.get("RP_TEMPLATEFLOW_HOME") or os.environ.get("TEMPLATEFLOW_HOME") or defaults.get("templateflow_home", "")
+        if not isinstance(home, str) or home != home.strip() or not home.isprintable():
+            raise ValueError("Set RP_TEMPLATEFLOW_HOME to a path without outer whitespace.")
+        templateflow_home = home or None
 
-        plan = build_batch_runtime_plan(
+        return build_batch_runtime_plan(
             raw_bids_root=_resolve_manifest_path(workspace_root_path, manifest["dataset"]["root"]),
             derivative_root=_resolve_manifest_path(workspace_root_path, manifest["dataset"]["derivative_root"]),
             derivative_name=str(manifest["dataset"]["derivative_name"]),
-            batch_rows=batch_rows,
-            output_root=_resolve_manifest_path(workspace_root_path, manifest["execution"]["output_dir"]),
-            work_root=_resolve_manifest_path(workspace_root_path, manifest["execution"]["work_dir"]),
+            batch_rows=rows,
+            batch_path=batch_path,
+            completion_markers=tuple(completion_markers(manifest, workspace_root)),
+            _publish_controls=True,
+            _managed=managed,
+            output_root=Path(workspace_root) / manifest["execution"]["output_dir"],
+            work_root=Path(workspace_root) / manifest["execution"]["work_dir"],
             plan_path=plan_path,
             command_script_path=command_script_path,
             selection=manifest.get("selection", {}),
@@ -250,9 +290,6 @@ class FmripostAromaAdapter:
             container_image_root=container_image_root,
             container_image_name=os.environ.get("RP_FMRIPOST_AROMA_IMAGE_NAME"),
         )
-        write_runtime_plan(plan, plan_path)
-        write_command_script(plan, command_script_path)
-        return plan
 
     def sync_entries(
         self,

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -1293,6 +1293,197 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
 
         self.assertIn("selected-only data sync is currently supported only for adapter-backed BIDS projects", message)
 
+    def _job_control(self):
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
+        self._write_overlay_workspace(workspace)
+        profile = self._write_ssh_config(workspace)
+        root = workspace / "artifacts/runs/example"
+        root.mkdir(parents=True)
+        write_yaml(root / "run-manifest.yaml", {
+            "run_id": root.name, "execution": {"mode": "slurm"}, "slurm": {"job_id": "517"},
+            "hpc": {"ssh_host": "alice@cluster.example"},
+        })
+        write_yaml(root / "status.yaml", {"run_id": root.name, "state": "submitted", "job_id": "517"})
+
+        def cli(action="status", *options):
+            args = ["hpc", action, "--run-id", root.name]
+            if action == "status":
+                args.extend(["--live", "--profile", "interactive-login", "--config", str(profile)])
+            with redirect_stderr(io.StringIO()):
+                return self._run_cli([*args, *options], workspace_root=workspace, artifact_root=workspace / "artifacts")
+
+        child = self.enterContext(mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")))
+        return root, cli, child
+
+    def test_hpc_status_live_rejects_unrelated_or_ambiguous_replies(self):
+        _, cli, process = self._job_control()
+        row = "517\tPENDING\tmy job\talice\t0:00\t(Resources)\n"
+        for output in (row * 2, "banner\n" + row, row.replace("517", "516"), row.replace("517", "517.0"),
+                       row.replace("517", "517_0"), row.replace("PENDING", "UNKNOWN"), "517\tRUNNING",
+                       row.replace("alice", ""), row.replace("0:00", "broken"), " ", row + "\n", row.encode(), None):
+            with self.subTest(output=output):
+                process.side_effect = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, output, "")
+                code, output = cli()
+                self.assertNotEqual(code, 0)
+                self.assertFalse(json.loads(output)["scheduler"]["ok"])
+        for result in (None, OSError("lost"), subprocess.CompletedProcess(["ssh"], 0, row, "")):
+            with self.subTest(result=result):
+                process.side_effect = result if isinstance(result, Exception) else lambda *a, **kw: result
+                self.assertNotEqual(cli()[0], 0)
+        for code, error in ((False, ""), (0.0, ""), (0, "ssh: fatal error"), (1, ""), (0, b"")):
+            with self.subTest(code=code, error=error):
+                process.side_effect = lambda argv, **kw: subprocess.CompletedProcess(argv, code, "", error)
+                self.assertNotEqual(cli()[0], 0)
+
+    def test_hpc_status_live_displays_slurm_elapsed_time(self):
+        _, cli, process = self._job_control()
+        for elapsed in ("00:00", "12:45:34", "2-12:34:56", "INVALID"):
+            row = f"517\tPENDING\tjob\talice\t{elapsed}\t(Resources)\n"
+            process.side_effect = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, row, "")
+            with self.subTest(elapsed=elapsed):
+                self.assertEqual(json.loads(cli()[1])["scheduler"]["elapsed"], elapsed)
+
+    def test_hpc_status_live_refuses_run_changes_during_the_query(self):
+        root, cli, process = self._job_control()
+        for path in (root / "status.yaml", root / "run-manifest.yaml", root.parent / ".example.claim"):
+            def changed(argv, **kw):
+                path.touch()
+                return subprocess.CompletedProcess(argv, 0, "517\tRUNNING\tjob\talice\t0:01\tnode\n", "")
+            process.side_effect = changed
+            with self.subTest(path=path):
+                code, output = cli()
+                self.assertNotEqual(code, 0)
+                self.assertNotIn("RUNNING", output)
+        self.assertEqual(process.call_count, 3)
+
+    def test_hpc_status_jobless_plan_stays_offline_and_unresolved_submission_prevents_cancel(self):
+        root, cli, process = self._job_control()
+        manifest = {"run_id": root.name, "execution": {"mode": "slurm"}}
+        write_yaml(root / "run-manifest.yaml", manifest)
+        status = {"run_id": root.name, "state": "planned"}
+        write_yaml(root / "status.yaml", status)
+        code, output = cli()
+        self.assertEqual(code, 0)
+        self.assertFalse(json.loads(output)["scheduler"]["checked"])
+        code, output = cli("cancel")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)["cancel_command"], [])
+        write_yaml(root / "status.yaml", status | {"state": "submit-uncertain"})
+        self.assertNotEqual(cli("cancel")[0], 0)
+        self.assertNotEqual(cli()[0], 0)
+        process.assert_not_called()
+
+    def test_hpc_status_live_requires_explicit_unique_options_and_consistent_records(self):
+        root, cli, process = self._job_control()
+        for extra in (("--li",), ("--live",), ("--profile", "other"), ("--run-id", root.name),
+                      ("--role", "login", "--role", "robot"), ("--config", str(root / "missing.yaml"))):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                cli("status", *extra)
+        with self.assertRaises(SystemExit):
+            cli("cancel", "--run-id", root.name)
+        for change in ({"job_id": "518"}, {"run_id": "other"}, {"mode": "local"}, {"cluster": "ALL"},
+                       {"cluster": ["site"]}, {"job_id": "517,518"}, {"job_id": False}, {"job_id": 517}):
+            write_yaml(root / "status.yaml", {"run_id": root.name, "state": "submitted", "job_id": "517", **change})
+            with self.subTest(change=change):
+                self.assertNotEqual(cli()[0], 0)
+                self.assertNotEqual(cli("cancel")[0], 0)
+        (root / "status.yaml").write_text('run_id: example\nstate: submitted\njob_id: "516"\njob_id: "517"\n')
+        self.assertNotEqual(cli()[0], 0)
+        self.assertNotEqual(cli("cancel")[0], 0)
+        process.assert_not_called()
+
+    def test_hpc_status_legacy_cancel_without_target_only_records_the_request(self):
+        root, cli, process = self._job_control()
+        write_yaml(root / "run-manifest.yaml", {"run_id": root.name, "execution": {"mode": "slurm"}})
+        code, output = cli("cancel")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(json.loads(output)["cancel_command"], [])
+        self.assertIn("warning", json.loads(output))
+        self.assertIn("state: cancel-requested", (root / "status.yaml").read_text())
+        process.assert_not_called()
+
+    def test_hpc_status_cancel_rechecks_run_at_publication(self):
+        for case in ("status", "manifest", "evidence", "claim", "symlink", "hardlink"):
+            with self.subTest(case=case):
+                root, cli, process = self._job_control()
+                claim = root.parent / ".example.claim"
+                status = root / "status.yaml"
+                saved = root.parent / "saved"
+                saved.write_bytes(status.read_bytes())
+                held = []
+
+                def interrupt(fd):
+                    held.append(claim.is_dir())
+                    if case == "status":
+                        status.write_text('state: submitted\njob_id: "518"\n')
+                    elif case == "manifest":
+                        (root / "run-manifest.yaml").write_text("run_id: other\n")
+                    elif case == "evidence":
+                        (root.parent / ".example.job").mkdir()
+                    elif case == "claim":
+                        if claim.exists():
+                            claim.rename(root.parent / "original")
+                        claim.mkdir()
+                    else:
+                        status.unlink()
+                        (status.symlink_to if case == "symlink" else status.hardlink_to)(saved)
+
+                with mock.patch("os.fsync", side_effect=interrupt):
+                    self.assertNotEqual(cli("cancel")[0], 0)
+                self.assertEqual(held, [True])
+                self.assertIn("518" if case == "status" else "517", status.read_text())
+                self.assertEqual(claim.exists(), case == "claim")
+                self.assertFalse(list(root.glob(".status.yaml.*.tmp")))
+                process.assert_not_called()
+
+    def test_hpc_status_rejects_redirected_artifacts(self):
+        root, cli, process = self._job_control()
+        workspace = root.parents[2]
+        (workspace / "alias").symlink_to(root.parents[1])
+        config = workspace / "WORKSPACE.yaml"
+        text = config.read_text()
+        for value in ("alias", "other/../artifacts"):
+            config.write_text(text.replace("./artifacts", value))
+            for action in ("cancel", "status"):
+                with self.subTest(value=value, action=action), self.assertRaisesRegex(SystemExit, "artifacts"):
+                    cli(action)
+        self.assertIn("submitted", (root / "status.yaml").read_text())
+        process.assert_not_called()
+
+    def test_hpc_status_refuses_unrelated_or_unresolved_jobs(self):
+        root, cli, process = self._job_control()
+        for mode, state, job, dry in (
+            ("local", "completed", "", False), ("plan", "planned", "", False),
+            ("slurm", "submitted", "517", True), ("slurm", "planned", "517", False),
+            ("slurm", "staged", "517", False), ("slurm", "submission-uncertain", "517", False),
+            ("slurm", "submission-uncertain", "", False), ("slurm", "submitted", "", False),
+        ):
+            with self.subTest(mode=mode, state=state, job=job):
+                write_yaml(root / "run-manifest.yaml", {"run_id": root.name, "execution": {"mode": mode, "dry_run": dry}})
+                status = root / "status.yaml"
+                write_yaml(status, {"run_id": root.name, "state": state, "job_id": job})
+                before = status.read_bytes()
+                self.assertNotEqual(cli("cancel")[0], 0)
+                self.assertEqual(status.read_bytes(), before)
+                if job:
+                    self.assertNotEqual(cli()[0], 0)
+        process.assert_not_called()
+
+    def test_hpc_status_cancel_never_writes_through_links(self):
+        root, cli, process = self._job_control()
+        status = root / "status.yaml"
+        original = status.read_bytes()
+        saved = status.rename(root.parent / "saved")
+        for link in (status.symlink_to, status.hardlink_to):
+            with self.subTest(link=link):
+                link(saved)
+                self.assertNotEqual(cli("cancel")[0], 0)
+                self.assertEqual(saved.read_bytes(), original)
+                status.unlink()
+        process.assert_not_called()
+
     def test_hpc_status_live_queries_scheduler(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir)
@@ -1313,13 +1504,10 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 run_root / "status.yaml",
                 {"run_id": "unit-live", "state": "submitted", "job_id": "12345", "last_updated": "2026-01-01T00:00:00+00:00"},
             )
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
-                stdout="12345\tRUNNING\tjob\talice\t00:02\tcompute1\n",
-                stderr="",
-            )
-            with mock.patch("research_platform.core.cli.subprocess.run", return_value=completed) as run_mock:
+            def running(argv, **kwargs):
+                return subprocess.CompletedProcess(argv, 0, "12345\tRUNNING\tjob\talice\t00:02\tcompute1\n", "")
+
+            with mock.patch("subprocess.run", side_effect=running) as run_mock:
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -1370,8 +1558,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                     "last_updated": "2026-01-01T00:00:00+00:00",
                 },
             )
-            completed = subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="", stderr="")
-            with mock.patch("research_platform.core.cli.subprocess.run", return_value=completed) as run_mock:
+            with mock.patch("subprocess.run", side_effect=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", "")) as run_mock:
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -1935,10 +2122,12 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertIn(str(extra_exclude_file), output)
         self.assertGreaterEqual(run_mock.call_count, 3)
-        self.assertEqual(len(executed_commands), 2)
-        mkdir_command, rsync_command = executed_commands
+        self.assertEqual(len(executed_commands), 3)
+        mkdir_command, rsync_command, release = executed_commands
+        self.assertIn("mkdir remote/workspace/.rp-workspace-in-use", mkdir_command[-1])
+        self.assertIn("rmdir remote/workspace/.rp-workspace-in-use/sync-", release[-1])
         self.assertEqual(mkdir_command[0], "ssh")
-        self.assertEqual(mkdir_command[-1], "mkdir -p remote/workspace")
+        self.assertTrue(mkdir_command[-1].endswith("mkdir -p remote/workspace"))
         self.assertEqual(rsync_command[0], "rsync")
         self.assertIn(
             str((temp_root / "ops" / "sync" / "rsync" / "exclude.workspace.txt").resolve()),
@@ -2944,8 +3133,9 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         self.assertIn("packages/research-hpc -> remote/workspace/packages/research-hpc", output)
         executed_commands = [call.args[0] for call in run_mock.call_args_list]
         executed_programs = [command[0] for command in executed_commands]
-        self.assertEqual(len(executed_commands) % 2, 0)
-        self.assertEqual(len(executed_commands), 10)
+        self.assertEqual(len(executed_commands), 11)
+        self.assertIn(".rp-workspace-in-use", executed_commands[0][-1])
+        self.assertIn("rmdir", executed_commands[-1][-1])
         expected_targets = [
             "remote/workspace",
             "remote/workspace/project/project-demo-notebook",
@@ -2953,7 +3143,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
             "remote/workspace/packages/research-core",
             "remote/workspace/packages/research-hpc",
         ]
-        self.assertEqual(executed_programs, ["ssh", "rsync"] * len(expected_targets))
+        self.assertEqual(executed_programs, ["ssh", "rsync"] * len(expected_targets) + ["ssh"])
         for index, target in enumerate(expected_targets):
             mkdir_call = run_mock.call_args_list[index * 2]
             rsync_call = run_mock.call_args_list[index * 2 + 1]
@@ -2971,10 +3161,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
             ssh_config = self._write_ssh_config(workspace_root)
             with mock.patch(
                 "research_platform.core.cli.subprocess.run",
-                side_effect=[
-                    subprocess.CompletedProcess(args=["ssh"], returncode=0),
-                    subprocess.CompletedProcess(args=["rsync"], returncode=0),
-                ],
+                side_effect=lambda command, **kwargs: subprocess.CompletedProcess(command, 0),
             ) as run_mock:
                 exit_code, output = self._run_cli(
                     [
@@ -2994,7 +3181,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 0)
         self.assertIn("mkdir:", output)
-        self.assertEqual([call.args[0][0] for call in run_mock.call_args_list], ["ssh", "rsync"])
+        self.assertEqual([call.args[0][0] for call in run_mock.call_args_list], ["ssh", "rsync", "ssh"])
         self.assertIn("datasets/ds-private-example -> remote/workspace/datasets/ds-private-example", output)
 
     def test_hpc_sync_data_execute_runs_distinct_nested_bids_mkdir_and_rsync_commands(self) -> None:
@@ -3017,12 +3204,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
             ssh_config = self._write_ssh_config(workspace_root)
             with mock.patch(
                 "research_platform.core.cli.subprocess.run",
-                side_effect=[
-                    subprocess.CompletedProcess(args=["ssh"], returncode=0),
-                    subprocess.CompletedProcess(args=["rsync"], returncode=0),
-                    subprocess.CompletedProcess(args=["ssh"], returncode=0),
-                    subprocess.CompletedProcess(args=["rsync"], returncode=0),
-                ],
+                side_effect=lambda command, **kwargs: subprocess.CompletedProcess(command, 0),
             ) as run_mock:
                 exit_code, output = self._run_cli(
                     [
@@ -3041,7 +3223,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 )
 
         self.assertEqual(exit_code, 0)
-        self.assertEqual([call.args[0][0] for call in run_mock.call_args_list], ["ssh", "rsync", "ssh", "rsync"])
+        self.assertEqual([call.args[0][0] for call in run_mock.call_args_list], ["ssh", "rsync", "ssh", "rsync", "ssh"])
         self.assertIn("mkdir -p /remote/studies/project-external-bids", run_mock.call_args_list[0].args[0][-1])
         self.assertEqual(run_mock.call_args_list[1].args[0][0], "rsync")
         self.assertIn(
@@ -3096,9 +3278,8 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                     "--include-untracked",
                     "--include-ignored",
                 ]
-                completed = subprocess.CompletedProcess(args=[], returncode=0)
                 with self.subTest(argv=argv):
-                    with mock.patch("research_platform.core.cli.subprocess.run", return_value=completed) as run_mock:
+                    with mock.patch("research_platform.core.cli.subprocess.run", side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0)) as run_mock:
                         exit_code, _ = self._run_cli(
                             argv,
                             workspace_root=workspace_root,
@@ -3106,7 +3287,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                         )
 
                     self.assertEqual(exit_code, 0)
-                    self.assertEqual([call.args[0][0] for call in run_mock.call_args_list], ["ssh", "rsync"])
+                    self.assertEqual([call.args[0][0] for call in run_mock.call_args_list], ["ssh", "rsync", "ssh"])
 
     def test_hpc_sync_parser_accepts_execute_and_keeps_legacy_spellings(self) -> None:
         parser = _build_parser()
@@ -3220,6 +3401,143 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
             args = parser.parse_args(list(argv))
             self.assertEqual(args.handler.__name__, expected_handler)
 
+    def test_hpc_container_prepare_overrides_are_unambiguous(self):
+        parser = _build_parser()
+        for route in (["hpc", "container", "prepare"], ["hpc", "prepare-container"]):
+            route += ["--project", "example"]
+            self.assertEqual(parser.parse_args(route + ["--image", "one.sif"]).image, "one.sif")
+            for flag, first, second in (("--image", "a.sif", "b.sif"), ("--source-image", "docker://a", "docker://b"),
+                                        ("--backend", "apptainer", "singularity")):
+                for args in ([flag, first, flag, second], [flag, ""], [flag, " padded"]):
+                    with self.subTest(route=route, args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        parser.parse_args(route + args)
+
+    def test_bids_profile_preparation_refuses_malformed_wrappers(self):
+        aroma = {"slice": "bids", "preprocessing": {"tool": "fmripost_aroma"}}
+        with self.assertRaisesRegex((ValueError, SystemExit), "AROMA"):
+            _resolve_project_container_prepare_spec(context=aroma, backend_override="apptainer", image_override="demo.sif")
+        base = {"slice": "bids", "preprocessing": {"tool": "deepprep"}, "runtime_profile_name": "custom"}
+        for profile in (None, [], {"slurm": []}, {"slurm": None}, {"slurm": {"container": []}}):
+            with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, "profile|container"):
+                _resolve_project_container_prepare_spec(context=base | {"runtime_profile": profile})
+
+    def test_hpc_container_prepare_invalid_plan_stops_before_ssh(self):
+        context = {"slice": "bids", "runtime_profile": {"slurm": {"execution_backend": "apptainer",
+                   "container": {"image": "docker://example", "image_name": "../unsafe"}}}}
+        args = _build_parser().parse_args(["hpc", "container", "prepare", "--project", "example", "--execute"])
+        with (
+            mock.patch("research_platform.core.cli._resolve_project_name", return_value="example"),
+            mock.patch("research_platform.core.cli._build_context", return_value=context),
+            mock.patch("research_platform.core.cli._load_hpc_profile") as profile,
+            mock.patch("research_platform.core.cli.build_ssh_command") as ssh,
+            mock.patch("subprocess.run") as run,
+            self.assertRaisesRegex(SystemExit, "image_name"),
+        ):
+            args.handler(args)
+        profile.assert_not_called()
+        ssh.assert_not_called()
+        run.assert_not_called()
+
+    def test_hpc_container_prepare_rejects_unsafe_destinations(self):
+        slurm = {"execution_backend": "apptainer"}
+        context = {"slice": "bids", "runtime_profile_name": "deepprep", "runtime_profile": {"slurm": slurm}}
+        for block, key, value in (
+            ("container", "image_name", "../escape"), ("container", "image_root", "/a/../b"),
+            ("container", "image", "/cache/$(command).sif"), ("container", "image", "/x/../y"),
+            ("nextflow", "jar_name", "/bad"), ("nextflow", "version", "../v"),
+            ("nextflow", "host_home", "/cache/`command`"),
+            ("container", "image", "$SCRATCH/deepprep/nextflow/framework/24.10.3/nextflow-24.10.3-one.jar"),
+        ):
+            slurm["container"] = {"image": "docker://demo", "source_image": "docker://demo"}
+            slurm["nextflow"] = {"enabled": True, "host_home": "$SCRATCH/deepprep/nextflow"}
+            slurm[block][key] = value
+            with self.subTest(key=key, value=value), self.assertRaises((SystemExit, ValueError)):
+                spec = _resolve_project_container_prepare_spec(context=context)
+                _build_hpc_container_prepare_remote_command(context=context, spec=spec)
+        with self.assertRaises((SystemExit, ValueError)):
+            spec = _resolve_project_container_prepare_spec(context=context, image_override="docker://demo")
+            _build_hpc_container_prepare_remote_command(context=context, spec=spec)
+
+    def test_hpc_container_prepare_uses_deepprep_cache_choices(self):
+        from research_platform.neuro.deepprep.command import (
+            DEFAULT_APPTAINER_IMAGE_NAME, DEFAULT_APPTAINER_IMAGE_ROOT, DEFAULT_IMAGE, DEFAULT_NEXTFLOW_HOST_HOME,
+        )
+
+        context = {"slice": "bids", "runtime_profile_name": "custom", "preprocessing": {"tool": "deepprep"}}
+        for container, expected in (
+            ({"image": DEFAULT_IMAGE}, f"{DEFAULT_APPTAINER_IMAGE_ROOT}/{DEFAULT_APPTAINER_IMAGE_NAME}"),
+            ({"image": DEFAULT_IMAGE, "image_name": "site"}, f"{DEFAULT_APPTAINER_IMAGE_ROOT}/site.sif"),
+            ({"image": DEFAULT_IMAGE, "image_root": "$IMG"}, f"$IMG/{DEFAULT_APPTAINER_IMAGE_NAME}"),
+            ({"image": "docker://demo:2", "image_root": "$IMG"}, "$IMG/demo-2.sif"),
+        ):
+            with self.subTest(container=container):
+                context["runtime_profile"] = {"slurm": {"execution_backend": "apptainer", "container": container}}
+                spec = _resolve_project_container_prepare_spec(context=context)
+                self.assertEqual(spec["runtime_image"], expected)
+                self.assertEqual(spec["source_image"], container["image"])
+                self.assertEqual(spec["nextflow_enabled"], "true")
+                self.assertEqual(spec["nextflow_home"], DEFAULT_NEXTFLOW_HOST_HOME)
+
+    def test_hpc_container_prepare_rejects_conflicting_deepprep_settings(self):
+        context = {"slice": "bids", "runtime_profile_name": "deepprep"}
+        for settings in (
+            {"container": {"image": "docker://demo:1", "backend": "singularity"}},
+            {"container": {"image": "docker://demo:1", "source_image": "docker://demo:2"}},
+            {"nextflow": {"container_home": "/output/alternate"}},
+            {"nextflow": {"enabled": "typo"}}, {"environment": {"NXF_HOME": "/output/alternate"}},
+        ):
+            slurm = {"execution_backend": "apptainer", "container": {"image": "docker://demo:1"}}
+            context["runtime_profile"] = {"slurm": slurm | settings}
+            with self.subTest(settings=settings), self.assertRaises((ValueError, SystemExit)):
+                _resolve_project_container_prepare_spec(context=context)
+        context["runtime_profile"] = {"slurm": slurm}
+        with self.assertRaises((ValueError, SystemExit)):
+            _resolve_project_container_prepare_spec(context=context, source_image_override="docker://demo:2")
+        spec = _resolve_project_container_prepare_spec(
+            context=context, image_override="$IMG/demo-2.sif", source_image_override="docker://demo:2",
+        )
+        self.assertEqual(spec["runtime_image"], "$IMG/demo-2.sif")
+        self.assertEqual(spec["source_image"], "docker://demo:2")
+        slurm["container"].update({"image_root": "$IMG", "image_name": "demo-1"})
+        with self.assertRaises((ValueError, SystemExit)):
+            _resolve_project_container_prepare_spec(
+                context=context, image_override="$IMG/demo-1.sif", source_image_override="docker://demo:2",
+            )
+
+    def test_hpc_container_prepare_checks_expanded_override_destinations_before_writes(self):
+        container = {"image": "docker://demo:1", "image_root": "$IMG", "image_name": "demo-1"}
+        slurm = {"container": container, "nextflow": {"enabled": False}}
+        context = {"slice": "bids", "runtime_profile_name": "deepprep", "runtime_profile": {"slurm": slurm}}
+        for override in ("${IMG}/demo-1.sif", "$ALIAS/demo-1.sif", "/cache/new.sif"):
+            with self.subTest(override=override):
+                spec = _resolve_project_container_prepare_spec(
+                    context=context, image_override=override, source_image_override="docker://demo:2",
+                )
+                script = _build_hpc_container_prepare_remote_command(context=context, spec=spec)
+                self.assertIn('CONFIGURED_IMAGE="$IMG/demo-1.sif"', script)
+                self.assertIn(f'RUNTIME_IMAGE="{override}"', script)
+                self.assertIn('"$RUNTIME_IMAGE" "$CONFIGURED_IMAGE"', script)
+                self.assertLess(script.index("os.path.realpath"), script.index("apptainer pull"))
+                self.assertLess(script.index("s.st_ino"), script.index("apptainer pull"))
+
+        slurm["nextflow"] = {"enabled": True, "host_home": "$CACHE"}
+        spec = _resolve_project_container_prepare_spec(context=context, image_override="$OTHER/one.sif")
+        script = _build_hpc_container_prepare_remote_command(context=context, spec=spec)
+        self.assertIn('"$CONFIGURED_IMAGE" "$NEXTFLOW_JAR"', script)
+        self.assertLess(script.index('"$CONFIGURED_IMAGE" "$NEXTFLOW_JAR"'), script.index("apptainer pull"))
+
+    def test_hpc_container_prepare_existing_image_retains_registry_for_jar_preparation(self):
+        container = {"image": "$IMG/existing.sif", "pull_mode": "never"}
+        context = {"slice": "bids", "runtime_profile_name": "deepprep", "runtime_profile": {
+            "slurm": {"container": container, "nextflow": {"enabled": True}},
+        }}
+        with self.assertRaisesRegex(SystemExit, "source-image"):
+            _resolve_project_container_prepare_spec(context=context)
+        spec = _resolve_project_container_prepare_spec(context=context, source_image_override="docker://demo:1")
+        self.assertEqual(spec["runtime_image"], "$IMG/existing.sif")
+        self.assertEqual(spec["source_image"], "docker://demo:1")
+        self.assertEqual(spec["nextflow_enabled"], "true")
+
     def test_hpc_container_prepare_renders_login_node_prestage_command(self) -> None:
         context = {
             "slice": "bids",
@@ -3262,10 +3580,15 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         self.assertIn('RUNTIME_IMAGE="$SCRATCH/containers/deepprep/deepprep_25.1.0.sif"', command)
         self.assertIn('IMAGE_SOURCE="docker://pbfslab/deepprep:25.1.0"', command)
         self.assertIn('apptainer pull "$TMP_IMAGE" "$IMAGE_SOURCE"', command)
-        self.assertIn('ls -lh "$RUNTIME_IMAGE"', command)
+        self.assertIn('ls -lh -- "$RUNTIME_IMAGE"', command)
+        self.assertEqual(command.count("os.link("), 2)
+        self.assertNotIn("rm -rf", command)
+        self.assertNotIn("mv ", command)
+        self.assertLess(command.index("NEXTFLOW_JAR="), command.index("Choose distinct cache files"))
+        self.assertLess(command.index("Choose distinct cache files"), command.index("apptainer pull"))
         self.assertEqual(spec["nextflow_home"], "$SCRATCH/deepprep/nextflow")
         self.assertIn('NEXTFLOW_JAR_URL="https://www.nextflow.io/releases/v24.10.3/nextflow-24.10.3-one.jar"', command)
-        self.assertIn('curl -fL --retry 3 --connect-timeout 30 -o "$TMP_NEXTFLOW_JAR" "$NEXTFLOW_JAR_URL"', command)
+        self.assertIn('curl -fL --retry 3 --connect-timeout 30 -o "$TMP_NEXTFLOW_JAR" -- "$NEXTFLOW_JAR_URL"', command)
 
     def test_hpc_parser_accepts_init_command(self) -> None:
         parser = _build_parser()
@@ -4758,69 +5081,364 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         self.assertEqual(args.output_notebook, "custom.executed.ipynb")
         self.assertTrue(args.dry_run)
 
-    def test_hpc_notebook_submit_streams_script_over_ssh_and_reports_job_id(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            workspace_root = Path(tmp_dir)
-            artifact_root = workspace_root / "artifacts"
-            self._write_overlay_workspace(workspace_root)
-            ssh_config = self._write_ssh_config(workspace_root)
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
-                stdout="Submitted batch job 424242\n",
-                stderr="",
-            )
-            with mock.patch("research_platform.core.cli._notebook_submit_timestamp", return_value="20260322T120000Z"):
-                with mock.patch("research_platform.core.cli.subprocess.run", return_value=completed) as run_mock:
-                    exit_code, output = self._run_cli(
-                        [
-                            "hpc",
-                            "notebook",
-                            "submit",
-                            "--project",
-                            "project-demo-notebook",
-                            "--profile",
-                            "interactive-login",
-                            "--config",
-                            str(ssh_config),
-                            "--execute",
-                        ],
-                        workspace_root=workspace_root,
-                        artifact_root=artifact_root,
-                    )
+    def _notebook_submission(self):
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
+        self.enterContext(mock.patch("research_platform.core.cli._notebook_submit_timestamp", return_value="preview"))
+        self._write_overlay_workspace(workspace, create_notebook=False)
+        profile = self._write_ssh_config(workspace)
+        project = "project-demo-notebook"
+        scope = workspace / "artifacts/notebook-runs" / project
+        child = self.enterContext(mock.patch("subprocess.run", side_effect=AssertionError))
 
-        self.assertEqual(exit_code, 0)
-        run_mock.assert_called_once()
-        submit_command = run_mock.call_args.args[0]
-        self.assertEqual(submit_command[0], "ssh")
-        self.assertIn("alice@cluster.example", submit_command)
-        self.assertEqual(
-            submit_command[-1],
-            "bash -lc 'set -euo pipefail; mkdir -p "
-            "remote/workspace/artifacts/notebook-runs/project-demo-notebook/20260322T120000Z; "
-            "cat > remote/workspace/artifacts/notebook-runs/project-demo-notebook/20260322T120000Z/submit.sbatch; "
-            "sbatch "
-            "remote/workspace/artifacts/notebook-runs/project-demo-notebook/20260322T120000Z/submit.sbatch'",
-        )
-        self.assertEqual(run_mock.call_args.kwargs["text"], True)
-        self.assertEqual(run_mock.call_args.kwargs["capture_output"], True)
-        self.assertIn("sbatch remote/workspace/artifacts/notebook-runs/project-demo-notebook/20260322T120000Z/submit.sbatch", submit_command[-1])
-        self.assertTrue(run_mock.call_args.kwargs["input"].startswith("#!"))
-        self.assertIn("#SBATCH --job-name=rp-notebook-project-demo-notebook", run_mock.call_args.kwargs["input"])
-        self.assertIn("source .venv/bin/activate", run_mock.call_args.kwargs["input"])
+        def cli(*options, absolute=True):
+            with redirect_stderr(io.StringIO()):
+                return self._run_cli(
+                    ["hpc", "notebook", "submit", "--project", project, "--profile", "interactive-login",
+                     "--config", str(profile), *options], workspace_root=workspace, artifact_root=workspace / "artifacts",
+                    extra_env={"RP_REMOTE_WORKSPACE_ROOT": "/work", "RP_REMOTE_ARTIFACTS_ROOT": "/results"} if absolute else {},
+                )
+
+        return workspace, scope, cli, child
+
+    def test_hpc_notebook_submit_rejects_ambiguous_options_and_unbound_execution(self):
+        _, scope, cli, child = self._notebook_submission()
+        for args in (("--execute",), ("--ex",), ("--cpus", "0"), ("--job-name", "bad name"),
+                     ("--time", "2 --other"), ("--notebook", "*.ipynb"), ("--output-notebook", "result{a}.ipynb"),
+                     ("--output-notebook", ".."), ("--output-notebook", "submit.sbatch"), ("--output-notebook", "x.IPYNB"),
+                     ("--mem", ""), ("--project", "other"), ("--cpus", "1", "--cpus", "2"),
+                     ("--run-id", "one", "--run-id", "two"), ("--profile", "other")):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                cli(*args)
+        self.assertFalse(scope.exists())
+        child.assert_not_called()
+
+    def test_hpc_notebook_submit_protects_local_run_and_source(self):
+        workspace, scope, cli, child = self._notebook_submission()
+        overlay = workspace / "project" / scope.name
+        source = workspace / "analysis.ipynb"
+        (overlay / source.name).write_text("{}")
+        for case in ("ambiguous", "directory", "dangling"):
+            if case == "ambiguous":
+                source.write_text("{}")
+            elif case == "directory":
+                source.mkdir()
+            else:
+                source.symlink_to(workspace / "missing")
+            with self.subTest(case=case), self.assertRaises(SystemExit):
+                cli("--notebook", source.name)
+            source.rmdir() if case == "directory" else source.unlink()
+        foreign = workspace / "other"
+        foreign.mkdir()
+        scope.parent.mkdir(parents=True, exist_ok=True)
+        scope.symlink_to(foreign)
+        with self.assertRaises(SystemExit):
+            cli()
+        self.assertEqual(list(foreign.iterdir()), [])
+        child.assert_not_called()
+
+    def test_hpc_notebook_submit_refuses_redirected_artifacts(self):
+        workspace, scope, cli, child = self._notebook_submission()
+        other = workspace / "elsewhere"
+        other.mkdir()
+        (workspace / "artifacts").symlink_to(other)
+        with self.assertRaises(SystemExit):
+            cli("--run-id", "redirect")
+        self.assertFalse(scope.exists())
+        child.assert_not_called()
+
+    def test_hpc_notebook_submit_refuses_target_drift_after_intent(self):
+        workspace, scope, cli, child = self._notebook_submission()
+        sync = os.fsync
+
+        def change(fd):
+            if (scope / ".test.job/intent.json").exists():
+                write_yaml(workspace / "ssh-profiles.yaml", {"profiles": {"interactive-login": {"host": "another"}}})
+            sync(fd)
+
+        with mock.patch("os.fsync", side_effect=change):
+            code, output = cli("--run-id", "test", "--execute")
+        self.assertNotEqual(code, 0)
+        self.assertIn("scheduler", output)
+        child.assert_not_called()
+
+    def test_hpc_notebook_submit_disambiguates_a_workspace_source_with_spaces(self):
+        workspace, scope, cli, child = self._notebook_submission()
+        name = "my study.ipynb"
+        (workspace / name).write_text("{}")
+        (workspace / "project" / scope.name / name).write_text("other")
+        code, _ = cli("--notebook", str(workspace / name), "--output-notebook", "my result.ipynb")
+        self.assertEqual(code, 0)
+        script = (scope / "preview/submit.sbatch").read_text()
+        self.assertIn("'/work/my study.ipynb' --output 'my result.ipynb'", script)
+        child.assert_not_called()
+
+    def test_hpc_notebook_submit_refuses_existing_file_or_link_even_for_preview(self):
+        workspace, scope, cli, child = self._notebook_submission()
+        root = scope / "preview"
+        root.mkdir(parents=True)
+        script = root / "submit.sbatch"
+        foreign = workspace / "other"
+        for case in ("linked", "hardlinked", "regular"):
+            foreign.write_text("original")
+            if case == "linked":
+                script.symlink_to(foreign)
+            elif case == "hardlinked":
+                script.hardlink_to(foreign)
+            else:
+                script.write_text("original")
+            with self.subTest(case=case):
+                with self.assertRaises(SystemExit):
+                    cli()
+                self.assertEqual(script.read_text(), "original")
+                self.assertEqual(foreign.read_text(), "original")
+            script.unlink()
+        child.assert_not_called()
+
+    def test_hpc_notebook_submit_review_and_single_attempt(self):
+        workspace, scope, cli, child = self._notebook_submission()
+        for name, stdout, code in (("ok", "517;site\n", 0), ("lost", "not a job", 0), ("failed", "517", 7)):
+            args = ("--run-id", name, "--notebook", "notebooks/my study.ipynb")
+            self.assertEqual(cli(*args)[0], 0)
+            root = scope / name
+            script = (root / "submit.sbatch").read_bytes()
+            planned = (root / "status.yaml").read_bytes()
+            with self.assertRaises(SystemExit):
+                cli(*args, "--cpus", "8", "--execute")
+            child.assert_not_called()
+            def dispatch(argv, **kwargs):
+                self.assertEqual(kwargs["input"], script)
+                self.assertTrue((scope / f".{name}.job/intent.json").is_file())
+                with self.assertRaises(SystemExit):
+                    cli(*args, "--execute")
+                return subprocess.CompletedProcess(argv, code, stdout.encode(), b"")
+            child.side_effect = dispatch
+            exit_code, output = cli(*args, "--execute")
+            self.assertEqual(exit_code, 0 if name == "ok" else code or 1)
+            self.assertIn("site" if name == "ok" else "scheduler", output)
+            (root / "status.yaml").write_bytes(planned)
+            with self.assertRaises(SystemExit):
+                cli(*args, "--execute")
+            child.assert_called_once()
+            child.reset_mock()
+
+    def test_hpc_notebook_submit_preserves_literal_source_and_rejects_bad_template(self):
+        workspace, scope, cli, child = self._notebook_submission()
+        name = "foo{{ optional_directives }}/analysis.ipynb"
+        cli("--run-id", "literal", "--notebook", name)
+        self.assertIn(name, (scope / "literal/submit.sbatch").read_text())
+        (workspace / "ops/slurm/job_templates/sbatch.job.sh").write_text("# {{ command }}")
+        with self.assertRaisesRegex(SystemExit, "template"):
+            cli("--run-id", "comment", "--execute")
+        child.assert_not_called()
+
+    def test_hpc_notebook_submit_streams_script_over_ssh_and_reports_job_id(self):
+        _, scope, cli, child = self._notebook_submission()
+        child.side_effect = lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, b"424242;site\n", b"")
+        code, output = cli("--run-id", "direct", "--execute", "--output-notebook", "résultat.ipynb")
+        self.assertEqual(code, 0)
+        child.assert_called_once()
+        argv = child.call_args.args[0]
+        self.assertEqual(argv[0], "ssh")
+        self.assertIn("alice@cluster.example", argv)
+        remote = "/results/notebook-runs/project-demo-notebook/direct"
+        script = child.call_args.kwargs["input"]
+        self.assertEqual(argv[-1], (
+            f"mkdir -p /results/notebook-runs/project-demo-notebook && mkdir {remote} && cd {remote} "
+            f'&& set -C && cat > submit.sbatch && test "$(wc -c < submit.sbatch)" -eq {len(script)} '
+            "&& sbatch --parsable submit.sbatch"
+        ))
+        self.assertTrue(child.call_args.kwargs["capture_output"])
+        self.assertTrue(script.startswith(b"#!"))
+        self.assertIn(b"#SBATCH --job-name=rp-notebook-project-demo-notebook", script)
+        self.assertIn(b"source .venv/bin/activate", script)
+        self.assertEqual(script, (scope / "direct/submit.sbatch").read_bytes())
         self.assertIn("Job id: 424242", output)
-        self.assertIn(
-            f"Local run directory: {(artifact_root / 'notebook-runs' / 'project-demo-notebook' / '20260322T120000Z').resolve()}",
-            output,
+        self.assertIn("Cluster: site", output)
+        self.assertIn(f"Local run directory: {scope / 'direct'}", output)
+        self.assertIn(f"Remote run directory: {remote}", output)
+        self.assertIn(f"Expected executed notebook path: {remote}/résultat.ipynb", output)
+
+    def test_hpc_notebook_submit_rechecks_review_and_controls(self):
+        for case in ("relative", "inspection", "role", "host", "claim", "status", "script", "link", "source"):
+            with self.subTest(case=case):
+                workspace, scope, cli, child = self._notebook_submission()
+                root = scope / "preview"
+                source = workspace / "project" / scope.name / "notebooks/notebook_analysis.ipynb"
+                source.write_text("{}")
+                extra = ["--dry-run"] if case == "inspection" else []
+                code, output = cli(*extra, absolute=case != "relative")
+                self.assertEqual(code, 0)
+                self.assertIn("Run id: preview", output)
+                if case in ("relative", "inspection"):
+                    self.assertIn("Inspection only", output)
+                if case == "claim":
+                    (scope / ".preview.claim").mkdir()
+                if case == "host":
+                    write_yaml(workspace / "ssh-profiles.yaml", {"profiles": {"interactive-login": {"host": "other"}}})
+                if case == "status":
+                    write_yaml(root / "status.yaml", {"state": "submitted", "job_id": "8"})
+                if case == "script":
+                    (root / "submit.sbatch").write_text("different")
+                if case == "link":
+                    (workspace / "other").hardlink_to(root / "submit.sbatch")
+                if case == "source":
+                    source.write_text("changed")
+                extra = ["--role", "robot"] if case == "role" else []
+                with self.assertRaises(SystemExit):
+                    cli("--run-id", "preview", "--execute", *extra, absolute=case != "relative")
+                child.assert_not_called()
+
+    def test_hpc_notebook_submit_retains_attempt_after_bad_receipts_or_interrupts(self):
+        _, scope, cli, child = self._notebook_submission()
+        for name, result in (("lost", OSError("lost")), ("interrupt", KeyboardInterrupt()),
+                             ("mismatch", subprocess.CompletedProcess(["wrong"], 0, b"517", b""))):
+            with self.subTest(name=name):
+                child.reset_mock()
+                child.side_effect = [result]
+                args = ("--run-id", name, "--execute")
+                code, output = cli(*args)
+                self.assertNotEqual(code, 0)
+                self.assertIn("scheduler", output)
+                self.assertTrue((scope / f".{name}.job/intent.json").is_file())
+                with self.assertRaises(SystemExit):
+                    cli(*args)
+                child.assert_called_once()
+
+
+    def _path_probe_fixture(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("subprocess.run", side_effect=AssertionError))
+        self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
+        self._write_overlay_workspace(root)
+        context = {"workspace_root": root, "slice": "tabular", "remote_dataset_root": "/A"}
+        self.enterContext(mock.patch("research_platform.core.cli._hpc_batch_context", return_value=context))
+        probe = self.enterContext(mock.patch("research_platform.core.cli.verify_remote_paths"))
+
+        def verify():
+            return self._run_cli(
+                ["hpc", "verify", "data", "--project", "project-demo-notebook"],
+                workspace_root=root, artifact_root=root / "output",
+            )
+        return verify, context, probe
+
+    def test_path_probe_refuses_malformed_reports(self):
+        verify, _, probe = self._path_probe_fixture()
+        present = {"path": "/A", "exists": True}
+        valid = {"paths": [present], "returncode": 0}
+        for report in (None, {}, {"paths": [present]}, valid | {"ok": False}, valid | {"ok": 1},
+                       valid | {"connection": "invalid"},
+                       valid | {"returncode": False}, valid | {"returncode": 0.0}, valid | {"returncode": "0"},
+                       valid | {"paths": []}, valid | {"paths": [present, present]},
+                       valid | {"paths": [present, {"path": "/B", "exists": True}]},
+                       valid | {"paths": [{"path": "/A", "exists": "false"}]}, valid | {"paths": [None]}):
+            probe.return_value = report
+            with self.subTest(report=report), self.assertRaisesRegex(SystemExit, "verification"):
+                verify()
+
+    def test_path_probe_rejects_invalid_root_before_ssh_and_allows_empty_adapterless_project(self):
+        verify, context, probe = self._path_probe_fixture()
+        for value in (" /A", "/A ", "/A\nB", "/A/../B", 12):
+            context["remote_dataset_root"] = value
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                verify()
+        context.clear()
+        code, output = verify()
+        self.assertEqual(code, 0)
+        self.assertIn("not configured", output)
+        self.assertIn("Rows checked: 0", output)
+        probe.assert_not_called()
+
+    def test_path_probe_reports_both_roles_for_one_shared_root(self):
+        verify, context, probe = self._path_probe_fixture()
+        context["remote_input_derivative_root"] = "/A"
+        context["data_roots"] = [{"label": "raw-dataset-root", "remote_root": "/A"}]
+        for code, status in ((0, "present"), (1, "missing"), (255, "not checked")):
+            with self.subTest(status=status):
+                probe.reset_mock()
+                probe.return_value = {
+                    "returncode": 255 if code == 255 else 0,
+                    "paths": [] if code == 255 else [{"path": "/A", "exists": code == 0}],
+                }
+                exit_code, output = verify()
+                self.assertEqual(exit_code, code)
+                probe.assert_called_once()
+                self.assertEqual(probe.call_args.kwargs["paths"], ["/A"])
+                self.assertIn(f"Remote dataset root: {status} (/A)", output)
+                self.assertIn(f"Remote derivative root: {status} (/A)", output)
+                self.assertEqual(output.splitlines().count("- /A"), int(code == 1))
+
+    def test_path_probe_distinguishes_missing_transport_and_incomplete_results(self):
+        verify, context, probe = self._path_probe_fixture()
+        context["remote_input_derivative_root"] = "/B"
+        rows = [{"path": "/B", "exists": False}, {"path": "/A", "exists": True}]
+        probe.return_value = {"paths": rows, "returncode": 0, "ok": False}
+        code, output = verify()
+        self.assertEqual(code, 1)
+        self.assertIn("Remote derivative root: missing (/B)", output)
+        probe.return_value = {"paths": rows, "returncode": 255, "stdout": "present\t/A"}
+        code, output = verify()
+        self.assertEqual(code, 255)
+        self.assertIn("Transport failure", output)
+        self.assertIn("Remote derivative root: not checked (/B)", output)
+        self.assertNotIn("Missing paths", output)
+        self.assertNotIn("present", output.split("Transport failure")[-1])
+        probe.side_effect = OSError("connection failed")
+        with self.assertRaisesRegex(SystemExit, "SSH"):
+            verify()
+
+    def test_path_probe_checks_literal_adapter_paths_before_connection(self):
+        verify, context, probe = self._path_probe_fixture()
+        adapter = mock.Mock(spec=["expected_remote_input_files", "expected_remote_auxiliary_files"])
+        context.update(slice="bids", tool_adapter=adapter, input_derivative_root=context["workspace_root"],
+                       remote_input_derivative_root="/B", preprocessing={})
+        rows = [{"subject_id": "001"}]
+        with mock.patch("research_platform.core.cli._resolve_hpc_data_verification_rows", return_value=(rows, "test", "")):
+            for paths, auxiliary in (([" /p"], []), (["/p "], []), ("/p", []), ([None], []),
+                                     (["/p"], ["/q\t"]), (["/p"], "/q"), (["/p"], [None])):
+                adapter.expected_remote_input_files.return_value = paths
+                adapter.expected_remote_auxiliary_files.return_value = auxiliary
+                with self.subTest(paths=paths, auxiliary=auxiliary), self.assertRaises(SystemExit):
+                    verify()
+            probe.assert_not_called()
+            adapter.expected_remote_input_files.return_value = [Path("/remote/é x"), "/remote/é x"]
+            adapter.expected_remote_auxiliary_files.return_value = ["/remote//extra"]
+            probe.side_effect = lambda **kwargs: {
+                "paths": [{"path": path, "exists": True} for path in reversed(kwargs["paths"])], "returncode": 0,
+            }
+            self.assertEqual(verify()[0], 0)
+            self.assertEqual(probe.call_args.kwargs["paths"], ["/A", "/B", "/remote/é x", "/remote//extra"])
+
+    def _path_probe_reply(self, *, stdout, returncode=0, stderr="", wrong_command=False):
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("research_platform.core.cli._load_default_hpc_settings"))
+        self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError))
+
+        def reply(command, **_):
+            args = command.copy()
+            if wrong_command:
+                args[-1] = "different probe"
+            return subprocess.CompletedProcess(args, returncode, stdout, stderr)
+
+        return mock.patch("research_platform.hpc.remote.subprocess.run", side_effect=reply)
+
+    def test_hpc_verify_data_rejects_present_reply_for_a_different_command(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self._write_overlay_workspace(
+            root, hpc_data_roots=[{"local_path": "datasets/example", "remote_root": "/remote/example"}],
         )
-        self.assertIn(
-            "Remote run directory: remote/workspace/artifacts/notebook-runs/project-demo-notebook/20260322T120000Z",
-            output,
-        )
-        self.assertIn(
-            "Expected executed notebook path: remote/workspace/artifacts/notebook-runs/project-demo-notebook/20260322T120000Z/notebook_analysis.executed.ipynb",
-            output,
-        )
+        config = self._write_ssh_config(root)
+        with self._path_probe_reply(stdout="present\t/remote/example\n", wrong_command=True) as run:
+            message = self._run_cli_system_exit(
+                ["hpc", "verify", "data", "--project", "project-demo-notebook",
+                 "--profile", "interactive-login", "--config", str(config)],
+                workspace_root=root, artifact_root=root / "artifacts",
+            )
+        run.assert_called_once()
+        self.assertIn("/remote/example", run.call_args.args[0][-1])
+        self.assertIn("issued SSH command", message)
 
     def test_hpc_verify_data_reports_present_remote_roots_and_row_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -4853,17 +5471,13 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 "/remote/studies/project-external-bids/derivatives/deepprep-bold/"
                 "sub-002/ses-01/func/sub-002_ses-01_task-memory_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"
             )
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
+            with self._path_probe_reply(
                 stdout=(
                     "present\t/remote/studies/project-external-bids\n"
                     "present\t/remote/studies/project-external-bids/derivatives/deepprep-bold\n"
                     f"present\t{remote_file}\n"
                 ),
-                stderr="",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed) as remote_run_mock:
+            ) as remote_run_mock:
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -4894,6 +5508,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         )
         self.assertIn("Rows checked: 1", output)
         self.assertIn("Rows with all expected remote files present: 1", output)
+        self.assertIn("Row-level verification: derivative paths only. Raw BOLD availability is unchecked", output)
         self.assertIn("Row source: batch manifest", output)
         self.assertIn("SSH profile: cli-profile (robot)", output)
         self.assertIn(f"SSH config: {ssh_config.resolve()}", output)
@@ -4912,13 +5527,9 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 ],
             )
             ssh_config = self._write_ssh_config(workspace_root)
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
+            with self._path_probe_reply(
                 stdout="present\t/remote/private-data\n",
-                stderr="",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed):
+            ):
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -4957,13 +5568,9 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 include_canonical_fields=False,
             )
             ssh_config = self._write_ssh_config(workspace_root)
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
+            with self._path_probe_reply(
                 stdout="present\t/remote/tabular-inputs\n",
-                stderr="",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed):
+            ):
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -5025,17 +5632,13 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 "/remote/studies/project-external-bids/derivatives/deepprep-bold/"
                 "sub-002/ses-01/func/sub-002_ses-01_task-memory_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"
             )
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
+            with self._path_probe_reply(
                 stdout=(
                     "present\t/remote/studies/project-external-bids\n"
                     "present\t/remote/studies/project-external-bids/derivatives/deepprep-bold\n"
                     f"missing\t{remote_file}\n"
                 ),
-                stderr="",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed):
+            ):
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -5086,13 +5689,11 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 encoding="utf-8",
             )
             ssh_config = self._write_ssh_config(workspace_root)
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
+            with self._path_probe_reply(
                 returncode=255,
                 stdout="",
                 stderr="ssh: connect to host cluster.example port 22: Operation timed out\n",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed):
+            ):
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -5149,17 +5750,13 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 "/remote/studies/project-external-bids/derivatives/deepprep-bold/"
                 "sub-004/ses-01/func/sub-004_ses-01_task-rest_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"
             )
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
+            with self._path_probe_reply(
                 stdout=(
                     "present\t/remote/studies/project-external-bids\n"
                     "present\t/remote/studies/project-external-bids/derivatives/deepprep-bold\n"
                     f"present\t{remote_file}\n"
                 ),
-                stderr="",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed):
+            ):
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -5210,17 +5807,13 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 "/remote/studies/project-external-bids/derivatives/deepprep-bold/"
                 "sub-004/ses-01/func/sub-004_ses-01_task-rest_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"
             )
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
+            with self._path_probe_reply(
                 stdout=(
                     "present\t/remote/studies/project-external-bids\n"
                     "present\t/remote/studies/project-external-bids/derivatives/deepprep-bold\n"
                     f"present\t{remote_file}\n"
                 ),
-                stderr="",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed):
+            ):
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -5267,16 +5860,12 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 encoding="utf-8",
             )
             ssh_config = self._write_ssh_config(workspace_root)
-            completed = subprocess.CompletedProcess(
-                args=["ssh"],
-                returncode=0,
+            with self._path_probe_reply(
                 stdout=(
                     "present\t/remote/studies/project-external-bids\n"
                     "present\t/remote/studies/project-external-bids/derivatives/deepprep-bold\n"
                 ),
-                stderr="",
-            )
-            with mock.patch("research_platform.hpc.remote.subprocess.run", return_value=completed):
+            ):
                 exit_code, output = self._run_cli(
                     [
                         "hpc",
@@ -5334,7 +5923,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 "subject_id\tsession_id\ttask_id\trun_id\nsub-001\tses-01\ttask-rest\trun-01\n",
                 encoding="utf-8",
             )
-            fake_adapter = mock.Mock()
+            fake_adapter = mock.Mock(spec=["expected_remote_input_files"])
             fake_adapter.expected_remote_input_files.return_value = ["/remote/custom/sentinel-input.nii.gz"]
             context = {
                 "project_root": project_root,
@@ -5356,13 +5945,176 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
         self.assertEqual(plan["rows"][0]["expected_paths"], ["/remote/custom/sentinel-input.nii.gz"])
         fake_adapter.expected_remote_input_files.assert_called_once()
 
+    def _selected_fixture(self):
+        from research_platform.neuro.deepprep.adapter import DeepPrepAdapter
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        batch = root / "manifests/batches/test.tsv"
+        batch.parent.mkdir(parents=True)
+        batch.write_text("subject_id\tsession_id\ttask_id\trun_id\n001\t\t\t\n")
+        data = root / "local data"
+        subject = data / "sub-001"
+        (subject / "anat").mkdir(parents=True)
+        (data / "participants.tsv").touch()
+        (subject / "anat/sub-001_T1w.nii.gz").touch()
+        context = {
+            "project_root": root, "slice": "bids", "tool_adapter": DeepPrepAdapter(),
+            "input_derivative_root": data, "remote_input_derivative_root": "/remote data",
+            "preprocessing": {"default_batch": "test", "tool_options": {"anat_only": True}}, "data_roots": [],
+        }
+        def plan():
+            return _build_selected_data_sync_plan(project_name="test", project_context=context, batch_name="test")
+
+        return data, context, plan
+
+    def test_selected_sync_and_verify_reject_mismatched_fieldmaps_and_linked_participant_table(self):
+        data, context, plan = self._selected_fixture()
+        context["preprocessing"]["tool_options"] = {"bold_only": True, "bold_task_type": "x"}
+        subject = data / "sub-001"
+        (subject / "func").mkdir()
+        (subject / "func/sub-001_task-x_bold.nii.gz").touch()
+        fmap = subject / "fmap"
+        fmap.mkdir()
+        (fmap / "notes.txt").touch()
+        image = fmap / "sub-001_dir-AP_epi.nii.gz"
+        image.touch()
+
+        def verify():
+            return _build_hpc_data_verification_plan(
+                project_name="test", project_context=context, batch_name="test", selectors={},
+            )["paths"]
+
+        for paths in ({entry["destination"] for entry in plan()["entries"]}, verify()):
+            self.assertIn("/remote data/sub-001/fmap/" + image.name, paths)
+            self.assertIn("/remote data/participants.tsv", paths)
+            self.assertNotIn("/remote data/sub-001/fmap/notes.txt", paths)
+        mismatch = fmap / "sub-002_dir-AP_epi.nii.gz"
+        mismatch.touch()
+        for route in (plan, verify):
+            with self.assertRaisesRegex(ValueError, mismatch.name):
+                route()
+        mismatch.unlink()
+        (data / "participants.tsv").unlink()
+        (data / "participants.tsv").symlink_to(data / "missing")
+        for route in (plan, verify):
+            with self.assertRaisesRegex(ValueError, "participants.tsv"):
+                route()
+
+    def test_selected_data_sync_and_verify_include_inherited_anatomical_json(self):
+        data, context, plan = self._selected_fixture()
+        (data / "T1w.json").touch()
+        (data / "sub-002_T1w.json").touch()
+        selected = {entry["destination"] for entry in plan()["entries"]}
+        verified = _build_hpc_data_verification_plan(
+            project_name="test", project_context=context, batch_name="test", selectors={},
+        )["paths"]
+        for paths in (selected, verified):
+            self.assertIn("/remote data/T1w.json", paths)
+            self.assertNotIn("/remote data/sub-002_T1w.json", paths)
+
+    def test_selected_data_sync_plan_requires_exact_source_and_respects_disabled_roots(self):
+        data, context, plan = self._selected_fixture()
+        subject = data / "sub-001"
+        for spec in ({"sync_enabled": False}, {"remote_root": "/remote data/other"}):
+            context["data_roots"] = [{"label": "nested", "path": subject, **spec}]
+            selected = plan()
+            self.assertEqual([entry["source"] for entry in selected["entries"]], [str(data / "participants.tsv")])
+            self.assertIn("sub-001_T1w.nii.gz", str(selected["omissions"]))
+        context["data_roots"] = [{"label": "base", "path": data, "sync_enabled": False}]
+        with self.assertRaisesRegex(SystemExit, "disabled"):
+            plan()
+        context["data_roots"] = []
+        context["remote_input_derivative_root"] = "/remote/../invalid"
+        with self.assertRaisesRegex(ValueError, "remote"):
+            plan()
+        context["remote_input_derivative_root"] = "/remote data"
+        fake = mock.Mock()
+        fake.expected_remote_input_files.return_value = ["/remote data/participants.tsv"]
+        context["tool_adapter"] = fake
+        with self.assertRaisesRegex(ValueError, "exact"):
+            plan()
+
+    def test_selected_data_sync_plan_refuses_adapter_pairs_under_redirected_subtree(self):
+        data, context, plan = self._selected_fixture()
+        subject = data / "sub-001"
+        context["data_roots"] = [{"label": "nested", "path": subject, "remote_root": "/other"}]
+        original = context["tool_adapter"]
+        paths = _build_hpc_data_verification_plan(
+            project_name="test", project_context=context, batch_name="test", selectors={},
+        )["paths"]
+        with self.subTest(adapter="native"):
+            self.assertIn("/remote data/sub-001/anat/sub-001_T1w.nii.gz", paths)
+            self.assertNotIn("/other/anat/sub-001_T1w.nii.gz", paths)
+
+        class Custom:
+            def expected_remote_input_pairs(self, **kwargs):
+                return original.expected_remote_input_pairs(**{**kwargs, "context": {"preprocessing": context["preprocessing"]}})
+
+        context["tool_adapter"] = Custom()
+        selected = plan()
+        self.assertEqual([entry["source"] for entry in selected["entries"]], [str(data / "participants.tsv")])
+        self.assertIn("/remote data/sub-001/anat/sub-001_T1w.nii.gz", str(selected["omissions"]))
+
+    def test_selected_data_sync_plan_checks_source_when_rendering_and_before_transfer(self):
+        from research_platform.core.cli import _build_sync_plan_actions, _transfer_sync_entries
+
+        data, _, plan = self._selected_fixture()
+        selected = plan()
+        src = data / "participants.tsv"
+        target = data / "other"
+        target.touch()
+        def replace(command, **kwargs):
+            src.unlink()
+            src.symlink_to(target)
+            return subprocess.CompletedProcess(command, 0)
+
+        with mock.patch("research_platform.core.cli.build_ssh_command", return_value=["mkdir"]), mock.patch(
+            "research_platform.core.cli._build_profile_push_command", return_value=["push"]
+        ):
+            def render():
+                return _build_sync_plan_actions(
+                    plan=selected, workspace_root=data.parent, remote_workspace_root="/workspace",
+                    profile=None, mode="login", dry_run=True,
+                )
+
+            actions = render()
+            with mock.patch("subprocess.run", side_effect=replace) as child:
+                with redirect_stdout(io.StringIO()):
+                    self.assertNotEqual(_transfer_sync_entries(actions), 0)
+                self.assertEqual(child.call_count, 1)
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                render()
+
+    def test_selected_data_sync_plan_reports_partial_child_failures(self):
+        from research_platform.core.cli import _transfer_sync_entries
+
+        actions = [
+            {"mkdir_command": ["mkdir", name], "rsync_command": ["push", name], "destination_path": name}
+            for name in ("first", "second", "last")
+        ]
+        successes = [subprocess.CompletedProcess([op, name], 0) for name in ("first", "second") for op in ("mkdir", "push")]
+        for operation, offset in (("mkdir", 2), ("rsync", 3)):
+            for failure in (subprocess.CompletedProcess(successes[offset].args, 23), OSError(), None,
+                            subprocess.CompletedProcess(successes[offset].args, False), subprocess.CompletedProcess([], 0)):
+                with self.subTest(operation=operation, failure=failure), mock.patch(
+                    "subprocess.run", side_effect=successes[:offset] + [failure],
+                ) as child, redirect_stdout(io.StringIO()) as output:
+                    code = _transfer_sync_entries(actions)
+                    self.assertEqual(code, 23 if getattr(failure, "returncode", None) == 23 else 1)
+                    self.assertEqual(child.call_count, offset + 1)
+                    self.assertIn(operation, output.getvalue())
+                    self.assertIn("second", output.getvalue())
+                    self.assertIn("1 earlier", output.getvalue())
+                    self.assertIn("1 unattempted", output.getvalue())
+
+
     def test_selected_data_sync_plan_skips_directory_markers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             project_root = Path(tmp_dir) / "project"
             batch_path = project_root / "manifests" / "batches" / "default.tsv"
             batch_path.parent.mkdir(parents=True, exist_ok=True)
             batch_path.write_text(
-                "subject_id\tsession_id\ttask_id\trun_id\nsub-001\tses-01\ttask-rest\trun-01\n",
+                "subject_id\tsession_id\ttask_id\trun_id\nsub-001\t\t\t\n",
                 encoding="utf-8",
             )
             bids_root = Path(tmp_dir) / "bids"
@@ -5370,18 +6122,14 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
             file_path = subject_dir / "ses-01" / "anat" / "sub-001_ses-01_T1w.nii.gz"
             file_path.parent.mkdir(parents=True, exist_ok=True)
             file_path.write_text("", encoding="utf-8")
-            fake_adapter = mock.Mock()
-            fake_adapter.expected_remote_input_files.return_value = [
-                "/remote/bids/sub-001",
-                "/remote/bids/sub-001/ses-01/anat/sub-001_ses-01_T1w.nii.gz",
-            ]
+            from research_platform.neuro.deepprep.adapter import DeepPrepAdapter
             context = {
                 "project_root": project_root,
                 "slice": "bids",
-                "tool_adapter": fake_adapter,
+                "tool_adapter": DeepPrepAdapter(),
                 "input_derivative_root": bids_root,
                 "remote_input_derivative_root": "/remote/bids",
-                "preprocessing": {"default_batch": "default"},
+                "preprocessing": {"default_batch": "default", "tool_options": {"anat_only": True}},
                 "data_roots": [],
             }
 
@@ -5450,7 +6198,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            fake_adapter = mock.Mock()
+            fake_adapter = mock.Mock(spec=["expected_remote_input_files"])
             fake_adapter.expected_remote_input_files.side_effect = lambda **kwargs: [
                 f"/remote/custom/{kwargs['row']['subject_id']}.nii.gz"
             ]
@@ -5483,7 +6231,7 @@ class ProjectAwareHpcCliTests(unittest.TestCase):
                 "subject_id\tsession_id\ttask_id\trun_id\nsub-001\tses-01\ttask-rest\trun-01\n",
                 encoding="utf-8",
             )
-            fake_adapter = mock.Mock()
+            fake_adapter = mock.Mock(spec=["expected_remote_input_files"])
             fake_adapter.expected_remote_input_files.return_value = [
                 "/remote/analysis/events/sub-001/ses-01/func/sub-001_ses-01_task-rest_run-01_desc-condition_a_events.txt"
             ]

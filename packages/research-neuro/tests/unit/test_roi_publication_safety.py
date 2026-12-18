@@ -409,6 +409,208 @@ def test_table_publication_converts_inputs_and_excludes_private_runtime_columns(
     _assert_no_publication_temporary_paths(root)
 
 
+def _publish_tables(context, tables, actions=None):
+    return publish_loso_featquery_extraction_result(
+        _extraction_document(existing_output="replace"), roi_set_document=None,
+        actions=actions or _extraction_actions(tables), tables=tables, context=context,
+    )
+
+
+@pytest.mark.parametrize("alias", ["table", "case", "hardlink", "mask", "report"])
+def test_table_publication_cannot_replace_inputs(tmp_path, alias):
+    context, paths = _context(tmp_path)
+    tables = _write_extraction_tables(paths)
+    root = _publication_root(paths)
+    result = _publish_tables(context, tables)
+    dest = next(path for path in result.paths if path.name.endswith("Featquery_roistats.tsv"))
+    actions = _extraction_actions(tables)
+    if alias == "hardlink":
+        (tmp_path / "other").hardlink_to(dest)
+    elif alias in {"table", "case"}:
+        source = dest if alias == "table" else dest.with_name(dest.name.lower())
+        source.write_bytes(tables[0].read_bytes())
+        tables = (source, tables[1])
+        actions = _extraction_actions(tables)
+    elif alias == "mask":
+        actions[0].mask_path = dest
+    else:
+        actions[0].metadata["report_path"] = dest
+    before = _tree_bytes(root)
+    with pytest.raises(RoiPublicationError) as error:
+        _publish_tables(context, tables, actions)
+    assert str(tmp_path) not in str(error.value)
+    assert _tree_bytes(root) == before
+
+
+@pytest.mark.parametrize("bad", ["id\tid\n1\t2\n", "id\t \n1\t2\n", "id\tx\n1\n", 'id\n"bad\n'])
+def test_table_publication_rejects_malformed_source(tmp_path, bad):
+    context, paths = _context(tmp_path)
+    tables = _write_extraction_tables(paths)
+    tables[1].write_text(bad)
+    with pytest.raises(RoiPublicationError):
+        _publish_tables(context, tables)
+    assert not _publication_root(paths).exists()
+
+
+@pytest.mark.parametrize("extension,delimiter", [(".tsv", "\t"), (".csv", ",")])
+@pytest.mark.parametrize("change", ["empty", "value", "extra", "header"])
+def test_table_publication_checks_complete_stream(tmp_path, monkeypatch, extension, delimiter, change):
+    context, paths = _context(tmp_path)
+    tables = tuple(path.with_suffix(extension) for path in _write_extraction_tables(paths))
+    rows = [["id", "note", "value"], ["001", 'β,\t"ok"\nnext\rlast', "1.2345678901234567"]]
+    for path in tables:
+        with path.open("w", newline="") as handle:
+            csv.writer(handle, delimiter=delimiter).writerows(rows)
+    result = _publish_tables(context, tables)
+    root = _publication_root(paths)
+    for path in result.paths:
+        if path.suffix == extension:
+            with path.open(newline="") as handle:
+                assert list(csv.reader(handle, delimiter=delimiter)) == rows
+    before = _tree_bytes(root)
+    original = roi_publication._render_publication_file
+
+    def substitute(entry, **kwargs):
+        rendered = original(entry, **kwargs)
+        if entry.table_source == tables[1]:
+            staged = kwargs["candidate_root"] / entry.destination.relative_to(root)
+            data = staged.read_bytes()
+            staged.write_bytes({"empty": b"", "value": data.replace(b"001", b"003"),
+                                "extra": data + data, "header": data.replace(b"note", b"id")}[change])
+        return rendered
+
+    monkeypatch.setattr(roi_publication, "_render_publication_file", substitute)
+    with pytest.raises(RoiPublicationError):
+        _publish_tables(context, tables)
+    assert _tree_bytes(root) == before
+    _assert_no_publication_temporary_paths(root)
+
+
+def test_table_publication_filters_private_headers_and_rejects_mixed_entities(tmp_path):
+    context, paths = _context(tmp_path)
+    tables = _write_extraction_tables(paths)
+    tables[0].write_text("\ufeffFeatquery_Command\tid\nSENSITIVE_TOKEN\t001\n", encoding="utf-8")
+    result = _publish_tables(context, tables)
+    assert all(b"SENSITIVE_TOKEN" not in path.read_bytes() for path in result.paths)
+    actions = _extraction_actions(tables)
+    extra = _extraction_actions(tables)[0]
+    extra.metadata["model"] = "Different"
+    with pytest.raises(RoiPublicationError):
+        _publish_tables(context, tables, (*actions, extra))
+
+
+def test_table_contrast_identity_matches_dataset_and_requires_one_cope(tmp_path):
+    context, paths = _context(tmp_path)
+    tables = _write_extraction_tables(paths)
+    document = _extraction_document(existing_output="replace")
+    document["extraction_set"]["targets"][0]["contrasts"] = [
+        {"id": "ToyContrast", "cope": 1, "alias": "Explicit"},
+    ]
+    actions = _extraction_actions(tables)
+    extra = _extraction_actions(tables)[0]
+
+    def publish():
+        return publish_loso_featquery_extraction_result(
+            document, actions=(*actions, extra), tables=tables, roi_set_document=None, context=context,
+        )
+
+    result = publish()
+    for path in result.paths:
+        if path.suffix == ".tsv":
+            sidecar = json.loads(path.with_suffix(".json").read_text())
+            assert sidecar["Contrasts"] == [{"ContrastName": "ToyContrast", "ContrastAlias": "Explicit", "FSLCOPE": 1}]
+    extra.metadata["cope"] = "2"
+    with pytest.raises(RoiPublicationError, match="COPE"):
+        publish()
+    extra.metadata["cope"] = "1"
+    document["extraction_set"]["targets"][0]["contrasts"].append(
+        {"id": "ToyContrast", "cope": 1, "alias": "Different"}
+    )
+    with pytest.raises(RoiPublicationError, match="alias"):
+        publish()
+    document["extraction_set"]["targets"][0]["contrasts"] = []
+    with pytest.raises(RoiPublicationError, match="nonempty"):
+        publish()
+
+
+@pytest.mark.parametrize("source, cope", [
+    ("ToyContrast", "1"), ("Other", "2"), (None, "2"), ("ToyContrast", None), ("ToyContrast", "02"),
+])
+def test_publication_checks_action_before_assigning_the_declared_alias(tmp_path, source, cope):
+    context, paths = _context(tmp_path)
+    tables = _write_extraction_tables(paths)
+    document = _extraction_document()
+    document["extraction_set"]["targets"][0]["contrasts"] = [
+        {"id": "ToyContrast", "cope": 2, "alias": "OppositeSign"},
+    ]
+    actions = _extraction_actions(tables)
+    for action in actions:
+        action.target_name = "ToyValues"
+        action.metadata.update(source_contrast=source, cope=cope)
+    with pytest.raises(RoiPublicationError, match="contrast|COPE"):
+        publish_loso_featquery_extraction_result(
+            document, actions=actions, tables=tables, roi_set_document=None, context=context,
+        )
+    assert not _publication_root(paths).exists()
+
+
+def test_publication_binds_each_selector_to_its_target(tmp_path):
+    context, paths = _context(tmp_path)
+    tables = _write_extraction_tables(paths)
+    document = _extraction_document()
+    extraction = document["extraction_set"]
+    extraction["contrasts"] = [{"id": "ToyContrast", "cope": 2, "alias": "Other"}]
+    extraction["targets"].append({
+        "name": "Selected", "backend": "fsl_featquery",
+        "source_contrasts": [{"id": "ToyContrast", "cope": 1, "alias": "Matched"}],
+    })
+    actions = _extraction_actions(tables)
+
+    def publish():
+        return publish_loso_featquery_extraction_result(
+            document, actions=actions, tables=tables, roi_set_document=None, context=context,
+        )
+
+    for name in (None, "Unknown", "ToyValues"):
+        for action in actions:
+            action.target_name = name
+        with pytest.raises(RoiPublicationError):
+            publish()
+    for action in actions:
+        action.target_name = "Selected"
+    for malformed in (True, 1.1):
+        actions[0].metadata["cope"] = malformed
+        with pytest.raises(RoiPublicationError, match="COPE"):
+            publish()
+    actions[0].metadata["cope"] = 1
+    result = publish()
+    assert result.complete
+    for path in result.paths:
+        if path.suffix == ".tsv":
+            assert json.loads(path.with_suffix(".json").read_text())["Contrasts"] == [
+                {"ContrastName": "ToyContrast", "ContrastAlias": "Matched", "FSLCOPE": 1},
+            ]
+
+
+def test_values_and_qc_share_only_their_own_target_entities(tmp_path):
+    context, paths = _context(tmp_path)
+    first = _write_extraction_tables(paths)
+    second = (first[0].with_name("aFQC.tsv"), first[1].with_name("aFQC_qc.tsv"))
+    for source, target in zip(first, second):
+        target.write_bytes(source.read_bytes())
+    actions = _extraction_actions((first[0], second[0]))
+    actions[1].metadata.update(session_id="02", task_id="other", model="Second", direction="PA", source_contrast="B")
+    result = _publish_tables(context, (*first, *second), actions)
+    assert result.complete
+    for path in result.paths:
+        if path.suffix == ".tsv":
+            other = "ses-02" in path.name
+            assert ("task-other_dir-PA_desc-Second" if other else "task-exampletask_dir-AP_desc-ToyModel") in path.name
+            sidecar = json.loads(path.with_suffix(".json").read_text())
+            assert [item["ContrastName"] for item in sidecar["Contrasts"]] == ["B" if other else "ToyContrast"]
+            assert sidecar["Description"].startswith("QC/") == path.name.endswith("QC_roistats.tsv")
+
+
 def test_unmapped_source_fails_without_echo_or_partial_output(tmp_path: Path) -> None:
     context, paths = _context(tmp_path)
     unsafe_source = "/outside/local-only/group mask.nii.gz"
@@ -570,6 +772,48 @@ def test_publication_rejects_directory_at_file_destination_without_data_loss(tmp
     _assert_no_publication_temporary_paths(root)
 
 
+@pytest.mark.parametrize("kind", ["group", "case", "alias", "runtime", "hardlink"])
+def test_build_publication_preserves_sources_during_replace(tmp_path: Path, kind: str) -> None:
+    context, paths = _context(tmp_path)
+    document = _roi_document(existing_output="replace")
+    action = _build_action(paths)
+    root = _publication_root(paths)
+    publish_loso_roi_build_result(document, actions=[action], context=context)
+    mask = next((root / "masks").rglob("*.nii.gz"))
+    mask.write_bytes(b"protected")
+    source = mask
+    if kind == "runtime":
+        action.mask_path = mask
+    elif kind == "hardlink":
+        (tmp_path / "linked").hardlink_to(mask)
+    else:
+        if kind == "case":
+            source = mask.with_name(mask.name.lower())
+            source.write_bytes(b"protected")
+        elif kind == "alias":
+            source = root / "alias.nii.gz"
+            source.symlink_to(mask)
+        action.metadata["loso_group_job"]["group_mask_path"] = source
+    before = _tree_bytes(root)
+    with pytest.raises(RoiPublicationError, match="destination") as error:
+        publish_loso_roi_build_result(document, actions=[action], context=context)
+    assert str(tmp_path) not in str(error.value)
+    assert _tree_bytes(root) == before
+    _assert_no_publication_temporary_paths(root)
+
+
+def test_build_publication_rejects_linked_derivative_root(tmp_path: Path) -> None:
+    context, paths = _context(tmp_path)
+    root = _publication_root(paths)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(RoiPublicationError, match="symbolic link"):
+        publish_loso_roi_build_result(_roi_document(), actions=[_build_action(paths)], context=context)
+    assert not list(outside.iterdir())
+
+
 def test_published_maps_and_masks_are_independent_copies(tmp_path: Path) -> None:
     root, action = _publish_build(tmp_path)
     public_map = next((root / "maps").rglob("*.nii.gz"))
@@ -585,6 +829,46 @@ def test_published_maps_and_masks_are_independent_copies(tmp_path: Path) -> None
 
     assert public_map.read_bytes() == map_bytes
     assert public_mask.read_bytes() == mask_bytes
+
+
+@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("change", ["empty-map", "reversed-mask", "symlink", "hardlink", "json", "text"])
+def test_build_publication_checks_staged_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace: bool, change: str,
+) -> None:
+    context, paths = _context(tmp_path)
+    action = _build_action(paths)
+    root = _publication_root(paths)
+    if replace:
+        _write_text(root / "dataset_description.json", "prior content")
+    before = _tree_bytes(root)
+    original = roi_publication._render_publication_file
+
+    def substitute(entry, *, candidate_root, root, context):
+        digest = original(entry, candidate_root=candidate_root, root=root, context=context)
+        staged = candidate_root / entry.destination.relative_to(root)
+        if change == "empty-map" and entry.category == "map":
+            staged.write_bytes(b"")
+        elif change == "reversed-mask" and entry.category == "mask":
+            staged.write_bytes(staged.read_bytes()[::-1])
+        elif change in {"symlink", "hardlink"} and entry.category == "mask":
+            staged.unlink()
+            link = staged.symlink_to if change == "symlink" else staged.hardlink_to
+            link(entry.source)
+        elif change == "json" and entry.json_payload is not None:
+            staged.write_text('{"substituted": true}')
+        elif change == "text" and entry.text is not None:
+            staged.write_text("substituted")
+        return digest
+
+    monkeypatch.setattr(roi_publication, "_render_publication_file", substitute)
+    document = _roi_document(existing_output="replace" if replace else "fail")
+    with pytest.raises(RoiPublicationError) as error:
+        publish_loso_roi_build_result(document, actions=[action], context=context)
+    assert str(tmp_path) not in str(error.value)
+    assert _tree_bytes(root) == before
+    assert root.exists() == replace
+    _assert_no_publication_temporary_paths(root)
 
 
 def test_mid_render_failure_leaves_existing_sentinel_and_no_temporary_tree(

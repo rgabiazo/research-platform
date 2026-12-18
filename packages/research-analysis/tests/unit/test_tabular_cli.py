@@ -5,12 +5,14 @@ import json
 import math
 import os
 from pathlib import Path
+import statistics
 import subprocess
 import sys
 
 import pytest
 
-from research_platform.analysis._tabular import infer_numeric_feature_columns
+from research_platform.analysis._tabular import infer_numeric_feature_columns, read_rows
+from research_platform.analysis.splits import create_split_manifest, write_split_manifest
 
 
 ANALYSIS_PACKAGE_ROOT = Path(__file__).resolve().parents[2]
@@ -63,31 +65,21 @@ def _write_feature_contract_inputs(tmp_path: Path) -> tuple[Path, Path]:
     input_dir.mkdir()
     table_path = input_dir / "features.tsv"
     table_path.write_text(
-        "record_id\tfeature_a\tfeature_b\ttarget\talternate_outcome\tsplit_set\n"
-        "row-001\t1.0\t2.0\t0\t10.0\ttrain\n"
-        "row-002\t3.0\t4.0\t1\t20.0\ttest\n",
+        "text\trecord_id\tfeature_a\tfeature_b\ttarget\talternate_outcome\n"
+        "word\trow-001\t1.0\t2.0\t0\t10.0\n"
+        "word\trow-002\t3.0\t4.0\t1\t20.0\n"
+        "word\trow-003\t5.0\t6.0\t0\t30.0\n"
+        "word\trow-004\t7.0\t8.0\t1\t40.0\n",
         encoding="utf-8",
     )
     split_path = input_dir / "split.json"
-    split_path.write_text(
-        json.dumps(
-            {
-                "kind": "tabular_split",
-                "table_path": str(table_path),
-                "target_column": "target",
-                "row_count": 2,
-                "seed": 23,
-                "test_fraction": 0.5,
-                "split_strategy": "stratified_binary",
-                "train_rows": [0],
-                "test_rows": [1],
-            },
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
+    _, rows = read_rows(table_path)
+    split = create_split_manifest(
+        objective="independent_rows", unit_column="record_id",
+        rows=rows, target_column="target", table_path=table_path, test_fraction=0.5, seed=23,
+        split_strategy="stratified_binary",
     )
+    write_split_manifest(split_path, split)
     return table_path, split_path
 
 
@@ -182,7 +174,8 @@ def test_omitted_feature_columns_retain_legacy_numeric_inference() -> None:
         (["target"], "cannot also be a feature column"),
         (["split_set"], "Reserved generated columns cannot be feature columns"),
         (["missing_column"], "Unknown feature columns"),
-        (["record_id"], "must be numeric"),
+        (["record_id"], "unit_column"),
+        (["text"], "must be numeric"),
     ],
 )
 def test_explicit_feature_contract_failures_write_no_output(
@@ -236,10 +229,12 @@ def test_tabular_cli_full_path(tmp_path: Path) -> None:
     evaluation_path = tmp_path / "evaluation.json"
 
     commands = [
-        ["split", "create", "--table", str(FEATURE_TABLE), "--target-column", "binary_target", "--output", str(split_path)],
+        ["split", "create", "--objective", "new_groups", "--unit-column", "level_id",
+         "--table", str(FEATURE_TABLE), "--target-column", "binary_target", "--output", str(split_path)],
         [
             "split",
             "create",
+            "--objective", "new_groups", "--unit-column", "level_id",
             "--table",
             str(FEATURE_TABLE),
             "--target-column",
@@ -267,6 +262,8 @@ def test_tabular_cli_full_path(tmp_path: Path) -> None:
             "train",
             "--table",
             str(features_path),
+            "--plan",
+            str(prep_path),
             "--split",
             str(split_path),
             "--target-column",
@@ -303,7 +300,11 @@ def test_tabular_cli_full_path(tmp_path: Path) -> None:
     train_feature_a = [float(source_rows[index]["feature_a"]) for index in split_payload["train_rows"]]
     all_feature_a = [float(row["feature_a"]) for row in source_rows]
     assert math.isclose(prep_payload["statistics"]["feature_a"]["mean"], sum(train_feature_a) / len(train_feature_a))
-    assert not math.isclose(prep_payload["statistics"]["feature_a"]["mean"], sum(all_feature_a) / len(all_feature_a))
+    assert prep_payload["statistics"]["feature_a"]["mean"] == 0.0
+    assert prep_payload["statistics"]["feature_a"]["std"] == statistics.pstdev(train_feature_a)
+    assert statistics.pstdev(train_feature_a) != statistics.pstdev(all_feature_a)
+    assert split_payload["counts"]["test"]["mixed_units"] == 3
+    assert evaluation_payload["uncertainty"]["unit_count"] == 3
     assert prep_payload["feature_columns"] == PREDICTOR_COLUMNS
     assert len(prep_payload["feature_columns"]) == 6
     assert model_payload["kind"] == "logistic_regression"
@@ -313,7 +314,7 @@ def test_tabular_cli_full_path(tmp_path: Path) -> None:
     assert evaluation_payload["kind"] == "logistic_regression_evaluation"
     assert evaluation_payload["target_column"] == "binary_target"
     assert evaluation_payload["feature_columns"] == PREDICTOR_COLUMNS
-    assert {"record_id", "binary_target", "continuous_target"}.isdisjoint(PREDICTOR_COLUMNS)
+    assert {"record_id", "level_id", "binary_target", "continuous_target"}.isdisjoint(PREDICTOR_COLUMNS)
     assert "accuracy" in evaluation_payload["metrics"]
 
 
@@ -355,14 +356,13 @@ def test_regression_cli_full_path(tmp_path: Path) -> None:
         [
             "split",
             "create",
+            "--objective", "new_groups", "--unit-column", "level_id",
             "--table",
             str(FEATURE_TABLE),
             "--target-column",
             "continuous_target",
             "--strategy",
-            "stratified_binned",
-            "--stratify-bin-count",
-            "4",
+            "random",
             "--output",
             str(split_path),
         ],
@@ -397,6 +397,8 @@ def test_regression_cli_full_path(tmp_path: Path) -> None:
             "train",
             "--table",
             str(features_path),
+            "--plan",
+            str(prep_path),
             "--split",
             str(split_path),
             "--target-column",
@@ -439,8 +441,12 @@ def test_regression_cli_full_path(tmp_path: Path) -> None:
     model_payload = json.loads(model_path.read_text(encoding="utf-8"))
     evaluation_payload = json.loads(evaluation_path.read_text(encoding="utf-8"))
 
-    assert split_payload["split_strategy"] == "stratified_binned"
-    assert split_payload["stratify_bin_count"] == 4
+    assert split_payload["split_strategy"] == "random"
+    assert split_payload["counts"]["test"] == {"rows": 6, "units": 3}
+    assert evaluation_payload["uncertainty"]["unit_count"] == 3
+    assert set(evaluation_payload["uncertainty"]["intervals"]) == {"mae", "mse"}
+    assert evaluation_payload["metrics"]["r2_ci_lower"] is None
+    assert evaluation_payload["metrics"]["r2_ci_upper"] is None
     assert split_payload["row_count"] == 24
     assert prep_payload["target_column"] == "continuous_target"
     assert prep_payload["feature_columns"] == PREDICTOR_COLUMNS

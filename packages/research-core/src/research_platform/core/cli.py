@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import csv
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 from copy import deepcopy
 import hashlib
 import importlib.util
@@ -24,11 +25,12 @@ import threading
 import time
 import webbrowser
 from datetime import datetime, timezone
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 
+from research_platform.hpc import attempts, jobs, workspace as hpc_workspace
 from research_platform.hpc.bootstrap import build_bootstrap_execution_plan, execute_bootstrap_plan
-from research_platform.hpc.connection import build_manifest_hpc_connection_hint
+from research_platform.hpc.connection import build_manifest_hpc_connection_hint, resolve_hpc_connection
 from research_platform.hpc.manifest import read_status, read_run_manifest, write_run_manifest, write_status
 from research_platform.hpc.offline_validation import (
     render_hpc_validation_report,
@@ -36,7 +38,6 @@ from research_platform.hpc.offline_validation import (
     validate_hpc_configuration,
 )
 from research_platform.hpc.remote import (
-    build_cancel_plan,
     build_pull_plan,
     build_stage_plan,
     build_submit_plan,
@@ -44,6 +45,11 @@ from research_platform.hpc.remote import (
     execute_stage_plan,
     execute_submit_plan,
     resolve_remote_run_root,
+    stage_failure_code,
+    stage_recovery,
+    transfer_succeeded,
+    verification_paths,
+    verified_path_status,
     verify_remote_paths,
 )
 from research_platform.hpc.ssh import build_ssh_command, render_ssh_shell, run_ssh_connectivity_check
@@ -65,14 +71,22 @@ from research_platform.hpc.slurm import (
     normalize_prepare_directories as normalize_slurm_prepare_directories,
     normalize_shell_commands as normalize_slurm_shell_commands,
     render_slurm_script,
-    write_slurm_script,
+    verify_slurm_command,
+    verify_slurm_time,
 )
 
+from . import container_runtime
 from .bootstrap import build_bootstrap_manifest
 from .compute import resolve_resource_plan
 from .config import (
+    ConfigurationParseError,
     ProjectOverlayNotFoundError,
     WorkspaceRootNotFoundError,
+    _ENV_PATTERN,
+    _require_project_overlay,
+    analysis_default_stage,
+    analysis_inline_root_declarations,
+    analysis_inputs_with_root_refs,
     apply_hpc_target_defaults,
     build_data_root_spec,
     dump_yaml,
@@ -99,9 +113,13 @@ from .config import (
     resolve_bids_remote_input_derivative_root,
     resolve_project_hpc_data_root_declarations,
     resolve_analysis_external_input_root_declarations,
+    resolve_analysis_setup,
+    resolve_model_templates,
+    resolve_analysis_tool,
     resolve_env_value,
     resolve_workspace_hpc_runtime_default,
     summarize_bundle,
+    validate_analysis_stage,
     validate_tabular_feature_columns,
     validate_project_bundle,
     write_local_hpc_env_defaults,
@@ -110,16 +128,22 @@ from .config import (
 )
 from .hpc_projects import (
     adapter_data_root_declarations,
+    adapter_input_paths,
     build_project_hpc_context,
     build_workspace_hpc_context,
     default_notebook_launch_path,
     notebook_launch_target,
+    selected_source_identity,
+    selected_sync_entries,
 )
+from . import bids_batches, bids_run, manifests, notebook_submit, remote_run
 from .manifests import filter_manifest_rows, normalize_filter_values
 from .paths import dataset_path, ensure_dir, pipeline_path, project_path, run_path, to_workspace_relative, workspace_paths
 from .publish_back import build_publish_back_plan, build_publish_back_scaffold
 from .run_lifecycle import (
+    ExecutionClaim,
     RunLifecycleError,
+    RunReservation,
     acquire_execution_claim,
     build_plan_identity,
     claim_path,
@@ -127,12 +151,28 @@ from .run_lifecycle import (
     validate_run_id,
     verify_plan_identity,
 )
+from .runtime_plan import _matches_command
+from .local_status import (
+    StatusPersistenceError as _TabularStatusPersistenceError,
+    file_revision as _tabular_file_revision,
+    stable_regular_file_bytes as _stable_regular_file_bytes,
+    write_status_atomic,
+)
+from .tabular_status import (
+    LocalControls,
+    checked_status as _checked_tabular_status,
+    control_document as _tabular_control,
+)
 from .tabular_output_transaction import (
     FINAL_OUTPUT_DIRECTORY as TABULAR_FINAL_OUTPUT_DIRECTORY,
+    TRANSACTION_MANIFEST_NAME as TABULAR_TRANSACTION_MANIFEST_NAME,
     OutputRecord as TabularOutputRecord,
     OutputSpec as TabularOutputSpec,
     OwnedStaging as TabularOwnedStaging,
     TabularOutputTransactionError,
+    _TsvParseMemo,
+    _validate_finite_text as _validate_tabular_tsv_cell,
+    _validate_json_bytes as _validate_tabular_json_bytes,
     atomic_no_replace_support_error as tabular_atomic_no_replace_support_error,
     build_transaction_plan as build_tabular_transaction_plan,
     cleanup_owned_staging as cleanup_tabular_staging,
@@ -149,10 +189,11 @@ from .tabular_output_transaction import (
 )
 from .provision import build_project_data_sync_plan, build_project_sync_plan, build_provision_plan, build_workspace_sync_plan
 from .tool_adapters import (
-    load_bids_analysis_tool_adapter,
     load_bids_tool_adapter,
     load_registered_bids_analysis_tool_adapter,
     load_registered_bids_tool_adapter,
+    mapped_input_path,
+    remote_input_roots,
     require_bids_analysis_model_authoring_adapter,
     registered_bids_analysis_tools,
     registered_bids_tools,
@@ -190,7 +231,6 @@ class _WorkspaceGitSafetyExcludes:
 
 
 _SALLOC_GRANTED_JOB_ALLOCATION_PATTERN = re.compile(r"Granted job allocation (\d+)")
-_SBATCH_SUBMITTED_JOB_PATTERN = re.compile(r"Submitted batch job (\d+)")
 _HPC_TUNNEL_MODES = ("direct", "login-forward")
 _SSH_MUX_SESSION_REFUSED_PATTERNS = (
     "mux_client_request_session: session request failed: Session open refused by peer",
@@ -227,20 +267,36 @@ def main(argv: list[str] | None = None) -> int:
         if generic_project_name is not None
         else parser.parse_args(command_args)
     )
-    if command_args[:2] not in (["hpc", "setup"], ["hpc", "validate"]):
-        try:
-            load_local_hpc_env_defaults()
-            apply_hpc_target_defaults(project_name=None)
-        except WorkspaceRootNotFoundError:
-            pass
     try:
+        if hasattr(args, "analysis_model_command"):
+            try:
+                return args.handler(args)
+            except (OSError, ValueError) as exc:
+                raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
+        if args.handler not in (
+            _handle_analysis_design_configure_first_level, _handle_analysis_mvpa_smoke_manual_crossnobis,
+            _handle_analysis_roi_psc, _handle_project_init_bids_preprocess, _handle_project_init_bids_analysis,
+        ) and command_args[:2] not in (
+            ["hpc", "setup"], ["hpc", "validate"], ["onboard", "analysis"], ["onboard", "preprocess"],
+        ):
+            _load_default_hpc_settings()
         return getattr(args, "handler")(args)
-    except WorkspaceRootNotFoundError as exc:
+    except (WorkspaceRootNotFoundError, ProjectOverlayNotFoundError) as exc:
         raise SystemExit(str(exc)) from exc
-    except ProjectOverlayNotFoundError as exc:
-        raise SystemExit(str(exc)) from exc
-    except (RunLifecycleError, TabularOutputTransactionError, _TabularStatusPersistenceError) as exc:
+    except (
+        bids_batches.BatchError,
+        ConfigurationParseError,
+        RunLifecycleError,
+        TabularOutputTransactionError,
+        _TabularStatusPersistenceError,
+    ) as exc:
         raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
+
+
+def _load_default_hpc_settings() -> None:
+    with suppress(WorkspaceRootNotFoundError):
+        load_local_hpc_env_defaults()
+        apply_hpc_target_defaults(project_name=None)
 
 
 def _literal_project_init_name(argv: list[str]) -> str | None:
@@ -281,63 +337,65 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     project_init_targets = project_init.add_subparsers(dest="project_init_target", required=True)
     project_init_bids = project_init_targets.add_parser(
-        "bids-preprocess",
+        "bids-preprocess", allow_abbrev=False,
         help="Scaffold an adapter-driven BIDS preprocessing project.",
     )
-    project_init_bids.add_argument("--project", required=True, help="Project overlay name to create.")
-    project_init_bids.add_argument("--study-root", required=True, help="Local raw BIDS dataset root.")
-    project_init_bids.add_argument(
+    add_preprocess_option = partial(project_init_bids.add_argument, action=_RunSelector)
+    add_preprocess_option("--project", required=True, help="Project overlay name to create.")
+    add_preprocess_option("--study-root", required=True, help="Local raw BIDS dataset root.")
+    add_preprocess_option(
         "--derivative-root",
         default=None,
         help="Local input derivative root. Required for derivative-backed tools.",
     )
-    project_init_bids.add_argument(
+    add_preprocess_option(
         "--tool",
         required=True,
         choices=registered_bids_tools(),
         help="Configured BIDS preprocessing tool.",
     )
-    project_init_bids.add_argument("--task-id", default=None, help="Optional default task selector.")
-    project_init_bids.add_argument("--remote-study-root", default=None, help="Optional remote raw BIDS dataset root.")
-    project_init_bids.add_argument(
+    add_preprocess_option("--task-id", default=None, help="Optional default task selector.")
+    add_preprocess_option("--remote-study-root", default=None, help="Optional remote raw BIDS dataset root.")
+    add_preprocess_option(
         "--remote-derivative-root",
         default=None,
         help="Optional remote input derivative root for derivative-backed tools.",
     )
     project_init_bids.set_defaults(handler=_handle_project_init_bids_preprocess)
     project_init_analysis = project_init_targets.add_parser(
-        "bids-analysis",
+        "bids-analysis", allow_abbrev=False,
         help="Scaffold an adapter-driven BIDS analysis project.",
     )
-    project_init_analysis.add_argument("--project", required=True, help="Project overlay name to create.")
-    project_init_analysis.add_argument("--study-root", required=True, help="Local raw BIDS dataset root.")
-    project_init_analysis.add_argument("--derivative-root", required=True, help="Local input derivative root.")
-    project_init_analysis.add_argument(
+    add_analysis_option = partial(project_init_analysis.add_argument, action=_RunSelector)
+    add_analysis_option("--project", required=True, help="Project overlay name to create.")
+    add_analysis_option("--study-root", required=True, help="Local raw BIDS dataset root.")
+    add_analysis_option("--derivative-root", required=True, help="Local input derivative root.")
+    add_analysis_option(
         "--tool",
         required=True,
         choices=registered_bids_analysis_tools(),
         help="Configured BIDS analysis tool.",
     )
-    project_init_analysis.add_argument("--task-id", default=None, help="Optional default task selector.")
-    project_init_analysis.add_argument("--remote-study-root", default=None, help="Optional remote raw BIDS dataset root.")
-    project_init_analysis.add_argument(
+    add_analysis_option("--task-id", default=None, help="Optional default task selector.")
+    add_analysis_option("--remote-study-root", default=None, help="Optional remote raw BIDS dataset root.")
+    add_analysis_option(
         "--remote-derivative-root",
         default=None,
         help="Optional remote input derivative root.",
     )
-    project_init_analysis.add_argument(
+    add_analysis_option(
         "--template",
-        default="auto",
+        default=None,
         help=(
             "Analysis scaffold template. Use auto, generic, or a tool-specific template "
             "such as fmripost-aroma-first-level or deepprep-t1w-first-level."
         ),
     )
-    project_init_analysis.add_argument("--events-root", default=None, help="Optional local first-level event/EV root.")
-    project_init_analysis.add_argument("--confounds-root", default=None, help="Optional local first-level confounds root.")
-    project_init_analysis.add_argument("--remote-events-root", default=None, help="Optional remote first-level event/EV root.")
-    project_init_analysis.add_argument("--remote-confounds-root", default=None, help="Optional remote first-level confounds root.")
-    project_init_analysis.add_argument("--hpc-target", default=None, help="Optional HPC target whose defaults should be applied while scaffolding.")
+    add_analysis_option("--events-root", default=None, help="Optional local first-level event/EV root.")
+    add_analysis_option("--confounds-root", default=None, help="Optional local first-level confounds root.")
+    add_analysis_option("--remote-events-root", default=None, help="Optional remote first-level event/EV root.")
+    add_analysis_option("--remote-confounds-root", default=None, help="Optional remote first-level confounds root.")
+    add_analysis_option("--hpc-target", default=None, help="Optional HPC target whose defaults should be applied while scaffolding.")
     project_init_analysis.set_defaults(handler=_handle_project_init_bids_analysis)
     project_init_tabular = project_init_targets.add_parser(
         "tabular-model",
@@ -407,7 +465,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Batch name without .tsv. Defaults to analysis.stages.<stage>.default_batch.",
     )
-    batch_discover_analysis_bids.add_argument("--stage", default=None, help="Analysis stage. Defaults to analysis.defaults.stage.")
+    batch_discover_analysis_bids.add_argument("--stage", action=_BidsSelector, default=None, help="Analysis stage. Defaults to analysis.defaults.stage.")
     _add_bids_selector_args(batch_discover_analysis_bids)
     batch_discover_analysis_bids.set_defaults(handler=_handle_batch_discover_analysis_bids)
 
@@ -468,16 +526,19 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_analysis_model_common_args(analysis_model_init)
     analysis_model_init.add_argument("name", help="Model file name without .yaml.")
     analysis_model_init.add_argument("--interactive", action="store_true", help="Launch the tool-specific interactive model wizard.")
-    analysis_model_init.add_argument("--template", choices=("blank", "basic"), default=None, help="Write a tool-specific starter template.")
+    analysis_model_init.add_argument(
+        "--template", action=_RunSelector, choices=("blank", "basic"),
+        help="Write a blank draft or a basic model with two EVs and both temporal derivatives.",
+    )
     analysis_model_init.add_argument("--force", action="store_true", help="Overwrite the destination file if it already exists.")
-    analysis_model_init.add_argument("--ev-order", nargs="+", default=None, help="Ordered EV names.")
-    analysis_model_init.add_argument("--derivative-on", nargs="+", default=None, help="EVs with temporal derivatives enabled.")
-    analysis_model_init.add_argument("--nonconvolved", nargs="+", default=None, help="EVs that should stay nonconvolved.")
+    analysis_model_init.add_argument("--ev-order", nargs="+", action=_RunSelector, help="EV names in contrast order, separated by spaces or commas.")
+    analysis_model_init.add_argument("--derivative-on", nargs="+", action=_RunSelector, help="EVs with temporal derivatives enabled.")
+    analysis_model_init.add_argument("--nonconvolved", nargs="+", action=_RunSelector, help="EVs that should stay nonconvolved.")
     analysis_model_init.add_argument(
         "--contrast",
         action="append",
         default=None,
-        help="Contrast spec in the form name:w1,w2,... Repeat for multiple contrasts.",
+        help="Use name:w1,w2,... with one finite weight per EV and at least one nonzero weight. Repeat for distinct contrasts.",
     )
     analysis_model_init.set_defaults(handler=_handle_analysis_model_init)
 
@@ -507,49 +568,48 @@ def _build_parser() -> argparse.ArgumentParser:
     analysis_design_configure_first = analysis_design_configure_targets.add_parser(
         "first-level",
         help="Configure first-level BIDS analysis inputs and settings.",
+        allow_abbrev=False,
     )
-    analysis_design_configure_first.add_argument("--project", required=True, help="Project overlay name.")
-    analysis_design_configure_first.add_argument("--bold-space", default=None, help="BIDS space label for BOLD inputs, e.g. T1w.")
-    analysis_design_configure_first.add_argument("--bold-desc", default=None, help="BIDS desc label for BOLD inputs, e.g. preproc.")
-    analysis_design_configure_first.add_argument("--events-root", default=None, help="Optional local first-level EV root.")
-    analysis_design_configure_first.add_argument("--remote-events-root", default=None, help="Optional remote first-level EV root.")
-    analysis_design_configure_first.add_argument("--confounds-root", default=None, help="Optional local first-level confounds root.")
-    analysis_design_configure_first.add_argument("--remote-confounds-root", default=None, help="Optional remote first-level confounds root.")
-    analysis_design_configure_first.add_argument(
+    add_design_option = partial(analysis_design_configure_first.add_argument, action=_RunSelector)
+    add_design_option("--project", required=True, help="Project overlay name.")
+    add_design_option("--bold-space", help="BIDS space label for BOLD inputs, e.g. T1w.")
+    add_design_option("--bold-desc", help="BIDS desc label for BOLD inputs, e.g. preproc.")
+    add_design_option("--events-root", help="Optional local first-level EV root.")
+    add_design_option("--remote-events-root", help="Optional remote first-level EV root.")
+    add_design_option("--confounds-root", help="Optional local first-level confounds root.")
+    add_design_option("--remote-confounds-root", help="Optional remote first-level confounds root.")
+    add_design_option(
         "--confounds-pattern",
-        default=None,
         help="Confound filename or pattern, e.g. desc-confounds_noGSR.txt.",
     )
-    analysis_design_configure_first.add_argument("--tr", type=float, default=None, help="TR in seconds.")
-    analysis_design_configure_first.add_argument("--hpf", type=float, default=None, help="High-pass filter cutoff in seconds.")
-    analysis_design_configure_first.add_argument("--smooth-mm", type=float, default=None, help="Spatial smoothing FWHM in mm.")
-    analysis_design_configure_first.add_argument("--norm", choices=("on", "off"), default=None, help="Intensity normalization.")
-    analysis_design_configure_first.add_argument(
+    add_design_option("--tr", help="Override the TR of every run with this positive number of seconds.")
+    add_design_option("--hpf", help="Positive high-pass filter cutoff in seconds.")
+    add_design_option("--smooth-mm", help="Nonnegative smoothing FWHM in mm. Use 0 for no smoothing.")
+    add_design_option("--norm", choices=("on", "off"), help="Intensity normalization.")
+    add_design_option(
         "--motion-correction",
         choices=("on", "off"),
-        default=None,
         help="Motion correction.",
     )
-    analysis_design_configure_first.add_argument(
+    add_design_option(
         "--slice-timing",
         choices=("on", "off"),
-        default=None,
-        help="Slice-timing correction.",
+        help="Use on for regular ascending order (FEAT 1). The order is not inferred from BIDS.",
     )
-    analysis_design_configure_first.add_argument("--bet", choices=("on", "off"), default=None, help="BET brain extraction.")
-    analysis_design_configure_first.add_argument("--prewhiten", choices=("on", "off"), default=None, help="FILM prewhitening.")
-    analysis_design_configure_first.add_argument(
+    add_design_option("--bet", choices=("on", "off"), help="BET brain extraction.")
+    add_design_option("--prewhiten", choices=("on", "off"), help="FILM prewhitening.")
+    add_design_option(
         "--empty-ev-policy",
         choices=("as_zero", "fail"),
-        default=None,
         help="How first-level FEAT should handle existing empty EV files.",
     )
-    analysis_design_configure_first.add_argument(
+    add_design_option(
         "--output-desc",
-        default=None,
         help="Optional BIDS-style desc label to append to generated analysis output names.",
     )
-    analysis_design_configure_first.add_argument("--dry-run", action="store_true", help="Print the updated YAML without writing it.")
+    analysis_design_configure_first.add_argument(
+        "--dry-run", action="count", default=0, help="Print the updated YAML without writing it."
+    )
     analysis_design_configure_first.set_defaults(handler=_handle_analysis_design_configure_first_level)
 
     analysis_roi = analysis_subparsers.add_parser(
@@ -557,6 +617,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Initialize, validate, preflight, plan, or explicitly execute local ROI workflows.",
     )
     analysis_roi_subparsers = analysis_roi.add_subparsers(dest="analysis_roi_command", required=True)
+    _add_roi_psc_parser(analysis_roi_subparsers)
     analysis_roi_list = analysis_roi_subparsers.add_parser("list", help="List ROI, transform, and extraction set YAML files.")
     analysis_roi_list.add_argument("--project", default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
     analysis_roi_list.set_defaults(handler=_handle_analysis_roi_list)
@@ -779,28 +840,38 @@ def _build_parser() -> argparse.ArgumentParser:
         "smoke-manual-crossnobis",
         help="Compute one read-only manual diagonal crossnobis smoke/equivalence estimate.",
     )
-    analysis_mvpa_smoke.add_argument("--subject", required=True)
-    analysis_mvpa_smoke.add_argument("--roi-mask", required=True)
-    analysis_mvpa_smoke.add_argument("--roi-label", default=None)
-    analysis_mvpa_smoke.add_argument("--phase", default=None)
-    analysis_mvpa_smoke.add_argument("--condition-a", required=True)
-    analysis_mvpa_smoke.add_argument("--condition-b", required=True)
-    analysis_mvpa_smoke.add_argument("--condition-a-alias", action="append", default=[])
-    analysis_mvpa_smoke.add_argument("--condition-b-alias", action="append", default=[])
-    analysis_mvpa_smoke.add_argument("--feat-run", action="append", required=True, help="Run FEAT directory as RUN=PATH.")
-    analysis_mvpa_smoke.add_argument("--design-file", action="append", default=[], help="Optional design override as RUN=PATH.")
-    analysis_mvpa_smoke.add_argument("--event-file", action="append", default=[], help="Event file as RUN:CONDITION:PATH.")
-    analysis_mvpa_smoke.add_argument("--event-pattern", default=None)
-    analysis_mvpa_smoke.add_argument("--min-events", type=int, default=1)
-    analysis_mvpa_smoke.add_argument("--min-valid-voxels", type=int, default=1)
-    analysis_mvpa_smoke.add_argument("--excluded-run", action="append", default=[])
-    analysis_mvpa_smoke.add_argument("--reference-tsv", default=None)
-    analysis_mvpa_smoke.add_argument("--reference-column", default="crossnobis")
-    analysis_mvpa_smoke.add_argument("--reference-subject-column", default="subject_id")
-    analysis_mvpa_smoke.add_argument("--reference-roi-column", default="roi_label")
-    analysis_mvpa_smoke.add_argument("--reference-phase-column", default="phase")
-    analysis_mvpa_smoke.add_argument("--tolerance", type=float, default=1e-8)
-    analysis_mvpa_smoke.add_argument("--output", default=None)
+    analysis_mvpa_smoke.add_argument("--subject", action=_RunSelector, required=True)
+    analysis_mvpa_smoke.add_argument("--roi-mask", action=_RunSelector, required=True)
+    analysis_mvpa_smoke.add_argument("--roi-label", action=_RunSelector)
+    analysis_mvpa_smoke.add_argument("--phase", action=_RunSelector)
+    analysis_mvpa_smoke.add_argument("--condition-a", action=_RunSelector, required=True)
+    analysis_mvpa_smoke.add_argument("--condition-b", action=_RunSelector, required=True)
+    analysis_mvpa_smoke.add_argument("--condition-a-alias", action="append", help="Alternative FEAT EV title.")
+    analysis_mvpa_smoke.add_argument("--condition-b-alias", action="append", help="Alternative FEAT EV title.")
+    analysis_mvpa_smoke.add_argument("--feat-run", action="append", required=True, help="Repeat RUN=PATH for independent FEAT directories.")
+    analysis_mvpa_smoke.add_argument("--design-file", action="append", help="Optional design override as RUN=PATH.")
+    analysis_mvpa_smoke.add_argument("--event-file", action="append", help="Three-column timing file as RUN:CONDITION:PATH.")
+    analysis_mvpa_smoke.add_argument(
+        "--event-pattern", action=_RunSelector,
+        help="Fallback path relative to each FEAT directory, e.g. events/{condition}.txt, or absolute.",
+    )
+    analysis_mvpa_smoke.add_argument(
+        "--min-events", type=int, action=_RunSelector, help="Known timing rows per condition per run (default 1).",
+    )
+    analysis_mvpa_smoke.add_argument(
+        "--min-valid-voxels", type=int, action=_RunSelector, help="Minimum retained voxels (at least 2 for centering).",
+    )
+    analysis_mvpa_smoke.add_argument("--excluded-run", action="append")
+    analysis_mvpa_smoke.add_argument(
+        "--reference-tsv", action=_RunSelector,
+        help="Compare one row per subject, ROI and phase. Numeric disagreement exits 0. Check reference_comparison.passed.",
+    )
+    analysis_mvpa_smoke.add_argument("--reference-column", action=_RunSelector, help="Value column (default crossnobis).")
+    analysis_mvpa_smoke.add_argument("--reference-subject-column", action=_RunSelector, help="Subject key (default subject_id).")
+    analysis_mvpa_smoke.add_argument("--reference-roi-column", action=_RunSelector, help="ROI key (default roi_label).")
+    analysis_mvpa_smoke.add_argument("--reference-phase-column", action=_RunSelector, help="Phase key (default phase).")
+    analysis_mvpa_smoke.add_argument("--tolerance", action=_RunSelector, help="Inclusive absolute tolerance (default 1e-8).")
+    analysis_mvpa_smoke.add_argument("--output", action=_RunSelector, help="Optional new JSON file. Never overwrites.")
     analysis_mvpa_smoke.set_defaults(handler=_handle_analysis_mvpa_smoke_manual_crossnobis)
 
     analysis_mvpa_run = analysis_mvpa_subparsers.add_parser("run", help="Preview or execute an MVPA runtime run.")
@@ -881,7 +952,7 @@ def _build_parser() -> argparse.ArgumentParser:
     analysis_mvpa_publish.add_argument("--project", default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
     analysis_mvpa_publish.set_defaults(handler=_handle_analysis_mvpa_publish)
 
-    run_parser = subparsers.add_parser("run", help="Plan or execute the supported BIDS/tabular slices.")
+    run_parser = subparsers.add_parser("run", help="Plan or run BIDS and tabular workflows.")
     run_subparsers = run_parser.add_subparsers(dest="run_command", required=True)
     for mode, handler, help_text in (
         ("plan", _handle_run_plan, "Write a run manifest without execution."),
@@ -890,55 +961,61 @@ def _build_parser() -> argparse.ArgumentParser:
         ("submit", _handle_run_submit, "Plan a SLURM run and, with --execute, stage and submit it."),
     ):
         command = run_subparsers.add_parser(mode, help=help_text)
+        if mode == "submit":
+            command.epilog = "Use rp run slurm for tabular preprocessing, model training and evaluation plans."
         action_subparsers = command.add_subparsers(dest="run_action", required=True)
 
         preprocess_parser = action_subparsers.add_parser("preprocess", help="Preprocess workflows.")
         preprocess_targets = preprocess_parser.add_subparsers(dest="run_target", required=True)
-        bids_parser = preprocess_targets.add_parser("bids", help="Minimal BIDS preprocessing slice.")
-        _add_run_common_args(bids_parser, mode=mode)
+        bids_parser = preprocess_targets.add_parser("bids", help="Preprocess a BIDS batch.")
+        _add_run_common_args(bids_parser, mode=mode, bids=True)
         _add_bids_run_filter_args(bids_parser)
         bids_parser.set_defaults(handler=handler)
-        tabular_parser = preprocess_targets.add_parser("tabular", help="Minimal tabular preprocessing slice.")
-        _add_run_common_args(tabular_parser, mode=mode)
-        tabular_parser.set_defaults(handler=handler)
+        if mode != "submit":
+            tabular_parser = preprocess_targets.add_parser("tabular", help="Split a feature table and standardize predictors using training rows.")
+            _add_run_common_args(tabular_parser, mode=mode)
+            tabular_parser.set_defaults(handler=handler)
 
-        train_parser = action_subparsers.add_parser("train", help="Train workflows.")
-        train_targets = train_parser.add_subparsers(dest="run_target", required=True)
-        train_model = train_targets.add_parser("model", help="Minimal logistic-regression model slice.")
-        _add_run_common_args(train_model, mode=mode)
-        train_model.set_defaults(handler=handler)
+            train_parser = action_subparsers.add_parser("train", help="Train workflows.")
+            train_targets = train_parser.add_subparsers(dest="run_target", required=True)
+            train_model = train_targets.add_parser("model", help="Train a logistic regression model.")
+            _add_run_common_args(train_model, mode=mode)
+            train_model.set_defaults(handler=handler)
 
         analysis_parser = action_subparsers.add_parser("analysis", help="Analysis workflows.")
         analysis_targets = analysis_parser.add_subparsers(dest="run_target", required=True)
-        analysis_bids = analysis_targets.add_parser("bids", help="Minimal BIDS analysis slice.")
-        _add_run_common_args(analysis_bids, mode=mode)
+        analysis_bids = analysis_targets.add_parser("bids", help="Run first-level FEAT analysis on a BIDS batch.")
+        _add_run_common_args(analysis_bids, mode=mode, bids=True)
         _add_bids_run_filter_args(analysis_bids)
-        analysis_bids.add_argument("--stage", default=None, help="Analysis stage. Defaults to analysis.defaults.stage.")
-        analysis_bids.add_argument("--model", default=None, help="Analysis model ref override.")
-        analysis_bids.add_argument("--input-run", default=None, help="Upstream run id for future higher-level analysis stages.")
+        analysis_bids.add_argument("--stage", action=_BidsSelector, default=None, help="Analysis stage. Defaults to analysis.defaults.stage.")
+        analysis_bids.add_argument("--model", action=_BidsSelector, default=None, help="Analysis model ref override.")
+        analysis_bids.add_argument("--input-run", action=_BidsSelector, default=None, help="Upstream run id for future higher-level analysis stages.")
         analysis_bids.add_argument(
-            "--output-desc",
+            "--output-desc", action=_BidsSelector,
             default=None,
             help="Optional BIDS-style desc label to append to generated analysis output names.",
         )
         analysis_bids.add_argument(
-            "--empty-ev-policy",
+            "--empty-ev-policy", action=_BidsSelector,
             choices=("as_zero", "fail"),
             default=None,
             help="Override first-level FEAT empty EV handling for this run.",
         )
         analysis_bids.set_defaults(handler=handler)
-        analysis_tabular = analysis_targets.add_parser("tabular", help="Generic tabular statistical analysis slice.")
-        _add_run_common_args(analysis_tabular, mode=mode)
-        analysis_tabular.add_argument("--analysis", required=True, help="Analysis spec name under config/analysis.")
+        analysis_tabular = analysis_targets.add_parser("tabular", help="Analyze the table selected by an analysis specification.")
+        _add_run_common_args(analysis_tabular, mode=mode, batch=False)
+        analysis_tabular.add_argument(
+            "--analysis", action=_RunSelector, required=True, help="Spec under config/analysis that selects the input table.",
+        )
         analysis_tabular.set_defaults(handler=handler)
 
-        evaluate_parser = action_subparsers.add_parser("evaluate", help="Evaluation workflows.")
-        evaluate_targets = evaluate_parser.add_subparsers(dest="run_target", required=True)
-        evaluate_model = evaluate_targets.add_parser("model", help="Minimal logistic-regression evaluation slice.")
-        _add_run_common_args(evaluate_model, mode=mode)
-        evaluate_model.add_argument("--input-run", required=True, help="Existing train run id to evaluate.")
-        evaluate_model.set_defaults(handler=handler)
+        if mode != "submit":
+            evaluate_parser = action_subparsers.add_parser("evaluate", help="Evaluation workflows.")
+            evaluate_targets = evaluate_parser.add_subparsers(dest="run_target", required=True)
+            evaluate_model = evaluate_targets.add_parser("model", help="Evaluate a trained logistic regression model on held-out rows.")
+            _add_run_common_args(evaluate_model, mode=mode)
+            evaluate_model.add_argument("--input-run", action=_RunSelector, required=True, help="Existing train run id to evaluate.")
+            evaluate_model.set_defaults(handler=handler)
 
     hpc_parser = subparsers.add_parser(
         "hpc",
@@ -962,53 +1039,59 @@ def _build_parser() -> argparse.ArgumentParser:
             "status",
             _handle_hpc_status,
             "Read recorded local state, or use --live for an immediate SSH/squeue query.",
-            "Read recorded local manifest/status state without a subprocess. With --live, immediately contact the "
-            "configured host over SSH and run one squeue query. Live status does not query sacct, reconcile terminal "
+            "Read recorded local manifest/status state without a subprocess. For an eligible manifest-backed job, "
+            "use --live to immediately contact the configured host over SSH and run one squeue query. A jobless "
+            "plan skips the query. Inconsistent submission records can stop it before SSH. Use site tools for "
+            "notebooks. Live status does not query sacct, reconcile terminal "
             "accounting, or prove output completeness; an empty squeue result is reported ambiguously as "
             "not-found-or-completed.",
         ),
         (
             "pull",
             _handle_hpc_pull,
-            "Plan retrieval, or use --execute for merge-oriented remote rsync.",
-            "Prepare a local retrieval plan. With --execute, run merge-oriented rsync -az against the configured "
-            "remote host; this does not prove scheduler success, atomically publish a complete result, attest "
-            "digests, or guarantee interrupted-transfer recovery.",
+            "Plan retrieval or publish to a fresh destination with --execute.",
+            "Print a retrieval plan. With --execute, use merge-oriented rsync -az in a fresh private directory "
+            "and publish the checked transfer to an unused local destination. The first default pull reserves "
+            "all of hpc/pulled, including subpaths. Keep its sibling .pulled.rp-pull. This does not prove scheduler success, "
+            "atomically publish a complete result from a changing source, attest digests, or guarantee interrupted-transfer recovery.",
         ),
         (
             "cancel",
             _handle_hpc_cancel,
             "Record a local cancellation request and render scancel; do not execute it.",
-            "Record local cancel-requested state and render a possible scancel command when metadata permits. This "
-            "command invokes no SSH or scheduler subprocess and does not confirm remote cancellation.",
+            "Record local cancel-requested state and render a possible scancel command for a manifest-backed SLURM "
+            "run when metadata permits. Unresolved submissions can stop the request before writing. Use site tools "
+            "for notebooks. This command invokes no SSH or scheduler subprocess and does not confirm remote cancellation.",
         ),
     ):
         command = hpc_subparsers.add_parser(name, help=help_text, description=description)
-        command.add_argument("--run-id", required=True, help="Run id created by rp run ...")
+        explicit = name in {"stage", "status", "cancel"}
+        command.allow_abbrev = not explicit
+        command.add_argument(
+            "--run-id", required=True, action=_RunSelector if explicit else "store", help="Run id created by rp run ...",
+        )
         if name == "status":
             command.add_argument(
                 "--live",
-                action="store_true",
+                action="count",
                 help=(
-                    "Immediately contact the configured host over SSH and run one squeue query; does not query "
-                    "sacct or prove a terminal outcome."
+                    "For a verified job or eligible legacy record, query squeue once over SSH."
                 ),
             )
-            _add_hpc_profile_args(command)
+            _add_hpc_profile_args(command, action=_RunSelector)
         if name == "bootstrap":
             command.add_argument("--execute", action="store_true", help="Explicitly execute the bootstrap plan after writing it.")
         if name in {"stage", "pull"}:
             execute_help = (
-                "Run merge-oriented remote rsync retrieval without scheduler-success, atomicity, digest, or "
-                "recovery proof."
+                "Transfer from the remote source and publish to a fresh destination."
                 if name == "pull"
                 else "Explicitly execute the rendered sync command(s)."
             )
-            command.add_argument("--execute", action="store_true", help=execute_help)
+            command.add_argument("--execute", action="count" if name == "stage" else "store_true", help=execute_help)
             if name == "pull":
                 command.add_argument("--subpath", default=None, help="Optional relative directory under the remote run root.")
                 command.add_argument("--destination", default=None, help="Optional local destination directory.")
-            _add_hpc_profile_args(command)
+            _add_hpc_profile_args(command, action=_RunSelector if name == "stage" else "store")
         command.set_defaults(handler=handler)
 
     doctor = hpc_subparsers.add_parser(
@@ -1184,21 +1267,69 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _add_run_common_args(parser: argparse.ArgumentParser, *, mode: str) -> None:
-    parser.add_argument("--project", default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
-    parser.add_argument("--batch", default=None, help="Batch name without .tsv.")
-    parser.add_argument("--run-id", default=None, help="Explicit run id. Defaults to a timestamped id.")
-    parser.add_argument("--task-id", default=None, help="Optional task label for task-scoped preprocessing runs.")
-    parser.add_argument("--row-run-id", dest="row_run_id", default=None, help="Optional run label selector for BIDS preprocessing rows.")
+class _BidsSelector(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        labels = values if isinstance(values, list) else [values]
+        key = self.dest
+        if key in ("selector_run_id", "row_run_id"):
+            key = "run_id"
+        elif key == "run_id":
+            key = "workflow_id"
+
+        def label(value):
+            return bids_batches.selector_label(key, value) if key in bids_batches.COLUMNS else value
+
+        for value in labels:
+            normalized = label(value)
+            if key != "batch" and (not normalized or normalized != normalized.strip()):
+                raise argparse.ArgumentError(self, "provide a nonempty BIDS label without outer whitespace")
+        previous = getattr(namespace, self.dest, None)
+        if self.dest == "subject_id":
+            setattr(namespace, self.dest, [*(previous or []), *labels])
+        elif previous is not None and label(previous) != label(values):
+            raise argparse.ArgumentError(self, "specify a single BIDS label")
+        else:
+            setattr(namespace, self.dest, values)
+
+
+class _RunSelector(argparse.Action):
+    """Require a single explicit selection without silently falling back to a default."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            raise argparse.ArgumentError(self, "supply this option only once")
+        # Run IDs have a stricter path validator and a dedicated diagnostic.
+        if self.dest != "run_id" and isinstance(values, str) and (not values or values != values.strip()):
+            raise argparse.ArgumentError(self, "supply a nonempty value without outer whitespace")
+        setattr(namespace, self.dest, values)
+
+
+def _add_run_common_args(
+    parser: argparse.ArgumentParser, *, mode: str, bids: bool = False, batch: bool = True,
+) -> None:
+    parser.allow_abbrev = False
+    action = _BidsSelector if bids else _RunSelector
+    parser.add_argument("--project", action=_RunSelector, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
+    if batch:
+        parser.add_argument("--batch", action=action, help="Batch name without .tsv.")
+    run_help = "Workflow run ID (default: timestamp)."
+    if mode == "submit":
+        run_help = "Workflow run ID. Required with --execute. Previews default to a timestamp."
+    if bids:
+        run_help += " For a BIDS run label use --row-run-id."
+    parser.add_argument("--run-id", action=_RunSelector, help=run_help)
+    if bids:
+        parser.add_argument("--task-id", action=action, help="Optional BIDS task label for preprocessing or analysis.")
+        parser.add_argument("--row-run-id", action=action, help="BIDS run label to select, e.g. 02 or run-02. Preserve zero padding.")
     authorization = parser.add_mutually_exclusive_group()
     authorization.add_argument("--dry-run", action="store_true", help="Mark the run manifest as dry-run and keep the command plan-only.")
     if mode == "local":
         authorization.add_argument("--execute", action="store_true", help="Execute the generated local workflow command.")
     elif mode == "submit":
-        authorization.add_argument("--execute", action="store_true", help="Stage the planned run remotely and submit it to SLURM.")
+        authorization.add_argument("--execute", action="count", default=0, help="Stage the named run remotely and submit it once to SLURM.")
     if mode in {"slurm", "submit"}:
-        _add_hpc_profile_args(parser)
-    if mode == "submit":
+        _add_hpc_profile_args(parser, action=_RunSelector)
+    if bids and mode == "submit":
         parser.add_argument(
             "--discover",
             action="store_true",
@@ -1210,26 +1341,22 @@ def _add_bids_run_filter_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--subject-id",
         nargs="+",
+        action=_BidsSelector,
         default=None,
         help="Optional BIDS subject selector(s), e.g. sub-001 or 001.",
     )
 
 
 def _add_analysis_model_common_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--project", default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
-    parser.add_argument("--tool", default=None, help="Analysis tool name. Defaults to analysis.defaults.tool when configured.")
+    parser.add_argument("--project", action=_RunSelector, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
+    parser.add_argument("--tool", action=_RunSelector, help="Analysis tool name. Defaults to analysis.defaults.tool when configured.")
 
 
 def _add_bids_selector_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--subject-id",
-        nargs="+",
-        default=None,
-        help="Optional subject selector(s), e.g. sub-001 or 001.",
-    )
-    parser.add_argument("--session-id", default=None, help="Optional session selector.")
-    parser.add_argument("--task-id", default=None, help="Optional task selector.")
-    parser.add_argument("--run-id", dest="selector_run_id", default=None, help="Optional run selector.")
+    _add_bids_run_filter_args(parser)
+    parser.add_argument("--session-id", action=_BidsSelector, default=None, help="Optional session selector.")
+    parser.add_argument("--task-id", action=_BidsSelector, default=None, help="Optional task selector.")
+    parser.add_argument("--run-id", dest="selector_run_id", action=_BidsSelector, default=None, help="BIDS run label, e.g. 02 or run-02.")
 
 
 def _handle_setup(args: argparse.Namespace) -> int:
@@ -1282,43 +1409,50 @@ def _handle_onboard_menu(args: argparse.Namespace) -> int:
     return 0
 
 
+def _prompt_bids_project(workflow: str) -> argparse.Namespace:
+    preprocess = workflow == "preprocess"
+    if preprocess:
+        tools = registered_bids_tools()
+        tool = _prompt_choice("Preprocessing tool", tools, default=tools[0])
+        needs_derivative = load_registered_bids_tool_adapter(tool).requires_input_derivative()
+    else:
+        needs_derivative = True
+
+    project = input("Project name: ")
+    study = input("Local BIDS root: ")
+    derivative = input("Local derivative root: " if needs_derivative else "Local derivative root (optional): ")
+    if not preprocess:
+        tools = registered_bids_analysis_tools()
+        tool = _prompt_choice("Analysis tool", tools, default=tools[0])
+    return argparse.Namespace(
+        project=project,
+        study_root=study,
+        derivative_root=derivative if needs_derivative else derivative or None,
+        tool=tool,
+        task_id=input("Default task id (optional): ") or None,
+        remote_study_root=input("Remote BIDS root (optional): ") or None,
+        remote_derivative_root=input("Remote derivative root (optional): ") or None,
+    )
+
+
 def _handle_onboard_workflow(args: argparse.Namespace) -> int:
     workflow = get_workflow(args.onboard_workflow)
-    if workflow.name == "preprocess":
-        subtype = _prompt_choice("Preprocess subtype", workflow.subtypes, default="bids")
-        if subtype != "bids":
-            raise SystemExit(f"Unsupported preprocess subtype: {subtype}")
-        tool = _prompt_choice("Preprocessing tool", registered_bids_tools(), default=registered_bids_tools()[0])
-        adapter = load_registered_bids_tool_adapter(tool)
-        return _handle_project_init_bids_preprocess(
-            argparse.Namespace(
-                project=_prompt_required("Project name"),
-                study_root=_prompt_required("Local BIDS root"),
-                derivative_root=_prompt_required("Local derivative root")
-                if adapter.requires_input_derivative()
-                else _prompt_optional("Local derivative root"),
-                tool=tool,
-                task_id=_prompt_optional("Default task id"),
-                remote_study_root=_prompt_optional("Remote BIDS root"),
-                remote_derivative_root=_prompt_optional("Remote derivative root"),
-            )
-        )
-    if workflow.name == "analysis":
-        subtype = _prompt_choice("Analysis subtype", workflow.subtypes, default="bids")
+    if workflow.name in {"preprocess", "analysis"}:
+        try:
+            subtype = _prompt_choice(f"{workflow.name.title()} subtype", workflow.subtypes, default="bids")
+            if subtype == "bids":
+                project = _prompt_bids_project(workflow.name)
+            elif workflow.name == "analysis" and subtype == "tabular":
+                return _handle_onboard_tabular_analysis()
+        except EOFError:
+            raise SystemExit("Input ended during onboarding. Restart rp onboard to complete setup.") from None
         if subtype == "bids":
-            return _handle_project_init_bids_analysis(
-                argparse.Namespace(
-                    project=_prompt_required("Project name"),
-                    study_root=_prompt_required("Local BIDS root"),
-                    derivative_root=_prompt_required("Local derivative root"),
-                    tool=_prompt_choice("Analysis tool", registered_bids_analysis_tools(), default=registered_bids_analysis_tools()[0]),
-                    task_id=_prompt_optional("Default task id"),
-                    remote_study_root=_prompt_optional("Remote BIDS root"),
-                    remote_derivative_root=_prompt_optional("Remote derivative root"),
-                )
-            )
-        if subtype == "tabular":
-            return _handle_onboard_tabular_analysis()
+            if workflow.name == "preprocess":
+                return _handle_project_init_bids_preprocess(project)
+            return _handle_project_init_bids_analysis(project)
+        _load_default_hpc_settings()
+        if workflow.name == "preprocess":
+            raise SystemExit(f"Unsupported preprocess subtype: {subtype}")
         return _handle_onboard_custom(project_note=f"Guided analysis overlay ({subtype}).")
     if workflow.name == "tabular":
         return _handle_project_init_tabular_model(
@@ -1339,38 +1473,39 @@ def _handle_onboard_workflow(args: argparse.Namespace) -> int:
 
 def _handle_onboard_tabular_analysis() -> int:
     project_name = _prompt_required("Project name")
-    input_table = _prompt_required("Input table path")
-    analysis_name = _prompt_required("Analysis name")
+    input_table = input("Input table path: ")
+    analysis_name = _validate_simple_scaffold_name(_prompt_required("Analysis name"), label="analysis name")
+    _check_tabular_analysis_name(analysis_name)
     kind = _prompt_choice(
-        "Analysis kind",
-        ("correlation", "linear_model", "anova", "mixed_effects", "summary_table"),
+        "Analysis kind", ("correlation", "linear_model", "anova", "grouped_summary", "summary_table"),
         default="correlation",
     )
-    project_root_path = _create_minimal_project_overlay(project_name, notes=f"Scaffolded tabular analysis overlay for {analysis_name}.")
-    analysis_dir = ensure_dir(project_root_path / "config" / "analysis")
-    spec: dict[str, Any] = {"analysis": {"kind": kind, "input_table": input_table}}
+    analysis: dict[str, Any] = {"kind": kind, "input_table": input_table}
     if kind == "correlation":
-        spec["analysis"]["method"] = _prompt_choice("Correlation method", ("pearson", "spearman"), default="pearson")
-        spec["analysis"]["x"] = _prompt_required("X column")
-        spec["analysis"]["y"] = _prompt_required("Y column")
-    elif kind == "summary_table":
-        spec["analysis"]["columns"] = _prompt_required("Columns, comma-separated")
-    else:
-        spec["analysis"]["outcome"] = _prompt_required("Outcome column")
-        spec["analysis"]["predictors"] = _prompt_required("Predictors/groups, comma-separated")
-    analysis_path = write_yaml(analysis_dir / f"{_validate_simple_scaffold_name(analysis_name, label='analysis name')}.yaml", spec)
-    print(
-        "\n".join(
-            [
-                f"Initialized tabular analysis project: {project_name}",
-                f"- {to_workspace_relative(project_root_path / 'project.yaml', workspace_root())}",
-                f"- {to_workspace_relative(analysis_path, workspace_root())}",
-                "",
-                "Next commands",
-                f"- rp hpc doctor --project {project_name}",
-                f"- rp run plan analysis tabular --project {project_name} --analysis {analysis_name} --run-id {project_name}-{analysis_name}",
-            ]
+        analysis["method"] = _prompt_choice("Correlation method", ("pearson", "spearman"), default="pearson")
+        analysis["x"] = input("X column: ")
+        analysis["y"] = input("Y column: ")
+    elif kind != "summary_table":
+        analysis["outcome"] = input("Outcome column: ")
+    if kind in ("summary_table", "linear_model"):
+        key = "columns" if kind == "summary_table" else "predictors"
+        answer = input(
+            f"{key.title()}, comma-separated (spaces after commas count as part of the name. "
+            "Use a YAML list for names containing commas): "
         )
+        analysis[key] = answer.split(",")
+    elif kind in ("anova", "grouped_summary"):
+        analysis["group"] = input("Group column: ")
+    run_id = validate_run_id(f"{project_name}-{analysis_name}")
+    spec = _prepare_tabular_statistics(workspace_root(), analysis)
+    project = _create_minimal_project_overlay(project_name, notes=f"Scaffolded tabular analysis overlay for {analysis_name}.")
+    path = write_yaml(project / "config" / "analysis" / f"{analysis_name}.yaml", {"analysis": spec["analysis"]})
+    print(
+        f"Initialized tabular analysis project: {project_name}\n"
+        f"- {to_workspace_relative(project / 'project.yaml', workspace_root())}\n"
+        f"- {to_workspace_relative(path, workspace_root())}\n\n"
+        "Next command\n"
+        f"rp run plan analysis tabular --project {project_name} --analysis={analysis_name} --run-id {run_id}"
     )
     return 0
 
@@ -1535,18 +1670,30 @@ def _handle_batch_list(args: argparse.Namespace) -> int:
 def _handle_batch_show(args: argparse.Namespace) -> int:
     bundle, _ = _load_bundle(_resolve_project_name(args.project))
     project_root_path = Path(bundle["project_root"])
-    batch_name = args.batch or _default_project_batch_name(bundle)
+    is_bids = project_slice(bundle) == "bids"
+    batch_name = args.batch
+    if batch_name is None or (not is_bids and not batch_name):
+        batch_name = _default_project_batch_name(bundle)
     if batch_name is None:
         raise SystemExit(json.dumps({"error": "No default batch is configured for this project."}, indent=2))
-    batch_path = project_root_path / "manifests" / "batches" / f"{batch_name}.tsv"
-    rows = _read_tsv(batch_path) if batch_path.exists() else []
+    if is_bids:
+        batch_path = bids_batches.batch_path(project_root_path, batch_name)
+        table = bids_batches.read_optional_table(batch_path)
+        if table is None:
+            raise SystemExit(f"BIDS batch not found: {batch_path}. Check --batch or discover it first.")
+        rows = list(table.rows)
+        columns = list(table.columns)
+    else:
+        batch_path = project_root_path / "manifests" / "batches" / f"{batch_name}.tsv"
+        rows = _read_tsv(batch_path) if batch_path.exists() else []
+        columns = list(rows[0].keys()) if rows else []
     print(
         json.dumps(
             {
                 "name": batch_name,
                 "path": str(batch_path),
                 "row_count": len(rows),
-                "columns": list(rows[0].keys()) if rows else [],
+                "columns": columns,
                 "rows": rows,
                 "selected_row": rows[0] if rows else {},
             },
@@ -1567,19 +1714,14 @@ def _handle_batch_discover_bids(args: argparse.Namespace) -> int:
     if context["slice"] != "bids":
         raise SystemExit(json.dumps({"error": f"Project {context['project']['name']} does not use the BIDS slice."}, indent=2))
 
-    adapter = load_bids_tool_adapter(context["preprocessing"])
-    selectors = _bids_selector_values(args)
-    rows = adapter.discover_batch_rows(
-        derivative_root=str(context["input_derivative_root"]),
-        selectors=_single_value_bids_selectors(selectors),
-    )
-    rows = _filter_bids_rows(rows, selectors)
+    selectors = _resolve_bids_selection(_bids_selector_values(args), context)
+    rows = _discover_preprocessing_rows(context, selectors)
     if not rows:
         raise SystemExit(json.dumps({"error": "No matching BIDS rows were discovered."}, indent=2))
 
-    batch_name = args.batch or context["preprocessing"]["default_batch"]
-    batch_path = context["project_root"] / "manifests" / "batches" / f"{batch_name}.tsv"
-    _write_batch_manifest(batch_path, rows)
+    batch_name = context["batch"]["name"]
+    batch_path = Path(context["batch"]["path"])
+    bids_batches.publish(batch_path, rows, discovery=True)
     print(
         json.dumps(
             {
@@ -1606,19 +1748,12 @@ def _handle_batch_discover_analysis_bids(args: argparse.Namespace) -> int:
     if context["slice"] != "bids":
         raise SystemExit(json.dumps({"error": f"Project {context['project']['name']} does not use the BIDS slice."}, indent=2))
 
-    selectors = _bids_selector_values(args)
-    rows = context["tool_adapter"].discover_batch_rows(
-        derivative_root=str(context["input_derivative_root"]),
-        selectors=_single_value_bids_selectors(selectors),
-        context=context,
-    )
-    rows = _filter_bids_rows(rows, selectors)
-    if not rows:
-        raise SystemExit(json.dumps({"error": "No matching derivative-backed rows were discovered."}, indent=2))
-
-    batch_name = args.batch or context["analysis_stage"]["default_batch"]
-    batch_path = context["project_root"] / "manifests" / "batches" / f"{batch_name}.tsv"
-    _write_batch_manifest(batch_path, rows)
+    selectors = _resolve_analysis_selection(_bids_selector_values(args), context)
+    rows = _discover_analysis_rows(context, selectors)
+    batch_name = context["batch"]["name"]
+    batch_path = Path(context["batch"]["path"])
+    bids_batches.publish(batch_path, rows, discovery=True)
+    _read_analysis_table(batch_path, expected_rows=rows)
     print(
         json.dumps(
             {
@@ -1774,64 +1909,48 @@ def _handle_analysis_bundle_plan(args: argparse.Namespace) -> int:
     return 0 if resolution.ready_for_planning else 1
 
 
+def _model_validation_errors(adapter: Any, name: str, document: dict[str, Any]) -> list[str]:
+    effective = resolve_model_templates(document)
+    errors = adapter.validate_model_document(model_name=name, document=effective)
+    if errors and document.get("model") != effective.get("model"):
+        return ["Invalid model after environment substitution. Check model.name, EVs, contrasts and weights."]
+    return errors
+
+
+def _require_valid_analysis_model(adapter: Any, tool: str, name: str, document: dict[str, Any]) -> None:
+    errors = _model_validation_errors(adapter, name, document)
+    if errors:
+        raise SystemExit(json.dumps({"valid": False, "tool": tool, "model": name, "errors": errors}, indent=2))
+
+
 def _handle_analysis_model_init(args: argparse.Namespace) -> int:
-    context = _build_analysis_model_project_context(_resolve_project_name(args.project))
+    context = _build_analysis_model_project_context(args.project)
     tool_name, _, adapter = _resolve_analysis_model_authoring_adapter(context=context, requested_tool=args.tool)
     model_name = _normalize_analysis_model_name(args.name)
     model_path = _analysis_model_path(context=context, model_name=model_name)
-    _ensure_analysis_model_destination(path=model_path, force=bool(args.force))
-
-    if args.interactive and args.template is not None:
-        raise SystemExit(json.dumps({"error": "--interactive and --template cannot be combined."}, indent=2))
+    destination = _analysis_model_destination(model_path, force=args.force)
 
     options = _analysis_model_init_options(args)
+    if args.interactive and args.template is not None:
+        raise ValueError("--interactive and --template cannot be combined.")
+    if (args.interactive or args.template is not None) and any(options.values()):
+        mode = "--interactive" if args.interactive else "--template"
+        raise ValueError(f"{mode} cannot be combined with explicit FEAT model flags.")
     if args.interactive:
-        if any(options.values()):
-            raise SystemExit(
-                json.dumps(
-                    {
-                        "error": (
-                            "--interactive cannot be combined with explicit FEAT model flags. "
-                            "Either use the wizard or pass the non-interactive flags."
-                        )
-                    },
-                    indent=2,
-                )
-            )
         document = adapter.interactive_init_model_document(name=model_name, template=None)
-    elif args.template is not None:
-        if any(options.values()):
-            raise SystemExit(
-                json.dumps(
-                    {
-                        "error": (
-                            "--template cannot be combined with explicit FEAT model flags. "
-                            "Either write a template or provide the non-interactive flags."
-                        )
-                    },
-                    indent=2,
-                )
-            )
-        document = adapter.init_model_document(name=model_name, options={}, template=args.template)
     else:
-        if not options["ev_order"] or not options["contrasts"]:
-            raise SystemExit(
-                json.dumps(
-                    {
-                        "error": (
-                            "Incomplete FEAT model input. Provide --ev-order and at least one --contrast, "
-                            "or re-run with --interactive or --template."
-                        )
-                    },
-                    indent=2,
-                )
+        if args.template is None and (not options["ev_order"] or not options["contrasts"]):
+            raise ValueError(
+                "Incomplete FEAT model input. Provide --ev-order and at least one --contrast, "
+                "or re-run with --interactive or --template."
             )
-        document = adapter.init_model_document(name=model_name, options=options, template=None)
-        errors = adapter.validate_model_document(model_name=model_name, document=document)
-        if errors:
-            raise SystemExit(json.dumps({"valid": False, "tool": tool_name, "model": model_name, "errors": errors}, indent=2))
+        document = adapter.init_model_document(name=model_name, options=options, template=args.template)
 
-    write_yaml(model_path, document)
+    if args.template != "blank":
+        _require_valid_analysis_model(adapter, tool_name, model_name, document)
+    _publish_analysis_file(
+        destination, _model_yaml(document), *context["sources"], selected=(context["project_root"], model_path),
+    )
     print(
         json.dumps(
             {
@@ -1848,16 +1967,24 @@ def _handle_analysis_model_init(args: argparse.Namespace) -> int:
 
 
 def _handle_analysis_model_copy(args: argparse.Namespace) -> int:
-    context = _build_analysis_model_project_context(_resolve_project_name(args.project))
+    context = _build_analysis_model_project_context(args.project)
     tool_name, _, adapter = _resolve_analysis_model_authoring_adapter(context=context, requested_tool=args.tool)
     source_name = _normalize_analysis_model_name(args.source)
     dest_name = _normalize_analysis_model_name(args.dest)
     source_path = _analysis_model_path(context=context, model_name=source_name)
     dest_path = _analysis_model_path(context=context, model_name=dest_name)
-    document = _load_analysis_model_document(source_path)
-    _ensure_analysis_model_destination(path=dest_path, force=bool(args.force))
+    source = _read_analysis_file(source_path)
+    destination = _analysis_model_destination(dest_path, force=args.force)
+    if source.revision[:2] == destination.revision[:2]:
+        raise ValueError("Choose a different destination for the model copy.")
+    document = _analysis_mapping(source)
+    _require_valid_analysis_model(adapter, tool_name, source_name, document)
     updated = adapter.rename_model_document(new_name=dest_name, document=document)
-    write_yaml(dest_path, updated)
+    _require_valid_analysis_model(adapter, tool_name, dest_name, updated)
+    _publish_analysis_file(
+        destination, _model_yaml(updated), *context["sources"], source,
+        selected=(context["project_root"], source_path, dest_path),
+    )
     print(
         json.dumps(
             {
@@ -1875,21 +2002,25 @@ def _handle_analysis_model_copy(args: argparse.Namespace) -> int:
 
 
 def _handle_analysis_model_show(args: argparse.Namespace) -> int:
-    context = _build_analysis_model_project_context(_resolve_project_name(args.project))
+    context = _build_analysis_model_project_context(args.project)
     _, _, adapter = _resolve_analysis_model_authoring_adapter(context=context, requested_tool=args.tool)
     model_name = _normalize_analysis_model_name(args.name)
     model_path = _analysis_model_path(context=context, model_name=model_name)
+    source = _read_analysis_file(model_path)
     if args.format == "yaml":
-        print(model_path.read_text(encoding="utf-8"))
+        print(source.text(), end="")
         return 0
 
-    document = _load_analysis_model_document(model_path)
-    print(adapter.summarize_model_document(model_name=model_name, document=document))
+    document = _analysis_mapping(source)
+    if resolve_model_templates(document.get("model")) != document.get("model"):
+        print(f"Model {model_name} uses environment placeholders. Use --format yaml to inspect the saved values.")
+    else:
+        print(adapter.summarize_model_document(model_name=model_name, document=document))
     return 0
 
 
 def _handle_analysis_model_validate(args: argparse.Namespace) -> int:
-    context = _build_analysis_model_project_context(_resolve_project_name(args.project))
+    context = _build_analysis_model_project_context(args.project)
     tool_name, _, adapter = _resolve_analysis_model_authoring_adapter(context=context, requested_tool=args.tool)
     if args.all and args.name:
         raise SystemExit(json.dumps({"error": "Use either a model name or --all, not both."}, indent=2))
@@ -1897,7 +2028,12 @@ def _handle_analysis_model_validate(args: argparse.Namespace) -> int:
         raise SystemExit(json.dumps({"error": "Provide a model name or use --all."}, indent=2))
 
     if args.all:
-        model_paths = sorted(context["models_dir"].glob("*.yaml"))
+        directory = context["models_dir"]
+        _require_direct_analysis_path(directory)
+        try:
+            model_paths = sorted(path for path in directory.iterdir() if path.name.endswith(".yaml"))
+        except FileNotFoundError:
+            model_paths = []
         if not model_paths:
             raise SystemExit(json.dumps({"error": "No model files were found under config/analysis/models."}, indent=2))
     else:
@@ -1906,9 +2042,9 @@ def _handle_analysis_model_validate(args: argparse.Namespace) -> int:
 
     results: list[dict[str, Any]] = []
     for model_path in model_paths:
-        document = _load_analysis_model_document(model_path)
+        document = _analysis_mapping(_read_analysis_file(model_path))
         model_name = model_path.stem
-        errors = adapter.validate_model_document(model_name=model_name, document=document)
+        errors = _model_validation_errors(adapter, model_name, document)
         results.append(
             {
                 "model": model_name,
@@ -1923,9 +2059,155 @@ def _handle_analysis_model_validate(args: argparse.Namespace) -> int:
     return 0 if valid else 1
 
 
+@dataclass(frozen=True)
+class _AnalysisFile:
+    path: Path
+    data: bytes | None
+    mode: int = 0o600
+    revision: tuple[int, ...] = ()
+
+    def text(self) -> str:
+        if self.data is None:
+            raise ValueError(f"Missing {self.path.name}.")
+        try:
+            return self.data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{self.path.name} must contain UTF-8 text.") from exc
+
+
+def _require_direct_analysis_path(path: Path) -> None:
+    if any(parent.is_symlink() for parent in reversed(path.parents)) or path.is_symlink():
+        raise ValueError(f"Use a direct path to {path.name} without symbolic links.")
+
+
+def _read_analysis_file(path: Path, *, allow_missing: bool = False) -> _AnalysisFile:
+    _require_direct_analysis_path(path)
+    try:
+        entry = path.lstat()
+    except FileNotFoundError:
+        if allow_missing:
+            return _AnalysisFile(path, None)
+        raise ValueError(f"Missing {path.name}. Check the project and filename.") from None
+    if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+        raise ValueError(f"Use a regular {path.name} file without hard links.")
+    data = _stable_regular_file_bytes(path, label=path.name)
+    revision = _tabular_file_revision(entry)
+    if revision != _tabular_file_revision(path.lstat()):
+        raise ValueError(f"{path.name} changed while reading. Review the file and retry.")
+    return _AnalysisFile(path, data, entry.st_mode & 0o777, revision)
+
+
+def _require_exact_analysis_name(path: Path) -> None:
+    _require_direct_analysis_path(path)
+    if path.exists():
+        with os.scandir(path.parent) as entries:
+            if not any(entry.name == path.name for entry in entries):
+                raise ValueError(f"Use the exact spelling and case of the existing entry for {path.name!r}.")
+
+
+def _finish_model_link(path: Path, scratch: str, staged: _AnalysisFile) -> None:
+    def linked_revision() -> tuple[int, ...]:
+        _require_direct_analysis_path(path)
+        entry = path.lstat()
+        revision = _tabular_file_revision(entry)
+        # Creating the second name changes ctime, but leaves identity, size and mtime intact.
+        if entry.st_nlink != 2 or revision[:4] != staged.revision[:4] or not os.path.samestat(entry, os.lstat(scratch)):
+            raise ValueError("The model or temporary file changed.")
+        return revision
+
+    try:
+        linked = linked_revision()
+        for _ in range(2):
+            try:
+                os.unlink(scratch)
+                return
+            except OSError:
+                if linked_revision() != linked:
+                    raise
+        os.unlink(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"Cannot confirm the save. Inspect {path.name} and {Path(scratch).name} in {path.parent} before retrying."
+        ) from exc
+    raise ValueError(f"Rolled back {path.name}. Inspect the leftover temporary file {scratch} before retrying.")
+
+
+def _publish_analysis_file(
+    original: _AnalysisFile, updated: str, *sources: _AnalysisFile, selected: tuple[Path, ...],
+) -> None:
+    path = original.path
+    _require_direct_analysis_path(path)
+    if original.data is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, scratch = tempfile.mkstemp(dir=path.parent, prefix=".analysis.", suffix=".tmp")
+    staged = os.fstat(descriptor)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(updated.encode("utf-8"))
+            handle.flush()
+            os.fchmod(handle.fileno(), original.mode)
+            os.fsync(handle.fileno())
+        current = _read_analysis_file(Path(scratch))
+        if (
+            current.revision[:2] != (staged.st_dev, staged.st_ino)
+            or current.mode != original.mode
+            or current.text() != updated
+        ):
+            raise ValueError("The temporary file changed during editing. Retry the command.")
+        for selection in selected:
+            _require_exact_analysis_name(selection)
+        for expected in (*sources, original):
+            if _read_analysis_file(expected.path, allow_missing=True) != expected:
+                raise ValueError(f"{expected.path.name} changed during editing. Review the file and retry.")
+        if original.data is None:
+            # An exclusive link cannot replace a file that just arrived.
+            os.link(scratch, path)
+        else:
+            os.replace(scratch, path)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            _require_direct_analysis_path(path.parent)
+            if os.path.samestat(staged, os.lstat(scratch)):
+                os.unlink(scratch)
+        raise
+    if original.data is None:
+        _finish_model_link(path, scratch, current)
+
+
+def _direct_project_path(root: Path, workspace: dict[str, Any], project: str) -> Path:
+    # Retain the lexical path so that a linked projects directory is visible.
+    repos = workspace.get("repos", {})
+    if not isinstance(repos, dict):
+        raise SystemExit("WORKSPACE.yaml repos must contain a mapping.")
+    location = repos.get("project_root", "./project")
+    if not isinstance(location, str) or not location.strip() or location != location.strip():
+        raise SystemExit("WORKSPACE.yaml repos.project_root requires a nonempty path without outer whitespace.")
+    try:
+        projects = Path(location).expanduser()
+    except RuntimeError as exc:
+        raise SystemExit("Cannot expand WORKSPACE.yaml repos.project_root. Check the configured path.") from exc
+    project_path = root / projects / _validate_project_init_name(project)
+    _require_exact_analysis_name(project_path)
+    return project_path
+
+
+def _analysis_config_path(root: Path, workspace: dict[str, Any], project: str) -> Path:
+    return _direct_project_path(root, workspace, project) / "config" / "analysis.yaml"
+
+
 def _handle_analysis_design_configure_first_level(args: argparse.Namespace) -> int:
-    context = _build_analysis_model_project_context(_resolve_project_name(args.project))
-    document = load_yaml(context["analysis_path"], resolve_env=False)
+    if args.dry_run > 1:
+        raise SystemExit("Supply --dry-run only once.")
+    root = workspace_root()
+    workspace = load_workspace_config(root)
+    try:
+        path = _analysis_config_path(root, workspace, args.project)
+        original = _read_analysis_file(path)
+        if not (path.parents[1] / "project.yaml").is_file():
+            raise ValueError("Expected an existing project with project.yaml and config/analysis.yaml.")
+        document = parse_yaml(original.text(), resolve_env=False)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot read config/analysis.yaml. {exc}") from exc
     if not isinstance(document, dict):
         raise SystemExit(json.dumps({"error": "config/analysis.yaml must contain a mapping."}, indent=2))
     analysis = document.get("analysis")
@@ -1945,44 +2227,93 @@ def _handle_analysis_design_configure_first_level(args: argparse.Namespace) -> i
 
     changed: list[str] = []
     _configure_first_level_bold_inputs(args=args, inputs=inputs, changed=changed)
-    _configure_first_level_external_root(
-        args=args,
-        analysis=analysis,
-        local_arg="events_root",
-        remote_arg="remote_events_root",
-        root_name="evs",
-        changed=changed,
+    tool, _, adapter = _resolve_analysis_model_authoring_adapter(
+        context={"analysis": analysis}, requested_tool=stage.get("tool")
     )
-    _configure_first_level_external_root(
-        args=args,
-        analysis=analysis,
-        local_arg="confounds_root",
-        remote_arg="remote_confounds_root",
-        root_name="feat_confounds",
-        changed=changed,
-    )
-    _configure_first_level_evs_input(args=args, inputs=inputs, changed=changed)
-    _configure_first_level_confounds_input(args=args, inputs=inputs, changed=changed)
-    _configure_first_level_stage(args=args, stage=stage, changed=changed)
+    configure = getattr(adapter, "configure_first_level_settings", None)
+    if not callable(configure):
+        raise SystemExit(f"Tool {tool!r} does not support first-level design configuration.")
+    try:
+        roots = _analysis_auxiliary_roots(args)
+        if args.confounds_pattern is not None or any(roots.values()):
+            configure_inputs = getattr(adapter, "configure_first_level_inputs", None)
+            if not callable(configure_inputs):
+                raise ValueError(f"Tool {tool!r} does not support first-level input configuration.")
+            effective = analysis_inputs_with_root_refs(analysis)
+            if (
+                args.confounds_pattern is not None and args.confounds_root is None
+                and effective.get("confounds") != inputs.get("confounds")
+            ):
+                # A suffix edit must not silently repair a contradictory legacy binding.
+                try:
+                    validate_analysis_stage(adapter, parse_yaml(original.text())["analysis"], stage)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{exc} Set --confounds-root explicitly or remove a stale "
+                        "external_input_roots.confounds declaration for derivative-backed confounds."
+                    ) from exc
+            analysis["inputs"] = effective
+            changed.extend(configure_inputs(analysis, confounds_pattern=args.confounds_pattern, **roots))
+        _configure_first_level_stage(args=args, stage=stage, changed=changed, configure=configure)
+        updated = dump_yaml(document)
+        if parse_yaml(updated, resolve_env=False) != document:
+            raise ValueError("Cannot preserve the design settings in YAML.")
+        dataset_path = path.with_name("dataset.yaml")
+        dataset = {}
+        if dataset_path.is_symlink() or dataset_path.exists():
+            raw = _stable_regular_file_bytes(dataset_path, label="config/dataset.yaml")
+            dataset = parse_yaml(raw.decode("utf-8"))
+        _check_analysis_design(
+            adapter, parse_yaml(updated)["analysis"], root, path.parents[1], workspace=workspace, dataset=dataset,
+        )
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Invalid config/analysis.yaml. {exc}") from exc
 
     if args.dry_run:
-        print(dump_yaml(document))
+        print(updated, end="")
         return 0
 
-    write_yaml(context["analysis_path"], document)
+    try:
+        _publish_analysis_file(original, updated, selected=(path.parents[1],))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot update config/analysis.yaml. {exc}") from exc
     print(
         json.dumps(
             {
                 "updated": True,
-                "project": context["project_name"],
+                "project": args.project,
                 "stage": "first_level",
-                "path": to_workspace_relative(context["analysis_path"], context["workspace_root"]),
+                "path": to_workspace_relative(path, root),
                 "changed": changed,
             },
             indent=2,
         )
     )
     return 0
+
+
+def _handle_analysis_roi_psc(args: argparse.Namespace) -> int:
+    try:
+        from research_platform.neuro.psc_files import compute_psc_from_files
+    except ImportError:
+        print("error: Install research-neuro with NumPy and NiBabel to compute PSC.", file=sys.stderr)
+        return 1
+
+    try:
+        result = compute_psc_from_files(
+            mask=args.mask, level=args.level.replace("-", "_"), contrast_id=args.contrast_id,
+            feat_dir=args.feat_dir, cope=args.cope, local_cope=args.local_cope,
+            estimate=args.estimate, baseline=args.baseline,
+            scaling=args.scaling.replace("-", "_") if args.scaling else None,
+            height=args.height, mean_run_height=args.mean_run_height,
+            invalid_voxels=args.invalid_voxels or "fail", plan_only=args.plan, output_path=args.output,
+        )
+        rendered = json.dumps(result, indent=2, sort_keys=True, allow_nan=False)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"error: {exc} See rp analysis roi psc --help.", file=sys.stderr)
+        return 1
+    print(rendered)
+    return 0 if result["status"] in ("planned", "ok", "partial") else 1
 
 
 def _handle_analysis_roi_list(args: argparse.Namespace) -> int:
@@ -2853,6 +3184,14 @@ def _handle_analysis_mvpa_smoke_manual_crossnobis(args: argparse.Namespace) -> i
     try:
         from research_platform.neuro.mvpa.manual_smoke import compute_manual_crossnobis_smoke
 
+        reference_options = {
+            key: getattr(args, key)
+            for key in ("tolerance", "reference_column", "reference_subject_column",
+                        "reference_roi_column", "reference_phase_column")
+            if getattr(args, key) is not None
+        }
+        if reference_options and args.reference_tsv is None:
+            raise ValueError("Supply --reference-tsv when selecting reference columns or --tolerance.")
         payload = compute_manual_crossnobis_smoke(
             subject=args.subject,
             roi_mask_path=args.roi_mask,
@@ -2866,21 +3205,19 @@ def _handle_analysis_mvpa_smoke_manual_crossnobis(args: argparse.Namespace) -> i
             condition_b=args.condition_b,
             condition_a_aliases=tuple(args.condition_a_alias or ()),
             condition_b_aliases=tuple(args.condition_b_alias or ()),
-            min_events=args.min_events,
-            min_valid_voxels=args.min_valid_voxels,
             excluded_runs=tuple(args.excluded_run or ()),
             reference_tsv=args.reference_tsv,
-            reference_column=args.reference_column,
-            reference_subject_column=args.reference_subject_column,
-            reference_roi_column=args.reference_roi_column,
-            reference_phase_column=args.reference_phase_column,
-            tolerance=args.tolerance,
             output_path=args.output,
+            **reference_options,
+            **{key: getattr(args, key) for key in ("min_events", "min_valid_voxels") if getattr(args, key) is not None},
         )
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        rendered = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    print(json.dumps(payload, indent=2, sort_keys=True))
+    if payload.get("reference_comparison", {}).get("status") == "failed":
+        print("warning: reference comparison failed. The difference exceeds the absolute tolerance.", file=sys.stderr)
+    print(rendered)
     return 0 if payload.get("status") == "ok" else 1
 
 
@@ -2890,7 +3227,9 @@ def _parse_key_path_specs(values: list[str], *, label: str, separator: str) -> d
         key, sep, path = str(value).partition(separator)
         if not sep or not key.strip() or not path.strip():
             raise ValueError(f"{label} values must use RUN{separator}PATH.")
-        parsed[_normalize_run_selector(key)] = path.strip()
+        if key in parsed:
+            raise ValueError(f"Repeated {label} for run {key!r}. Supply one path per run.")
+        parsed[key] = path
     return parsed
 
 
@@ -2901,13 +3240,10 @@ def _parse_event_file_specs(values: list[str]) -> dict[tuple[str, str], str]:
         condition_id, sep2, path = remainder.partition(":")
         if not sep or not sep2 or not run_id.strip() or not condition_id.strip() or not path.strip():
             raise ValueError("--event-file values must use RUN:CONDITION:PATH.")
-        parsed[(_normalize_run_selector(run_id), condition_id.strip())] = path.strip()
+        if (run_id, condition_id) in parsed:
+            raise ValueError(f"Repeated --event-file for run {run_id!r} and condition {condition_id!r}.")
+        parsed[run_id, condition_id] = path
     return parsed
-
-
-def _normalize_run_selector(value: object) -> str:
-    text = str(value).strip()
-    return text.removeprefix("run-")
 
 
 def _handle_analysis_mvpa_run(args: argparse.Namespace) -> int:
@@ -4301,100 +4637,46 @@ def _handle_run_slurm(args: argparse.Namespace) -> int:
 
 
 def _handle_run_submit(args: argparse.Namespace) -> int:
-    if args.run_action == "preprocess" and args.run_target == "bids":
-        return _submit_bids_run(args)
-    if args.run_action == "analysis" and args.run_target == "bids":
-        return _submit_analysis_bids_run(args)
-    if args.run_action == "analysis" and args.run_target == "tabular":
-        return _submit_tabular_analysis_run(args)
+    if args.execute and args.run_id is None:
+        raise SystemExit("Supply an explicit --run-id with --execute. Use the ID from your preview or a fresh ID.")
+    if args.execute > 1:
+        raise SystemExit("Supply --execute only once.")
+    if (args.run_action, args.run_target) in {("preprocess", "bids"), ("analysis", "bids"), ("analysis", "tabular")}:
+        return _submit_remote_run(args)
     raise SystemExit(json.dumps({"error": "run submit currently supports preprocess bids, analysis bids, and analysis tabular."}, indent=2))
 
 
 def _handle_hpc_stage(args: argparse.Namespace) -> int:
-    context = _workspace_context()
-    manifest, status, run_root_path = _load_run(context, args.run_id)
+    if (args.execute or 0) > 1:
+        raise SystemExit("Supply --execute only once.")
     try:
-        plan = build_stage_plan(
-            workspace_root=context["workspace_root"],
-            run_root=run_root_path,
-            manifest=manifest,
-            status=status,
-            exclude_file=context["workspace_root"] / "ops" / "sync" / "rsync" / "exclude.txt",
-            profile_name=getattr(args, "profile", None),
-            role=getattr(args, "role", None),
-            config_path=getattr(args, "config", None),
+        report = remote_run.stage_managed(
+            _workspace_context(), args.run_id, options=dict(profile_name=args.profile, role=args.role, config_path=args.config),
+            execute=bool(args.execute), transfer=execute_stage_plan,
         )
-    except ValueError as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
         raise SystemExit(str(exc)) from exc
-    next_status = dict(plan["status"])
-    report = dict(plan["report"])
-    if getattr(args, "execute", False):
-        execution = execute_stage_plan(report)
-        report["execution"] = execution
-        next_status["last_updated"] = _timestamp()
-        next_status["state"] = "staged" if execution.get("ok") else "stage-failed"
-    write_status(run_root_path, next_status)
-    _record_local_files_written(
-        report,
-        run_root_path / "hpc" / "stage-plan.yaml",
-        *(Path(path) for path in report.get("staged_files", [])),
-        run_root_path / "status.yaml",
-    )
     print(json.dumps(report, indent=2))
-    return int(report.get("execution", {}).get("returncode", 0))
+    return int(report.get("returncode", 0))
 
 
 def _handle_hpc_status(args: argparse.Namespace) -> int:
+    if (args.live or 0) > 1:
+        raise SystemExit("Supply --live only once.")
+    return _report_hpc_job(
+        args.run_id, live=bool(args.live), profile_name=args.profile, role=args.role, config_path=args.config,
+    )
+
+
+def _report_hpc_job(run_id: str, **options) -> int:
     context = _workspace_context()
-    manifest, status, _ = _load_run(context, args.run_id)
-    job_id = status.get("job_id") or manifest.get("slurm", {}).get("job_id")
-    payload = {
-        "run_id": manifest["run_id"],
-        "state": status.get("state"),
-        "last_updated": status.get("last_updated"),
-        "mode": status.get("mode") or manifest["execution"]["mode"],
-        "job_id": job_id,
-    }
-    if getattr(args, "live", False):
-        payload["scheduler"] = _query_live_scheduler_status(args, job_id=job_id)
-    print(json.dumps(payload, indent=2))
-    return 0
-
-
-def _query_live_scheduler_status(args: argparse.Namespace, *, job_id: str | None) -> dict[str, Any]:
-    if not job_id:
-        return {"checked": False, "reason": "no job id recorded"}
-    try:
-        profile, _, role = _load_hpc_profile(args)
-        mode = _hpc_profile_mode(role)
-        remote_command = f"squeue -h -j {shlex.quote(str(job_id))} -o '%i\t%T\t%j\t%u\t%M\t%R'"
-        command = build_ssh_command(profile, mode=mode, remote_command=remote_command, allocate_tty=False)
-        result = subprocess.run(command, check=False, capture_output=True, text=True)
-    except Exception as exc:  # pragma: no cover - defensive
-        return {"checked": False, "ok": False, "error": str(exc)}
-    stdout = (result.stdout or "").strip()
-    if result.returncode != 0:
-        return {
-            "checked": True,
-            "ok": False,
-            "command": command,
-            "returncode": result.returncode,
-            "stderr": (result.stderr or "").strip(),
-        }
-    if not stdout:
-        return {"checked": True, "ok": True, "command": command, "state": "not-found-or-completed"}
-    fields = stdout.splitlines()[0].split("\t")
-    return {
-        "checked": True,
-        "ok": True,
-        "command": command,
-        "job_id": fields[0] if len(fields) > 0 else str(job_id),
-        "state": fields[1] if len(fields) > 1 else "",
-        "name": fields[2] if len(fields) > 2 else "",
-        "user": fields[3] if len(fields) > 3 else "",
-        "elapsed": fields[4] if len(fields) > 4 else "",
-        "reason_or_node": fields[5] if len(fields) > 5 else "",
-    }
+    declared = context["workspace_root"] / Path(context["workspace"]["paths"]["artifacts_root"]).expanduser()
+    if ".." in declared.parts or declared != context["paths"]["artifacts_root"]:
+        raise SystemExit("Use a canonical local artifacts directory without links or traversal.")
+    root = declared / "runs" / validate_run_id(run_id)
+    report = jobs.job_report(root, workspace=context["workspace_root"], **options)
+    print(json.dumps(report, indent=2))
+    return report.get("returncode", 0)
 
 
 def _handle_hpc_bootstrap(args: argparse.Namespace) -> int:
@@ -4442,32 +4724,18 @@ def _handle_hpc_pull(args: argparse.Namespace) -> int:
         )
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
-    next_status = dict(plan["status"])
     report = dict(plan["report"])
     if getattr(args, "execute", False):
         execution = execute_pull_plan(report)
         report["execution"] = execution
-        next_status["last_updated"] = _timestamp()
-        next_status["state"] = "pulled" if execution.get("ok") else "pull-failed"
-    write_status(run_root_path, next_status)
-    _record_local_files_written(
-        report,
-        run_root_path / "hpc" / "pull-plan.yaml",
-        run_root_path / "status.yaml",
-    )
+        report["local_files_written"] = execution["local_files_written"]
+
     print(json.dumps(report, indent=2))
     return int(report.get("execution", {}).get("returncode", 0))
 
 
 def _handle_hpc_cancel(args: argparse.Namespace) -> int:
-    context = _workspace_context()
-    manifest, status, run_root_path = _load_run(context, args.run_id)
-    plan = build_cancel_plan(manifest=manifest, status=status)
-    write_status(run_root_path, plan["status"])
-    report = dict(plan["report"])
-    _record_local_files_written(report, run_root_path / "status.yaml")
-    print(json.dumps(report, indent=2))
-    return 0
+    return _report_hpc_job(args.run_id, cancel=True, record=True)
 
 
 def _record_local_files_written(report: dict[str, Any], *paths: Path) -> None:
@@ -5353,11 +5621,10 @@ def _handle_hpc_sync_workspace(args: argparse.Namespace) -> int:
         if not getattr(args, "execute", False):
             return 0
 
-        mkdir_result = subprocess.run(mkdir_command, check=False, text=True)
-        if mkdir_result.returncode != 0:
-            return mkdir_result.returncode
-        rsync_result = subprocess.run(rsync_command, check=False, text=True)
-        return rsync_result.returncode
+        return _execute_sync_actions([{
+            "mkdir_command": mkdir_command, "rsync_command": rsync_command,
+            "destination_path": remote_workspace_root,
+        }], remote_workspace_root)
     finally:
         git_safety.cleanup()
 
@@ -5386,19 +5653,38 @@ def _handle_hpc_sync_project(args: argparse.Namespace) -> int:
     print("\n".join(lines))
     if not getattr(args, "execute", False):
         return 0
-    return _execute_sync_actions(actions)
+    return _execute_sync_actions(actions, remote_workspace_root)
+
+
+def _hpc_batch_context(project_name: str, args: argparse.Namespace) -> dict[str, Any]:
+    try:
+        return build_project_hpc_context(
+            project_name,
+            workflow=getattr(args, "workflow", None) or "auto",
+            batch_name=getattr(args, "batch", None),
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def _handle_hpc_sync_data(args: argparse.Namespace) -> int:
     project_name = _resolve_project_name(args.project)
-    project_context = build_project_hpc_context(project_name)
+    if getattr(args, "selected_only", False):
+        project_context = _hpc_batch_context(project_name, args)
+        try:
+            plan = _build_selected_data_sync_plan(
+                project_name=project_name, project_context=project_context, batch_name=args.batch
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+    else:
+        if getattr(args, "workflow", None) or getattr(args, "batch", None):
+            raise SystemExit("To limit data sync by --batch or --workflow, use --selected-only with --batch.")
+        project_context = build_project_hpc_context(project_name)
+        plan = build_project_data_sync_plan(context=project_context)
     profile, config_path, role = _load_hpc_profile(args)
     remote_workspace_root = _require_remote_workspace_root(project_context)
     mode = _hpc_profile_mode(role)
-    if getattr(args, "selected_only", False):
-        plan = _build_selected_data_sync_plan(project_name=project_name, project_context=project_context, batch_name=args.batch)
-    else:
-        plan = build_project_data_sync_plan(context=project_context)
     actions = _build_sync_plan_actions(
         plan=plan,
         workspace_root=Path(project_context["workspace_root"]),
@@ -5413,10 +5699,19 @@ def _handle_hpc_sync_data(args: argparse.Namespace) -> int:
         profile=profile,
         config_path=config_path,
     )
+    if project_context.get("bids_workflow"):
+        lines.insert(1, f"Workflow: {project_context['bids_workflow']}")
+    for omission in plan.get("omissions", []):
+        lines.append(f"Verification only: {omission}")
     print("\n".join(lines))
     if not getattr(args, "execute", False):
         return 0
-    return _execute_sync_actions(actions)
+    return _execute_sync_actions(actions, remote_workspace_root)
+
+
+def _check_selected_source(item: dict[str, Any]) -> None:
+    if "source_identity" in item and selected_source_identity(Path(item["source"])) != item["source_identity"]:
+        raise ValueError(f"Selected source changed since planning: {item['source']}")
 
 
 def _build_selected_data_sync_plan(
@@ -5434,96 +5729,65 @@ def _build_selected_data_sync_plan(
     if local_derivative_root is None or remote_derivative_root is None:
         raise SystemExit("--selected-only data sync requires local and remote input derivative roots.")
 
+    pairs: list[tuple[Path, str]] = []
     verification_plan = _build_hpc_data_verification_plan(
-        project_name=project_name,
-        project_context=project_context,
-        batch_name=batch_name,
-        selectors={},
+        project_name=project_name, project_context=project_context,
+        batch_name=batch_name, selectors={}, sources=pairs,
     )
-    entries: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
-    local_root = Path(local_derivative_root).resolve()
-    remote_root = PurePosixPath(remote_derivative_root)
-    for row in verification_plan.get("rows", []):
-        for remote_path_text in row.get("expected_paths", []):
-            remote_path = PurePosixPath(str(remote_path_text))
-            try:
-                relative = remote_path.relative_to(remote_root)
-            except ValueError:
-                continue
-            source_path = local_root / Path(*relative.parts)
-            if source_path.exists() and not source_path.is_file():
-                continue
-            key = (str(source_path), remote_path.as_posix())
-            if key in seen:
-                continue
-            seen.add(key)
-            entries.append(
-                {
-                    "label": "selected-input",
-                    "kind": "file",
-                    "source": str(source_path),
-                    "destination": remote_path.as_posix(),
-                    "exclude_files": [],
-                    "sync_scope": "data",
-                }
-            )
+    entries, omissions = selected_sync_entries(project_context, pairs, verification_plan["auxiliary_paths"])
     if not entries:
-        note = verification_plan.get("layer_b_note") or "adapter did not resolve selected input files"
+        note = ", ".join(omissions) or verification_plan["layer_b_note"] or "no exact files"
         raise SystemExit(f"--selected-only data sync could not resolve concrete input files: {note}.")
-    return {
-        "kind": "selected-data-sync-plan",
-        "entries": entries,
-        "batch": batch_name,
-    }
+    return {"kind": "selected-data-sync-plan", "entries": entries, "omissions": omissions, "batch": batch_name}
 
 
 def _handle_hpc_verify_data(args: argparse.Namespace) -> int:
     project_name = _resolve_project_name(args.project)
-    project_context = build_project_hpc_context(project_name)
+    project_context = _hpc_batch_context(project_name, args)
 
-    verification_plan = _build_hpc_data_verification_plan(
-        project_name=project_name,
-        project_context=project_context,
-        batch_name=getattr(args, "batch", None),
-        selectors=_bids_selector_values(args),
-    )
-
-    remote_report: dict[str, Any] = {}
-    if verification_plan["paths"]:
-        try:
+    try:
+        verification_plan = _build_hpc_data_verification_plan(
+            project_name=project_name,
+            project_context=project_context,
+            batch_name=getattr(args, "batch", None),
+            selectors=_bids_selector_values(args),
+            require_rows=bool(getattr(args, "workflow", None)),
+        )
+        remote_report = {}
+        if verification_plan["paths"]:
             remote_report = verify_remote_paths(
-                paths=verification_plan["paths"],
+                paths=list(verification_plan["paths"]),
                 profile_name=getattr(args, "profile", None),
                 role=getattr(args, "role", None),
                 config_path=getattr(args, "config", None),
                 workspace_root=project_context["workspace_root"],
             )
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
-
-    summary = _summarize_hpc_data_verification(
-        verification_plan=verification_plan,
-        remote_report=remote_report,
-    )
+        summary = _summarize_hpc_data_verification(verification_plan=verification_plan, remote_report=remote_report)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    except OSError as exc:
+        raise SystemExit(f"Remote verification failed. Check SSH and the requested paths. {exc}") from exc
     print("\n".join(_render_hpc_data_verification_report(summary)))
-    if remote_report and int(remote_report.get("returncode", 0)) != 0:
-        return int(remote_report["returncode"])
+    if summary["transport_failure"]:
+        return summary["transport_failure"]["returncode"]
     return 1 if summary["has_missing"] else 0
 
 
 def _handle_hpc_container_prepare(args: argparse.Namespace) -> int:
     project_name = _resolve_project_name(args.project)
     context = _build_context(project_name, allow_missing_batch=True)
+    try:
+        spec = _resolve_project_container_prepare_spec(
+            context=context,
+            backend_override=getattr(args, "backend", None),
+            image_override=getattr(args, "image", None),
+            source_image_override=getattr(args, "source_image", None),
+        )
+        remote_command = _build_hpc_container_prepare_remote_command(context=context, spec=spec)
+    except ValueError as exc:
+        raise SystemExit(f"Cannot prepare the container: {exc}") from exc
     profile, config_path, role = _load_hpc_profile(args)
     mode = _hpc_profile_mode(role)
-    spec = _resolve_project_container_prepare_spec(
-        context=context,
-        backend_override=getattr(args, "backend", None),
-        image_override=getattr(args, "image", None),
-        source_image_override=getattr(args, "source_image", None),
-    )
-    remote_command = _build_hpc_container_prepare_remote_command(context=context, spec=spec)
     ssh_command = build_ssh_command(profile, mode=mode, remote_command=remote_command, allocate_tty=False)
     print(
         "\n".join(
@@ -5563,57 +5827,36 @@ def _handle_hpc_notebook_plan(args: argparse.Namespace) -> int:
 
 
 def _handle_hpc_notebook_submit(args: argparse.Namespace) -> int:
-    project_name = _resolve_project_name(args.project)
-    project_context = build_project_hpc_context(project_name)
-    remote_workspace_root = project_context.get("remote_workspace_root")
-    if remote_workspace_root:
-        project_context = dict(project_context)
-        project_context["remote_workspace_root"] = _validate_remote_workspace_root(str(remote_workspace_root))
-    profile, _, role = _load_hpc_profile(args)
-    plan = _plan_hpc_notebook_submit(
-        args=args,
-        project_name=project_name,
-        project_context=project_context,
-        profile=profile,
-        role=role,
-    )
-    if not getattr(args, "execute", False):
-        print(f"Local run directory: {plan['local_run_dir']}")
-        print(f"Local script path: {plan['local_script_path']}")
-        print(f"Remote run directory: {plan['remote_run_dir']}")
-        print(f"Output notebook path: {plan['remote_output_notebook_path']}")
-        print(f"SSH submit command: {plan['submit_command_text']}")
+    if args.execute and args.run_id is None:
+        raise SystemExit("Supply --run-id with --execute. Use the ID from your preview or a fresh ID.")
+    if args.execute > 1 or args.dry_run > 1:
+        raise SystemExit("Specify the notebook submission mode only once.")
+    validate_run_id(args.project)
+    args.run_id = validate_run_id(args.run_id if args.run_id is not None else _notebook_submit_timestamp())
+    try:
+        review, result = notebook_submit.submit(lambda: _plan_hpc_notebook_submit(args), execute=bool(args.execute))
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise SystemExit(f"Cannot submit notebook run {args.run_id!r}. {exc}") from exc
+
+    script = Path(review["root"]) / "submit.sbatch"
+    print(f"Run id: {args.run_id}")
+    print(f"Local run directory: {review['root']}")
+    print(f"Local script path: {script}")
+    print(f"Remote run directory: {review['remote_run_root']}")
+    if result is None:
+        print(f"Output notebook path: {review['output']}")
+        print(f"SSH submit command: {shlex.join(review['submit_command'])} < {shlex.quote(str(script))}")
+        if not review["executable"] or review["dry_run"]:
+            print("Inspection only. Replan with absolute remote roots, a fresh ID and no --dry-run before executing.")
         return 0
-
-    result = subprocess.run(
-        plan["submit_command"],
-        input=plan["script_content"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    stdout = result.stdout or ""
-    stderr = result.stderr or ""
-    if result.returncode != 0:
-        if stdout.strip():
-            print(stdout.strip())
-        if stderr.strip():
-            print(stderr.strip(), file=sys.stderr)
-        return result.returncode
-
-    job_id = _parse_sbatch_submission_job_id(stdout)
-    if job_id is None:
-        if stdout.strip():
-            print(stdout.strip())
-        if stderr.strip():
-            print(stderr.strip(), file=sys.stderr)
-        return 1
-
-    print(f"Job id: {job_id}")
-    print(f"Local run directory: {plan['local_run_dir']}")
-    print(f"Remote run directory: {plan['remote_run_dir']}")
-    print(f"Expected executed notebook path: {plan['remote_output_notebook_path']}")
-    return 0
+    if result["job_id"]:
+        print(f"Job id: {result['job_id']}")
+        if result["cluster"]:
+            print(f"Cluster: {result['cluster']}")
+        print(f"Expected executed notebook path: {review['output']}")
+    if not result["ok"]:
+        print(result["error"])
+    return result["returncode"]
 
 
 def _handle_hpc_notebook_start(args: argparse.Namespace) -> int:
@@ -6252,7 +6495,10 @@ def _workspace_context() -> dict[str, Any]:
 def _load_bundle(project_name: str) -> tuple[dict[str, Any], Path]:
     resolved_root = workspace_root()
     apply_hpc_target_defaults(project_name=project_name, root=resolved_root)
-    return load_project_bundle(project_name, resolved_root), resolved_root
+    bundle = load_project_bundle(project_name, resolved_root)
+    if project_slice(bundle) == "bids":
+        bids_batches.validate_defaults(bundle)
+    return bundle, resolved_root
 
 
 def _build_analysis_bundle_project_context(project_name: str) -> dict[str, Any]:
@@ -6274,32 +6520,35 @@ def _build_analysis_bundle_project_context(project_name: str) -> dict[str, Any]:
     }
 
 
-def _build_analysis_model_project_context(project_name: str) -> dict[str, Any]:
-    resolved_root = workspace_root()
-    apply_hpc_target_defaults(project_name=project_name, root=resolved_root)
-    record = load_project_record(project_name, resolved_root)
-    workspace = record["workspace"]
-    project_root_path = Path(record["project_root"])
-    analysis_path = project_root_path / "config" / "analysis.yaml"
-    if not analysis_path.exists():
-        raise SystemExit(
-            json.dumps(
-                {"error": f"Project {project_name!r} does not define config/analysis.yaml."},
-                indent=2,
-            )
-        )
-    analysis_document = load_yaml(analysis_path)
-    analysis = analysis_document.get("analysis")
+def _build_analysis_model_project_context(project_name: str | None) -> dict[str, Any]:
+    root = workspace_root()
+    workspace_file = _read_analysis_file(root / "WORKSPACE.yaml")
+    workspace = _analysis_mapping(workspace_file, resolve_env=True)
+    if project_name is None:
+        projects = workspace.get("projects")
+        project_name = projects.get("default") if isinstance(projects, dict) else None
+        if not isinstance(project_name, str) or not project_name or project_name != project_name.strip():
+            raise ValueError("Set a project name in WORKSPACE.yaml projects.default or supply --project.")
+    config_path = _analysis_config_path(root, workspace, project_name)
+    project = config_path.parents[1]
+    marker = project / "project.yaml"
+    _require_direct_analysis_path(marker)
+    _require_project_overlay(project_name, project, workspace_root=root)
+    project_file = _read_analysis_file(marker)
+    _analysis_mapping(project_file)
+    config = _read_analysis_file(config_path)
+    raw = _analysis_mapping(config).get("analysis")
+    analysis = _analysis_mapping(config, resolve_env=True).get("analysis")
     if not isinstance(analysis, dict):
-        raise SystemExit(json.dumps({"error": "config/analysis.yaml must contain a top-level analysis mapping."}, indent=2))
+        raise ValueError("config/analysis.yaml must contain a top-level analysis mapping.")
     return {
-        "workspace_root": resolved_root,
-        "workspace": workspace,
+        "workspace_root": root,
         "project_name": project_name,
-        "project_root": project_root_path,
+        "project_root": project,
         "analysis": analysis,
-        "analysis_path": analysis_path,
-        "models_dir": project_root_path / "config" / "analysis" / "models",
+        "sources": (workspace_file, project_file, config),
+        "substituted": raw != analysis,
+        "models_dir": project / "config" / "analysis" / "models",
     }
 
 
@@ -6748,8 +6997,6 @@ def _resolve_analysis_bundle_for_cli(
     bundle_name: str,
     document: dict[str, Any],
 ) -> Any:
-    from .manifests import read_manifest_table
-
     cohorts_document: dict[str, Any] = {"cohorts": {}}
     cohorts_path = Path(context["cohorts_path"])
     if _analysis_bundle_selected_cohort_name(document) is not None and cohorts_path.exists():
@@ -6763,7 +7010,7 @@ def _resolve_analysis_bundle_for_cli(
         batch_path = Path(context["batches_dir"]) / f"{selected_batch_name}.tsv"
         if batch_path.exists():
             try:
-                batch_tables[selected_batch_name] = read_manifest_table(batch_path)
+                batch_tables[selected_batch_name] = manifests.read_manifest_table(batch_path)
             except (OSError, ValueError):
                 expected_path = to_workspace_relative(batch_path, context["workspace_root"])
                 raise SystemExit(
@@ -8454,7 +8701,26 @@ def _analysis_roi_extraction_init_next_steps(project_name: str, extraction_name:
 
 
 def _load_analysis_roi_document(path: Path, *, config_label: str, resolve_env: bool = True) -> dict[str, Any]:
-    document = load_yaml(path, resolve_env=resolve_env)
+    label = f"{config_label} file {path.name}"
+    try:
+        document = load_yaml(path, resolve_env=resolve_env)
+    except ConfigurationParseError as exc:
+        raise ConfigurationParseError(f"{label}. {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigurationParseError(f"Save {label} as UTF-8 text.") from exc
+    except OSError as exc:
+        raise ConfigurationParseError(f"Cannot read {label}. Check the file and permissions.") from exc
+    except json.JSONDecodeError as exc:
+        raise ConfigurationParseError(
+            f"Invalid JSON in {label} at line {exc.lineno}. Check quotes, commas and brackets."
+        ) from exc
+    except (ValueError, RecursionError) as exc:
+        line = re.search(r" at line [0-9]+\.$", str(exc))
+        location = line[0] if line else "."
+        raise ConfigurationParseError(
+            f"Invalid configuration in {label}{location} Check mapping separators and two-space indentation. "
+            "For a list of mappings, put the dash on its own line."
+        ) from exc
     if not isinstance(document, dict):
         raise SystemExit(json.dumps({"error": f"{config_label} file {path.name} must contain a mapping."}, indent=2))
     return document
@@ -8491,90 +8757,65 @@ def _resolve_analysis_model_authoring_adapter(
     context: dict[str, Any],
     requested_tool: str | None,
 ) -> tuple[str, dict[str, Any], Any]:
-    requested = _normalize_optional_cli_value(requested_tool)
-    defaults = context["analysis"].get("defaults", {})
-    default_tool = _normalize_optional_cli_value(defaults.get("tool")) if isinstance(defaults, dict) else None
-    tool_name = requested or default_tool
-    if tool_name is None:
-        raise SystemExit(
-            json.dumps(
-                {
-                    "error": (
-                        "Unable to infer an analysis tool for model authoring. "
-                        "Provide --tool or configure analysis.defaults.tool."
-                    )
-                },
-                indent=2,
-            )
-        )
-    tools = context["analysis"].get("tools", {})
-    tool_entry = tools.get(tool_name) if isinstance(tools, dict) else None
-    if not isinstance(tool_entry, dict):
-        raise SystemExit(
-            json.dumps(
-                {"error": f"config/analysis.yaml does not define analysis.tools.{tool_name}."},
-                indent=2,
-            )
-        )
     try:
-        adapter = load_bids_analysis_tool_adapter(tool_entry)
+        tool_name, tool_entry, adapter = resolve_analysis_tool(context["analysis"], requested_tool)
         authoring_adapter = require_bids_analysis_model_authoring_adapter(adapter, tool_name=tool_name)
     except ValueError as exc:
+        if context.get("substituted"):
+            raise ValueError(
+                "Check the analysis tool and adapter after environment substitution in config/analysis.yaml."
+            ) from exc
         raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
     return tool_name, tool_entry, authoring_adapter
 
 
 def _normalize_analysis_model_name(name: str) -> str:
-    normalized = _normalize_optional_cli_value(name)
-    if normalized is None:
-        raise SystemExit(json.dumps({"error": "Model name must be a non-empty string."}, indent=2))
-    if normalized != Path(normalized).name or normalized.endswith(".yaml") or "/" in normalized or "\\" in normalized:
-        raise SystemExit(json.dumps({"error": f"Invalid model name {name!r}."}, indent=2))
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", normalized):
-        raise SystemExit(
-            json.dumps(
-                {
-                    "error": (
-                        f"Invalid model name {name!r}. Use only letters, numbers, dots, underscores, and hyphens."
-                    )
-                },
-                indent=2,
-            )
-        )
-    return normalized
+    if name in {".", ".."} or name.endswith(".yaml") or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+        raise ValueError("Use a model name without .yaml containing only letters, numbers, dots, underscores and hyphens.")
+    return name
 
 
 def _analysis_model_path(*, context: dict[str, Any], model_name: str) -> Path:
-    return Path(context["models_dir"]) / f"{model_name}.yaml"
+    path = context["models_dir"] / f"{model_name}.yaml"
+    _require_exact_analysis_name(path)
+    return path
 
 
-def _ensure_analysis_model_destination(*, path: Path, force: bool) -> None:
-    if path.exists() and not force:
-        raise SystemExit(
-            json.dumps(
-                {
-                    "error": f"Model file already exists: {path.name}. Re-run with --force to overwrite it."
-                },
-                indent=2,
-            )
-        )
+def _analysis_model_destination(path: Path, *, force: bool) -> _AnalysisFile:
+    destination = _read_analysis_file(path, allow_missing=True)
+    if destination.data is not None:
+        if not force:
+            raise ValueError(f"Model file already exists: {path.name}. Re-run with --force to overwrite it.")
+        destination.text()
+    return destination
 
 
-def _load_analysis_model_document(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        raise SystemExit(json.dumps({"error": f"Model file does not exist: {path.name}."}, indent=2))
-    document = load_yaml(path)
+def _analysis_mapping(source: _AnalysisFile, *, resolve_env: bool = False) -> dict[str, Any]:
+    try:
+        document = parse_yaml(source.text(), resolve_env=resolve_env)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"Cannot read {source.path.name} as UTF-8 YAML. {exc}") from exc
     if not isinstance(document, dict):
-        raise SystemExit(json.dumps({"error": f"Model file {path.name} must contain a mapping."}, indent=2))
+        raise ValueError(f"{source.path.name} must contain a mapping.")
     return document
+
+
+def _model_yaml(document: dict[str, Any]) -> str:
+    try:
+        text = dump_yaml(document)
+        if parse_yaml(text, resolve_env=False) == document:
+            return text
+    except (ValueError, RecursionError):
+        pass
+    raise ValueError("Cannot preserve the model in YAML. Use mapping keys without colons and single-line values.")
 
 
 def _analysis_model_init_options(args: argparse.Namespace) -> dict[str, list[str]]:
     return {
-        "ev_order": _normalize_cli_multi_value(args.ev_order),
-        "derivative_on": _normalize_cli_multi_value(args.derivative_on),
-        "nonconvolved": _normalize_cli_multi_value(args.nonconvolved),
-        "contrasts": [value for value in (args.contrast or []) if _normalize_optional_cli_value(value) is not None],
+        "ev_order": args.ev_order or [],
+        "derivative_on": args.derivative_on or [],
+        "nonconvolved": args.nonconvolved or [],
+        "contrasts": args.contrast or [],
     }
 
 
@@ -8605,85 +8846,71 @@ def _configure_first_level_bold_inputs(
     changed.append("analysis.inputs.bold.patterns")
 
 
-def _configure_first_level_external_root(
-    *,
-    args: argparse.Namespace,
-    analysis: dict[str, Any],
-    local_arg: str,
-    remote_arg: str,
-    root_name: str,
-    changed: list[str],
-) -> None:
-    raw_local = _normalize_optional_cli_value(getattr(args, local_arg, None))
-    raw_remote = _normalize_optional_cli_value(getattr(args, remote_arg, None))
-    if raw_local is None and raw_remote is None:
-        return
-    external_roots = analysis.setdefault("external_input_roots", {})
-    if not isinstance(external_roots, dict):
-        raise SystemExit(
-            json.dumps(
-                {"error": "config/analysis.yaml analysis.external_input_roots must contain a mapping."},
-                indent=2,
-            )
+def _analysis_auxiliary_roots(args: argparse.Namespace) -> dict[str, str | None]:
+    paths = {}
+    for key in ("events_root", "confounds_root"):
+        label = key.replace("_", "-")
+        local = getattr(args, key, None)
+        paths[key] = str(_validate_existing_local_directory(local, label=f"--{label}")) if local is not None else None
+        paths[f"remote_{key}"] = _validate_remote_posix_root(
+            getattr(args, f"remote_{key}", None), label=f"--remote-{label}",
         )
-    root_config = external_roots.get(root_name)
-    if not isinstance(root_config, dict):
-        root_config = {}
-    if raw_local is not None:
-        root_config["local_root"] = str(_validate_existing_local_directory(raw_local, label=f"--{local_arg.replace('_', '-')}"))
-    if raw_remote is not None:
-        root_config["remote_root"] = _validate_remote_posix_root(raw_remote, label=f"--{remote_arg.replace('_', '-')}")
-    elif "remote_root" not in root_config:
-        root_config["remote_root"] = ""
-    if "sync_enabled" not in root_config:
-        root_config["sync_enabled"] = True
-    external_roots[root_name] = root_config
-    changed.append(f"analysis.external_input_roots.{root_name}")
+    return paths
 
 
-def _configure_first_level_evs_input(
-    *,
-    args: argparse.Namespace,
-    inputs: dict[str, Any],
-    changed: list[str],
+def _check_analysis_design(
+    adapter: Any, analysis: dict[str, Any], workspace_root: Path, project_root: Path,
+    *, workspace: dict[str, Any], dataset: dict[str, Any], initializing: bool = False,
 ) -> None:
-    if _normalize_optional_cli_value(args.events_root) is None and _normalize_optional_cli_value(args.remote_events_root) is None:
-        return
-    evs_config = inputs.get("evs")
-    if not isinstance(evs_config, dict):
-        evs_config = {}
-    evs_config["required"] = True
-    evs_config["root_ref"] = "evs"
-    if not evs_config.get("patterns"):
-        evs_config["patterns"] = _first_level_ev_patterns()
-    inputs["evs"] = evs_config
-    changed.append("analysis.inputs.evs")
-
-
-def _configure_first_level_confounds_input(
-    *,
-    args: argparse.Namespace,
-    inputs: dict[str, Any],
-    changed: list[str],
-) -> None:
-    raw_pattern = _normalize_optional_cli_value(args.confounds_pattern)
-    has_confounds_root = (
-        _normalize_optional_cli_value(args.confounds_root) is not None
-        or _normalize_optional_cli_value(args.remote_confounds_root) is not None
+    stage = analysis["stages"]["first_level"]
+    validate_analysis_stage(adapter, analysis, stage)
+    roots, errors = resolve_analysis_external_input_root_declarations(
+        analysis, workspace_root=workspace_root, project_root=project_root,
     )
-    if raw_pattern is None and not has_confounds_root:
-        return
-    confounds_config = inputs.get("confounds")
-    if not isinstance(confounds_config, dict):
-        confounds_config = {}
-    confounds_config["required"] = True
-    confounds_config["root_ref"] = "feat_confounds"
-    if raw_pattern is not None:
-        confounds_config["patterns"] = _first_level_confounds_patterns(raw_pattern)
-    elif not confounds_config.get("patterns"):
-        confounds_config["patterns"] = _first_level_confounds_patterns("desc-confounds_noGSR.txt")
-    inputs["confounds"] = confounds_config
-    changed.append("analysis.inputs.confounds")
+    roots.extend(analysis_inline_root_declarations(analysis["inputs"], workspace_root))
+    roots.extend(_bids_dataset_roots(workspace_root, workspace, dataset))
+    if initializing:
+        _identify_bids_root_aliases(roots)
+    _, conflicts = merge_declared_data_roots([], roots, conflict_label="Analysis input roots")
+    if errors or conflicts:
+        raise ValueError(" ".join([*errors, *conflicts]))
+
+
+def _identify_bids_root_aliases(roots: list[dict[str, Any]]) -> None:
+    # Compare existing folders by identity for the conflict check only.
+    paths = {}
+    for root in roots:
+        if root["exists"]:
+            try:
+                info = root["path"].stat()
+            except OSError as exc:
+                raise SystemExit(f"Cannot check the {root['label']} directory.") from exc
+            root["path"] = paths.setdefault((info.st_dev, info.st_ino), root["path"])
+
+
+def _bids_dataset_roots(
+    workspace_root: Path, workspace: dict[str, Any], dataset: dict[str, Any],
+) -> list[dict[str, Any]]:
+    roots = []
+    # An editor may have only the analysis document and a partial dataset declaration.
+    bundle = {"workspace": workspace, "dataset": dataset}
+    data = dataset.get("dataset", {}) if isinstance(dataset, dict) else None
+    if not isinstance(data, dict):
+        raise ValueError("config/dataset.yaml dataset must contain a mapping.")
+    has_study = data.get("bids_root") or data.get("primary")
+    if has_study:
+        roots.append(build_data_root_spec(
+            "raw-dataset-root", resolve_bids_dataset_root(bundle, root=workspace_root),
+            remote_root=resolve_bids_remote_dataset_root(bundle),
+        ))
+    if data.get("input_derivative_root") or (has_study and data.get("input_derivative")):
+        remote = resolve_bids_remote_input_derivative_root(bundle) if data.get("input_derivative") else (
+            data.get("remote_input_derivative_root")
+        )
+        roots.append(build_data_root_spec(
+            "input-derivative-root", resolve_bids_input_derivative_root(bundle, root=workspace_root), remote_root=remote,
+        ))
+    return roots
 
 
 def _configure_first_level_stage(
@@ -8691,6 +8918,7 @@ def _configure_first_level_stage(
     args: argparse.Namespace,
     stage: dict[str, Any],
     changed: list[str],
+    configure: Any,
 ) -> None:
     validation = stage.setdefault("validation", {})
     if not isinstance(validation, dict):
@@ -8706,16 +8934,7 @@ def _configure_first_level_stage(
         validation["empty_ev_policy"] = args.empty_ev_policy
         changed.append("analysis.stages.first_level.validation.empty_ev_policy")
 
-    for arg_name, setting_name in (
-        ("tr", "tr"),
-        ("hpf", "hpf"),
-        ("smooth_mm", "smooth_mm"),
-    ):
-        value = getattr(args, arg_name)
-        if value is not None:
-            settings[setting_name] = float(value)
-            changed.append(f"analysis.stages.first_level.settings.{setting_name}")
-
+    changes = {name: getattr(args, name) for name in ("tr", "hpf", "smooth_mm") if getattr(args, name) is not None}
     for arg_name, setting_name in (
         ("norm", "norm"),
         ("motion_correction", "mc"),
@@ -8725,8 +8944,10 @@ def _configure_first_level_stage(
     ):
         value = getattr(args, arg_name)
         if value is not None:
-            settings[setting_name] = 1 if value == "on" else 0
-            changed.append(f"analysis.stages.first_level.settings.{setting_name}")
+            changes[setting_name] = 1 if value == "on" else 0
+    stage["settings"] = configure(settings=settings, changes=changes)
+    removed = sorted(settings.keys() - stage["settings"].keys())
+    changed.extend(f"analysis.stages.first_level.settings.{key}" for key in (*changes, *removed))
 
     if args.output_desc is not None:
         outputs = stage.setdefault("outputs", {})
@@ -8744,26 +8965,50 @@ def _first_level_bold_patterns(*, space: str, desc: str) -> list[str]:
     ]
 
 
-def _first_level_ev_patterns() -> list[str]:
-    return [
-        "{input_root}/{subject_dir}/{session_dir}/func/{bids_base}_desc-{ev_name}_events.txt",
-        "{input_root}/{subject_dir}/func/{bids_base}_desc-{ev_name}_events.txt",
-    ]
+def _psc_index(value: str) -> int:
+    if not re.fullmatch("[1-9][0-9]*", value):
+        raise argparse.ArgumentTypeError("use a positive COPE number without leading zeros")
+    return int(value)
 
 
-def _first_level_confounds_patterns(pattern: str) -> list[str]:
-    normalized = _normalize_optional_cli_value(pattern)
-    if normalized is None:
-        raise SystemExit(json.dumps({"error": "--confounds-pattern must not be empty."}, indent=2))
-    if "{" in normalized or "/" in normalized:
-        return [normalized]
-    filename = normalized.lstrip("_")
-    if "{bids_base}" not in filename:
-        filename = f"{{bids_base}}_{filename}"
-    return [
-        "{input_root}/{subject_dir}/{session_dir}/func/" + filename,
-        "{input_root}/{subject_dir}/func/" + filename,
-    ]
+def _psc_height(value: str) -> float:
+    if re.fullmatch(r"\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value):
+        height = float(value)
+        if math.isfinite(height) and height > 0:
+            return height
+    raise argparse.ArgumentTypeError("use a finite positive decimal or scientific notation")
+
+
+def _add_roi_psc_parser(commands: Any) -> None:
+    parser = commands.add_parser(
+        "psc", allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
+        help="Compute native percent signal change in one ROI without a project.",
+        description="Native mean voxelwise percent signal change from aligned 3D images.\n"
+                    "Choose FEAT or explicit files. No project or FSL installation is needed.",
+        epilog="Example\n  rp analysis roi psc --level run --mask roi.nii.gz --feat-dir run.feat --cope 1",
+    )
+    parser.add_argument("--mask", action=_RunSelector, required=True, help="Binary NIfTI ROI mask.")
+    parser.add_argument("--level", action=_RunSelector, required=True, choices=("run", "fixed-effects"))
+    parser.add_argument("--contrast-id", action=_RunSelector, help="Analysis label. Required for explicit files.")
+    parser.add_argument("--invalid-voxels", action=_RunSelector, choices=("fail", "omit"),
+                        help="Fail on invalid selected values (default) or omit them.")
+    parser.add_argument("--plan", action="store_true", help="Check headers, settings and paths without writing.")
+    parser.add_argument("--output", action=_RunSelector, help="Save a usable result to a new .json file.")
+    feat = parser.add_argument_group("FEAT files with recorded heights")
+    feat.add_argument("--feat-dir", action=_RunSelector, help="Exact model directory containing design.con.")
+    feat.add_argument("--cope", action=_RunSelector, type=_psc_index, help="Required source contrast number.")
+    feat.add_argument("--local-cope", action=_RunSelector, type=_psc_index,
+                      help="Fixed effects need this index unless the standard folder confirms one contrast.")
+    files = parser.add_argument_group("Explicit files and scaling")
+    files.add_argument("--estimate", action=_RunSelector, help="Signed coefficient or scaled effect image.")
+    files.add_argument("--baseline", action=_RunSelector, help="Matched mean signal image.")
+    files.add_argument("--scaling", action=_RunSelector, choices=("signal", "height", "fixed-heights"),
+                       help="Use signal for an effect already in baseline units. Never supply percentages.")
+    files.add_argument("--height", action=_RunSelector, type=_psc_height,
+                       help="Effective contrast height for height or fixed-heights.")
+    files.add_argument("--mean-run-height", action=_RunSelector, type=_psc_height,
+                       help="Recorded mean lower-level height for fixed-heights only.")
+    parser.set_defaults(handler=_handle_analysis_roi_psc)
 
 
 def _add_roi_path_profile_arg(parser: Any) -> None:
@@ -8902,16 +9147,19 @@ def _add_hpc_notebook_start_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_hpc_notebook_submit_args(parser: argparse.ArgumentParser) -> None:
-    _add_project_hpc_args(parser)
-    parser.add_argument("--notebook", default=None, help="Notebook path override, resolved relative to the workspace or project root.")
-    parser.add_argument("--job-name", default=None, help="SLURM job name override.")
-    parser.add_argument("--cpus", type=int, default=None, help="Notebook execution CPU count override.")
-    parser.add_argument("--mem", default=None, help="Notebook execution memory override, for example 8G.")
-    parser.add_argument("--time", default=None, help="Notebook execution time override, for example 02:00:00.")
-    parser.add_argument("--output-notebook", default=None, help="Output notebook file name written inside the run directory.")
+    parser.allow_abbrev = False
+    parser.add_argument("--project", required=True, action=_RunSelector, help="Project overlay name.")
+    _add_hpc_profile_args(parser, action=_RunSelector)
+    parser.add_argument("--run-id", action=_RunSelector, help="Required with --execute. Previews default to a timestamp.")
+    parser.add_argument("--notebook", action=_RunSelector, help="Notebook inside the workspace or project.")
+    parser.add_argument("--job-name", action=_RunSelector, help="SLURM job name override.")
+    parser.add_argument("--cpus", type=int, action=_RunSelector, help="Positive notebook execution CPU count.")
+    parser.add_argument("--mem", action=_RunSelector, help="Notebook execution memory override, for example 8G.")
+    parser.add_argument("--time", action=_RunSelector, help="Notebook execution time override, for example 02:00:00.")
+    parser.add_argument("--output-notebook", action=_RunSelector, help="One .ipynb filename inside the run directory.")
     authorization = parser.add_mutually_exclusive_group()
-    authorization.add_argument("--dry-run", action="store_true", help="Write the local submit script and print the planned remote submission command.")
-    authorization.add_argument("--execute", action="store_true", help="Stream the local script to the remote host and submit it to SLURM.")
+    authorization.add_argument("--dry-run", action="count", default=0, help="Write an inspection-only local plan.")
+    authorization.add_argument("--execute", action="count", default=0, help="Stream the named run's script and submit it once.")
 
 
 def _add_hpc_init_args(parser: argparse.ArgumentParser) -> None:
@@ -9009,9 +9257,17 @@ def _add_hpc_sync_project_args(parser: argparse.ArgumentParser) -> None:
     authorization.add_argument("--execute", action="store_true", help="Create remote targets and run rsync.")
 
 
-def _add_hpc_sync_data_args(parser: argparse.ArgumentParser) -> None:
+def _add_hpc_batch_args(parser: argparse.ArgumentParser) -> None:
     _add_project_hpc_args(parser)
-    parser.add_argument("--batch", default=None, help="Optional batch name for selected-only sync planning.")
+    parser.add_argument(
+        "--workflow", choices=("preprocess", "analysis"), action=_BidsSelector,
+        help="Choose the BIDS workflow for a custom or shared batch. Data sync also requires --selected-only.",
+    )
+    parser.add_argument("--batch", action=_BidsSelector, default=None, help="Batch name without .tsv.")
+
+
+def _add_hpc_sync_data_args(parser: argparse.ArgumentParser) -> None:
+    _add_hpc_batch_args(parser)
     parser.add_argument(
         "--selected-only",
         action="store_true",
@@ -9023,16 +9279,15 @@ def _add_hpc_sync_data_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_hpc_verify_data_args(parser: argparse.ArgumentParser) -> None:
-    _add_project_hpc_args(parser)
-    parser.add_argument("--batch", default=None, help="Batch name without .tsv.")
+    _add_hpc_batch_args(parser)
     _add_bids_selector_args(parser)
 
 
 def _add_hpc_container_prepare_args(parser: argparse.ArgumentParser) -> None:
     _add_project_hpc_args(parser)
-    parser.add_argument("--backend", choices=("apptainer", "singularity"), default=None, help="Container backend override.")
-    parser.add_argument("--image", default=None, help="Remote runtime .sif path override.")
-    parser.add_argument("--source-image", default=None, help="Container source image override, for example docker://...")
+    parser.add_argument("--backend", action=_RunSelector, choices=("apptainer", "singularity"), help="Container backend override.")
+    parser.add_argument("--image", action=_RunSelector, help="Remote runtime .sif path override.")
+    parser.add_argument("--source-image", action=_RunSelector, help="Container source image override, for example docker://...")
     parser.add_argument("--execute", action="store_true", help="Run the rendered SSH command.")
 
 
@@ -9055,10 +9310,10 @@ def _add_hpc_tunnel_mode_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_hpc_profile_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--profile", default=None, help="Named SSH profile.")
-    parser.add_argument("--role", choices=("login", "robot"), default=None, help="Named role within a profile family.")
-    parser.add_argument("--config", default=None, help="SSH profile config path.")
+def _add_hpc_profile_args(parser: argparse.ArgumentParser, *, action: str | type[argparse.Action] = "store") -> None:
+    parser.add_argument("--profile", action=action, default=None, help="Named SSH profile.")
+    parser.add_argument("--role", choices=("login", "robot"), action=action, default=None, help="Named role within a profile family.")
+    parser.add_argument("--config", action=action, default=None, help="SSH profile config path.")
 
 
 def _load_hpc_profile(args: argparse.Namespace) -> tuple[Any, Path, str]:
@@ -9417,6 +9672,7 @@ def _render_sync_plan_report(
     if not actions:
         lines.append("No syncable entries were inferred for this project.")
         return lines
+    lines.append("Execution reserves .rp-workspace-in-use until sync succeeds.")
     lines.append("Entries")
     for action in actions:
         lines.append(
@@ -9460,6 +9716,8 @@ def _render_hpc_data_verification_report(summary: dict[str, Any]) -> list[str]:
         if config_path:
             lines.append(f"SSH config: {config_path}")
 
+    if summary.get("workflow"):
+        lines.append(f"Workflow: {summary['workflow']}")
     if summary.get("row_source"):
         lines.append(f"Row source: {summary['row_source']}")
     if summary.get("batch_name"):
@@ -9509,6 +9767,7 @@ def _render_workspace_sync_plan_report(
 ) -> list[str]:
     lines = [
         "Workspace sync plan",
+        "Execution reserves .rp-workspace-in-use until sync succeeds.",
         "",
         f"SSH profile: {profile.name} ({profile.role})",
         f"SSH config: {config_path}",
@@ -9709,7 +9968,14 @@ def _build_sync_plan_actions(
 ) -> list[dict[str, Any]]:
     actions: list[dict[str, Any]] = []
     for entry in plan.get("entries", []):
-        source_path = (workspace_root / entry["source"]).resolve()
+        source_path = workspace_root / entry["source"]
+        if "source_identity" in entry:
+            try:
+                _check_selected_source(entry)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+        else:
+            source_path = source_path.resolve()
         destination_path = str(PurePosixPath(remote_workspace_root) / entry["destination"])
         source_is_directory = entry.get("kind", "directory") == "directory"
         mkdir_target = destination_path if source_is_directory else str(PurePosixPath(destination_path).parent)
@@ -9736,24 +10002,40 @@ def _build_sync_plan_actions(
                 "exclude_files": list(entry.get("exclude_files", [])),
                 "mkdir_command": mkdir_command,
                 "rsync_command": rsync_command,
+                **({"source_identity": entry["source_identity"]} if "source_identity" in entry else {}),
             }
         )
     return actions
 
 
-def _execute_sync_actions(actions: list[dict[str, Any]]) -> int:
+def _execute_sync_actions(actions: list[dict[str, Any]], workspace: str) -> int:
+    return hpc_workspace.run_sync(workspace, actions, _transfer_sync_entries)
+
+
+def _transfer_sync_entries(actions: list[dict[str, Any]]) -> int:
     created_targets: set[tuple[str, ...]] = set()
-    for action in actions:
-        mkdir_command = action["mkdir_command"]
-        mkdir_key = tuple(mkdir_command)
-        if mkdir_key not in created_targets:
-            mkdir_result = subprocess.run(mkdir_command, check=False, text=True)
-            if mkdir_result.returncode != 0:
-                return mkdir_result.returncode
-            created_targets.add(mkdir_key)
-        rsync_result = subprocess.run(action["rsync_command"], check=False, text=True)
-        if rsync_result.returncode != 0:
-            return rsync_result.returncode
+    for index, action in enumerate(actions):
+        for operation in ("mkdir", "rsync"):
+            command = action[f"{operation}_command"]
+            if operation == "mkdir" and tuple(command) in created_targets:
+                continue
+            try:
+                if operation == "rsync":
+                    _check_selected_source(action)
+                result = subprocess.run(command.copy(), check=False, text=True)
+                code = getattr(result, "returncode", None)
+                if getattr(result, "args", None) != command or type(code) is not int or not 0 <= code <= 255:
+                    raise ValueError("incorrect child command or invalid exit status")
+                if not code:
+                    if operation == "mkdir":
+                        created_targets.add(tuple(command))
+                    continue
+                reason = f"exit {code}"
+            except (OSError, ValueError) as exc:
+                code, reason = 1, str(exc)
+            print(f"{operation} failed for {action['destination_path']} ({reason}). "
+                  f"{index} earlier rsync commands exited successfully, {len(actions) - index - 1} unattempted actions.")
+            return code
     return 0
 
 
@@ -10040,82 +10322,19 @@ def _resolve_notebook_start_settings(
     return notebook_settings
 
 
-def _plan_hpc_notebook_submit(
-    *,
-    args: argparse.Namespace,
-    project_name: str,
-    project_context: dict[str, Any],
-    profile: Any,
-    role: str,
-) -> dict[str, Any]:
-    notebook_settings = _resolve_notebook_plan_settings(args=args, project_context=project_context)
-    local_notebook_path = _resolve_notebook_submit_local_path(args=args, project_context=project_context)
-    remote_notebook_path = _resolve_notebook_submit_remote_path(
-        args=args,
-        project_context=project_context,
-        local_notebook_path=local_notebook_path,
+def _plan_hpc_notebook_submit(args: argparse.Namespace) -> tuple[Path, dict, bytes]:
+    context = build_project_hpc_context(args.project)
+    profile, config, role = _load_hpc_profile(args)
+    settings = _resolve_notebook_plan_settings(args=args, project_context=context)
+    setup = _build_repo_slurm_setup_commands(
+        remote_workspace_root=_require_remote_workspace_root(context),
+        workspace_root=Path(context["workspace_root"]), modules=settings["modules"],
+        environment=_resolve_project_slurm_environment(context),
+        pre_activate_commands=settings["pre_activate_commands"], prepare_directories=settings["prepare_directories"],
     )
-    output_notebook_name = _resolve_output_notebook_name(
-        cli_value=getattr(args, "output_notebook", None),
-        source_notebook_path=local_notebook_path,
+    return notebook_submit.plan(
+        args, context, profile=profile, config=config, role=role, settings=settings, setup=setup,
     )
-    timestamp = _notebook_submit_timestamp()
-    local_run_dir = ensure_dir(Path(project_context["paths"]["artifacts_root"]) / "notebook-runs" / project_name / timestamp)
-    remote_artifacts_root = _resolve_notebook_remote_artifacts_root(project_context)
-    remote_run_dir = str(PurePosixPath(remote_artifacts_root) / "notebook-runs" / project_name / timestamp)
-    local_script_path = local_run_dir / "submit.sbatch"
-    remote_script_path = str(PurePosixPath(remote_run_dir) / "submit.sbatch")
-    remote_output_notebook_path = str(PurePosixPath(remote_run_dir) / output_notebook_name)
-    job_name = _normalize_optional_cli_value(getattr(args, "job_name", None)) or f"rp-notebook-{project_name}"
-    setup_commands = _build_repo_slurm_setup_commands(
-        remote_workspace_root=_require_remote_workspace_root(project_context),
-        workspace_root=Path(project_context["workspace_root"]),
-        modules=notebook_settings["modules"],
-        environment=_resolve_project_slurm_environment(project_context),
-        pre_activate_commands=notebook_settings["pre_activate_commands"],
-        prepare_directories=notebook_settings["prepare_directories"],
-    )
-    script_content = normalize_slurm_batch_script(
-        render_slurm_script(
-            template_path=project_context["paths"]["ops_root"] / "slurm" / "job_templates" / "sbatch.job.sh",
-            jobspec={
-                "job_name": job_name,
-                "cpus": int(notebook_settings["cpus"]),
-                "mem": str(notebook_settings["mem"]),
-                "time": str(notebook_settings["time"]),
-                "log_out": str(PurePosixPath(remote_run_dir) / "slurm-%j.out"),
-                "log_err": str(PurePosixPath(remote_run_dir) / "slurm-%j.err"),
-                "command": build_slurm_command_script(
-                    setup_commands=setup_commands
-                    + [
-                        f"mkdir -p {shlex.quote(remote_run_dir)}",
-                    ],
-                    workflow_command=(
-                        "jupyter nbconvert --to notebook --execute "
-                        f"{shlex.quote(remote_notebook_path)} --output {shlex.quote(output_notebook_name)} "
-                        f"--output-dir {shlex.quote(remote_run_dir)} --ExecutePreprocessor.timeout=-1"
-                    ),
-                ),
-            },
-        )
-    )
-    write_slurm_script(local_script_path, script_content)
-    submit_command = _build_notebook_submit_command(
-        profile=profile,
-        role=role,
-        remote_run_dir=remote_run_dir,
-        remote_script_path=remote_script_path,
-    )
-    return {
-        "local_run_dir": local_run_dir,
-        "remote_run_dir": remote_run_dir,
-        "local_script_path": local_script_path,
-        "local_output_notebook_path": local_run_dir / output_notebook_name,
-        "remote_output_notebook_path": remote_output_notebook_path,
-        "submit_command": submit_command,
-        "submit_command_text": _render_stdin_submit_command(submit_command, local_script_path),
-        "script_content": script_content,
-    }
 
 
 def _resolve_notebook_plan_settings(*, args: argparse.Namespace, project_context: dict[str, Any]) -> dict[str, Any]:
@@ -10276,93 +10495,6 @@ def _normalize_notebook_prepare_directories(value: Any) -> list[str]:
     return normalize_slurm_prepare_directories(value)
 
 
-def _resolve_notebook_submit_local_path(*, args: argparse.Namespace, project_context: dict[str, Any]) -> Path:
-    notebook_value = _normalize_optional_cli_value(getattr(args, "notebook", None))
-    if notebook_value is None:
-        resolved = default_notebook_launch_path(project_context)
-    else:
-        resolved = _resolve_project_relative_path(
-            notebook_value,
-            workspace_root=Path(project_context["workspace_root"]),
-            project_root=Path(project_context["project_root"]),
-        )
-    if resolved.suffix != ".ipynb":
-        raise SystemExit("Notebook submit requires a .ipynb notebook path. Provide --notebook or declare a project notebook.")
-    return resolved
-
-
-def _resolve_notebook_submit_remote_path(
-    *,
-    args: argparse.Namespace,
-    project_context: dict[str, Any],
-    local_notebook_path: Path,
-) -> str:
-    if _normalize_optional_cli_value(getattr(args, "notebook", None)) is None:
-        return notebook_launch_target(project_context)
-    return _resolve_remote_workspace_path(
-        local_notebook_path,
-        workspace_root=Path(project_context["workspace_root"]),
-        remote_workspace_root=_require_remote_workspace_root(project_context),
-    )
-
-
-def _resolve_output_notebook_name(*, cli_value: str | None, source_notebook_path: Path) -> str:
-    output_name = _normalize_optional_cli_value(cli_value) or f"{source_notebook_path.stem}.executed.ipynb"
-    if Path(output_name).name != output_name:
-        raise SystemExit("--output-notebook must be a file name, not a path.")
-    return output_name
-
-
-def _resolve_notebook_remote_artifacts_root(project_context: dict[str, Any]) -> str:
-    remote_artifacts_root = _normalize_optional_cli_value(str(project_context.get("remote_artifacts_root") or ""))
-    if remote_artifacts_root:
-        return remote_artifacts_root
-    return str(PurePosixPath(_require_remote_workspace_root(project_context)) / "artifacts")
-
-
-def _build_notebook_submit_command(*, profile: Any, role: str, remote_run_dir: str, remote_script_path: str) -> list[str]:
-    remote_command = "bash -lc " + shlex.quote(
-        "; ".join(
-            [
-                "set -euo pipefail",
-                f"mkdir -p {shlex.quote(remote_run_dir)}",
-                f"cat > {shlex.quote(remote_script_path)}",
-                f"sbatch {shlex.quote(remote_script_path)}",
-            ]
-        )
-    )
-    return build_ssh_command(profile, mode=_hpc_profile_mode(role), remote_command=remote_command, allocate_tty=False)
-
-
-def _render_stdin_submit_command(command: list[str], local_script_path: Path) -> str:
-    return f"{_render_command(command)} < {shlex.quote(str(local_script_path))}"
-
-
-def _resolve_project_relative_path(value: str, *, workspace_root: Path, project_root: Path) -> Path:
-    candidate = Path(value).expanduser()
-    if candidate.is_absolute():
-        return candidate.resolve()
-    workspace_candidate = (workspace_root / candidate).resolve()
-    if workspace_candidate.exists():
-        return workspace_candidate
-    return (project_root / candidate).resolve()
-
-
-def _resolve_remote_workspace_path(path: Path, *, workspace_root: Path, remote_workspace_root: str) -> str:
-    try:
-        relative = path.resolve().relative_to(workspace_root)
-    except ValueError as exc:
-        raise SystemExit("Notebook submit requires a notebook path inside the workspace so it can be resolved remotely.") from exc
-    return str(PurePosixPath(remote_workspace_root) / relative.as_posix())
-
-
-def _parse_sbatch_submission_job_id(output: str) -> str | None:
-    match = _SBATCH_SUBMITTED_JOB_PATTERN.search(output.strip())
-    if match is None:
-        return None
-    return match.group(1)
-
-
 def _render_command(command: list[str]) -> str:
     return " ".join(shlex.quote(part) for part in command)
 
@@ -10455,8 +10587,10 @@ def _build_hpc_data_verification_plan(
     project_context: dict[str, Any],
     batch_name: str | None,
     selectors: dict[str, object],
+    require_rows: bool = False,
+    sources: list[tuple[Path, str]] | None = None,
 ) -> dict[str, Any]:
-    remote_roots = _hpc_data_verification_roots(project_context)
+    remote_roots = _hpc_data_verification_roots(project_context) if sources is None else []
     verification_rows: list[dict[str, Any]] = []
     auxiliary_paths: list[str] = []
     issues = [
@@ -10465,12 +10599,14 @@ def _build_hpc_data_verification_plan(
     ]
     layer_b_note = ""
     row_source = ""
-    resolved_batch_name = _normalize_optional_cli_value(batch_name) or _default_context_batch_name(project_context)
-    batch_path = (
-        project_context["project_root"] / "manifests" / "batches" / f"{resolved_batch_name}.tsv"
-        if resolved_batch_name
-        else None
-    )
+    resolved_batch_name = _default_context_batch_name(project_context) if batch_name is None else batch_name
+    batch_path = None
+    if project_context.get("slice") == "bids":
+        resolve_selection = _resolve_analysis_selection if project_context.get("analysis") else _resolve_bids_selection
+        selectors = resolve_selection(selectors, project_context)
+        require_rows = require_rows or bool(selectors)
+    if resolved_batch_name is not None and project_context.get("slice") == "bids":
+        batch_path = bids_batches.batch_path(project_context["project_root"], resolved_batch_name)
 
     if project_context.get("slice") != "bids":
         layer_b_note = "skipped because this project is not using a BIDS tool adapter"
@@ -10488,31 +10624,25 @@ def _build_hpc_data_verification_plan(
                 project_context=project_context,
                 batch_path=batch_path,
                 selectors=selectors,
+                explicit_batch=bool(batch_name),
             )
             unresolved_rows: list[str] = []
-            for row in selected_rows:
-                if project_context.get("analysis"):
-                    expected_paths = project_context["tool_adapter"].expected_remote_input_files(
-                        derivative_root=str(local_derivative_root),
-                        remote_derivative_root=remote_derivative_root,
-                        row=row,
-                        context=project_context,
-                    )
-                else:
-                    expected_paths = project_context["tool_adapter"].expected_remote_input_files(
-                        derivative_root=str(local_derivative_root),
-                        remote_derivative_root=remote_derivative_root,
-                        row=row,
-                    )
-                if not expected_paths:
+            groups = adapter_input_paths(project_context, selected_rows, sources=sources)
+            for row, expected_paths in zip(selected_rows, groups, strict=True):
+                if isinstance(expected_paths, (list, tuple)) and not expected_paths:
                     unresolved_rows.append(_render_bids_row_label(row))
                     continue
+                if sources is None:
+                    expected_paths = verification_paths(expected_paths)
                 verification_rows.append(
                     {
-                        "row": {name: row.get(name, "") for name in ("subject_id", "session_id", "task_id", "run_id")},
+                        "row": dict(row),
                         "expected_paths": expected_paths,
                     }
                 )
+            if unresolved_rows and (project_context.get("analysis") or require_rows or batch_name):
+                workflow = "analysis" if project_context.get("analysis") else "preprocessing"
+                raise ValueError(f"Unresolved {workflow} inputs for " + ", ".join(unresolved_rows))
             if unresolved_rows:
                 issues.append(
                     "Skipped Layer B rows because adapter-specific inputs could not be resolved: "
@@ -10523,19 +10653,31 @@ def _build_hpc_data_verification_plan(
 
             expected_auxiliary = getattr(project_context["tool_adapter"], "expected_remote_auxiliary_files", None)
             raw_auxiliary_paths = expected_auxiliary(context=project_context) if callable(expected_auxiliary) else []
-            auxiliary_paths = (
-                [str(path) for path in raw_auxiliary_paths]
-                if isinstance(raw_auxiliary_paths, (list, tuple, set))
-                else []
-            )
+            if sources is not None:
+                if isinstance(raw_auxiliary_paths, (list, tuple, set)):
+                    auxiliary_paths = [str(path) for path in raw_auxiliary_paths]
+            elif not isinstance(raw_auxiliary_paths, (list, tuple, set)):
+                raise ValueError("Remote verification requires a list of auxiliary paths.")
+            elif raw_auxiliary_paths:
+                auxiliary_paths = verification_paths(list(raw_auxiliary_paths))
 
-    paths = _dedupe_text_values(
-        [root["path"] for root in remote_roots]
-        + [path for row in verification_rows for path in row["expected_paths"]]
-        + auxiliary_paths
-    )
+    if layer_b_note and project_context.get("slice") == "bids" and (require_rows or batch_name):
+        raise ValueError(f"Cannot verify the selected BIDS rows: {layer_b_note}.")
+    if sources is None and verification_rows and not layer_b_note:
+        note = getattr(project_context["tool_adapter"], "verification_scope_note", None)
+        if isinstance(note, str):
+            layer_b_note = note
+
+    paths = []
+    if sources is None and (remote_roots or project_context.get("tool_adapter") is not None):
+        paths = verification_paths(
+            [root["path"] for root in remote_roots]
+            + [path for row in verification_rows for path in row["expected_paths"]]
+            + auxiliary_paths
+        )
     return {
         "project": project_name,
+        "workflow": project_context.get("bids_workflow"),
         "batch_name": resolved_batch_name or "",
         "batch_path": str(batch_path) if batch_path is not None else "",
         "remote_roots": remote_roots,
@@ -10549,22 +10691,21 @@ def _build_hpc_data_verification_plan(
 
 
 def _hpc_data_verification_roots(project_context: dict[str, Any]) -> list[dict[str, str]]:
-    roots: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for label, path in (
-        ("remote dataset root", _normalize_optional_cli_value(project_context.get("remote_dataset_root"))),
-        ("remote derivative root", _normalize_optional_cli_value(project_context.get("remote_input_derivative_root"))),
-    ):
-        if path is None or path in seen:
+    candidates = [
+        ("remote dataset root", project_context.get("remote_dataset_root")),
+        ("remote derivative root", project_context.get("remote_input_derivative_root")),
+        *((f"{spec['label']} remote root", spec.get("remote_root")) for spec in project_context.get("data_roots", [])),
+    ]
+    roots = []
+    seen = set()
+    for label, raw in candidates:
+        if raw is None or raw == "":
+            continue
+        path = verification_paths([raw])[0]
+        if path in seen and label not in {"remote dataset root", "remote derivative root"}:
             continue
         seen.add(path)
         roots.append({"label": label, "path": path})
-    for root_spec in project_context.get("data_roots", []):
-        remote_root = _normalize_optional_cli_value(root_spec.get("remote_root"))
-        if remote_root is None or remote_root in seen:
-            continue
-        seen.add(remote_root)
-        roots.append({"label": f"{root_spec['label']} remote root", "path": remote_root})
     return roots
 
 
@@ -10573,20 +10714,27 @@ def _resolve_hpc_data_verification_rows(
     project_context: dict[str, Any],
     batch_path: Path | None,
     selectors: dict[str, object],
+    explicit_batch: bool = False,
 ) -> tuple[list[dict[str, str]], str, str]:
-    batch_rows = _read_tsv(batch_path) if batch_path is not None and batch_path.exists() else []
-    if batch_rows:
-        selected_rows = _filter_bids_rows(batch_rows, selectors)
-        if selected_rows:
-            return selected_rows, "batch manifest", ""
-        return [], "batch manifest", "no batch rows matched the requested selectors"
+    if project_context.get("analysis"):
+        if batch_path is not None and batch_path.exists():
+            rows = list(_read_analysis_table(batch_path).rows)
+            if rows:
+                return _filter_bids_rows(rows, selectors), "batch manifest", ""
+        if explicit_batch:
+            raise SystemExit(f"Analysis batch is missing or empty: {batch_path}. Discover the requested batch first.")
+        return _discover_analysis_rows(project_context, selectors), "adapter discovery", ""
 
-    discovered_rows = project_context["tool_adapter"].discover_batch_rows(
-        derivative_root=str(project_context["input_derivative_root"]),
-        selectors=_single_value_bids_selectors(selectors),
-        **({"context": project_context} if project_context.get("analysis") else {}),
-    )
-    selected_rows = _filter_bids_rows(discovered_rows, selectors)
+    table = _read_preprocessing_table(
+        batch_path, project_context["tool_adapter"], project_context["preprocessing"]
+    ) if batch_path is not None else None
+    batch_rows = list(table.rows) if table else []
+    if batch_rows:
+        return _select_preprocessing_rows(project_context, batch_rows, selectors), "batch manifest", ""
+
+    if explicit_batch:
+        raise SystemExit(f"Preprocessing batch is missing or empty: {batch_path}. Discover the requested batch first.")
+    selected_rows = _discover_preprocessing_rows(project_context, selectors)
     if selected_rows:
         return selected_rows, "adapter discovery", ""
     return [], "adapter discovery", "no matching rows were discovered from project config and selectors"
@@ -10600,37 +10748,25 @@ def _single_value_bids_selectors(selectors: dict[str, object]) -> dict[str, str 
     return single_value_selectors
 
 
-def _filter_bids_rows(rows: list[dict[str, str]], selectors: dict[str, object]) -> list[dict[str, str]]:
+def _filter_bids_rows(
+    rows: list[dict[str, str]], selectors: dict[str, object]
+) -> list[dict[str, str]]:
     normalizers = {
         "subject_id": lambda value: _normalize_bids_selector_label(value, prefix="sub") or "",
         "session_id": lambda value: _normalize_bids_selector_label(value, prefix="ses") or "",
         "task_id": lambda value: _normalize_bids_selector_label(value, prefix="task") or "",
         "run_id": lambda value: _normalize_bids_selector_label(value, prefix="run") or "",
     }
-    available_selectors = {
-        key: value
-        for key, value in selectors.items()
-        if any(str(row.get(key, "")).strip() for row in rows)
-    }
-    return filter_manifest_rows(rows, available_selectors, normalizers=normalizers)
+    try:
+        return filter_manifest_rows(rows, selectors, normalizers=normalizers, require_all_values=True)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def _render_bids_row_label(row: dict[str, str]) -> str:
     parts = [row.get(name, "") for name in ("subject_id", "session_id", "task_id", "run_id")]
     selected = [part for part in parts if part]
     return ", ".join(selected) if selected else "<unlabeled row>"
-
-
-def _dedupe_text_values(values: list[str]) -> list[str]:
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for value in values:
-        normalized = str(value).strip()
-        if not normalized or normalized in seen:
-            continue
-        seen.add(normalized)
-        deduped.append(normalized)
-    return deduped
 
 
 def _normalize_bids_selector_label(value: str | None, *, prefix: str) -> str | None:
@@ -10654,23 +10790,13 @@ def _summarize_hpc_data_verification(
     verification_plan: dict[str, Any],
     remote_report: dict[str, Any],
 ) -> dict[str, Any]:
+    requested = verification_plan["paths"]
+    if not requested and any(verification_plan.get(key) for key in ("remote_roots", "rows", "auxiliary_paths")):
+        raise ValueError("Remote verification did not request the required paths. Check the configured roots.")
+    path_status = verified_path_status(requested, remote_report) if requested else {}
     transport_failure = _summarize_hpc_verify_transport_failure(remote_report)
     probe_failed = transport_failure is not None
-    path_status = {
-        item["path"]: bool(item["exists"])
-        for item in remote_report.get("paths", [])
-    } if not probe_failed else {}
-    missing_paths = (
-        []
-        if probe_failed
-        else _dedupe_text_values(
-            [
-                path
-                for path in verification_plan["paths"]
-                if not path_status.get(path, False)
-            ]
-        )
-    )
+    missing_paths = [] if probe_failed else [path for path in requested if not path_status[path]]
     rows_all_present = 0
     if not probe_failed:
         for row in verification_plan["rows"]:
@@ -10678,48 +10804,27 @@ def _summarize_hpc_data_verification(
             if expected_paths and all(path_status.get(path, False) for path in expected_paths):
                 rows_all_present += 1
 
-    dataset_root = _summarize_hpc_verify_root(
-        _normalize_optional_cli_value(
-            next(
-                (root["path"] for root in verification_plan["remote_roots"] if root["label"] == "remote dataset root"),
-                None,
-            )
-        ),
-        path_status=path_status,
-        probe_failed=probe_failed,
-    )
-    derivative_root = _summarize_hpc_verify_root(
-        _normalize_optional_cli_value(
-            next(
-                (root["path"] for root in verification_plan["remote_roots"] if root["label"] == "remote derivative root"),
-                None,
-            )
-        ),
-        path_status=path_status,
-        probe_failed=probe_failed,
-    )
+    roots = verification_plan["remote_roots"]
+    dataset_root = next((root["path"] for root in roots if root["label"] == "remote dataset root"), None)
+    derivative_root = next((root["path"] for root in roots if root["label"] == "remote derivative root"), None)
     additional_roots = [
-        {
-            "label": root["label"],
-            "path": root["path"],
-            "status": "not checked" if probe_failed else "present" if path_status.get(root["path"], False) else "missing",
-        }
-        for root in verification_plan["remote_roots"]
-        if root["label"] not in {"remote dataset root", "remote derivative root"}
+        {"label": root["label"], **_summarize_hpc_verify_root(root["path"], path_status=path_status, probe_failed=probe_failed)}
+        for root in roots if root["label"] not in {"remote dataset root", "remote derivative root"}
     ]
     return {
         "project": verification_plan["project"],
+        "workflow": verification_plan.get("workflow"),
         "batch_name": verification_plan["batch_name"],
         "row_source": verification_plan["row_source"],
         "layer_b_note": verification_plan["layer_b_note"],
-        "dataset_root": dataset_root,
-        "derivative_root": derivative_root,
+        "dataset_root": _summarize_hpc_verify_root(dataset_root, path_status=path_status, probe_failed=probe_failed),
+        "derivative_root": _summarize_hpc_verify_root(derivative_root, path_status=path_status, probe_failed=probe_failed),
         "additional_roots": additional_roots,
         "row_count": len(verification_plan["rows"]),
         "rows_all_present": rows_all_present,
         "missing_paths": missing_paths,
         "issues": list(verification_plan["issues"]),
-        "connection": remote_report.get("connection", {}),
+        "connection": remote_report.get("connection") if isinstance(remote_report.get("connection"), dict) else {},
         "has_missing": bool(missing_paths),
         "transport_failure": transport_failure,
     }
@@ -10741,12 +10846,10 @@ def _summarize_hpc_verify_root(
 def _summarize_hpc_verify_transport_failure(remote_report: dict[str, Any]) -> dict[str, Any] | None:
     if not remote_report:
         return None
-    returncode = int(remote_report.get("returncode", 0))
+    returncode = remote_report["returncode"]
     if returncode == 0:
         return None
-    detail = _normalize_optional_cli_value(remote_report.get("stderr")) or _normalize_optional_cli_value(
-        remote_report.get("stdout")
-    )
+    detail = _normalize_optional_cli_value(remote_report.get("stderr"))
     if detail is None:
         detail = "Remote path probe failed before any path status could be confirmed."
     else:
@@ -10763,63 +10866,72 @@ def _resolve_project_container_prepare_spec(
 ) -> dict[str, str]:
     if context.get("slice") != "bids":
         raise SystemExit("HPC container preparation currently supports BIDS projects.")
-    runtime_profile = context.get("runtime_profile")
+    runtime_profile = context.get("runtime_profile", {})
     if not isinstance(runtime_profile, dict):
-        runtime_profile = {}
+        raise ValueError("Set the runtime profile to a mapping.")
     slurm_profile = runtime_profile.get("slurm", {})
     if not isinstance(slurm_profile, dict):
-        slurm_profile = {}
+        raise ValueError("Set the runtime profile's slurm section to a mapping.")
     container = slurm_profile.get("container", {})
     if not isinstance(container, dict):
-        container = {}
-
-    backend = _normalize_optional_cli_value(backend_override)
-    if backend is None:
-        backend = _normalize_optional_cli_value(container.get("backend")) or _normalize_optional_cli_value(
-            slurm_profile.get("execution_backend")
+        raise ValueError("Set the runtime profile's slurm.container to a mapping.")
+    nextflow = slurm_profile.get("nextflow", {})
+    if not isinstance(nextflow, dict):
+        raise ValueError("Set the runtime profile's slurm.nextflow to a mapping.")
+    tool = context.get("preprocessing", {}).get("tool") or context.get("runtime_profile_name")
+    if tool == "fmripost_aroma":
+        raise ValueError(
+            "Use the fMRIPost-AROMA workflow for image preparation. "
+            "Set RP_FMRIPOST_AROMA_SLURM_BACKEND in the job environment."
         )
+    if tool == "deepprep":
+        try:
+            from research_platform.neuro.deepprep.command import resolve_container_profile
+        except ImportError as exc:
+            raise SystemExit("Install research-neuro to resolve the DeepPrep container profile.") from exc
+        container = resolve_container_profile(slurm_profile, mode="slurm")
+        nextflow = container["nextflow"]
+
+    declared_backend = _normalize_optional_cli_value(container.get("backend"))
+    execution_backend = _normalize_optional_cli_value(slurm_profile.get("execution_backend"))
+    if declared_backend and execution_backend and declared_backend != execution_backend:
+        raise ValueError("Set container.backend and execution_backend to the same runtime.")
+    backend = _normalize_optional_cli_value(backend_override) or declared_backend or execution_backend
     if backend not in {"apptainer", "singularity"}:
         raise SystemExit(
             "Project container preparation requires an Apptainer/Singularity runtime profile. "
             "Set compute.tool_profiles.<tool>.slurm.execution_backend to apptainer or singularity."
         )
 
-    raw_image = _normalize_optional_cli_value(resolve_env_value(container.get("image")))
-    image_name = _normalize_sif_name(
-        _normalize_optional_cli_value(resolve_env_value(container.get("image_name")))
-        or f"{context.get('runtime_profile_name') or 'container'}.sif"
-    )
-    image_root = _normalize_optional_cli_value(resolve_env_value(container.get("image_root"))) or "$SCRATCH/containers"
-    runtime_image = _normalize_optional_cli_value(resolve_env_value(image_override))
-    if runtime_image is None:
-        if raw_image and raw_image.startswith("docker://"):
-            runtime_image = _join_remote_path(image_root, image_name)
-        else:
-            runtime_image = raw_image
-    source_image = _normalize_optional_cli_value(resolve_env_value(source_image_override))
-    if source_image is None:
-        source_image = _normalize_optional_cli_value(resolve_env_value(container.get("source_image")))
-    if source_image is None and raw_image and raw_image.startswith("docker://"):
-        source_image = raw_image
+    raw_image = container_runtime.cache_setting(container.get("image"))
+    registry = raw_image if raw_image and raw_image.startswith("docker://") else None
+    configured_path = raw_image
+    if registry:
+        if tool == "deepprep" and container.get("pull_mode") == "never" and image_override is None:
+            raise ValueError("For DeepPrep with pull_mode: never, set container.image to the prepared .sif path.")
+        image_name = container_runtime.image_name(container.get("image_name"))
+        if image_name is None:
+            image_name = container_runtime.image_name(str(context.get("runtime_profile_name") or "container"))
+        image_root = container_runtime.cache_setting(container.get("image_root")) or "$SCRATCH/containers"
+        configured_path = container_runtime.cache_path(image_root, image_name)
+    runtime_image = container_runtime.cache_setting(image_override) or configured_path
+    configured_source = container_runtime.cache_setting(container.get("source_image"))
+    source_image = container_runtime.cache_setting(source_image_override) or configured_source or registry
+    source_changed = len({registry, configured_source, source_image} - {None}) > 1
+    if configured_path and PurePosixPath(runtime_image) == PurePosixPath(configured_path):
+        if source_changed:
+            raise ValueError("Match the configured registry image or choose an independent --image destination.")
+        configured_path = None
 
-    nextflow = slurm_profile.get("nextflow", {})
-    if not isinstance(nextflow, dict):
-        nextflow = {}
-    nextflow_enabled = _normalize_config_bool(
-        nextflow.get("enabled"),
-        default=bool(context.get("runtime_profile_name") == "deepprep"),
-    )
-    nextflow_version = _normalize_optional_cli_value(resolve_env_value(nextflow.get("version"))) or "24.10.3"
-    nextflow_jar_name = (
-        _normalize_optional_cli_value(resolve_env_value(nextflow.get("jar_name")))
-        or f"nextflow-{nextflow_version}-one.jar"
-    )
+    nextflow_enabled = _normalize_config_bool(nextflow.get("enabled"), default=False)
+    nextflow_version = container_runtime.cache_setting(nextflow.get("version")) or "24.10.3"
+    nextflow_jar_name = container_runtime.cache_setting(nextflow.get("jar_name")) or f"nextflow-{nextflow_version}-one.jar"
     nextflow_home = (
-        _normalize_optional_cli_value(resolve_env_value(nextflow.get("host_home") or nextflow.get("home")))
+        container_runtime.cache_setting(nextflow.get("host_home", nextflow.get("home")))
         or "$SCRATCH/deepprep/nextflow"
     )
     nextflow_jar_url = (
-        _normalize_optional_cli_value(resolve_env_value(nextflow.get("jar_url")))
+        container_runtime.cache_setting(nextflow.get("jar_url"))
         or f"https://www.nextflow.io/releases/v{nextflow_version}/{nextflow_jar_name}"
     )
 
@@ -10837,6 +10949,8 @@ def _resolve_project_container_prepare_spec(
         "backend": backend,
         "runtime_image": runtime_image,
         "source_image": source_image,
+        "configured_image": configured_path or "",
+        "source_changed": "true" if source_changed else "false",
         "pull_mode": _normalize_optional_cli_value(container.get("pull_mode")) or "",
         "runtime_profile": str(context.get("runtime_profile_name") or ""),
         "nextflow_enabled": "true" if nextflow_enabled else "false",
@@ -10857,52 +10971,37 @@ def _build_hpc_container_prepare_remote_command(*, context: dict[str, Any], spec
         pre_activate_commands=_normalize_notebook_shell_commands(slurm_config.get("pre_activate_commands")),
         prepare_directories=_resolve_slurm_prepare_directories(slurm_config),
     )
-    backend = spec["backend"]
-    return "\n".join(
-        [
-            "set -euo pipefail",
-            *setup_commands,
-            f"RUNTIME_IMAGE={_double_quoted_remote_shell_value(spec['runtime_image'])}",
-            f"IMAGE_SOURCE={_double_quoted_remote_shell_value(spec['source_image'])}",
-            'IMAGE_ROOT="$(dirname "$RUNTIME_IMAGE")"',
-            'TMP_IMAGE="${RUNTIME_IMAGE}.tmp.$$"',
-            'cleanup(){ rm -f "$TMP_IMAGE" 2>/dev/null || true; }',
-            "trap cleanup EXIT INT TERM",
-            'mkdir -p "$IMAGE_ROOT"',
-            'rm -rf "${RUNTIME_IMAGE}.lock.d"',
-            'if [ ! -s "$RUNTIME_IMAGE" ]; then',
-            f"  {shlex.quote(backend)} pull \"$TMP_IMAGE\" \"$IMAGE_SOURCE\"",
-            '  mv "$TMP_IMAGE" "$RUNTIME_IMAGE"',
-            "fi",
-            'ls -lh "$RUNTIME_IMAGE"',
-            *_build_nextflow_prepare_remote_lines(spec),
-        ]
-    )
+    lines = ["set -euo pipefail", *setup_commands]
+    jar = None
+    if spec.get("nextflow_enabled") == "true":
+        jar = container_runtime.nextflow_jar(
+            spec["nextflow_home"], spec["nextflow_version"], spec["nextflow_jar_name"],
+        )
+    lines.extend(container_runtime.prepare_image(
+        spec["backend"], spec["runtime_image"], spec["source_image"], jar=jar,
+        configured_image=spec.get("configured_image"), source_changed=spec.get("source_changed") == "true",
+    ))
+    lines.append('ls -lh -- "$RUNTIME_IMAGE"')
+    if jar is not None:
+        lines.extend(_build_nextflow_prepare_remote_lines(spec))
+    return "\n".join(lines)
 
 
 def _build_nextflow_prepare_remote_lines(spec: dict[str, str]) -> list[str]:
-    if spec.get("nextflow_enabled") != "true":
-        return []
-    return [
-        f"NEXTFLOW_HOME={_double_quoted_remote_shell_value(spec['nextflow_home'])}",
-        f"NEXTFLOW_VERSION={_double_quoted_remote_shell_value(spec['nextflow_version'])}",
-        f"NEXTFLOW_JAR_NAME={_double_quoted_remote_shell_value(spec['nextflow_jar_name'])}",
-        f"NEXTFLOW_JAR_URL={_double_quoted_remote_shell_value(spec['nextflow_jar_url'])}",
-        'NEXTFLOW_JAR="$NEXTFLOW_HOME/framework/$NEXTFLOW_VERSION/$NEXTFLOW_JAR_NAME"',
-        'TMP_NEXTFLOW_JAR="${NEXTFLOW_JAR}.tmp.$$"',
-        'mkdir -p "$(dirname "$NEXTFLOW_JAR")"',
-        'if [ ! -s "$NEXTFLOW_JAR" ]; then',
-        '  if command -v curl >/dev/null 2>&1; then',
-        '    curl -fL --retry 3 --connect-timeout 30 -o "$TMP_NEXTFLOW_JAR" "$NEXTFLOW_JAR_URL"',
-        '  elif command -v wget >/dev/null 2>&1; then',
-        '    wget -O "$TMP_NEXTFLOW_JAR" "$NEXTFLOW_JAR_URL"',
-        "  else",
-        '    echo "ERROR: curl or wget is required to fetch $NEXTFLOW_JAR_URL" >&2',
-        "    exit 127",
-        "  fi",
-        '  mv "$TMP_NEXTFLOW_JAR" "$NEXTFLOW_JAR"',
+    download = [
+        'if command -v curl >/dev/null 2>&1; then',
+        '  curl -fL --retry 3 --connect-timeout 30 -o "$TMP_NEXTFLOW_JAR" -- "$NEXTFLOW_JAR_URL"',
+        'elif command -v wget >/dev/null 2>&1; then',
+        '  wget -O "$TMP_NEXTFLOW_JAR" -- "$NEXTFLOW_JAR_URL"',
+        "else",
+        '  echo "ERROR: curl or wget is required to fetch $NEXTFLOW_JAR_URL" >&2',
+        "  exit 127",
         "fi",
-        'ls -lh "$NEXTFLOW_JAR"',
+    ]
+    return [
+        f"NEXTFLOW_JAR_URL={container_runtime.shell_setting(spec['nextflow_jar_url'])}",
+        *container_runtime.prepare_file("NEXTFLOW_JAR", "TMP_NEXTFLOW_JAR", download),
+        'ls -lh -- "$NEXTFLOW_JAR"',
     ]
 
 
@@ -10948,16 +11047,12 @@ def _render_hpc_container_prepare_report(
     return lines
 
 
-def _normalize_sif_name(value: str) -> str:
-    return value if value.endswith(".sif") else f"{value}.sif"
-
-
-def _join_remote_path(root: str, leaf: str) -> str:
-    return f"{root.rstrip('/')}/{leaf}" if root.rstrip("/") else leaf
-
-
-def _double_quoted_remote_shell_value(value: str) -> str:
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+def _read_preprocessing_table(
+    path: Path, adapter: Any, preprocessing: dict[str, Any], *, expected: manifests.ManifestTable | None = None
+) -> manifests.ManifestTable | None:
+    schema = getattr(adapter, "compact_batch_columns", None)
+    compact = schema(preprocessing.get("tool_options") or {}) if callable(schema) else None
+    return bids_batches.read_optional_table(path, expected=expected, compact=compact)
 
 
 def _build_context(
@@ -10966,9 +11061,12 @@ def _build_context(
     *,
     allow_missing_batch: bool = False,
     require_default_batch: bool = True,
+    expected_batch: manifests.ManifestTable | None = None,
 ) -> dict[str, Any]:
     bundle, resolved_root = _load_bundle(project_name)
-    errors = validate_project_bundle(bundle, root=resolved_root, require_default_batch=require_default_batch)
+    errors = validate_project_bundle(
+        bundle, root=resolved_root, require_default_batch=require_default_batch, check_analysis_selection=False,
+    )
     if errors:
         raise SystemExit(json.dumps({"valid": False, "errors": errors}, indent=2))
 
@@ -10977,9 +11075,18 @@ def _build_context(
     preprocessing = bundle["preprocessing"]["preprocessing"]
     compute = bundle["compute"]["compute"]
     models = bundle.get("models", {}).get("models", {})
-    selected_batch = batch_name or preprocessing["default_batch"]
-    batch_path = Path(bundle["project_root"]) / "manifests" / "batches" / f"{selected_batch}.tsv"
-    rows = _read_tsv(batch_path) if batch_path.exists() else []
+    if project_slice(bundle) == "bids":
+        selected_batch = preprocessing["default_batch"] if batch_name is None else batch_name
+        batch_path = bids_batches.batch_path(Path(bundle["project_root"]), selected_batch)
+        adapter = load_bids_tool_adapter(preprocessing)
+        table = None if allow_missing_batch else _read_preprocessing_table(
+            batch_path, adapter, preprocessing, expected=expected_batch
+        )
+        rows = list(table.rows) if table else []
+    else:
+        selected_batch = batch_name or preprocessing["default_batch"]
+        batch_path = Path(bundle["project_root"]) / "manifests" / "batches" / f"{selected_batch}.tsv"
+        rows = _read_tsv(batch_path) if batch_path.exists() else []
     if not rows and not allow_missing_batch:
         raise SystemExit(json.dumps({"valid": False, "errors": [f"Batch manifest is empty: {batch_path}"]}, indent=2))
 
@@ -11007,9 +11114,11 @@ def _build_context(
     }
 
     if context["slice"] == "bids":
-        context["tool_adapter"] = load_bids_tool_adapter(preprocessing)
-        requires_input_derivative = context["tool_adapter"].requires_input_derivative()
-        runtime_profile_name = str(preprocessing.get("runtime_profile") or preprocessing.get("tool") or "").strip()
+        if table:
+            context["batch"]["source_sha256"] = table.source_sha256
+        context["tool_adapter"] = adapter
+        requires_input_derivative = adapter.requires_input_derivative()
+        runtime_profile_name = preprocessing.get("runtime_profile", preprocessing["tool"])
         runtime_profile = _resolve_analysis_runtime_profile(compute, runtime_profile_name)
         context["runtime_profile_name"] = runtime_profile_name
         context["runtime_profile"] = runtime_profile
@@ -11041,9 +11150,12 @@ def _build_analysis_context(
     model_ref: str | None = None,
     allow_missing_batch: bool = False,
     require_default_batch: bool = True,
+    expected_batch_rows: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     bundle, resolved_root = _load_bundle(project_name)
-    errors = validate_project_bundle(bundle, root=resolved_root, require_default_batch=require_default_batch)
+    errors = validate_project_bundle(
+        bundle, root=resolved_root, require_default_batch=require_default_batch, check_analysis_selection=False,
+    )
     if errors:
         raise SystemExit(json.dumps({"valid": False, "errors": errors}, indent=2))
 
@@ -11052,33 +11164,21 @@ def _build_analysis_context(
     analysis = bundle["analysis"]["analysis"]
     analysis_models = bundle.get("analysis_models", {}).get("models", {})
     analysis_groupings = bundle.get("analysis_groupings", {}).get("groupings", {})
-    defaults = analysis.get("defaults", {})
     compute = bundle["compute"]["compute"]
 
-    selected_stage_name = _normalize_optional_cli_value(stage_name) or str(defaults["stage"])
-    stage_config = analysis.get("stages", {}).get(selected_stage_name)
-    if not isinstance(stage_config, dict):
-        raise SystemExit(json.dumps({"error": f"Unknown analysis stage: {selected_stage_name}"}, indent=2))
-    if selected_stage_name != "first_level":
-        raise SystemExit(json.dumps({"error": "The analysis action supports only analysis stage first_level."}, indent=2))
-
-    selected_tool_name = str(stage_config.get("tool") or defaults["tool"])
-    tool_entry = analysis.get("tools", {}).get(selected_tool_name)
-    if not isinstance(tool_entry, dict):
-        raise SystemExit(json.dumps({"error": f"Unknown analysis tool: {selected_tool_name}"}, indent=2))
-
-    resolved_model_ref = _normalize_optional_cli_value(model_ref) or str(stage_config.get("model_ref") or defaults["model_ref"])
-    selected_model = analysis_models.get(resolved_model_ref)
-    if not isinstance(selected_model, dict):
-        raise SystemExit(json.dumps({"error": f"Unknown analysis model ref: {resolved_model_ref}"}, indent=2))
-
-    runtime_profile_name = str(tool_entry.get("runtime_profile", "")).strip()
-    runtime_profile = _resolve_analysis_runtime_profile(compute, runtime_profile_name)
+    selected = resolve_analysis_setup(
+        analysis, analysis_models, compute=compute, stage_name=stage_name, model_ref=model_ref,
+    )
+    stage_config = selected["analysis_stage"]
+    runtime_profile = _resolve_analysis_runtime_profile(compute, selected["runtime_profile_name"])
     merged_compute = _merge_analysis_runtime_profile_compute(compute, runtime_profile)
 
-    selected_batch = batch_name or str(stage_config["default_batch"])
-    batch_path = Path(bundle["project_root"]) / "manifests" / "batches" / f"{selected_batch}.tsv"
-    rows = _read_tsv(batch_path) if batch_path.exists() else []
+    selected_batch = stage_config["default_batch"] if batch_name is None else batch_name
+    batch_path = bids_batches.batch_path(Path(bundle["project_root"]), selected_batch)
+    table = None
+    if not allow_missing_batch:
+        table = _read_analysis_table(batch_path, expected_rows=expected_batch_rows)
+    rows = list(table.rows) if table else []
     if not rows and not allow_missing_batch:
         raise SystemExit(json.dumps({"valid": False, "errors": [f"Batch manifest is empty: {batch_path}"]}, indent=2))
 
@@ -11093,19 +11193,13 @@ def _build_analysis_context(
         "dataset": dataset_config,
         "compute": merged_compute,
         "analysis": analysis,
-        "analysis_inputs": analysis.get("inputs", {}),
         "analysis_models": analysis_models,
         "analysis_groupings": analysis_groupings,
-        "analysis_stage_name": selected_stage_name,
-        "analysis_stage": stage_config,
-        "analysis_tool_name": selected_tool_name,
-        "analysis_tool": tool_entry,
-        "analysis_model_ref": resolved_model_ref,
-        "analysis_model": selected_model,
-        "runtime_profile_name": runtime_profile_name,
+        **selected,
         "runtime_profile": runtime_profile,
         "hpc_target": bundle.get("hpc_target"),
         "batch": {
+            "source_sha256": table.source_sha256 if table else None,
             "name": selected_batch,
             "path": str(batch_path),
             "row_count": len(rows),
@@ -11121,7 +11215,6 @@ def _build_analysis_context(
     context["remote_input_derivative_root"] = resolve_bids_remote_input_derivative_root(bundle)
     context["pipeline_root"] = pipeline_path(resolved_root, workspace, analysis["pipeline"])
     context["pipeline_defaults"] = load_yaml(context["pipeline_root"] / "config" / "defaults.yaml")
-    context["tool_adapter"] = load_bids_analysis_tool_adapter(tool_entry)
     context["analysis_input_roots"] = _resolve_analysis_input_roots_for_context(
         analysis=analysis,
         workspace_root=resolved_root,
@@ -11187,10 +11280,12 @@ def _resolve_analysis_input_roots_for_context(
 
 def _analysis_input_root_refs(context: dict[str, Any]) -> list[str]:
     refs: list[str] = []
-    for input_config in context.get("analysis_inputs", {}).values():
-        if not isinstance(input_config, dict):
+    for name, config in context.get("analysis_inputs", {}).items():
+        if not isinstance(config, dict):
             continue
-        root_ref = _normalize_optional_cli_value(input_config.get("root_ref"))
+        root_ref = _normalize_optional_cli_value(config.get("root_ref"))
+        if root_ref is None and not config.get("root") and name in context.get("analysis_input_roots", {}):
+            root_ref = name
         if root_ref is not None and root_ref not in refs:
             refs.append(root_ref)
     return refs
@@ -11221,23 +11316,19 @@ def _selected_analysis_external_roots(context: dict[str, Any]) -> list[dict[str,
 
 def _ensure_analysis_slurm_external_roots(context: dict[str, Any]) -> None:
     workspace_root = Path(context["workspace_root"]).resolve()
+    try:
+        roots = remote_input_roots(context)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     missing: list[dict[str, str]] = []
     for root_spec in _selected_analysis_external_roots(context):
         source_path = Path(root_spec["path"]).resolve()
-        try:
-            source_path.relative_to(workspace_root)
-        except ValueError:
-            remote_root = _normalize_optional_cli_value(root_spec.get("remote_root"))
-            if remote_root is None:
-                missing.append(
-                    {
-                        "label": str(root_spec.get("label", "analysis-input-root")),
-                        "path": str(source_path),
-                        "source": str(root_spec.get("source", "analysis")),
-                    }
-                )
-        else:
-            continue
+        if not source_path.is_relative_to(workspace_root) and mapped_input_path(source_path, roots) is None:
+            missing.append({
+                "label": str(root_spec.get("label", "analysis-input-root")),
+                "path": str(source_path),
+                "source": str(root_spec.get("source", "analysis")),
+            })
     if not missing:
         return
     raise SystemExit(
@@ -11251,23 +11342,18 @@ def _ensure_analysis_slurm_external_roots(context: dict[str, Any]) -> None:
     )
 
 
-def _analysis_root_execution_value(*, context: dict[str, Any], root_spec: dict[str, Any], mode: str) -> str:
-    source_path = Path(root_spec["path"]).resolve()
-    workspace_root = Path(context["workspace_root"]).resolve()
-    try:
-        relative = source_path.relative_to(workspace_root)
-    except ValueError:
-        relative = None
-    if mode != "slurm":
-        if relative is not None:
-            return relative.as_posix()
-        return str(source_path)
-    if relative is not None:
-        return relative.as_posix()
-    remote_root = _normalize_optional_cli_value(root_spec.get("remote_root"))
-    if remote_root is None:
-        return str(source_path)
-    return remote_root
+def _analysis_root_execution_value(context: dict[str, Any], source_path: Path, mode: str) -> str:
+    source_path = source_path.resolve()
+    if mode == "slurm":
+        try:
+            remote = mapped_input_path(source_path, remote_input_roots(context))
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        if remote is not None:
+            return str(remote)
+        if not source_path.is_relative_to(Path(context["workspace_root"]).resolve()):
+            raise SystemExit("Configure a remote root for the selected external analysis input.")
+    return to_workspace_relative(source_path, context["workspace_root"])
 
 
 def _analysis_manifest_input_roots(*, context: dict[str, Any], mode: str) -> dict[str, dict[str, Any]]:
@@ -11275,8 +11361,10 @@ def _analysis_manifest_input_roots(*, context: dict[str, Any], mode: str) -> dic
     for name, root_spec in context.get("analysis_input_roots", {}).items():
         if not isinstance(root_spec, dict):
             continue
+        if mode == "slurm" and name not in _analysis_input_root_refs(context):
+            continue
         rendered[str(name)] = {
-            "path": _analysis_root_execution_value(context=context, root_spec=root_spec, mode=mode),
+            "path": _analysis_root_execution_value(context, Path(root_spec["path"]), mode),
             "remote_root": _normalize_optional_cli_value(root_spec.get("remote_root")),
             "sync_enabled": bool(root_spec.get("sync_enabled", True)),
         }
@@ -11290,20 +11378,12 @@ def _analysis_manifest_inputs(*, context: dict[str, Any], mode: str) -> dict[str
             rendered[input_name] = input_config
             continue
         rendered_config = dict(input_config)
-        if _normalize_optional_cli_value(rendered_config.get("root_ref")) is None:
-            direct_root = _normalize_optional_cli_value(rendered_config.get("root"))
-            if direct_root is not None:
-                source_path = Path(direct_root).expanduser()
-                if not source_path.is_absolute():
-                    source_path = (Path(context["workspace_root"]).resolve() / source_path).resolve()
-                rendered_config["root"] = _analysis_root_execution_value(
-                    context=context,
-                    root_spec={
-                        "path": source_path,
-                        "remote_root": rendered_config.get("remote_root"),
-                    },
-                    mode=mode,
-                )
+        if _normalize_optional_cli_value(rendered_config.get("root_ref")):
+            if mode == "slurm":
+                rendered_config.pop("root", None)
+        elif direct_root := _normalize_optional_cli_value(rendered_config.get("root")):
+            source_path = Path(context["workspace_root"]) / direct_root
+            rendered_config["root"] = _analysis_root_execution_value(context, source_path, mode)
         rendered[input_name] = rendered_config
     return rendered
 
@@ -11313,14 +11393,15 @@ def _default_project_batch_name(bundle: dict[str, Any]) -> str | None:
     if isinstance(preprocessing, dict) and preprocessing.get("default_batch"):
         return str(preprocessing["default_batch"])
     analysis = bundle.get("analysis", {}).get("analysis", {})
-    if not isinstance(analysis, dict):
+    return _default_analysis_batch_name(analysis)
+
+
+def _default_analysis_batch_name(analysis: dict[str, Any]) -> str | None:
+    if not isinstance(analysis, dict) or not analysis:
         return None
-    defaults = analysis.get("defaults", {})
-    stage_name = str(defaults.get("stage", "")).strip()
-    stage = analysis.get("stages", {}).get(stage_name)
-    if isinstance(stage, dict) and stage.get("default_batch"):
-        return str(stage["default_batch"])
-    return None
+    stages = analysis.get("stages")
+    stage = stages.get(analysis_default_stage(analysis)) if isinstance(stages, dict) else None
+    return stage.get("default_batch") if isinstance(stage, dict) else None
 
 
 def _default_context_batch_name(context: dict[str, Any]) -> str | None:
@@ -11330,71 +11411,106 @@ def _default_context_batch_name(context: dict[str, Any]) -> str | None:
     analysis_stage = context.get("analysis_stage")
     if isinstance(analysis_stage, dict) and analysis_stage.get("default_batch"):
         return str(analysis_stage["default_batch"])
-    analysis = context.get("analysis", {})
-    if isinstance(analysis, dict):
-        defaults = analysis.get("defaults", {})
-        stage_name = str(defaults.get("stage", "")).strip()
-        stage = analysis.get("stages", {}).get(stage_name)
-        if isinstance(stage, dict) and stage.get("default_batch"):
-            return str(stage["default_batch"])
-    return None
+    return _default_analysis_batch_name(context.get("analysis", {}))
 
 
 def _resolve_analysis_runtime_profile(compute: dict[str, Any], runtime_profile_name: str) -> dict[str, Any]:
-    tool_profiles = compute.get("tool_profiles", {})
-    if not isinstance(tool_profiles, dict):
-        return {}
-    profile = tool_profiles.get(runtime_profile_name, {})
-    return dict(profile) if isinstance(profile, dict) else {}
+    return dict(compute.get("tool_profiles", {}).get(runtime_profile_name, {}))
 
 
 def _merge_analysis_runtime_profile_compute(compute: dict[str, Any], runtime_profile: dict[str, Any]) -> dict[str, Any]:
     merged_compute = dict(compute)
     merged_slurm = dict(compute.get("slurm", {})) if isinstance(compute.get("slurm"), dict) else {}
-    profile_slurm = runtime_profile.get("slurm", {}) if isinstance(runtime_profile.get("slurm"), dict) else {}
-
-    if profile_slurm.get("modules") is not None:
-        merged_slurm["modules"] = list(profile_slurm.get("modules", []))
-    if profile_slurm.get("pre_activate_commands") is not None:
-        merged_slurm["pre_activate_commands"] = list(profile_slurm.get("pre_activate_commands", []))
-    if isinstance(profile_slurm.get("environment"), dict):
-        environment = dict(merged_slurm.get("environment", {})) if isinstance(merged_slurm.get("environment"), dict) else {}
-        environment.update(profile_slurm["environment"])
-        merged_slurm["environment"] = environment
-    if profile_slurm.get("prepare_directories") is not None:
-        merged_slurm["prepare_directories"] = list(profile_slurm.get("prepare_directories", []))
+    profile_slurm = runtime_profile.get("slurm", {})
+    # The tool launcher consumes profile environment assignments from the manifest.
+    for key in ("modules", "pre_activate_commands", "prepare_directories"):
+        if profile_slurm.get(key) is not None:
+            merged_slurm[key] = profile_slurm[key]
     merged_compute["slurm"] = merged_slurm
     return merged_compute
+
+
+def _check_bids_literal(value: str, label: str) -> None:
+    if not value or value != value.strip() or not value.isprintable():
+        raise SystemExit(f"{label} requires a nonempty, printable value without outer whitespace.")
+    if "${" in value:
+        raise SystemExit(f"Supply a literal value for {label}. Expand environment variables before setup.")
+
+
+def _bids_init_project_path(root: Path, workspace: dict[str, Any], project: str) -> Path:
+    _check_bids_literal(project, "--project")
+    try:
+        path = _direct_project_path(root, workspace, project)
+        if ".." in path.parts:
+            raise SystemExit(
+                "Set WORKSPACE.yaml repos.project_root without '..'. "
+                "Use a direct absolute path for a projects directory outside the workspace."
+            )
+        with suppress(FileNotFoundError):
+            if any(path.iterdir()):
+                raise SystemExit(f"Project path already exists and is not empty: {path}")
+        return path
+    except NotADirectoryError:
+        raise SystemExit("Use a directory for the project and its parent folders.") from None
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Check the project path. {exc}") from exc
+
+
+def _bids_init_roots(args: argparse.Namespace, project: Path) -> dict[str, str]:
+    roots = {}
+    for name in ("study_root", "derivative_root", "events_root", "confounds_root"):
+        local = getattr(args, name, None)
+        label = name.replace("_", "-")
+        if local is not None:
+            _check_bids_literal(local, f"--{label}")
+            try:
+                resolved = _validate_existing_local_directory(local, label=f"--{label}")
+                if project.exists() and project.samefile(resolved):
+                    raise SystemExit(f"Choose a different folder for the project and --{label}.")
+            except (OSError, RuntimeError) as exc:
+                raise SystemExit(f"Cannot resolve --{label}. Check the local directory.") from exc
+            _check_bids_literal(str(resolved), f"--{label}")
+            roots[name] = str(resolved)
+        remote = getattr(args, f"remote_{name}", None)
+        if remote is not None:
+            _check_bids_literal(remote, f"--remote-{label}")
+            if ".." in PurePosixPath(remote).parts:
+                raise SystemExit(f"Supply --remote-{label} without '..' components.")
+            resolved_remote = _validate_remote_posix_root(remote, label=f"--remote-{label}")
+            _check_bids_literal(resolved_remote, f"--remote-{label}")
+            roots[f"remote_{name}"] = resolved_remote
+    return roots
+
+
+def _bids_init_dataset(project: str, roots: dict[str, str], defaults: dict[str, Any]) -> dict[str, Any]:
+    dataset = {"primary": project, "bids_root": roots["study_root"]}
+    if defaults.get("input_derivative") is not None:
+        dataset["input_derivative"] = str(defaults["input_derivative"])
+    if "derivative_root" in roots:
+        dataset["input_derivative_root"] = roots["derivative_root"]
+    if "remote_study_root" in roots:
+        dataset["remote_bids_root"] = roots["remote_study_root"]
+    if "remote_derivative_root" in roots:
+        dataset["remote_input_derivative_root"] = roots["remote_derivative_root"]
+    return {"dataset": dataset}
 
 
 def _scaffold_bids_preprocess_project(args: argparse.Namespace) -> dict[str, Any]:
     resolved_root = workspace_root()
     workspace = load_workspace_config(resolved_root)
-    project_name = _validate_project_init_name(args.project)
-    projects_root = project_path(resolved_root, workspace, "__project_root__").parent.resolve()
-    project_root_path = (projects_root / project_name).resolve()
-    try:
-        project_root_path.relative_to(projects_root)
-    except ValueError as exc:
-        raise SystemExit(f"Project name must resolve within {projects_root}.") from exc
-    if project_root_path.exists() and any(project_root_path.iterdir()):
-        raise SystemExit(f"Project path already exists and is not empty: {project_root_path}")
-
+    project_root_path = _bids_init_project_path(resolved_root, workspace, args.project)
+    project_name = project_root_path.name
     adapter = load_registered_bids_tool_adapter(args.tool)
     adapter_ref = resolve_bids_tool_adapter_ref(args.tool)
-    study_root = _validate_existing_local_directory(args.study_root, label="--study-root")
-    derivative_root: Path | None = None
-    if adapter.requires_input_derivative():
-        if _normalize_optional_cli_value(args.derivative_root) is None:
-            raise SystemExit("--derivative-root is required for derivative-backed BIDS preprocessing tools.")
-        derivative_root = _validate_existing_local_directory(args.derivative_root, label="--derivative-root")
-    elif _normalize_optional_cli_value(args.derivative_root) is not None:
-        derivative_root = _validate_existing_local_directory(args.derivative_root, label="--derivative-root")
+    roots = _bids_init_roots(args, project_root_path)
+    if adapter.requires_input_derivative() and "derivative_root" not in roots:
+        raise SystemExit("--derivative-root is required for derivative-backed BIDS preprocessing tools.")
+    bids_batches.preprocessing_selection({}, {"task_id": args.task_id}, {})
     defaults = adapter.scaffold_project_defaults(
         project_name=project_name,
-        study_root=str(study_root),
-        derivative_root=str(derivative_root) if derivative_root is not None else None,
-        task_id=_normalize_optional_cli_value(args.task_id),
+        study_root=roots["study_root"],
+        derivative_root=roots.get("derivative_root"),
+        task_id=args.task_id,
     )
     runtime_default = resolve_workspace_hpc_runtime_default(workspace)
     if runtime_default is not None:
@@ -11411,22 +11527,12 @@ def _scaffold_bids_preprocess_project(args: argparse.Namespace) -> dict[str, Any
         "compute_profile": "local",
         "notes": f"Scaffolded BIDS preprocessing overlay for {args.tool}.",
     }
-    dataset_config = {
-        "dataset": {
-            "primary": project_name,
-            "bids_root": str(study_root),
-        }
-    }
-    if defaults.get("input_derivative") is not None:
-        dataset_config["dataset"]["input_derivative"] = str(defaults["input_derivative"])
-    if derivative_root is not None:
-        dataset_config["dataset"]["input_derivative_root"] = str(derivative_root)
-    remote_study_root = _validate_remote_posix_root(args.remote_study_root, label="--remote-study-root")
-    remote_derivative_root = _validate_remote_posix_root(args.remote_derivative_root, label="--remote-derivative-root")
-    if remote_study_root is not None:
-        dataset_config["dataset"]["remote_bids_root"] = remote_study_root
-    if remote_derivative_root is not None:
-        dataset_config["dataset"]["remote_input_derivative_root"] = remote_derivative_root
+    dataset_config = _bids_init_dataset(project_name, roots, defaults)
+    inputs = _bids_dataset_roots(resolved_root, workspace, dataset_config)
+    _identify_bids_root_aliases(inputs)
+    _, conflicts = merge_declared_data_roots([], inputs)
+    if conflicts:
+        raise SystemExit(" ".join(conflicts))
 
     compute_config = {"compute": dict(defaults.get("compute", {}))}
     preprocessing_config = {
@@ -11459,8 +11565,8 @@ def _scaffold_bids_preprocess_project(args: argparse.Namespace) -> dict[str, Any
         write_yaml(project_root_path / "config" / "compute.yaml", compute_config),
         write_yaml(project_root_path / "config" / "preprocessing.yaml", preprocessing_config),
     ]
-    batch_path = project_root_path / "manifests" / "batches" / f"{defaults['default_batch']}.tsv"
-    _write_batch_manifest(batch_path, [])
+    batch_path = bids_batches.batch_path(project_root_path, defaults["default_batch"])
+    bids_batches.publish(batch_path, [])
     created_files.append(batch_path)
     return {
         "project_name": project_name,
@@ -11474,53 +11580,44 @@ def _scaffold_bids_preprocess_project(args: argparse.Namespace) -> dict[str, Any
 
 def _scaffold_bids_analysis_project(args: argparse.Namespace) -> dict[str, Any]:
     resolved_root = workspace_root()
-    workspace = load_workspace_config(resolved_root)
-    project_name = _validate_project_init_name(args.project)
-    target_default = None
-    hpc_target = _normalize_optional_cli_value(getattr(args, "hpc_target", None))
+    hpc_target = getattr(args, "hpc_target", None)
+    target_error = "Cannot load the requested HPC target. Check its configuration or omit --hpc-target for local setup."
     if hpc_target is not None:
-        target_default = apply_hpc_target_defaults(project_name=project_name, target_name=hpc_target, root=resolved_root)
-    projects_root = project_path(resolved_root, workspace, "__project_root__").parent.resolve()
-    project_root_path = (projects_root / project_name).resolve()
-    try:
-        project_root_path.relative_to(projects_root)
-    except ValueError as exc:
-        raise SystemExit(f"Project name must resolve within {projects_root}.") from exc
-    if project_root_path.exists() and any(project_root_path.iterdir()):
-        raise SystemExit(f"Project path already exists and is not empty: {project_root_path}")
-
+        _check_bids_literal(hpc_target, "--hpc-target")
+        try:
+            load_local_hpc_env_defaults(resolved_root)
+        except (OSError, ValueError):
+            raise SystemExit(target_error) from None
+    workspace = load_workspace_config(resolved_root)
+    project_root_path = _bids_init_project_path(resolved_root, workspace, args.project)
+    project_name = project_root_path.name
+    target_default = None
     adapter = load_registered_bids_analysis_tool_adapter(args.tool)
     adapter_ref = resolve_bids_analysis_tool_adapter_ref(args.tool)
-    study_root = _validate_existing_local_directory(args.study_root, label="--study-root")
-    derivative_root = _validate_existing_local_directory(args.derivative_root, label="--derivative-root")
-    events_root = (
-        _validate_existing_local_directory(args.events_root, label="--events-root")
-        if _normalize_optional_cli_value(getattr(args, "events_root", None)) is not None
-        else None
-    )
-    confounds_root = (
-        _validate_existing_local_directory(args.confounds_root, label="--confounds-root")
-        if _normalize_optional_cli_value(getattr(args, "confounds_root", None)) is not None
-        else None
-    )
-    remote_events_root = _validate_remote_posix_root(getattr(args, "remote_events_root", None), label="--remote-events-root")
-    remote_confounds_root = _validate_remote_posix_root(
-        getattr(args, "remote_confounds_root", None),
-        label="--remote-confounds-root",
-    )
+    roots = _bids_init_roots(args, project_root_path)
+    bids_batches.analysis_selection({}, {"task_id": args.task_id}, {})
+    if hpc_target is not None:
+        try:
+            target_default = apply_hpc_target_defaults(
+                project_name=project_name, target_name=hpc_target, root=resolved_root,
+            )
+        except (OSError, ValueError):
+            raise SystemExit(target_error) from None
+        if target_default is None:
+            raise SystemExit(target_error)
     try:
         defaults = adapter.scaffold_project_defaults(
             project_name=project_name,
-            study_root=str(study_root),
-            derivative_root=str(derivative_root),
-            task_id=_normalize_optional_cli_value(args.task_id),
-            template=_normalize_optional_cli_value(getattr(args, "template", None)),
-            events_root=str(events_root) if events_root is not None else None,
-            confounds_root=str(confounds_root) if confounds_root is not None else None,
-            remote_events_root=remote_events_root,
-            remote_confounds_root=remote_confounds_root,
+            study_root=roots["study_root"],
+            derivative_root=roots["derivative_root"],
+            task_id=args.task_id,
+            template=getattr(args, "template", None),
+            events_root=roots.get("events_root"),
+            confounds_root=roots.get("confounds_root"),
+            remote_events_root=roots.get("remote_events_root"),
+            remote_confounds_root=roots.get("remote_confounds_root"),
         )
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
     runtime_default = resolve_workspace_hpc_runtime_default(workspace)
     if runtime_default is not None:
@@ -11536,20 +11633,7 @@ def _scaffold_bids_analysis_project(args: argparse.Namespace) -> dict[str, Any]:
         "compute_profile": "local",
         "notes": f"Scaffolded BIDS analysis overlay for {args.tool}.",
     }
-    dataset_config = {
-        "dataset": {
-            "primary": project_name,
-            "bids_root": str(study_root),
-            "input_derivative": str(defaults["input_derivative"]),
-            "input_derivative_root": str(derivative_root),
-        }
-    }
-    remote_study_root = _validate_remote_posix_root(args.remote_study_root, label="--remote-study-root")
-    remote_derivative_root = _validate_remote_posix_root(args.remote_derivative_root, label="--remote-derivative-root")
-    if remote_study_root is not None:
-        dataset_config["dataset"]["remote_bids_root"] = remote_study_root
-    if remote_derivative_root is not None:
-        dataset_config["dataset"]["remote_input_derivative_root"] = remote_derivative_root
+    dataset_config = _bids_init_dataset(project_name, roots, defaults)
 
     compute_config = {"compute": dict(defaults.get("compute", {}))}
     analysis_config = {
@@ -11591,6 +11675,15 @@ def _scaffold_bids_analysis_project(args: argparse.Namespace) -> dict[str, Any]:
     if defaults.get("task_id") is not None:
         analysis_config["analysis"]["stages"]["first_level"]["task_id"] = str(defaults["task_id"])
 
+    bids_batches.analysis_selection({}, analysis_config["analysis"]["stages"]["first_level"], {})
+    try:
+        _check_analysis_design(
+            adapter, analysis_config["analysis"], resolved_root, project_root_path,
+            workspace=workspace, dataset=dataset_config, initializing=True,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
     created_files = [
         write_yaml(project_root_path / "project.yaml", project_config),
         write_yaml(project_root_path / "config" / "dataset.yaml", dataset_config),
@@ -11599,8 +11692,8 @@ def _scaffold_bids_analysis_project(args: argparse.Namespace) -> dict[str, Any]:
         write_yaml(project_root_path / "config" / "analysis" / "models" / f"{defaults['model_ref']}.yaml", {"model": defaults["model"]}),
     ]
     grouping_dir = ensure_dir(project_root_path / "config" / "analysis" / "groupings")
-    batch_path = project_root_path / "manifests" / "batches" / f"{defaults['default_batch']}.tsv"
-    _write_batch_manifest(batch_path, [])
+    batch_path = bids_batches.batch_path(project_root_path, defaults["default_batch"])
+    bids_batches.publish(batch_path, [])
     created_files.extend([grouping_dir / ".gitkeep", batch_path])
     (grouping_dir / ".gitkeep").write_text("", encoding="utf-8")
     return {
@@ -11753,19 +11846,40 @@ def _merge_scaffold_runtime_compute_defaults(
     return merge_workspace_hpc_runtime_compute_defaults(compute_defaults, runtime_default)
 
 
+def _bids_plan_context(args: argparse.Namespace, project: str, *, mode: str) -> tuple[dict, dict | None]:
+    submit = mode == "submit"
+    discover = submit and args.discover
+    options = dict(batch_name=args.batch, allow_missing_batch=discover, require_default_batch=not discover)
+    if args.run_action == "analysis":
+        context = _build_analysis_context(project, stage_name=args.stage, model_ref=args.model, **options)
+    else:
+        context = _build_context(project, **options)
+    connection = _manifest_hpc_connection_hint(args)
+    if mode not in {"submit", "slurm"}:
+        return context, connection
+    if submit:
+        bids_run.rule_runtime(context["compute"], mode=mode)
+    host = context["compute"].get("slurm", {}).get("ssh_host")
+    if submit and not connection and not str(host or "").strip():
+        raise RunLifecycleError("Configure an SSH host or profile before using run submit.")
+    if connection or host:
+        try:
+            resolve_hpc_connection(
+                manifest={"hpc": {"connection": connection, "ssh_host": host}},
+                workspace_root=context["workspace_root"], for_stage=True,
+            )
+        except (OSError, ValueError) as exc:
+            raise RunLifecycleError(f"Cannot review the SLURM connection. {exc}") from exc
+    return context, connection
+
+
 def _plan_run(args: argparse.Namespace, *, mode: str, execute: bool) -> int:
-    if args.run_action == "preprocess" and args.run_target == "bids":
-        context = _build_context(_resolve_project_name(args.project), batch_name=args.batch)
-        return _plan_bids_run(args, context=context, mode=mode, execute=execute)
-    if args.run_action == "analysis" and args.run_target == "bids":
-        _validate_analysis_run_cli_overrides(args)
-        context = _build_analysis_context(
-            _resolve_project_name(args.project),
-            batch_name=args.batch,
-            stage_name=getattr(args, "stage", None),
-            model_ref=getattr(args, "model", None),
-        )
-        return _plan_bids_analysis_run(args, context=context, mode=mode, execute=execute)
+    if args.run_target == "bids":
+        if args.run_action == "analysis":
+            _validate_analysis_run_cli_overrides(args)
+        context, connection = _bids_plan_context(args, _resolve_project_name(args.project), mode=mode)
+        planner = _plan_bids_analysis_run if args.run_action == "analysis" else _plan_bids_run
+        return planner(args, context=context, connection=connection, mode=mode, execute=execute)
     if args.run_action == "analysis" and args.run_target == "tabular":
         context = _build_project_hpc_context_for_tabular_analysis(_resolve_project_name(args.project))
         return _plan_tabular_analysis_run(args, context=context, mode=mode, execute=execute)
@@ -11805,496 +11919,266 @@ def _print_remote_submission_plan(
     )
 
 
-def _inspect_shared_planned_run(
-    *,
-    context: dict[str, Any],
-    run_id: str,
-    expected_slice: str,
-    expected_workflow: dict[str, str],
-    expected_project: str,
-    allow_claim: bool,
-) -> tuple[dict[str, Any], dict[str, Any], Path]:
-    run_root_path = run_path(context["paths"]["artifacts_root"], run_id)
-    _require_real_directory(run_root_path, run_id=run_id, label="run root")
-    if not allow_claim and path_entry_exists(claim_path(context["paths"]["artifacts_root"], run_id)):
+def _plan_new_bids_submission(
+    args: argparse.Namespace, project: str, context: dict, connection: dict | None, manifest: dict, claim: ExecutionClaim,
+) -> dict | None:
+    discovery = selectors = None
+    if args.run_action == "analysis":
+        if args.discover:
+            discovery, expected = _discover_analysis_bids_batch_for_submit(args, context=context)
+            context = _build_analysis_context(
+                project, batch_name=args.batch, stage_name=args.stage, model_ref=args.model, expected_batch_rows=expected,
+            )
+        _plan_bids_analysis_run(
+            args, context=context, connection=connection, mode="slurm", execute=False,
+            quiet=True, claim=claim, review_result=manifest,
+        )
+    else:
+        if args.discover:
+            selectors = _resolve_bids_selection(_bids_run_batch_filters(args), context)
+            discovery, expected = _discover_bids_batch_for_submit(context, selectors)
+            context = _build_context(project, batch_name=args.batch, expected_batch=expected)
+        _plan_bids_run(
+            args, context=context, connection=connection, mode="slurm", execute=False, quiet=True,
+            selectors=selectors, claim=claim, review_result=manifest,
+        )
+    return discovery
+
+
+def _submit_remote_run(args: argparse.Namespace) -> int:
+    bids = args.run_target == "bids"
+    if bids and args.run_action == "analysis":
+        _validate_analysis_run_cli_overrides(args)
+    run_id = validate_run_id(args.run_id if args.run_id is not None else _default_run_id("submit", args.run_action, args.run_target))
+    args.run_id = run_id
+    context = _workspace_context()
+    artifacts = context["paths"]["artifacts_root"]
+    workspace = context["workspace_root"]
+    root = run_path(artifacts, run_id)
+    existing = path_entry_exists(root)
+    if path_entry_exists(claim_path(artifacts, run_id)):
         raise RunLifecycleError.for_reuse(run_id, "an execution claim already exists")
-    manifest = _read_run_control_mapping(run_root_path / "run-manifest.yaml", run_id=run_id, label="run manifest")
-    status = _read_run_control_mapping(run_root_path / "status.yaml", run_id=run_id, label="run status")
-    if manifest.get("run_id") != run_id or status.get("run_id") != run_id:
-        raise RunLifecycleError.for_reuse(run_id, "run control files identify a different run")
-    required_status_keys = {"run_id", "state", "last_updated", "job_id", "mode"}
-    if not required_status_keys.issubset(status):
-        raise RunLifecycleError.for_reuse(run_id, "the run status is incomplete")
-    if not all(isinstance(status.get(key), str) for key in ("state", "last_updated", "job_id", "mode")):
-        raise RunLifecycleError.for_reuse(run_id, "the run status contains invalid metadata")
-    if manifest.get("slice") != expected_slice or manifest.get("workflow") != expected_workflow:
-        raise RunLifecycleError.for_reuse(run_id, "the run is owned by a different workflow")
-    project = manifest.get("project")
-    if not isinstance(project, dict) or project.get("name") != expected_project:
-        raise RunLifecycleError.for_reuse(run_id, "the run belongs to a different project")
-    if status.get("state") != "planned":
-        raise RunLifecycleError.for_reuse(run_id, f"status is {status.get('state')!r}, not 'planned'")
-    return manifest, status, run_root_path
-
-
-def _submit_bids_run(args: argparse.Namespace) -> int:
-    project_name = _resolve_project_name(args.project)
-    discovery_report: dict[str, Any] | None = None
-    if getattr(args, "discover", False):
-        discovery_context = _build_context(
-            project_name,
-            batch_name=args.batch,
-            allow_missing_batch=True,
-            require_default_batch=False,
-        )
-        discovery_report = _discover_bids_batch_for_submit(args, context=discovery_context)
-    context = _build_context(project_name, batch_name=args.batch)
-    run_id = args.run_id if args.run_id is not None else _default_run_id("submit", "preprocess", "bids")
-    submit_args = argparse.Namespace(**vars(args))
-    submit_args.run_id = run_id
-    submit_args.dry_run = bool(getattr(args, "dry_run", False))
-    workspace_context = _workspace_context()
-    execute = bool(getattr(args, "execute", False))
-    existing_root = run_path(workspace_context["paths"]["artifacts_root"], run_id)
-    if execute and path_entry_exists(existing_root):
-        _inspect_shared_planned_run(
-            context=workspace_context,
-            run_id=run_id,
-            expected_slice="bids",
-            expected_workflow={"action": "preprocess", "target": "bids"},
-            expected_project=context["project"]["name"],
-            allow_claim=False,
-        )
-    else:
-        _plan_bids_run(submit_args, context=context, mode="slurm", execute=False, quiet=True)
-
-    manifest, status, run_root_path = _load_run(workspace_context, run_id)
+    if existing and bids and args.discover:
+        raise RunLifecycleError.for_reuse(run_id, "discovery needs a fresh run id. Omit --discover to submit a reviewed run")
+    if existing and not args.execute:
+        raise RunLifecycleError.for_reuse(run_id, "the run root already exists")
+    manifest = {}
+    discovery = None
     claim = None
-    if execute:
-        claim = acquire_execution_claim(workspace_context["paths"]["artifacts_root"], run_id)
-        try:
-            manifest, status, run_root_path = _inspect_shared_planned_run(
-                context=workspace_context,
-                run_id=run_id,
-                expected_slice="bids",
-                expected_workflow={"action": "preprocess", "target": "bids"},
-                expected_project=context["project"]["name"],
-                allow_claim=True,
-            )
-        except BaseException:
-            claim.release()
-            raise
+    table = None
     try:
-        stage = build_stage_plan(
-            workspace_root=workspace_context["workspace_root"],
-            run_root=run_root_path,
-            manifest=manifest,
-            status=status,
-            exclude_file=workspace_context["workspace_root"] / "ops" / "sync" / "rsync" / "exclude.txt",
-            profile_name=getattr(args, "profile", None),
-            role=getattr(args, "role", None),
-            config_path=getattr(args, "config", None),
-        )
-    except ValueError as exc:
-        if claim is not None:
-            claim.release()
-        raise SystemExit(str(exc)) from exc
-    if not execute:
-        try:
-            submit_plan = build_submit_plan(
-                manifest=manifest,
-                status=stage["status"],
-                profile_name=getattr(args, "profile", None),
-                role=getattr(args, "role", None),
-                config_path=getattr(args, "config", None),
-                workspace_root=workspace_context["workspace_root"],
-            )
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
-        _print_remote_submission_plan(
-            run_id=run_id,
-            run_root_path=run_root_path,
-            dry_run=submit_args.dry_run,
-            stage_report=stage["report"],
-            submit_plan=submit_plan,
-            additional_local_files=(
-                [_resolve_reference_path(workspace_context["workspace_root"], discovery_report["batch_path"])]
-                if discovery_report is not None
-                else None
-            ),
-        )
-        return 0
-    stage_execution = execute_stage_plan(stage["report"])
-    if not stage_execution.get("ok"):
-        next_status = dict(stage["status"])
-        next_status["last_updated"] = _timestamp()
-        next_status["state"] = "stage-failed"
-        write_status(run_root_path, next_status)
-        print(json.dumps({"run_id": run_id, "stage": stage["report"], "stage_execution": stage_execution}, indent=2))
-        assert claim is not None
-        claim.release()
-        return int(stage_execution.get("returncode", 1))
+        attempts.require_unused(root)
+        if not existing:
+            if bids:
+                project = _resolve_project_name(args.project)
+                bids_context, connection = _bids_plan_context(args, project, mode="submit")
+            else:
+                manifest, script, slurm, table = _tabular_submission_request(args, root, None)
+                if not manifest["hpc"].get("commands_sha256"):
+                    raise RunLifecycleError("Configure an SSH host or profile before using run submit.")
+            claim = acquire_execution_claim(artifacts, run_id)
+            if path_entry_exists(root):
+                raise RunLifecycleError.for_reuse(run_id, "the run root already exists")
+            if bids:
+                discovery = _plan_new_bids_submission(args, project, bids_context, connection, manifest, claim)
+            else:
+                claim.verify_ownership()
+                _write_new_tabular_run(
+                    run_root_path=root, manifest=manifest, execute_script=script, slurm_script=slurm,
+                    mode="slurm", claim=claim,
+                )
+        identity = _real_directory_identity(root, label="Run root")
+        if existing:
+            manifest = parse_yaml(_require_real_file(
+                root / "run-manifest.yaml", run_id=run_id, label="run manifest"
+            ).decode(), resolve_env=False)
+        status = parse_yaml(_require_real_file(
+            root / "status.yaml", run_id=run_id, label="run status"
+        ).decode(), resolve_env=False)
+        if not isinstance(manifest, dict) or manifest.get("run_id") != run_id or not isinstance(status, dict):
+            raise RunLifecycleError.for_reuse(run_id, "the run control files are invalid")
 
-    stage_status = dict(stage["status"])
-    stage_status["last_updated"] = _timestamp()
-    stage_status["state"] = "staged"
-    write_status(run_root_path, stage_status)
-
-    try:
-        submit_plan = build_submit_plan(
-            manifest=manifest,
-            status=stage_status,
-            profile_name=getattr(args, "profile", None),
-            role=getattr(args, "role", None),
-            config_path=getattr(args, "config", None),
-            workspace_root=workspace_context["workspace_root"],
-        )
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
-    submit_execution = execute_submit_plan(submit_plan)
-    final_status = dict(stage_status)
-    final_status["last_updated"] = _timestamp()
-    final_status["state"] = "submitted" if submit_execution.get("ok") else "submit-failed"
-    if submit_execution.get("job_id"):
-        final_status["job_id"] = submit_execution["job_id"]
-    write_status(run_root_path, final_status)
-    assert claim is not None
-    claim.release()
-    print(
-        "\n".join(
-            _render_bids_submit_summary(
-                context=context,
-                run_id=run_id,
-                stage_execution=stage_execution,
-                submit_execution=submit_execution,
-                discovery_report=discovery_report,
-            )
-        )
-    )
-    return int(submit_execution.get("returncode", 0))
-
-
-def _submit_analysis_bids_run(args: argparse.Namespace) -> int:
-    _validate_analysis_run_cli_overrides(args)
-    project_name = _resolve_project_name(args.project)
-    discovery_report: dict[str, Any] | None = None
-    if getattr(args, "discover", False):
-        discovery_context = _build_analysis_context(
-            project_name,
-            batch_name=args.batch,
-            stage_name=getattr(args, "stage", None),
-            model_ref=getattr(args, "model", None),
-            allow_missing_batch=True,
-            require_default_batch=False,
-        )
-        discovery_report = _discover_analysis_bids_batch_for_submit(args, context=discovery_context)
-    context = _build_analysis_context(
-        project_name,
-        batch_name=args.batch,
-        stage_name=getattr(args, "stage", None),
-        model_ref=getattr(args, "model", None),
-    )
-    run_id = args.run_id if args.run_id is not None else _default_run_id("submit", "analysis", "bids")
-    submit_args = argparse.Namespace(**vars(args))
-    submit_args.run_id = run_id
-    submit_args.dry_run = bool(getattr(args, "dry_run", False))
-    workspace_context = _workspace_context()
-    execute = bool(getattr(args, "execute", False))
-    existing_root = run_path(workspace_context["paths"]["artifacts_root"], run_id)
-    if execute and path_entry_exists(existing_root):
-        _inspect_shared_planned_run(
-            context=workspace_context,
-            run_id=run_id,
-            expected_slice="bids",
-            expected_workflow={"action": "analysis", "target": "bids"},
-            expected_project=context["project"]["name"],
-            allow_claim=False,
-        )
-    else:
-        _plan_bids_analysis_run(submit_args, context=context, mode="slurm", execute=False, quiet=True)
-
-    manifest, status, run_root_path = _load_run(workspace_context, run_id)
-    claim = None
-    if execute:
-        claim = acquire_execution_claim(workspace_context["paths"]["artifacts_root"], run_id)
-        try:
-            manifest, status, run_root_path = _inspect_shared_planned_run(
-                context=workspace_context,
-                run_id=run_id,
-                expected_slice="bids",
-                expected_workflow={"action": "analysis", "target": "bids"},
-                expected_project=context["project"]["name"],
-                allow_claim=True,
-            )
-        except BaseException:
-            claim.release()
-            raise
-    try:
-        stage = build_stage_plan(
-            workspace_root=workspace_context["workspace_root"],
-            run_root=run_root_path,
-            manifest=manifest,
-            status=status,
-            exclude_file=workspace_context["workspace_root"] / "ops" / "sync" / "rsync" / "exclude.txt",
-            profile_name=getattr(args, "profile", None),
-            role=getattr(args, "role", None),
-            config_path=getattr(args, "config", None),
-        )
-    except ValueError as exc:
-        if claim is not None:
-            claim.release()
-        raise SystemExit(str(exc)) from exc
-    if not execute:
-        try:
-            submit_plan = build_submit_plan(
-                manifest=manifest,
-                status=stage["status"],
-                profile_name=getattr(args, "profile", None),
-                role=getattr(args, "role", None),
-                config_path=getattr(args, "config", None),
-                workspace_root=workspace_context["workspace_root"],
-            )
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
-        _print_remote_submission_plan(
-            run_id=run_id,
-            run_root_path=run_root_path,
-            dry_run=submit_args.dry_run,
-            stage_report=stage["report"],
-            submit_plan=submit_plan,
-            additional_local_files=(
-                [_resolve_reference_path(workspace_context["workspace_root"], discovery_report["batch_path"])]
-                if discovery_report is not None
-                else None
-            ),
-        )
-        return 0
-    stage_execution = execute_stage_plan(stage["report"])
-    if not stage_execution.get("ok"):
-        next_status = dict(stage["status"])
-        next_status["last_updated"] = _timestamp()
-        next_status["state"] = "stage-failed"
-        write_status(run_root_path, next_status)
-        print(json.dumps({"run_id": run_id, "stage": stage["report"], "stage_execution": stage_execution}, indent=2))
-        assert claim is not None
-        claim.release()
-        return int(stage_execution.get("returncode", 1))
-
-    stage_status = dict(stage["status"])
-    stage_status["last_updated"] = _timestamp()
-    stage_status["state"] = "staged"
-    write_status(run_root_path, stage_status)
-
-    try:
-        submit_plan = build_submit_plan(
-            manifest=manifest,
-            status=stage_status,
-            profile_name=getattr(args, "profile", None),
-            role=getattr(args, "role", None),
-            config_path=getattr(args, "config", None),
-            workspace_root=workspace_context["workspace_root"],
-        )
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
-    submit_execution = execute_submit_plan(submit_plan)
-    final_status = dict(stage_status)
-    final_status["last_updated"] = _timestamp()
-    final_status["state"] = "submitted" if submit_execution.get("ok") else "submit-failed"
-    if submit_execution.get("job_id"):
-        final_status["job_id"] = submit_execution["job_id"]
-    write_status(run_root_path, final_status)
-    assert claim is not None
-    claim.release()
-    print(
-        "\n".join(
-            _render_analysis_bids_submit_summary(
-                context=context,
-                run_id=run_id,
-                stage_execution=stage_execution,
-                submit_execution=submit_execution,
-                discovery_report=discovery_report,
-            )
-        )
-    )
-    return int(submit_execution.get("returncode", 0))
-
-
-def _submit_tabular_analysis_run(args: argparse.Namespace) -> int:
-    project_name = _resolve_project_name(args.project)
-    context = _build_project_hpc_context_for_tabular_analysis(project_name)
-    run_id = args.run_id if args.run_id is not None else _default_run_id("submit", "analysis", "tabular")
-    submit_args = argparse.Namespace(**vars(args))
-    submit_args.run_id = run_id
-    submit_args.dry_run = bool(getattr(args, "dry_run", False))
-    workspace_context = _workspace_context()
-    execute = bool(getattr(args, "execute", False))
-    existing_root = run_path(workspace_context["paths"]["artifacts_root"], run_id)
-    reuse_reviewed_submission = execute and path_entry_exists(existing_root)
-    review_result: dict[str, Any] = {}
-    _plan_tabular_analysis_run(
-        submit_args,
-        context=context,
-        mode="slurm",
-        execute=False,
-        quiet=True,
-        allow_existing_review=reuse_reviewed_submission,
-        review_result=review_result,
-    )
-
-    manifest, status, run_root_path = _load_run(workspace_context, run_id)
-    reviewed_stage: dict[str, Any] | None = None
-    reviewed_submit_plan: dict[str, Any] | None = None
-    if reuse_reviewed_submission:
-        reviewed_stage, reviewed_submit_plan = _load_reviewed_submission_plans(
-            run_root_path=run_root_path,
-            run_id=run_id,
-            status=status,
-        )
-        try:
-            requested_submit_plan = build_submit_plan(
-                manifest=manifest,
-                status=reviewed_stage["status"],
-                profile_name=getattr(args, "profile", None),
-                role=getattr(args, "role", None),
-                config_path=getattr(args, "config", None),
-                workspace_root=workspace_context["workspace_root"],
-            )
-        except ValueError as exc:
-            raise RunLifecycleError.for_reuse(run_id, "the requested remote connection is no longer valid") from exc
-        if requested_submit_plan != reviewed_submit_plan:
-            raise RunLifecycleError.for_reuse(run_id, "the requested remote target or submission command has changed")
-    claim = None
-    if execute:
-        claim = acquire_execution_claim(workspace_context["paths"]["artifacts_root"], run_id)
-        try:
-            manifest, status, run_root_path = _inspect_tabular_reviewed_plan(
-                context=workspace_context,
-                run_id=run_id,
-                requested_identity=review_result["plan_identity"],
-                expected_workflow=review_result["workflow"],
-                allow_claim=True,
-                allow_remote_material=reuse_reviewed_submission,
-            )
-        except BaseException:
-            claim.release()
-            raise
-    if reuse_reviewed_submission:
-        stage, submit_plan = _load_reviewed_submission_plans(
-            run_root_path=run_root_path,
-            run_id=run_id,
-            status=status,
-        )
-        try:
-            requested_submit_plan = build_submit_plan(
-                manifest=manifest,
-                status=stage["status"],
-                profile_name=getattr(args, "profile", None),
-                role=getattr(args, "role", None),
-                config_path=getattr(args, "config", None),
-                workspace_root=workspace_context["workspace_root"],
-            )
-        except ValueError as exc:
-            assert claim is not None
-            claim.release()
-            raise RunLifecycleError.for_reuse(run_id, "the requested remote connection is no longer valid") from exc
-        if requested_submit_plan != submit_plan:
-            assert claim is not None
-            claim.release()
-            raise RunLifecycleError.for_reuse(run_id, "the requested remote target or submission command has changed")
-    else:
-        try:
-            stage = build_stage_plan(
-                workspace_root=workspace_context["workspace_root"],
-                run_root=run_root_path,
-                manifest=manifest,
-                status=status,
-                exclude_file=workspace_context["workspace_root"] / "ops" / "sync" / "rsync" / "exclude.txt",
-                profile_name=getattr(args, "profile", None),
-                role=getattr(args, "role", None),
-                config_path=getattr(args, "config", None),
-            )
-            submit_plan = build_submit_plan(
-                manifest=manifest,
-                status=stage["status"],
-                profile_name=getattr(args, "profile", None),
-                role=getattr(args, "role", None),
-                config_path=getattr(args, "config", None),
-                workspace_root=workspace_context["workspace_root"],
-            )
-        except ValueError as exc:
+        def verify_controls() -> None:
             if claim is not None:
-                claim.release()
-            raise SystemExit(str(exc)) from exc
-        _persist_reviewed_submission_identity(
-            run_root_path=run_root_path,
-            manifest=manifest,
-            stage_report=stage["report"],
-            submit_plan=submit_plan,
-        )
-    if not execute:
-        _print_remote_submission_plan(
-            run_id=run_id,
-            run_root_path=run_root_path,
-            dry_run=submit_args.dry_run,
-            stage_report=stage["report"],
-            submit_plan=submit_plan,
-        )
-        return 0
-    stage_execution = execute_stage_plan(stage["report"])
-    if not stage_execution.get("ok"):
-        next_status = dict(stage["status"])
-        next_status["last_updated"] = _timestamp()
-        next_status["state"] = "stage-failed"
-        write_status(run_root_path, next_status)
-        print(json.dumps({"run_id": run_id, "stage": stage["report"], "stage_execution": stage_execution}, indent=2))
-        assert claim is not None
-        claim.release()
-        return int(stage_execution.get("returncode", 1))
+                claim.verify_ownership()
+                if any(claim.path.iterdir()):
+                    raise RunLifecycleError.for_reuse(run_id, "the execution claim is no longer empty")
+            _require_unchanged_real_directory(root, expected_identity=identity, label="Run root")
+            for name, data in (("run-manifest.yaml", manifest), ("status.yaml", status)):
+                path = root / name
+                if path.lstat().st_nlink != 1 or _require_real_file(path, run_id=run_id, label=name) != dump_yaml(data).encode():
+                    raise RunLifecycleError.for_reuse(run_id, f"{name} changed")
 
-    stage_status = dict(stage["status"])
-    stage_status["last_updated"] = _timestamp()
-    stage_status["state"] = "staged"
-    write_status(run_root_path, stage_status)
-    submit_execution = execute_submit_plan(submit_plan)
-    final_status = dict(stage_status)
-    final_status["last_updated"] = _timestamp()
-    final_status["state"] = "submitted" if submit_execution.get("ok") else "submit-failed"
-    if submit_execution.get("job_id"):
-        final_status["job_id"] = submit_execution["job_id"]
-    write_status(run_root_path, final_status)
-    assert claim is not None
-    claim.release()
-    print(
-        "\n".join(
-            [
+        reviewed_batch = None
+
+        def verify_review(*, preparing: bool = False) -> tuple[dict, dict] | None:
+            nonlocal reviewed_batch, table
+            verify_controls()
+            persisted = "submission_identity" in manifest
+            remote_run.check_inventory(root, manifest, staged=persisted or preparing)
+            execute_script = None
+            if bids:
+                reviewed_batch = bids_run.check_inputs(context, root, manifest, reviewed_batch=reviewed_batch)
+            else:
+                execute_script = _require_real_file(root / "execute.sh", run_id=run_id, label="execution script")
+                requested, _, _, table = _tabular_submission_request(args, root, table)
+                if requested["plan_identity"] != manifest.get("plan_identity"):
+                    raise RunLifecycleError.for_reuse(run_id, "the requested configuration or reviewed command plan has changed")
+            script = _require_real_file(root / "submit.sbatch", run_id=run_id, label="SLURM script")
+            try:
+                verify_plan_identity(manifest, execute_script=execute_script, slurm_script=script)
+                jobspec = manifest["slurm"]["jobspec"]
+                rendered = script.decode()
+                verify_slurm_command(rendered, jobspec["command"])
+                if bids:
+                    verify_slurm_time(rendered, jobspec["time"])
+            except (RunLifecycleError, ValueError) as exc:
+                raise RunLifecycleError.for_reuse(run_id, str(exc)) from exc
+            if preparing:
+                remote_run.check_stage(root, manifest, persisted=False)
+            plans = None
+            if persisted:
+                plans = _verify_reviewed_submission_identity(
+                    run_root_path=root, run_id=run_id, manifest=manifest, execute_script=execute_script, slurm_script=script,
+                )
+            if table is not None:
+                table.verify(table.path)
+            verify_controls()
+            return plans
+
+        if bids:
+            bids_run.check_request(
+                manifest, action=args.run_action, options=vars(args),
+                filters=_normalized_bids_filter_manifest(_bids_run_batch_filters(args)),
+            )
+        elif existing and "submission_identity" not in manifest:
+            raise RunLifecycleError.for_reuse(run_id, "the reviewed remote submission identity is incomplete")
+        remote_run.check_submission(manifest, status, execute=args.execute)
+        reviewed = verify_review()
+        if existing:
+            claim = acquire_execution_claim(artifacts, run_id)
+        if reviewed is not None:
+            stage_report, submit_plan = reviewed
+        else:
+            if existing:
+                verify_review()
+            stage = build_stage_plan(
+                manifest=manifest, status=status, require_new_stage=True, **remote_run.stage_options(workspace, root, manifest),
+            )
+            stage_report = stage["report"]
+            submit_plan = build_submit_plan(manifest=manifest, status=stage["status"], workspace_root=workspace)
+            remote_run.verify_commands(workspace, root, manifest, stage_report, submit_plan)
+            verify_review(preparing=True)
+            submission_identity = _record_submission_plans(
+                run_root_path=root, manifest=manifest, stage_report=stage_report, submit_plan=submit_plan,
+            )
+            verify_controls()
+            manifest["submission_identity"] = submission_identity
+            write_run_manifest(root, manifest)
+
+        def verify_handoff() -> None:
+            remote_run.verify_commands(workspace, root, manifest, stage_report, submit_plan)
+            verify_review()
+
+        verify_handoff()
+        if not args.execute:
+            _print_remote_submission_plan(
+                run_id=run_id, run_root_path=root, dry_run=args.dry_run, stage_report=stage_report,
+                submit_plan=submit_plan,
+                additional_local_files=[_resolve_reference_path(workspace, discovery["batch_path"])] if discovery else None,
+            )
+            return 0
+
+        attempts.require_unused(root)
+        try:
+            transfer = execute_stage_plan(deepcopy(stage_report))
+        except OSError as exc:
+            transfer = {"ok": False, "returncode": 1, "error": str(exc)}
+        if not transfer_succeeded(stage_report, transfer):
+            print(json.dumps({
+                "run_id": run_id, "error": "Stage failed", "recovery": stage_recovery(stage_report),
+                "stage_execution": transfer,
+            }, indent=2, default=str))
+            verify_controls()
+            status = status | {"state": "stage-failed", "last_updated": _timestamp()}
+            try:
+                write_status(root, status)
+                verify_controls()
+            except (OSError, RunLifecycleError) as exc:
+                raise RunLifecycleError(f"Stage failed and could not persist stage-failed for {run_id}. {exc}") from exc
+            return stage_failure_code(transfer)
+
+        verify_handoff()
+        status = status | {"state": "staged", "last_updated": _timestamp()}
+        write_status(root, status)
+        verify_handoff()
+
+        def save_status(state, job, cluster):
+            status.update(state=state, job_id=job, cluster=cluster, last_updated=_timestamp())
+            write_status(root, status)
+
+        submitted = attempts.submit_once(
+            root, submit_plan, stage=stage_report, verify=verify_handoff, dispatch=execute_submit_plan, save_status=save_status,
+        )
+        if bids:
+            _print_bids_submit_summary(manifest, submitted, discovery)
+        else:
+            print("\n".join([
                 "Tabular analysis submit summary",
-                f"Project: {context['project']['name']}",
+                f"Project: {manifest['project']['name']}",
                 f"Analysis: {args.analysis}",
                 f"Run id: {run_id}",
-                f"Stage return code: {stage_execution.get('returncode')}",
-                f"Submit return code: {submit_execution.get('returncode')}",
-            ]
-        )
-    )
-    return int(submit_execution.get("returncode", 0))
+                f"Stage return code: {transfer.get('returncode')}",
+                f"Submit return code: {submitted.get('returncode')}",
+            ]))
+        if submitted["job_id"]:
+            print(f"Submit job id: {submitted['job_id']}")
+            if submitted["cluster"]:
+                print(f"Submit cluster: {submitted['cluster']}")
+        if not submitted["ok"]:
+            print(submitted["error"])
+        return submitted["returncode"]
+    except RunLifecycleError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        if (
+            not existing and claim is None and bids and args.run_action == "analysis"
+            and isinstance(exc, ConfigurationParseError)
+        ):
+            raise
+        raise RunLifecycleError.for_reuse(run_id, f"the {args.run_target} submission could not be verified. {exc}") from exc
+    finally:
+        if claim is not None:
+            claim.release()
 
 
 def _validate_analysis_run_cli_overrides(args: argparse.Namespace) -> None:
+    if getattr(args, "input_run", None) is not None:
+        raise SystemExit("--input-run is not supported for first-level BIDS analysis.")
     output_desc = _normalize_optional_cli_value(getattr(args, "output_desc", None))
     if output_desc is not None:
         _validate_bids_label(output_desc, label="--output-desc")
 
 
-def _plan_bids_run(args: argparse.Namespace, *, context: dict[str, Any], mode: str, execute: bool, quiet: bool = False) -> int:
+def _plan_bids_run(
+    args: argparse.Namespace, *, context: dict[str, Any], mode: str, execute: bool,
+    connection: dict[str, str] | None,
+    quiet: bool = False, selectors: dict[str, object] | None = None,
+    claim: ExecutionClaim | None = None, review_result: dict | None = None,
+) -> int:
+    if selectors is None:
+        selectors = _resolve_bids_selection(_bids_run_batch_filters(args), context)
+    rows = _select_preprocessing_rows(context, context["batch"]["rows"], selectors)
+    scope = _check_preprocessing_scope(context, rows, selectors)
+    runtime = bids_run.rule_runtime(context.get("compute", {}), mode=mode)
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "preprocess", "bids")
-    run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _prepare_run_dirs(context, run_id)
-    context = _context_with_filtered_bids_batch(context=context, args=args, run_root_path=run_root_path)
+    run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _run_paths(context, run_id)
+    reservation = RunReservation(run_root_path, outputs=True, claim=claim)
+    if selectors:
+        context = _render_filtered_bids_batch(context, run_root_path, rows, selectors)
     profile_name = context["preprocessing"]["local_profile"] if mode in {"plan", "local"} else context["preprocessing"]["slurm_profile"]
-    profile_path = context["pipeline_root"] / "profiles" / profile_name
-    snakefile_path = context["pipeline_root"] / "workflow" / "Snakefile"
-    pipeline_defaults_path = context["pipeline_root"] / "config" / "defaults.yaml"
     runtime_metadata = _resolve_bids_runtime_metadata(context=context, output_dir=output_dir)
-    selection = _resolve_bids_selection(args, context)
+    selection = _single_value_bids_selectors(selectors)
     bids_filter_root = output_dir / "bids-filters"
     execution_paths = _resolve_bids_execution_paths(context=context, mode=mode)
     slurm_run_paths = _resolve_slurm_run_paths(context=context, run_id=run_id) if mode == "slurm" else None
@@ -12308,36 +12192,16 @@ def _plan_bids_run(args: argparse.Namespace, *, context: dict[str, Any], mode: s
     bids_filter_root_value = str(PurePosixPath(output_dir_value) / "bids-filters")
     completion_marker_value = str(PurePosixPath(output_dir_value) / runtime_metadata["completion_marker_filename"])
     resources = _resolve_run_resources(context=context, workload=_run_resource_workload_key("preprocess", "bids"), mode=mode)
+    batch = _manifest_batch_block(context, slurm_run_paths=slurm_run_paths)
 
-    command = [
-        "snakemake",
-        "--snakefile",
-        to_workspace_relative(snakefile_path, context["workspace_root"]),
-        "--directory",
-        work_dir_value,
-        "--configfile",
-        to_workspace_relative(pipeline_defaults_path, context["workspace_root"]),
-        "--profile",
-        to_workspace_relative(profile_path, context["workspace_root"]),
-        "--config",
-        f"run_manifest={manifest_path_value}",
-        f"batch_manifest={to_workspace_relative(Path(context['batch']['path']), context['workspace_root'])}",
-        f"dataset_root={execution_paths['dataset_root']}",
-        f"input_derivative_root={execution_paths['input_derivative_root']}",
-        f"run_output_root={output_dir_value}",
-        f"tool={context['preprocessing']['tool']}",
-    ]
-    command.extend(_snakemake_core_args(resources=resources))
-    command.extend(
-        _snakemake_resource_args(
-            rule_name=runtime_metadata.get("execution_rule_name", runtime_metadata["rule_name"]),
-            resources=resources,
-            slurm_time=context.get("compute", {}).get("slurm", {}).get("time"),
-        )
+    command = bids_run.workflow_command(
+        pipeline=to_workspace_relative(context["pipeline_root"], context["workspace_root"]),
+        profile=profile_name, metadata=runtime_metadata, work=work_dir_value, output=output_dir_value,
+        manifest=manifest_path_value, batch=batch["path"], dataset=execution_paths["dataset_root"],
+        derivative=execution_paths["input_derivative_root"], tool=context["preprocessing"]["tool"],
+        resources=resources, dry=args.dry_run or mode == "plan",
+        runtime=runtime,
     )
-    if args.dry_run or mode == "plan":
-        command.append("--dry-run")
-    command.extend(["--", runtime_metadata["workflow_target"]])
 
     manifest: dict[str, Any] = {
         "run_id": run_id,
@@ -12350,7 +12214,7 @@ def _plan_bids_run(args: argparse.Namespace, *, context: dict[str, Any], mode: s
             "root": to_workspace_relative(context["pipeline_root"], context["workspace_root"]),
             "profile": profile_name,
         },
-        "batch": _manifest_batch_block(context),
+        "batch": batch,
         "dataset": {
             "name": context["dataset"]["primary"],
             "root": execution_paths["dataset_root"],
@@ -12390,20 +12254,22 @@ def _plan_bids_run(args: argparse.Namespace, *, context: dict[str, Any], mode: s
             dry_run=bool(args.dry_run or mode == "plan"),
         ),
     }
+    if scope:
+        manifest["tool"]["scope"] = scope
     if any(value is not None for value in selection.values()):
         manifest["selection"] = {key: value for key, value in selection.items() if value is not None}
     return _finalize_run(
         context=context,
-        run_root_path=run_root_path,
+        reservation=reservation,
         manifest=manifest,
         command=command,
         mode=mode,
         execute=execute,
-        log_dir=log_dir,
         manifest_path=manifest_path,
         job_name=f"{context['preprocessing']['tool']}-{run_id}",
-        hpc_connection=_manifest_hpc_connection_hint(args),
+        hpc_connection=connection,
         quiet=quiet,
+        review_result=review_result,
     )
 
 
@@ -12413,24 +12279,33 @@ def _plan_bids_analysis_run(
     context: dict[str, Any],
     mode: str,
     execute: bool,
+    connection: dict[str, str] | None,
     quiet: bool = False,
+    claim: ExecutionClaim | None = None, review_result: dict | None = None,
 ) -> int:
     context = _analysis_context_with_run_overrides(
         context=context,
         empty_ev_policy=getattr(args, "empty_ev_policy", None),
         output_desc=getattr(args, "output_desc", None),
     )
+    runtime = bids_run.rule_runtime(context.get("compute", {}), mode=mode)
     if mode == "slurm":
         _ensure_analysis_slurm_external_roots(context)
+        adapter = context["tool_adapter"]
+        if callable(getattr(type(adapter), "portable_analysis_inputs", None)):
+            try:
+                context = {**context, "analysis_inputs": adapter.portable_analysis_inputs(context=context)}
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "analysis", "bids")
-    run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _prepare_run_dirs(context, run_id)
-    context = _context_with_filtered_bids_batch(context=context, args=args, run_root_path=run_root_path)
+    selection = _resolve_analysis_selection(_bids_run_batch_filters(args), context)
+    selected_rows = _filter_bids_rows(context["batch"]["rows"], selection)
+    run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _run_paths(context, run_id)
+    reservation = RunReservation(run_root_path, outputs=True, claim=claim)
+    if any(selection.values()):
+        context = _render_filtered_bids_batch(context, run_root_path, selected_rows, selection)
     profile_name = context["analysis"]["local_profile"] if mode in {"plan", "local"} else context["analysis"]["slurm_profile"]
-    profile_path = context["pipeline_root"] / "profiles" / profile_name
-    snakefile_path = context["pipeline_root"] / "workflow" / "Snakefile"
-    pipeline_defaults_path = context["pipeline_root"] / "config" / "defaults.yaml"
     runtime_metadata = _resolve_bids_runtime_metadata(context=context, output_dir=output_dir)
-    selection = _resolve_analysis_selection(args, context)
     execution_paths = _resolve_bids_execution_paths(context=context, mode=mode)
     slurm_run_paths = _resolve_slurm_run_paths(context=context, run_id=run_id) if mode == "slurm" else None
     work_dir_value = slurm_run_paths["work_dir"] if slurm_run_paths else to_workspace_relative(work_dir, context["workspace_root"])
@@ -12442,36 +12317,16 @@ def _plan_bids_analysis_run(
     command_script_value = str(PurePosixPath(output_dir_value) / runtime_metadata["command_script_filename"])
     completion_marker_value = str(PurePosixPath(output_dir_value) / runtime_metadata["completion_marker_filename"])
     resources = _resolve_run_resources(context=context, workload=_run_resource_workload_key("analysis", "bids"), mode=mode)
+    batch = _manifest_batch_block(context, slurm_run_paths=slurm_run_paths)
 
-    command = [
-        "snakemake",
-        "--snakefile",
-        to_workspace_relative(snakefile_path, context["workspace_root"]),
-        "--directory",
-        work_dir_value,
-        "--configfile",
-        to_workspace_relative(pipeline_defaults_path, context["workspace_root"]),
-        "--profile",
-        to_workspace_relative(profile_path, context["workspace_root"]),
-        "--config",
-        f"run_manifest={manifest_path_value}",
-        f"batch_manifest={to_workspace_relative(Path(context['batch']['path']), context['workspace_root'])}",
-        f"dataset_root={execution_paths['dataset_root']}",
-        f"input_derivative_root={execution_paths['input_derivative_root']}",
-        f"run_output_root={output_dir_value}",
-        f"tool={context['analysis_tool_name']}",
-    ]
-    command.extend(_snakemake_core_args(resources=resources))
-    command.extend(
-        _snakemake_resource_args(
-            rule_name=runtime_metadata.get("execution_rule_name", runtime_metadata["rule_name"]),
-            resources=resources,
-            slurm_time=context.get("compute", {}).get("slurm", {}).get("time"),
-        )
+    command = bids_run.workflow_command(
+        pipeline=to_workspace_relative(context["pipeline_root"], context["workspace_root"]),
+        profile=profile_name, metadata=runtime_metadata, work=work_dir_value, output=output_dir_value,
+        manifest=manifest_path_value, batch=batch["path"], dataset=execution_paths["dataset_root"],
+        derivative=execution_paths["input_derivative_root"], tool=context["analysis_tool_name"],
+        resources=resources, dry=args.dry_run or mode == "plan",
+        runtime=runtime,
     )
-    if args.dry_run or mode == "plan":
-        command.append("--dry-run")
-    command.extend(["--", runtime_metadata["workflow_target"]])
 
     manifest: dict[str, Any] = {
         "run_id": run_id,
@@ -12484,7 +12339,7 @@ def _plan_bids_analysis_run(
             "root": to_workspace_relative(context["pipeline_root"], context["workspace_root"]),
             "profile": profile_name,
         },
-        "batch": _manifest_batch_block(context),
+        "batch": batch,
         "dataset": {
             "name": context["dataset"]["primary"],
             "root": execution_paths["dataset_root"],
@@ -12532,16 +12387,16 @@ def _plan_bids_analysis_run(
     }
     return _finalize_run(
         context=context,
-        run_root_path=run_root_path,
+        reservation=reservation,
         manifest=manifest,
         command=command,
         mode=mode,
         execute=execute,
-        log_dir=log_dir,
         manifest_path=manifest_path,
         job_name=f"{context['analysis_tool_name']}-{run_id}",
-        hpc_connection=_manifest_hpc_connection_hint(args),
+        hpc_connection=connection,
         quiet=quiet,
+        review_result=review_result,
     )
 
 
@@ -12570,31 +12425,11 @@ def _analysis_context_with_run_overrides(
     return updated_context
 
 
-def _context_with_filtered_bids_batch(
-    *,
-    context: dict[str, Any],
-    args: argparse.Namespace,
-    run_root_path: Path,
+def _render_filtered_bids_batch(
+    context: dict[str, Any], run_root_path: Path, selected_rows: list[dict[str, str]], filters: dict[str, object]
 ) -> dict[str, Any]:
-    filters = _bids_run_batch_filters(args)
-    if not any(filters.values()):
-        return context
-
-    selected_rows = _filter_bids_rows(context["batch"].get("rows", []), filters)
-    if not selected_rows:
-        raise SystemExit(
-            json.dumps(
-                {
-                    "error": "No batch rows matched the requested selectors.",
-                    "batch": context["batch"]["name"],
-                    "filters": _normalized_bids_filter_manifest(filters),
-                },
-                indent=2,
-            )
-        )
-
-    filtered_batch_path = ensure_dir(run_root_path / "inputs") / f"{context['batch']['name']}-filtered.tsv"
-    _write_batch_manifest(
+    filtered_batch_path = bids_batches.batch_path(run_root_path, context["batch"]["name"], filtered=True)
+    rendered = bids_batches.publish(
         filtered_batch_path,
         selected_rows,
         columns=context["batch"].get("columns", ()),
@@ -12602,18 +12437,17 @@ def _context_with_filtered_bids_batch(
 
     updated_context = dict(context)
     original_batch = context["batch"]
-    updated_batch = dict(original_batch)
-    updated_batch.update(
-        {
-            "source_path": original_batch["path"],
-            "source_row_count": original_batch["row_count"],
-            "path": str(filtered_batch_path),
-            "row_count": len(selected_rows),
-            "rows": selected_rows,
-            "selected_row": selected_rows[0] if selected_rows else {},
-            "filters": _normalized_bids_filter_manifest(filters),
-        }
-    )
+    updated_batch = original_batch | {
+        "source_path": original_batch["path"],
+        "source_row_count": original_batch["row_count"],
+        "path": str(filtered_batch_path),
+        "source_sha256": rendered.source_sha256,
+        "row_count": len(rendered.rows),
+        "columns": list(rendered.columns),
+        "rows": list(rendered.rows),
+        "selected_row": rendered.rows[0] if rendered.rows else {},
+        "filters": _normalized_bids_filter_manifest(filters),
+    }
     updated_context["batch"] = updated_batch
     return updated_context
 
@@ -12626,34 +12460,35 @@ def _bids_run_batch_filters(args: argparse.Namespace) -> dict[str, object]:
     }
 
 
-def _manifest_batch_block(context: dict[str, Any]) -> dict[str, Any]:
+def _manifest_batch_block(
+    context: dict[str, Any], *, slurm_run_paths: dict[str, str] | None
+) -> dict[str, Any]:
     batch = context["batch"]
     block: dict[str, Any] = {
         "name": batch["name"],
         "path": to_workspace_relative(Path(batch["path"]), context["workspace_root"]),
         "row_count": batch["row_count"],
     }
+    if batch.get("source_sha256"):
+        block["source_sha256"] = batch["source_sha256"]
     if batch.get("source_path"):
         block["source_path"] = to_workspace_relative(Path(batch["source_path"]), context["workspace_root"])
         block["source_row_count"] = batch.get("source_row_count")
+        if slurm_run_paths:
+            block["local_path"] = block["path"]
+            block["path"] = str(PurePosixPath(slurm_run_paths["run_root"]) / "inputs" / Path(batch["path"]).name)
     if batch.get("filters"):
         block["filters"] = batch["filters"]
     return block
 
 
 def _normalized_bids_filter_manifest(filters: dict[str, object]) -> dict[str, list[str]]:
-    prefixes = {
-        "subject_id": "sub",
-        "session_id": "ses",
-        "task_id": "task",
-        "run_id": "run",
-    }
     manifest: dict[str, list[str]] = {}
     for key, values in filters.items():
         normalized = normalize_filter_values(values)
         if not normalized:
             continue
-        prefix = prefixes.get(key)
+        prefix = bids_batches.PREFIXES.get(key)
         if prefix is None:
             manifest[key] = list(normalized)
         else:
@@ -12679,8 +12514,17 @@ def _resolve_bids_runtime_metadata(*, context: dict[str, Any], output_dir: Path)
     return metadata
 
 
-def _resolve_tabular_predictor_contract(context: dict[str, Any]) -> dict[str, Any]:
-    """Validate and return the configuration-owned predictor contract."""
+def _check_tabular_copied_cell(value: str, column: str, number: int) -> None:
+    try:
+        _validate_tabular_tsv_cell(value)
+    except TabularOutputTransactionError as exc:
+        raise RunLifecycleError(f"Cannot copy column {column!r} at data row {number}. {exc}") from exc
+
+
+def _resolve_tabular_predictor_contract(
+    context: dict[str, Any], *, training: bool, prepared_table_path: str | None = None,
+) -> tuple[dict[str, Any], str, str | None, str | None]:
+    """Bind the selected predictors and training class to one verified source read."""
 
     model_config = context["models"].get("default", {})
     try:
@@ -12701,42 +12545,39 @@ def _resolve_tabular_predictor_contract(context: dict[str, Any]) -> dict[str, An
         )
 
     table_path = Path(context["feature_table_path"])
-    suffix = table_path.suffix.lower()
-    if suffix not in {".csv", ".tsv", ".txt"}:
-        raise SystemExit(
-            json.dumps(
-                {"error": f"Unsupported tabular format for predictor validation: {table_path}. Use .csv, .tsv, or .txt."},
-                indent=2,
-            )
+    settings = context["preprocessing"]
+    if not settings.get("objective") or not settings.get("unit_column"):
+        raise RunLifecycleError(
+            "Set preprocessing.objective and preprocessing.unit_column in config/preprocessing.yaml before planning."
         )
-    delimiter = "," if suffix == ".csv" else "\t"
+    fraction = settings.get("test_fraction", 0.25)
+    if isinstance(fraction, str):
+        raise RunLifecycleError("Set preprocessing.test_fraction to an unquoted decimal such as 0.25.")
+    if training and isinstance(model_config.get("learning_rate"), str):
+        raise RunLifecycleError("Set models.default.learning_rate to an unquoted decimal such as 0.00001.")
     try:
-        with table_path.open("r", encoding="utf-8", newline="") as handle:
-            reader = csv.DictReader(handle, delimiter=delimiter)
-            if reader.fieldnames is None:
-                raise ValueError(f"Feature table is missing a header row: {table_path}")
-            fieldnames = list(reader.fieldnames)
-            if target_column not in fieldnames:
-                raise ValueError(f"Selected target_column {target_column!r} is not present in the feature table.")
-            unknown = [column for column in feature_columns if column not in fieldnames]
-            if unknown:
-                raise ValueError(f"Unknown feature columns in the feature table: {', '.join(unknown)}")
-            for row_number, row in enumerate(reader, start=1):
-                for column in feature_columns:
-                    try:
-                        float(row.get(column, ""))
-                    except (TypeError, ValueError) as exc:
-                        raise ValueError(
-                            f"Configured feature column {column!r} must be numeric; invalid value at data row {row_number}."
-                        ) from exc
-    except (OSError, UnicodeError, csv.Error, ValueError) as exc:
-        raise SystemExit(json.dumps({"error": str(exc)}, indent=2)) from exc
+        from research_platform.analysis.prediction import plan_tabular_inputs
+    except ImportError as exc:
+        raise RunLifecycleError("Install research-analysis and research-ml to plan tabular runs.") from exc
+    try:
+        source = _stable_regular_file_bytes(table_path, label="Tabular input table")
+        positive_label, training_sha256 = plan_tabular_inputs(
+            prepared_table_path=prepared_table_path,
+            source_bytes=source, table_path=table_path, target_column=target_column,
+            feature_columns=feature_columns, seed=settings.get("split_seed", 23), test_fraction=fraction,
+            objective=settings.get("objective"), unit_column=settings.get("unit_column"),
+            model_settings=model_config if training else None,
+            check_copied_cell=_check_tabular_copied_cell,
+        )
+    except (OSError, ValueError) as exc:
+        raise RunLifecycleError(str(exc)) from exc
 
-    return {
+    predictors = {
         "target_column": target_column,
-        "feature_columns": list(feature_columns),
+        "feature_columns": feature_columns,
         "feature_count": len(feature_columns),
     }
+    return predictors, hashlib.sha256(source).hexdigest(), positive_label, training_sha256
 
 
 def _tabular_input_predictor_contract(*, run_id: str, manifest: dict[str, Any]) -> dict[str, Any]:
@@ -12867,15 +12708,42 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
 
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, args.run_action, args.run_target)
     input_run: dict[str, Any] | None = None
-    if args.run_action == "evaluate":
-        input_run = (
-            _load_tabular_input_run(context, getattr(args, "input_run"))
-            if mode in {"plan", "local"}
-            else _load_legacy_tabular_input_run(context, getattr(args, "input_run"))
+    tsv_memo = _TsvParseMemo()
+    connection = _manifest_hpc_connection_hint(args)
+    with ExitStack() as rendering:
+        if args.run_action == "evaluate":
+            input_run = _load_tabular_input_run(
+                context, args.input_run, tsv_memo=tsv_memo, allow_slurm_plan=mode == "slurm",
+                connection=connection, check_until=rendering,
+            )
+        root, manifest, script, slurm_script = _render_tabular_plan(
+            context=context, run_id=run_id, mode=mode, input_run=input_run, connection=connection,
+            run_action=args.run_action, run_target=args.run_target, dry_run=args.dry_run,
         )
-        predictor_contract = _tabular_input_predictor_contract(run_id=input_run["run_id"], manifest=input_run["manifest"])
-    else:
-        predictor_contract = _resolve_tabular_predictor_contract(context)
+        if input_run and input_run["manifest"]["execution"]["mode"] == "slurm":
+            for plan_root, plan in ((input_run["run_root"], input_run["manifest"]), (root, manifest)):
+                try:
+                    digest = remote_run.planned_command_digest(context["workspace_root"], plan_root, plan)
+                except (OSError, ValueError) as exc:
+                    raise RunLifecycleError(
+                        f"Cannot recheck SSH and transfer settings while planning evaluation. {exc}"
+                    ) from exc
+                if digest != plan["hpc"].get("commands_sha256"):
+                    raise RunLifecycleError(
+                        f"SSH target or transfer filters for {plan_root.name!r} changed while planning evaluation."
+                    )
+    return _finalize_tabular_run(
+        context=context, tsv_memo=tsv_memo, run_root_path=root, manifest=manifest,
+        execute_script=script, slurm_script=slurm_script, command=manifest["execution"]["command"],
+        mode=mode, execute=execute, quiet=quiet,
+    )
+
+
+def _render_tabular_plan(
+    *, context: dict[str, Any], run_id: str, mode: str, input_run: dict[str, Any] | None,
+    connection: dict[str, str] | None, run_action: str, run_target: str, dry_run: bool,
+) -> tuple[Path, dict[str, Any], bytes, bytes | None]:
+    """Render without publishing so a frozen training plan can be checked before evaluation."""
 
     run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _run_paths(context, run_id)
     slurm_run_paths = _resolve_slurm_run_paths(context=context, run_id=run_id) if mode == "slurm" else None
@@ -12888,45 +12756,87 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
     features_path_value = _tabular_planned_output_path(mode=mode, output_dir=output_dir_value, filename="features.tsv")
     model_path_value = _tabular_planned_output_path(mode=mode, output_dir=output_dir_value, filename="model.json")
     evaluation_path_value = _tabular_planned_output_path(mode=mode, output_dir=output_dir_value, filename="evaluation.json")
+    model_config = dict(context["models"].get("default", {}))
+    training_sha256 = None
+    if input_run is not None:
+        predictor_contract = _tabular_input_predictor_contract(run_id=input_run["run_id"], manifest=input_run["manifest"])
+        source_settings = input_run["manifest"].get("settings")
+        split_settings = source_settings.get("preprocessing") if isinstance(source_settings, dict) else None
+        if not isinstance(split_settings, dict) or split_settings.keys() != {
+            "split_seed", "test_fraction", "objective", "unit_column",
+        }:
+            raise RunLifecycleError("Input run lacks a complete split design. Retrain with objective and unit_column.")
+        if input_run["manifest"]["execution"]["mode"] == "slurm":
+            training_sha256 = input_run["manifest"]["training_sha256"]
+            source_table_sha256 = input_run["manifest"]["source_digests"]["input_table_sha256"]
+        else:
+            source_table_sha256 = _stable_regular_file_sha256(
+                Path(context["feature_table_path"]), label="Tabular input table",
+            )
+            if source_table_sha256 != input_run["manifest"]["source_digests"].get("input_table_sha256"):
+                raise RunLifecycleError(
+                    "The current input table differs from the training source. "
+                    "Restore the original table or train again with a new run id."
+                )
+    else:
+        training = run_action == "train"
+        predictor_contract, source_table_sha256, positive_label, training_sha256 = _resolve_tabular_predictor_contract(
+            context, training=training, prepared_table_path=features_path_value if training and slurm_run_paths else None,
+        )
+        settings = context["preprocessing"]
+        split_settings = {
+            "split_seed": settings.get("split_seed", 23),
+            "test_fraction": settings.get("test_fraction", 0.25),
+            "objective": settings["objective"],
+            "unit_column": settings["unit_column"],
+        }
+        if positive_label is not None:
+            model_config["positive_label"] = positive_label
+
     final_split_path = output_dir / "split.json"
     final_prep_path = output_dir / "prep.json"
     final_features_path = output_dir / "features.tsv"
     final_model_path = output_dir / "model.json"
     final_evaluation_path = output_dir / "evaluation.json"
-    model_config = context["models"].get("default", {})
-    resources = _resolve_run_resources(context=context, workload=_run_resource_workload_key(args.run_action, args.run_target), mode=mode)
+    resources = _resolve_run_resources(context=context, workload=_run_resource_workload_key(run_action, run_target), mode=mode)
     commands: list[list[str]]
     outputs: dict[str, str]
     tool: dict[str, str]
     input_run_block: dict[str, Any] | None = None
+    target = predictor_contract["target_column"]
+    target_args = [f"--target-column={target}"] if target.startswith("-") else ["--target-column", target]
 
-    if args.run_action == "evaluate":
+    if run_action == "evaluate":
         assert input_run is not None
-        source_target_column = predictor_contract["target_column"]
-        if slurm_run_paths:
+        if training_sha256 is not None:
             source_outputs = input_run["manifest"]["outputs"]
-            source_split_value = str(source_outputs["split_manifest"])
-            source_features_value = str(source_outputs["features_table"])
-            source_model_value = str(source_outputs["model"])
-            source_split_path = _resolve_reference_path(context["workspace_root"], source_split_value)
-            source_features_path = _resolve_reference_path(context["workspace_root"], source_features_value)
-            source_model_path = _resolve_reference_path(context["workspace_root"], source_model_value)
-            evaluation_integrity_args: list[str] = []
+            evaluation_integrity_args = ["--expected-training-sha256", training_sha256]
+            input_run_block = {
+                "run_id": input_run["run_id"],
+                "plan_identity": dict(input_run["manifest"]["plan_identity"]),
+                "predictor_contract": predictor_contract,
+            }
         else:
-            source_split = input_run["consumed"]["split_manifest"]
-            source_features = input_run["consumed"]["features_table"]
-            source_model = input_run["consumed"]["model"]
-            source_split_path = Path(source_split["path"])
-            source_features_path = Path(source_features["path"])
-            source_model_path = Path(source_model["path"])
+            consumed = input_run["consumed"]
+            if slurm_run_paths:
+                remote = _resolve_slurm_run_paths(context=context, run_id=input_run["run_id"])
+                output_root = PurePosixPath(remote["output_dir"])
+                source_outputs = {
+                    name: str(output_root / record["relative_path"]) for name, record in consumed.items()
+                }
+            else:
+                source_outputs = {name: str(record["path"]) for name, record in consumed.items()}
             evaluation_integrity_args = [
-                "--expected-table-sha256",
-                str(source_features["sha256"]),
-                "--expected-split-sha256",
-                str(source_split["sha256"]),
-                "--expected-model-sha256",
-                str(source_model["sha256"]),
+                "--expected-table-sha256", consumed["features_table"]["sha256"],
+                "--expected-split-sha256", consumed["split_manifest"]["sha256"],
+                "--expected-model-sha256", consumed["model"]["sha256"],
             ]
+            input_run_block = _tabular_evaluation_input_block(
+                input_run=input_run, predictor_contract=predictor_contract,
+            )
+        if slurm_run_paths:
+            for name in ("model", "features_table", "split_manifest"):
+                input_run_block[name] = source_outputs[name]
         commands = [
             [
                 "python3",
@@ -12935,13 +12845,12 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
                 "model",
                 "evaluate",
                 "--table",
-                str(source_features_path),
+                source_outputs["features_table"],
                 "--split",
-                str(source_split_path),
-                "--target-column",
-                source_target_column,
+                source_outputs["split_manifest"],
+                *target_args,
                 "--model",
-                str(source_model_path),
+                source_outputs["model"],
                 *evaluation_integrity_args,
                 "--output",
                 evaluation_path_value,
@@ -12951,30 +12860,15 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
             "evaluation": evaluation_path_value if slurm_run_paths else to_workspace_relative(final_evaluation_path, context["workspace_root"]),
         }
         tool = {"model": str(input_run["manifest"]["tool"]["model"])}
-        if slurm_run_paths:
-            input_run_block = {
-                "run_id": input_run["run_id"],
-                "model": source_model_value,
-                "features_table": source_features_value,
-                "split_manifest": source_split_value,
-                "predictor_contract": {
-                    "target_column": predictor_contract["target_column"],
-                    "feature_columns": list(predictor_contract["feature_columns"]),
-                    "feature_count": predictor_contract["feature_count"],
-                },
-            }
-            source_plan_identity = input_run["manifest"].get("plan_identity")
-            if isinstance(source_plan_identity, dict):
-                input_run_block["plan_identity"] = dict(source_plan_identity)
-        else:
-            input_run_block = _tabular_evaluation_input_block(
-                input_run=input_run,
-                predictor_contract=predictor_contract,
-            )
     else:
         feature_table_value = to_workspace_relative(context["feature_table_path"], context["workspace_root"])
-        source_table_sha256 = _file_sha256(Path(context["feature_table_path"]))
-        table_integrity_args = [] if slurm_run_paths else ["--expected-table-sha256", source_table_sha256]
+        columns = predictor_contract["feature_columns"]
+        feature_args = (
+            [f"--feature-columns={column}" for column in columns]
+            if any(column.startswith("-") for column in columns)
+            else ["--feature-columns", *columns]
+        )
+        table_integrity_args = ["--expected-table-sha256", source_table_sha256]
         commands = [
             [
                 "python3",
@@ -12985,12 +12879,14 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
                 "--table",
                 feature_table_value,
                 *table_integrity_args,
-                "--target-column",
-                context["batch"]["selected_row"]["target_column"],
+                *target_args,
+                "--objective",
+                split_settings["objective"],
+                f"--unit-column={split_settings['unit_column']}",
                 "--seed",
-                str(context["preprocessing"].get("split_seed", 23)),
+                str(split_settings["split_seed"]),
                 "--test-fraction",
-                str(context["preprocessing"].get("test_fraction", 0.25)),
+                str(split_settings["test_fraction"]),
                 "--output",
                 split_path_value,
             ],
@@ -13005,10 +12901,8 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
                 *table_integrity_args,
                 "--split",
                 split_path_value,
-                "--target-column",
-                context["batch"]["selected_row"]["target_column"],
-                "--feature-columns",
-                *predictor_contract["feature_columns"],
+                *target_args,
+                *feature_args,
                 "--output",
                 prep_path_value,
             ],
@@ -13035,7 +12929,7 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
             "features_table": features_path_value if slurm_run_paths else to_workspace_relative(final_features_path, context["workspace_root"]),
         }
         tool = {"preprocessing": "standardize_numeric"}
-        if args.run_action == "train":
+        if run_action == "train":
             commands.append(
                 [
                     "python3",
@@ -13045,19 +12939,21 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
                     "train",
                     "--table",
                     features_path_value,
+                    "--plan",
+                    prep_path_value,
                     "--split",
                     split_path_value,
-                    "--target-column",
-                    context["batch"]["selected_row"]["target_column"],
-                    "--feature-columns",
-                    *predictor_contract["feature_columns"],
+                    *target_args,
+                    *feature_args,
                     "--kind",
                     model_config.get("kind", "logistic_regression"),
+                    f"--positive-label={model_config['positive_label']}",
                     "--learning-rate",
                     str(model_config.get("learning_rate", 0.2)),
                     "--iterations",
                     str(model_config.get("iterations", 350)),
-                    *([] if slurm_run_paths else ["--table-reference", "outputs/features.tsv"]),
+                    *(["--expected-training-sha256", training_sha256] if slurm_run_paths
+                      else ["--table-reference", "outputs/features.tsv"]),
                     "--output",
                     model_path_value,
                 ]
@@ -13080,7 +12976,7 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
         "run_id": run_id,
         "created_at": _timestamp(),
         "slice": "tabular",
-        "workflow": {"action": args.run_action, "target": args.run_target},
+        "workflow": {"action": run_action, "target": run_target},
         "project": {"name": context["project"]["name"], "root": to_workspace_relative(context["project_root"], context["workspace_root"])},
         "batch": {
             "name": context["batch"]["name"],
@@ -13098,15 +12994,15 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
         "resources": resources,
         "tool": tool,
         "source_digests": {
-            "batch_sha256": _file_sha256(Path(context["batch"]["path"])),
-            "input_table_sha256": _file_sha256(Path(context["feature_table_path"])),
+            "batch_sha256": (
+                input_run["manifest"]["source_digests"]["batch_sha256"] if slurm_run_paths and input_run
+                else _stable_regular_file_sha256(Path(context["batch"]["path"]), label="Tabular batch manifest")
+            ),
+            "input_table_sha256": source_table_sha256,
         },
         "settings": {
-            "preprocessing": {
-                "split_seed": context["preprocessing"].get("split_seed", 23),
-                "test_fraction": context["preprocessing"].get("test_fraction", 0.25),
-            },
-            "model": dict(model_config) if args.run_action == "train" else {},
+            "preprocessing": split_settings,
+            "model": dict(model_config) if run_action == "train" else {},
         },
         "plan": {"commands": [list(item) for item in commands]},
         "predictor_contract": {
@@ -13123,11 +13019,11 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
             log_dir=log_dir_value,
             status_path=status_path_value,
             workspace_root=context["workspace_root"],
-            dry_run=bool(args.dry_run or mode == "plan"),
+            dry_run=bool(dry_run or mode == "plan"),
         ),
     }
     if mode in {"plan", "local"}:
-        if args.run_action == "evaluate":
+        if run_action == "evaluate":
             transaction_outputs = [("evaluation", "evaluation.json", "json")]
         else:
             transaction_outputs = [
@@ -13135,13 +13031,15 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
                 ("prep_plan", "prep.json", "json"),
                 ("features_table", "features.tsv", "tsv"),
             ]
-            if args.run_action == "train":
+            if run_action == "train":
                 transaction_outputs.append(("model", "model.json", "json"))
         manifest["output_transaction"] = _tabular_transaction_plan(
             run_id=run_id,
             workflow=dict(manifest["workflow"]),
             outputs=transaction_outputs,
         )
+    if training_sha256 is not None:
+        manifest["training_sha256"] = training_sha256
     if input_run_block is not None:
         manifest["input_run"] = input_run_block
     manifest, slurm_script = _complete_run_manifest(
@@ -13150,20 +13048,10 @@ def _plan_tabular_run(args: argparse.Namespace, *, context: dict[str, Any], mode
         manifest=manifest,
         command=command,
         mode=mode,
-        job_name=f"{args.run_action}-{args.run_target}-{run_id}",
-        hpc_connection=_manifest_hpc_connection_hint(args),
+        job_name=f"{run_action}-{run_target}-{run_id}",
+        hpc_connection=connection,
     )
-    return _finalize_tabular_run(
-        context=context,
-        run_root_path=run_root_path,
-        manifest=manifest,
-        execute_script=execute_script,
-        slurm_script=slurm_script,
-        command=command,
-        mode=mode,
-        execute=execute,
-        quiet=quiet,
-    )
+    return run_root_path, manifest, execute_script, slurm_script
 
 
 def _build_project_hpc_context_for_tabular_analysis(project_name: str) -> dict[str, Any]:
@@ -13179,14 +13067,31 @@ def _plan_tabular_analysis_run(
     mode: str,
     execute: bool,
     quiet: bool = False,
-    allow_existing_review: bool = False,
-    review_result: dict[str, Any] | None = None,
 ) -> int:
     analysis_name = _validate_simple_scaffold_name(args.analysis, label="--analysis")
     analysis_spec = _load_tabular_analysis_spec(context=context, analysis_name=analysis_name)
-    context = dict(context)
-    context["slice"] = "tabular"
-    context["feature_table_path"] = analysis_spec["input_table_path"]
+    run_root_path, manifest, execute_script, slurm_script, command = _render_tabular_analysis(
+        args, context=context, mode=mode, analysis_name=analysis_name, analysis_spec=analysis_spec,
+    )
+    context = dict(context, slice="tabular", feature_table_path=analysis_spec["input_table_path"])
+    return _finalize_tabular_run(
+        context=context,
+        tsv_memo=_TsvParseMemo(),
+        run_root_path=run_root_path,
+        manifest=manifest,
+        execute_script=execute_script,
+        slurm_script=slurm_script,
+        command=command,
+        mode=mode,
+        execute=execute,
+        quiet=quiet,
+    )
+
+
+def _render_tabular_analysis(
+    args: argparse.Namespace, *, context: dict, mode: str, analysis_name: str, analysis_spec: dict,
+) -> tuple[Path, dict, bytes, bytes | None, list[str]]:
+    context = dict(context, slice="tabular", feature_table_path=analysis_spec["input_table_path"])
     run_id = args.run_id if args.run_id is not None else _default_run_id(mode, "analysis", "tabular")
     run_root_path, work_dir, output_dir, log_dir, status_path, manifest_path = _run_paths(context, run_id)
     slurm_run_paths = _resolve_slurm_run_paths(context=context, run_id=run_id) if mode == "slurm" else None
@@ -13200,10 +13105,11 @@ def _plan_tabular_analysis_run(
         output_dir=output_dir_value,
         filename=report_filename,
     )
-    source_table_sha256 = _file_sha256(analysis_spec["input_table_path"])
-    stats_command = _tabular_analysis_command(analysis_spec=analysis_spec, output_path=report_path_value)
-    if not slurm_run_paths:
-        stats_command.extend(["--expected-table-sha256", source_table_sha256])
+    source_table_sha256 = analysis_spec["digest"]
+    stats_command = [
+        "python3", "-m", "research_platform.analysis.cli", *analysis_spec["arguments"],
+        "--output", report_path_value, "--expected-table-sha256", source_table_sha256,
+    ]
     execute_script = _render_run_shell_script(
         commands=[stats_command],
         workspace_root_ref=_resolve_execution_workspace_root(context=context, mode=mode),
@@ -13225,7 +13131,7 @@ def _plan_tabular_analysis_run(
             "path": to_workspace_relative(analysis_spec["path"], context["workspace_root"]),
             "kind": analysis_spec["analysis"]["kind"],
         },
-        "batch": {"name": args.batch or "", "path": "", "row_count": 0, "selected_row": {}},
+        "batch": {"name": "", "path": "", "row_count": 0, "selected_row": {}},
         "resources": _resolve_run_resources(context=context, workload=_run_resource_workload_key("analysis", "tabular"), mode=mode),
         "tool": {"analysis": analysis_spec["analysis"]["kind"]},
         "source_digests": {"input_table_sha256": source_table_sha256},
@@ -13260,90 +13166,89 @@ def _plan_tabular_analysis_run(
         job_name=f"analysis-tabular-{run_id}",
         hpc_connection=_manifest_hpc_connection_hint(args),
     )
-    return _finalize_tabular_run(
-        context=context,
-        run_root_path=run_root_path,
-        manifest=manifest,
-        execute_script=execute_script,
-        slurm_script=slurm_script,
-        command=command,
-        mode=mode,
-        execute=execute,
-        quiet=quiet,
-        allow_existing_review=allow_existing_review,
-        review_result=review_result,
+    return run_root_path, manifest, execute_script, slurm_script, command
+
+
+def _tabular_submission_request(
+    args: argparse.Namespace, root: Path, table: remote_run.ReviewedTable | None,
+) -> tuple[dict, bytes, bytes, remote_run.ReviewedTable]:
+    context = _build_project_hpc_context_for_tabular_analysis(_resolve_project_name(args.project))
+    name = _validate_simple_scaffold_name(args.analysis, label="--analysis")
+    spec = _load_tabular_analysis_spec(context=context, analysis_name=name, reviewed=table)
+    if table is None:
+        table = remote_run.ReviewedTable.read(spec["input_table_path"])
+        if table.digest != spec["digest"] or table.revision != spec["revision"]:
+            raise RunLifecycleError("The input table changed during submission review.")
+    requested_root, manifest, script, slurm, _ = _render_tabular_analysis(
+        args, context=context, mode="slurm", analysis_name=name, analysis_spec=spec,
     )
+    if requested_root != root or slurm is None:
+        raise RunLifecycleError.for_reuse(root.name, "the requested SLURM run changed")
+    manifest["plan_identity"] = build_plan_identity(manifest, execute_script=script, slurm_script=slurm)
+    return manifest, script, slurm, table
 
 
-def _load_tabular_analysis_spec(*, context: dict[str, Any], analysis_name: str) -> dict[str, Any]:
+def _check_tabular_analysis_name(name: str) -> None:
+    if f"{name}.json".casefold() == TABULAR_TRANSACTION_MANIFEST_NAME.casefold():
+        raise SystemExit(f"Analysis name {name!r} is reserved. Choose a different name.")
+
+
+def _load_tabular_analysis_spec(
+    *, context: dict[str, Any], analysis_name: str, reviewed: remote_run.ReviewedTable | None = None,
+) -> dict[str, Any]:
+    _check_tabular_analysis_name(analysis_name)
     spec_path = context["project_root"] / "config" / "analysis" / f"{analysis_name}.yaml"
     if not spec_path.exists():
-        raise SystemExit(json.dumps({"error": f"Analysis spec was not found: {spec_path}"}, indent=2))
-    document = load_yaml(spec_path)
-    analysis = document.get("analysis") if isinstance(document, dict) else None
-    if not isinstance(analysis, dict):
-        raise SystemExit(json.dumps({"error": f"Analysis spec must define analysis mapping: {spec_path}"}, indent=2))
-    kind = _normalize_optional_cli_value(str(analysis.get("kind", "")))
-    allowed = {"anova", "correlation", "linear_model", "mixed_effects", "summary_table"}
-    if kind not in allowed:
-        raise SystemExit(json.dumps({"error": f"analysis.kind must be one of: {', '.join(sorted(allowed))}"}, indent=2))
-    input_table = _normalize_optional_cli_value(str(analysis.get("input_table", "")))
-    if input_table is None:
-        raise SystemExit(json.dumps({"error": "analysis.input_table is required."}, indent=2))
-    table_path = _resolve_reference_path(context["workspace_root"], input_table)
-    if not table_path.exists():
-        raise SystemExit(json.dumps({"error": f"analysis.input_table was not found: {table_path}"}, indent=2))
-    analysis = dict(analysis)
-    analysis["kind"] = kind
-    analysis["input_table"] = to_workspace_relative(table_path, context["workspace_root"])
-    return {"path": spec_path, "analysis": analysis, "input_table_path": table_path}
+        raise RunLifecycleError(f"Analysis spec was not found: {spec_path}")
+    try:
+        document = load_yaml(spec_path, resolve_env=False)
+    except (OSError, ValueError) as exc:
+        raise RunLifecycleError(f"Cannot read analysis spec {spec_path}. {exc}") from exc
+    if not isinstance(document, dict) or not isinstance(document.get("analysis"), dict):
+        raise RunLifecycleError(f"Analysis spec must define an analysis mapping: {spec_path}")
+    if set(document) != {"analysis"}:
+        raise RunLifecycleError("Place all tabular analysis settings inside the analysis mapping.")
+    return {"path": spec_path, **_prepare_tabular_statistics(context["workspace_root"], document["analysis"], reviewed)}
 
 
-def _tabular_analysis_command(*, analysis_spec: dict[str, Any], output_path: str) -> list[str]:
-    analysis = analysis_spec["analysis"]
-    kind = analysis["kind"]
-    command = ["python3", "-m", "research_platform.analysis.cli", "stats", kind, "--table", str(analysis["input_table"]), "--output", output_path]
-    if kind == "correlation":
-        command.extend(["--x", _required_analysis_value(analysis, "x"), "--y", _required_analysis_value(analysis, "y")])
-        command.extend(["--method", str(analysis.get("method") or "pearson")])
-    elif kind == "summary_table":
-        for column in _analysis_list_value(analysis.get("columns")):
-            command.extend(["--column", column])
-    elif kind == "linear_model":
-        command.extend(["--outcome", _required_analysis_value(analysis, "outcome")])
-        for predictor in _analysis_list_value(analysis.get("predictors")):
-            command.extend(["--predictor", predictor])
-    elif kind == "anova":
-        command.extend(["--outcome", _required_analysis_value(analysis, "outcome")])
-        command.extend(["--group", _required_analysis_value(analysis, "group", fallback_key="predictors")])
-    elif kind == "mixed_effects":
-        command.extend(["--outcome", _required_analysis_value(analysis, "outcome")])
-        for predictor in _analysis_list_value(analysis.get("predictors")):
-            command.extend(["--predictor", predictor])
-        group = _normalize_optional_cli_value(str(analysis.get("group", "")))
-        if group:
-            command.extend(["--group", group])
-    return command
+def _statistics_path_value(match: re.Match[str]) -> str:
+    name, _, fallback = match.groups()
+    value = os.environ.get(name, fallback)
+    if not value or value.strip() != value:
+        raise RunLifecycleError(f"Set {name} to a nonempty, unpadded path for analysis.input_table.")
+    return value
 
 
-def _required_analysis_value(analysis: dict[str, Any], key: str, *, fallback_key: str | None = None) -> str:
-    value = analysis.get(key)
-    if value is None and fallback_key is not None:
-        values = _analysis_list_value(analysis.get(fallback_key))
-        value = values[0] if values else None
-    text = _normalize_optional_cli_value(str(value or ""))
-    if text is None:
-        raise SystemExit(json.dumps({"error": f"analysis.{key} is required."}, indent=2))
-    return text
-
-
-def _analysis_list_value(value: Any) -> list[str]:
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
-    text = _normalize_optional_cli_value(str(value or ""))
-    if text is None:
-        return []
-    return [item.strip() for item in text.split(",") if item.strip()]
+def _prepare_tabular_statistics(
+    root: Path, analysis: dict[str, Any], reviewed: remote_run.ReviewedTable | None = None,
+) -> dict[str, Any]:
+    try:
+        from research_platform.analysis.statistics import plan_statistics
+    except ImportError as exc:
+        raise RunLifecycleError("Install research-analysis to plan tabular statistics.") from exc
+    table = analysis.get("input_table")
+    if isinstance(table, str):
+        table = _ENV_PATTERN.sub(_statistics_path_value, table)
+    if not isinstance(table, str) or not table or table.strip() != table or "\0" in table or "${" in table:
+        raise RunLifecycleError("Supply analysis.input_table as a text path without leading or trailing spaces.")
+    try:
+        path = (root / table).resolve(strict=True)
+        if reviewed is None:
+            revision = _tabular_file_revision(path.lstat())
+            source = _stable_regular_file_bytes(path, label="Tabular input table")
+            digest = hashlib.sha256(source).hexdigest()
+        else:
+            # Repeated submission checks compare the full request to the header-checked plan.
+            reviewed.verify(path)
+            revision = reviewed.revision
+            source = None
+            digest = reviewed.digest
+        config, arguments = plan_statistics(source, dict(analysis, input_table=to_workspace_relative(path, root)))
+    except (OSError, RuntimeError) as exc:
+        raise RunLifecycleError("Cannot open analysis.input_table. Check the path and permissions.") from exc
+    except ValueError as exc:
+        raise RunLifecycleError(str(exc)) from exc
+    return {"analysis": config, "input_table_path": path, "digest": digest, "arguments": arguments, "revision": revision}
 
 
 def _run_paths(context: dict[str, Any], run_id: str) -> tuple[Path, Path, Path, Path, Path, Path]:
@@ -13353,22 +13258,6 @@ def _run_paths(context: dict[str, Any], run_id: str) -> tuple[Path, Path, Path, 
     output_dir = run_root_path / "outputs"
     log_dir = run_root_path / "logs"
     return run_root_path, work_dir, output_dir, log_dir, run_root_path / "status.yaml", run_root_path / "run-manifest.yaml"
-
-
-def _prepare_run_dirs(context: dict[str, Any], run_id: str) -> tuple[Path, Path, Path, Path, Path, Path]:
-    paths = _run_paths(context, run_id)
-    run_root_path, work_dir, output_dir, log_dir, _, _ = paths
-    runs_root = run_root_path.parent
-    ensure_dir(runs_root)
-    if path_entry_exists(claim_path(context["paths"]["artifacts_root"], run_id)):
-        raise RunLifecycleError.for_reuse(run_id, "an execution claim already exists")
-    try:
-        run_root_path.mkdir()
-    except FileExistsError as exc:
-        raise RunLifecycleError.for_reuse(run_id, "the run root already exists") from exc
-    for directory in (work_dir, output_dir, log_dir):
-        directory.mkdir()
-    return paths
 
 
 def _execution_block(
@@ -13495,17 +13384,6 @@ def _quote_reviewed_command_part(part: str) -> str:
     return shlex.quote(part)
 
 
-def _write_run_shell_script(
-    *,
-    run_root_path: Path,
-    script_bytes: bytes,
-) -> Path:
-    script_path = run_root_path / "execute.sh"
-    script_path.write_bytes(script_bytes)
-    script_path.chmod(0o755)
-    return script_path
-
-
 def _resolve_execution_workspace_root(*, context: dict[str, Any], mode: str) -> str | Path:
     if mode != "slurm":
         return context["workspace_root"]
@@ -13564,8 +13442,14 @@ def _complete_run_manifest(
             slurm_site=resolve_hpc_slurm_site_settings(slurm_config),
         )
         script_path = run_root_path / "submit.sbatch"
-        render = render_slurm_script(template_path=context["paths"]["ops_root"] / "slurm" / "job_templates" / "sbatch.job.sh", jobspec=jobspec)
-        slurm_script_bytes = normalize_slurm_batch_script(render).encode("utf-8")
+        template = context["paths"]["ops_root"] / "slurm" / "job_templates" / "sbatch.job.sh"
+        try:
+            render = normalize_slurm_batch_script(render_slurm_script(template_path=template, jobspec=jobspec))
+            if completed_manifest.get("slice") == "bids":
+                verify_slurm_time(render, jobspec["time"])
+        except (OSError, ValueError) as exc:
+            raise RunLifecycleError(f"Cannot render SLURM template {template}. {exc}") from exc
+        slurm_script_bytes = render.encode("utf-8")
         completed_manifest["slurm"] = {"script_path": to_workspace_relative(script_path, context["workspace_root"]), "jobspec": jobspec, "job_id": ""}
         completed_manifest["hpc"] = {
             "target": (context.get("hpc_target") or {}).get("name", ""),
@@ -13577,10 +13461,16 @@ def _complete_run_manifest(
         }
         if hpc_connection is not None:
             completed_manifest["hpc"]["connection"] = dict(hpc_connection)
-        completed_manifest["provision"] = build_provision_plan(context=context, manifest=completed_manifest)
+        completed_manifest["provision"] = build_provision_plan(
+            context=context, manifest=completed_manifest, review_exclusions=True,
+        )
         bootstrap = build_bootstrap_manifest(context=context, manifest=completed_manifest)
         if bootstrap is not None:
             completed_manifest["bootstrap"] = bootstrap
+        try:
+            remote_run.bind_commands(context["workspace_root"], run_root_path, completed_manifest)
+        except (OSError, ValueError) as exc:
+            raise RunLifecycleError(f"Cannot review the SLURM connection. {exc}") from exc
 
     publish_back_payload = dict(context.get("preprocessing", {}).get("publish_back", {}))
     if not publish_back_payload:
@@ -13602,16 +13492,6 @@ def _complete_run_manifest(
         publish_back=publish_back_payload,
     )
     return completed_manifest, slurm_script_bytes
-
-
-def _read_run_control_mapping(path: Path, *, run_id: str, label: str) -> dict[str, Any]:
-    try:
-        value = load_yaml(path, resolve_env=False)
-    except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
-        raise RunLifecycleError.for_reuse(run_id, f"{label} is missing or malformed") from exc
-    if not isinstance(value, dict):
-        raise RunLifecycleError.for_reuse(run_id, f"{label} is not a mapping")
-    return value
 
 
 def _require_real_directory(path: Path, *, run_id: str, label: str) -> None:
@@ -13658,61 +13538,37 @@ def _inspect_tabular_reviewed_plan(
     *,
     context: dict[str, Any],
     run_id: str,
-    requested_identity: dict[str, Any],
+    manifest: dict[str, Any],
     expected_workflow: dict[str, Any],
-    allow_claim: bool,
-    allow_remote_material: bool = False,
-) -> tuple[dict[str, Any], dict[str, Any], Path]:
+    local: LocalControls | None = None,
+) -> Path:
     run_root_path, work_dir, output_dir, log_dir, _, _ = _run_paths(context, run_id)
     _require_real_directory(run_root_path, run_id=run_id, label="run root")
     active_claim_path = claim_path(context["paths"]["artifacts_root"], run_id)
-    if not allow_claim and path_entry_exists(active_claim_path):
+    if path_entry_exists(active_claim_path):
         raise RunLifecycleError.for_reuse(run_id, "an execution claim already exists")
+    if local is not None and local.root != run_root_path:
+        raise RunLifecycleError.for_reuse(run_id, "the reviewed local run directory changed")
 
-    manifest_path = run_root_path / "run-manifest.yaml"
-    status_path = run_root_path / "status.yaml"
-    execute_path = run_root_path / "execute.sh"
-    manifest_bytes = _require_real_file(manifest_path, run_id=run_id, label="run manifest")
-    status_bytes = _require_real_file(status_path, run_id=run_id, label="run status")
-    execute_bytes = _require_real_file(execute_path, run_id=run_id, label="reviewed execution script")
-    try:
-        manifest = parse_yaml(manifest_bytes.decode("utf-8"), resolve_env=False)
-        status = parse_yaml(status_bytes.decode("utf-8"), resolve_env=False)
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise RunLifecycleError.for_reuse(run_id, "run control files are malformed") from exc
-    if not isinstance(manifest, dict) or not isinstance(status, dict):
-        raise RunLifecycleError.for_reuse(run_id, "run control files must be mappings")
-    if manifest.get("run_id") != run_id or status.get("run_id") != run_id:
-        raise RunLifecycleError.for_reuse(run_id, "run control files identify a different run")
-    required_status_keys = {"run_id", "state", "last_updated", "job_id", "mode"}
-    if not required_status_keys.issubset(status):
-        raise RunLifecycleError.for_reuse(run_id, "the run status is incomplete")
-    if not all(isinstance(status.get(key), str) for key in ("state", "last_updated", "job_id", "mode")):
-        raise RunLifecycleError.for_reuse(run_id, "the run status contains invalid metadata")
+    def reviewed(name: str, label: str) -> bytes:
+        if local is not None:
+            return local.files[name][1]
+        return _require_real_file(run_root_path / name, run_id=run_id, label=label)
+
+    _checked_tabular_status(
+        reviewed("status.yaml", "run status"), run_id=run_id, manifest=manifest,
+        state="planned", slurm=local is None,
+    )
+    execute_bytes = reviewed("execute.sh", "reviewed execution script")
     if manifest.get("slice") != "tabular" or manifest.get("workflow") != expected_workflow:
         raise RunLifecycleError.for_reuse(run_id, "the run is owned by a different workflow")
-    if status.get("state") != "planned":
-        raise RunLifecycleError.for_reuse(run_id, f"status is {status.get('state')!r}, not 'planned'")
-
-    execution = manifest.get("execution")
-    if not isinstance(execution, dict):
-        raise RunLifecycleError.for_reuse(run_id, "the run manifest has no complete execution mapping")
-    if status.get("mode") != execution.get("mode"):
-        raise RunLifecycleError.for_reuse(run_id, "the run status mode conflicts with the reviewed manifest")
+    execution = manifest["execution"]
     slurm_bytes: bytes | None = None
     expected_names = {"execute.sh", "run-manifest.yaml", "status.yaml", "work", "logs"}
     if execution.get("mode") == "slurm":
         expected_names.add("outputs")
         slurm_bytes = _require_real_file(run_root_path / "submit.sbatch", run_id=run_id, label="reviewed SLURM script")
         expected_names.add("submit.sbatch")
-        if allow_remote_material:
-            _require_real_directory(
-                run_root_path / "hpc",
-                run_id=run_id,
-                label="reviewed HPC plan directory",
-            )
-            _validate_reviewed_stage_material(run_root_path=run_root_path, run_id=run_id)
-            expected_names.add("hpc")
     actual_names = {entry.name for entry in run_root_path.iterdir()}
     if actual_names != expected_names:
         raise RunLifecycleError.for_reuse(run_id, "the run root contains unexpected execution residue")
@@ -13741,103 +13597,54 @@ def _inspect_tabular_reviewed_plan(
         )
     except (TypeError, ValueError) as exc:
         raise RunLifecycleError.for_reuse(run_id, "the persisted plan identity or reviewed script is invalid") from exc
-    if manifest.get("plan_identity") != requested_identity:
-        raise RunLifecycleError.for_reuse(run_id, "the requested configuration or reviewed command plan has changed")
-    if allow_remote_material:
-        _verify_reviewed_submission_identity(
-            run_root_path=run_root_path,
-            run_id=run_id,
-            manifest=manifest,
-            execute_script=execute_bytes,
-            slurm_script=slurm_bytes,
-        )
-    return manifest, status, run_root_path
+    return run_root_path
 
 
-def _validate_reviewed_stage_material(*, run_root_path: Path, run_id: str) -> None:
-    import stat
-
-    hpc_dir = run_root_path / "hpc"
-    stage_dir = hpc_dir / "stage"
-    stage_plan_path = hpc_dir / "stage-plan.yaml"
-    submit_plan_path = hpc_dir / "submit-plan.json"
-    _require_real_directory(hpc_dir, run_id=run_id, label="HPC plan directory")
-    _require_real_directory(stage_dir, run_id=run_id, label="HPC stage directory")
-    _require_real_file(stage_plan_path, run_id=run_id, label="HPC stage plan")
-    plan = _read_run_control_mapping(stage_plan_path, run_id=run_id, label="HPC stage plan")
-    if plan.get("run_id") != run_id or not isinstance(plan.get("staged_files"), list):
-        raise RunLifecycleError.for_reuse(run_id, "the HPC stage plan is incomplete")
-    expected_files = {stage_plan_path.resolve()}
-    if path_entry_exists(submit_plan_path):
-        _require_real_file(submit_plan_path, run_id=run_id, label="HPC submit plan")
-        expected_files.add(submit_plan_path.resolve())
-    for value in plan["staged_files"]:
-        if not isinstance(value, str):
-            raise RunLifecycleError.for_reuse(run_id, "the HPC stage plan contains an invalid file reference")
-        candidate = Path(value).resolve()
-        try:
-            candidate.relative_to(stage_dir.resolve())
-        except ValueError as exc:
-            raise RunLifecycleError.for_reuse(run_id, "the HPC stage plan escapes its stage directory") from exc
-        expected_files.add(candidate)
-    actual_files: set[Path] = set()
-    for entry in hpc_dir.rglob("*"):
-        mode = entry.lstat().st_mode
-        if stat.S_ISLNK(mode) or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
-            raise RunLifecycleError.for_reuse(run_id, "the HPC plan contains an unsafe filesystem entry")
-        if stat.S_ISREG(mode):
-            actual_files.add(entry.resolve())
-    if actual_files != expected_files:
-        raise RunLifecycleError.for_reuse(run_id, "the HPC plan contains unexpected or missing files")
-
-
-def _reviewed_submission_extra_files(*, run_root_path: Path, run_id: str) -> dict[str, bytes]:
-    _validate_reviewed_stage_material(run_root_path=run_root_path, run_id=run_id)
-    stage_plan_path = run_root_path / "hpc" / "stage-plan.yaml"
-    submit_plan_path = run_root_path / "hpc" / "submit-plan.json"
-    stage_plan = _read_run_control_mapping(stage_plan_path, run_id=run_id, label="HPC stage plan")
-    extra_files = {
-        "hpc/stage-plan.yaml": _require_real_file(stage_plan_path, run_id=run_id, label="HPC stage plan"),
-        "hpc/submit-plan.json": _require_real_file(submit_plan_path, run_id=run_id, label="HPC submit plan"),
+def _reviewed_submission_files(root: Path, manifest: dict) -> tuple[dict[str, bytes], dict, dict]:
+    staged = remote_run.check_stage(root, manifest, persisted=True)
+    files = {
+        name: _require_real_file(root / name, run_id=root.name, label=name)
+        for name in staged | {"hpc/stage-plan.yaml", "hpc/submit-plan.json"}
     }
-    stage_dir = (run_root_path / "hpc" / "stage").resolve()
-    for raw_path in stage_plan["staged_files"]:
-        candidate = Path(raw_path).resolve()
-        try:
-            relative = candidate.relative_to(run_root_path.resolve())
-            candidate.relative_to(stage_dir)
-        except ValueError as exc:
-            raise RunLifecycleError.for_reuse(run_id, "the HPC stage plan escapes the run root") from exc
-        label = relative.as_posix()
-        extra_files[label] = _require_real_file(candidate, run_id=run_id, label=f"reviewed staged file {label}")
-    return extra_files
+    plan = parse_yaml(files["hpc/stage-plan.yaml"].decode(), resolve_env=False)
+    if (
+        plan["run_id"] != root.name or plan["stage_dir"] != str(root / "hpc/stage")
+        or sorted(plan["staged_files"]) != sorted(str(root / name) for name in staged)
+        or plan["local_files_written"] != [*plan["staged_files"], str(root / "hpc/stage-plan.yaml")]
+    ):
+        raise RunLifecycleError.for_reuse(root.name, "the HPC stage plan contains unexpected files")
+    submit = parse_yaml(files["hpc/submit-plan.json"].decode(), resolve_env=False)
+    if not isinstance(submit, dict):
+        raise RunLifecycleError.for_reuse(root.name, "the HPC submit plan is not a mapping")
+    return files, plan, submit
 
 
-def _persist_reviewed_submission_identity(
+def _record_submission_plans(
     *,
     run_root_path: Path,
     manifest: dict[str, Any],
     stage_report: dict[str, Any],
     submit_plan: dict[str, Any],
-) -> None:
+) -> dict:
     run_id = str(manifest["run_id"])
-    stage_plan_path = run_root_path / "hpc" / "stage-plan.yaml"
-    stored_stage_plan = _read_run_control_mapping(stage_plan_path, run_id=run_id, label="HPC stage plan")
-    if stored_stage_plan != stage_report:
-        raise RunLifecycleError.for_reuse(run_id, "the persisted HPC stage plan differs from the rendered plan")
     submit_plan_path = run_root_path / "hpc" / "submit-plan.json"
     submit_plan_bytes = (json.dumps(submit_plan, ensure_ascii=True, sort_keys=True, indent=2) + "\n").encode("utf-8")
-    submit_plan_path.write_bytes(submit_plan_bytes)
-    execute_script = _require_real_file(run_root_path / "execute.sh", run_id=run_id, label="reviewed execution script")
+    with submit_plan_path.open("xb") as stream:
+        stream.write(submit_plan_bytes)
+    execute_script = None
+    if manifest["slice"] == "tabular":
+        execute_script = _require_real_file(run_root_path / "execute.sh", run_id=run_id, label="reviewed execution script")
     slurm_script = _require_real_file(run_root_path / "submit.sbatch", run_id=run_id, label="reviewed SLURM script")
-    extra_files = _reviewed_submission_extra_files(run_root_path=run_root_path, run_id=run_id)
-    manifest["submission_identity"] = build_plan_identity(
+    extra_files, stage, submit = _reviewed_submission_files(run_root_path, manifest)
+    if stage != stage_report or submit != submit_plan:
+        raise RunLifecycleError.for_reuse(run_id, "the persisted HPC plans differ from the rendered plans")
+    remote_run.verify_payload(manifest, slurm_script, execute_script, extra_files)
+    return build_plan_identity(
         manifest,
         execute_script=execute_script,
         slurm_script=slurm_script,
         extra_files=extra_files,
     )
-    write_run_manifest(run_root_path, manifest)
 
 
 def _verify_reviewed_submission_identity(
@@ -13845,13 +13652,14 @@ def _verify_reviewed_submission_identity(
     run_root_path: Path,
     run_id: str,
     manifest: dict[str, Any],
-    execute_script: bytes,
+    execute_script: bytes | None,
     slurm_script: bytes | None,
-) -> None:
+) -> tuple[dict, dict]:
     stored = manifest.get("submission_identity")
     if not isinstance(stored, dict) or slurm_script is None:
         raise RunLifecycleError.for_reuse(run_id, "the reviewed remote submission identity is incomplete")
-    extra_files = _reviewed_submission_extra_files(run_root_path=run_root_path, run_id=run_id)
+    extra_files, stage, submit = _reviewed_submission_files(run_root_path, manifest)
+    remote_run.verify_payload(manifest, slurm_script, execute_script, extra_files)
     expected = build_plan_identity(
         manifest,
         execute_script=execute_script,
@@ -13860,32 +13668,7 @@ def _verify_reviewed_submission_identity(
     )
     if stored != expected:
         raise RunLifecycleError.for_reuse(run_id, "the reviewed remote stage or submission plan has changed")
-
-
-def _load_reviewed_submission_plans(
-    *,
-    run_root_path: Path,
-    run_id: str,
-    status: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    stage_report = _read_run_control_mapping(
-        run_root_path / "hpc" / "stage-plan.yaml",
-        run_id=run_id,
-        label="HPC stage plan",
-    )
-    submit_plan_bytes = _require_real_file(
-        run_root_path / "hpc" / "submit-plan.json",
-        run_id=run_id,
-        label="HPC submit plan",
-    )
-    try:
-        submit_plan = json.loads(submit_plan_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RunLifecycleError.for_reuse(run_id, "the reviewed HPC submit plan is malformed") from exc
-    if not isinstance(submit_plan, dict):
-        raise RunLifecycleError.for_reuse(run_id, "the reviewed HPC submit plan is not a mapping")
-    next_status = dict(status) | {"state": "stage-prepared", "last_updated": _timestamp()}
-    return {"report": stage_report, "status": next_status}, submit_plan
+    return stage, submit
 
 
 def _write_new_tabular_run(
@@ -13894,124 +13677,72 @@ def _write_new_tabular_run(
     manifest: dict[str, Any],
     execute_script: bytes,
     slurm_script: bytes | None,
-    initial_state: str,
     mode: str,
-) -> None:
-    run_root_path.mkdir()
-    directory_names = ("work", "outputs", "logs") if mode == "slurm" else ("work", "logs")
-    for name in directory_names:
-        (run_root_path / name).mkdir()
-    script_path = _write_run_shell_script(run_root_path=run_root_path, script_bytes=execute_script)
-    if not script_path.is_file():
-        raise RuntimeError("Failed to persist the reviewed execution script.")
-    if slurm_script is not None:
-        (run_root_path / "submit.sbatch").write_bytes(slurm_script)
-    write_run_manifest(run_root_path, manifest)
-    _write_tabular_status_atomic(
-        run_root_path=run_root_path,
-        status={
-            "run_id": manifest["run_id"],
-            "state": initial_state,
-            "last_updated": _timestamp(),
-            "job_id": "",
-            "mode": mode,
-        },
-    )
-
-
-class _TabularStatusPersistenceError(RuntimeError):
-    """An atomic status replacement failed before or after the rename point."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        replacement_committed: bool,
-        recovery_path: Path | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.replacement_committed = replacement_committed
-        self.recovery_path = recovery_path
-
-
-def _write_tabular_status_atomic(*, run_root_path: Path, status: dict[str, Any]) -> None:
-    """Durably replace status.yaml without exposing truncated YAML."""
-
-    status_path = run_root_path / "status.yaml"
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=run_root_path,
-        prefix=".status.",
-        suffix=".tmp",
-    )
-    temporary_path = Path(temporary_name)
-    temporary_identity = os.fstat(descriptor)
-    replacement_committed = False
+    claim: ExecutionClaim | None = None,
+) -> LocalControls:
+    reservation = RunReservation(run_root_path, outputs=mode == "slurm", claim=claim)
     try:
-        try:
-            payload = dump_yaml(status).encode("utf-8")
-            view = memoryview(payload)
-            while view:
-                written = os.write(descriptor, view)
-                if written <= 0:
-                    raise OSError("Short status write")
-                view = view[written:]
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-        os.replace(temporary_path, status_path)
-        replacement_committed = True
-        directory_descriptor = os.open(run_root_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(directory_descriptor)
-        finally:
-            os.close(directory_descriptor)
-    except BaseException as exc:
-        try:
-            current = os.lstat(temporary_path)
-        except FileNotFoundError:
-            pass
-        except OSError as cleanup_error:
+        _publish_initial_run(reservation, manifest, "planned", mode, execute_script, slurm_script)
+        return LocalControls(run_root_path, reservation.directories, reservation.published)
+    except RunLifecycleError as exc:
+        if reservation.status_may_be_published:
             raise _TabularStatusPersistenceError(
-                "Atomic tabular status persistence failed and temporary cleanup state is "
-                f"uncertain at {temporary_path}.",
-                replacement_committed=replacement_committed,
-                recovery_path=temporary_path,
-            ) from cleanup_error
-        else:
-            if (current.st_dev, current.st_ino) == (temporary_identity.st_dev, temporary_identity.st_ino):
-                try:
-                    temporary_path.unlink()
-                except OSError as cleanup_error:
-                    raise _TabularStatusPersistenceError(
-                        "Atomic tabular status persistence failed and owned temporary cleanup "
-                        f"requires recovery at {temporary_path}.",
-                        replacement_committed=replacement_committed,
-                        recovery_path=temporary_path,
-                    ) from cleanup_error
-        state = status.get("state")
-        raise _TabularStatusPersistenceError(
-            f"Atomic persistence of tabular status {state!r} failed"
-            + (" after replacement; durability is uncertain." if replacement_committed else "."),
-            replacement_committed=replacement_committed,
-        ) from exc
+                f"Initial tabular status publication is uncertain. {exc}",
+                replacement_committed=True,
+            ) from exc
+        raise
+
+
+def _publish_initial_run(
+    reservation: RunReservation, manifest: dict, state: str, mode: str,
+    execute_script: bytes | None, slurm_script: bytes | None,
+) -> None:
+    status = {"run_id": manifest["run_id"], "state": state, "last_updated": _timestamp(), "job_id": "", "mode": mode}
+    try:
+        reservation.publish(
+            manifest=dump_yaml(manifest).encode(), status=dump_yaml(status).encode(),
+            execute_script=execute_script, slurm_script=slurm_script,
+        )
+    except KeyboardInterrupt as exc:
+        if mode == "local" and reservation.claim is not None:
+            # Local tabular execution reports interruption with its recovery paths.
+            raise
+        raise RunLifecycleError.for_reuse(reservation.root.name, "initial publication was interrupted") from exc
+
+
+def _write_tabular_status_atomic(
+    *, controls: LocalControls, claim: ExecutionClaim, status: dict[str, Any],
+    output: TabularOwnedStaging | None, check_evidence: Callable[[], None] | None,
+) -> None:
+    write_status_atomic(
+        run_root_path=controls.root, root_identity=controls.directories[controls.root], files=controls.files,
+        status=status, verify=lambda temporary: controls.verify(claim, output, temporary),
+        check_evidence=check_evidence,
+    )
 
 
 def _write_tabular_terminal_status(
     *,
-    run_root_path: Path,
-    run_id: str,
+    controls: LocalControls,
+    claim: ExecutionClaim,
     state: str,
-    mode: str,
+    output: TabularOwnedStaging | None = None,
+    check_evidence: Callable[[], None] | None = None,
+    transaction_manifest_sha256: str | None = None,
 ) -> None:
+    status = {
+        "run_id": controls.root.name,
+        "state": state,
+        "last_updated": _timestamp(),
+        "job_id": "",
+        "mode": "local",
+    }
+    if state == "succeeded":
+        if transaction_manifest_sha256 is None:
+            raise RunLifecycleError("A successful tabular run requires a verified transaction manifest.")
+        status["transaction_manifest_sha256"] = transaction_manifest_sha256
     _write_tabular_status_atomic(
-        run_root_path=run_root_path,
-        status={
-            "run_id": run_id,
-            "state": state,
-            "last_updated": _timestamp(),
-            "job_id": "",
-            "mode": mode,
-        },
+        controls=controls, claim=claim, status=status, output=output, check_evidence=check_evidence,
     )
 
 
@@ -14029,169 +13760,14 @@ def _transaction_json(
     return _transaction_json_bytes(data, label=relative_path)
 
 
-def _transaction_json_from_path(path: Path) -> dict[str, Any]:
-    return _transaction_json_bytes(
-        _stable_regular_file_bytes(path, label="Tabular transaction JSON"),
-        label=str(path),
-    )
-
-
 def _transaction_json_bytes(data: bytes, *, label: str) -> dict[str, Any]:
     try:
-        value = json.loads(
-            data.decode("utf-8"),
-            parse_constant=lambda constant: (_ for _ in ()).throw(ValueError(f"non-finite {constant}")),
-        )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        value = _validate_tabular_json_bytes(data)
+    except TabularOutputTransactionError as exc:
         raise TabularOutputTransactionError(f"Tabular output {label!r} is not strict JSON.") from exc
     if not isinstance(value, dict):
         raise TabularOutputTransactionError(f"Tabular output {label!r} must contain a JSON object.")
     return value
-
-
-def _transaction_tsv_rows(
-    staging: TabularOwnedStaging,
-    relative_path: str,
-    *,
-    expected_sha256: str | None = None,
-) -> tuple[list[str], list[dict[str, str]]]:
-    data = read_tabular_transaction_file(staging.path, relative_path)
-    if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
-        raise TabularOutputTransactionError(
-            f"Tabular output {relative_path!r} changed during cross-contract validation."
-        )
-    try:
-        reader = csv.DictReader(data.decode("utf-8").splitlines(), delimiter="\t")
-        if reader.fieldnames is None:
-            raise ValueError("missing header")
-        rows = [dict(row) for row in reader]
-    except (UnicodeDecodeError, csv.Error, ValueError) as exc:
-        raise TabularOutputTransactionError(f"Tabular output {relative_path!r} is not a valid TSV.") from exc
-    return list(reader.fieldnames), rows
-
-
-def _is_finite_json_number(value: Any) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
-
-
-def _is_nonnegative_json_integer(value: Any) -> bool:
-    return not isinstance(value, bool) and isinstance(value, int) and value >= 0
-
-
-def _validate_summary_statistic(value: Any) -> bool:
-    if not isinstance(value, dict) or set(value) != {"n", "mean", "std", "min", "max"}:
-        return False
-    if not _is_nonnegative_json_integer(value.get("n")):
-        return False
-    numeric = [value.get(name) for name in ("mean", "std", "min", "max")]
-    if value["n"] == 0:
-        return all(item is None for item in numeric)
-    return (
-        all(_is_finite_json_number(item) for item in numeric)
-        and float(value["std"]) >= 0.0
-        and float(value["min"]) <= float(value["mean"]) <= float(value["max"])
-    )
-
-
-def _validate_tabular_analysis_report_structure(
-    *,
-    report: dict[str, Any],
-    kind: str,
-    config: dict[str, Any],
-    source_reference: str,
-) -> None:
-    if report.get("table") != source_reference:
-        raise TabularOutputTransactionError(
-            "Tabular analysis output conflicts with its reviewed source table."
-        )
-    if kind == "correlation":
-        if (
-            set(report) != {"kind", "method", "x", "y", "n", "r", "table"}
-            or report.get("method") != (config.get("method") or "pearson")
-            or report.get("x") != config.get("x")
-            or report.get("y") != config.get("y")
-            or not _is_nonnegative_json_integer(report.get("n"))
-            or report["n"] < 2
-            or not _is_finite_json_number(report.get("r"))
-            or abs(float(report["r"])) > 1.0
-        ):
-            raise TabularOutputTransactionError("Correlation output has an invalid result contract.")
-        return
-    if kind == "summary_table":
-        columns = _analysis_list_value(config.get("columns"))
-        summaries = report.get("summaries")
-        if (
-            set(report) != {"kind", "columns", "summaries", "table"}
-            or report.get("columns") != columns
-            or not isinstance(summaries, dict)
-            or list(summaries) != columns
-            or not all(_validate_summary_statistic(summaries[column]) for column in columns)
-        ):
-            raise TabularOutputTransactionError("Summary-table output has an invalid result contract.")
-        return
-    if kind == "linear_model":
-        predictors = _analysis_list_value(config.get("predictors"))
-        coefficients = report.get("coefficients")
-        if (
-            set(report) != {"kind", "outcome", "predictors", "n", "coefficients", "table"}
-            or report.get("outcome") != config.get("outcome")
-            or report.get("predictors") != predictors
-            or not _is_nonnegative_json_integer(report.get("n"))
-            or report["n"] <= len(predictors)
-            or not isinstance(coefficients, dict)
-            or set(coefficients) != {"intercept", *predictors}
-            or not all(_is_finite_json_number(value) for value in coefficients.values())
-        ):
-            raise TabularOutputTransactionError("Linear-model output has an invalid result contract.")
-        return
-    if kind == "anova":
-        predictors = _analysis_list_value(config.get("predictors"))
-        group = config.get("group") or (predictors[0] if predictors else None)
-        groups = report.get("groups")
-        if (
-            set(report) != {
-                "kind", "outcome", "group", "n", "groups", "f", "df_between", "df_within", "table"
-            }
-            or report.get("outcome") != config.get("outcome")
-            or report.get("group") != group
-            or not _is_nonnegative_json_integer(report.get("n"))
-            or not isinstance(groups, dict)
-            or len(groups) < 2
-            or not all(isinstance(label, str) and label and _validate_summary_statistic(value) for label, value in groups.items())
-            or not _is_finite_json_number(report.get("f"))
-            or float(report["f"]) < 0.0
-            or not _is_nonnegative_json_integer(report.get("df_between"))
-            or not _is_nonnegative_json_integer(report.get("df_within"))
-        ):
-            raise TabularOutputTransactionError("ANOVA output has an invalid result contract.")
-        return
-    if kind == "mixed_effects":
-        predictors = _analysis_list_value(config.get("predictors"))
-        group = config.get("group")
-        expected_keys = {"kind", "outcome", "predictors", "engine", "n", "table"}
-        if group:
-            expected_keys |= {"group", "groups"}
-        if (
-            set(report) != expected_keys
-            or report.get("outcome") != config.get("outcome")
-            or report.get("predictors") != predictors
-            or report.get("engine") != "summary-only"
-            or not _is_nonnegative_json_integer(report.get("n"))
-            or (group and report.get("group") != group)
-            or (
-                group
-                and (
-                    not isinstance(report.get("groups"), dict)
-                    or not all(
-                        isinstance(label, str) and label and _validate_summary_statistic(value)
-                        for label, value in report["groups"].items()
-                    )
-                )
-            )
-        ):
-            raise TabularOutputTransactionError("Mixed-effects output has an invalid result contract.")
-        return
-    raise TabularOutputTransactionError(f"Unsupported tabular analysis output kind {kind!r}.")
 
 
 def _confirm_tabular_scientific_records(
@@ -14199,8 +13775,9 @@ def _confirm_tabular_scientific_records(
     staging: TabularOwnedStaging,
     specs: tuple[TabularOutputSpec, ...],
     expected: tuple[TabularOutputRecord, ...],
+    tsv_memo: _TsvParseMemo,
 ) -> tuple[TabularOutputRecord, ...]:
-    observed = validate_tabular_staged_outputs(staging, specs)
+    observed = validate_tabular_staged_outputs(staging, specs, _tsv_memo=tsv_memo)
     if observed != expected:
         raise TabularOutputTransactionError(
             "Staged tabular output bytes changed during cross-contract validation."
@@ -14211,14 +13788,16 @@ def _confirm_tabular_scientific_records(
 def _validate_tabular_scientific_contract(
     *,
     context: dict[str, Any],
+    tsv_memo: _TsvParseMemo,
     staging: TabularOwnedStaging,
     manifest: dict[str, Any],
     specs: tuple[TabularOutputSpec, ...],
 ) -> tuple[TabularOutputRecord, ...]:
-    """Validate cross-file scientific provenance without recomputing statistics."""
+    """Check scientific outputs against the reviewed inputs before publication."""
 
-    validated_records = validate_tabular_staged_outputs(staging, specs)
+    validated_records = validate_tabular_staged_outputs(staging, specs, _tsv_memo=tsv_memo)
     digests = {record.relative_path: record.sha256 for record in validated_records}
+    checked: dict[str, bytes] = {}
     for spec in specs:
         data = read_tabular_transaction_file(staging.path, spec.relative_path)
         if hashlib.sha256(data).hexdigest() != digests[spec.relative_path]:
@@ -14229,6 +13808,9 @@ def _validate_tabular_scientific_contract(
             raise TabularOutputTransactionError(
                 f"Tabular output {spec.relative_path!r} contains a temporary staging reference."
             )
+        if spec.relative_path in {"split.json", "prep.json", "features.tsv", "model.json", "evaluation.json"}:
+            checked[spec.relative_path] = data
+        del data
 
     workflow = manifest.get("workflow")
     if workflow == {"action": "analysis", "target": "tabular"}:
@@ -14250,16 +13832,25 @@ def _validate_tabular_scientific_contract(
         source_reference = config.get("input_table")
         if not isinstance(kind, str) or not isinstance(source_reference, str) or not source_reference:
             raise TabularOutputTransactionError("Tabular analysis provenance is incomplete.")
-        _validate_tabular_analysis_report_structure(
-            report=report,
-            kind=kind,
-            config=config,
-            source_reference=source_reference,
-        )
+        if config.get("kind") != kind:
+            raise TabularOutputTransactionError("Statistics kind differs from the reviewed settings.")
+        source_path = _resolve_reference_path(context["workspace_root"], source_reference)
+        source = _stable_regular_file_bytes(source_path, label="Tabular input table")
+        if hashlib.sha256(source).hexdigest() != manifest["source_digests"]["input_table_sha256"]:
+            raise TabularOutputTransactionError("The reviewed tabular input changed during verification.")
+        try:
+            from research_platform.analysis.statistics import validate_statistics_report
+
+            validate_statistics_report(source, config, report)
+        except ImportError as exc:
+            raise TabularOutputTransactionError("Install research-analysis to verify tabular statistics.") from exc
+        except (ValueError, ArithmeticError) as exc:
+            raise TabularOutputTransactionError(f"Statistics verification failed. {exc}") from exc
         return _confirm_tabular_scientific_records(
             staging=staging,
             specs=specs,
             expected=validated_records,
+            tsv_memo=tsv_memo,
         )
 
     predictor = manifest.get("predictor_contract")
@@ -14276,208 +13867,155 @@ def _validate_tabular_scientific_contract(
         raise TabularOutputTransactionError("Tabular predictor provenance is invalid.")
 
     if workflow == {"action": "evaluate", "target": "model"}:
-        evaluation = _transaction_json(
-            staging,
-            "evaluation.json",
-            expected_sha256=digests["evaluation.json"],
-        )
-        input_run = manifest.get("input_run")
-        if not isinstance(input_run, dict) or not isinstance(input_run.get("run_id"), str):
+        source = _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
+        if source is None:
             raise TabularOutputTransactionError("Evaluation input-run provenance is incomplete.")
-        source = _load_tabular_input_run(context, input_run["run_id"])
-        source_split = _transaction_json_from_path(Path(source["consumed"]["split_manifest"]["path"]))
-        test_rows = source_split.get("test_rows")
-        metrics = evaluation.get("metrics")
-        predictions = evaluation.get("predictions")
-        if evaluation.get("target_column") != target or evaluation.get("feature_columns") != features:
-            raise TabularOutputTransactionError("Evaluation output conflicts with the reviewed predictor contract.")
-        confusion = evaluation.get("confusion_matrix")
-        if (
-            evaluation.get("kind") != "logistic_regression_evaluation"
-            or not isinstance(test_rows, list)
-            or not isinstance(metrics, dict)
-            or metrics.get("test_count") != len(test_rows)
-            or not isinstance(predictions, list)
-            or len(predictions) != len(test_rows)
-            or evaluation.get("table_path") != str(source["consumed"]["features_table"]["path"])
-            or set(metrics) != {"accuracy", "log_loss", "precision", "recall", "test_count"}
-            or not all(
-                _is_finite_json_number(metrics.get(name))
-                for name in ("accuracy", "log_loss", "precision", "recall")
-            )
-            or not all(0.0 <= float(metrics[name]) <= 1.0 for name in ("accuracy", "precision", "recall"))
-            or float(metrics["log_loss"]) < 0.0
-            or not isinstance(confusion, dict)
-            or set(confusion) != {"tn", "fp", "fn", "tp"}
-            or not all(_is_nonnegative_json_integer(value) for value in confusion.values())
-            or sum(confusion.values()) != len(test_rows)
-        ):
-            raise TabularOutputTransactionError("Evaluation output conflicts with its source split or model contract.")
-        source_features_bytes = _stable_regular_file_bytes(
-            Path(source["consumed"]["features_table"]["path"]),
-            label="Evaluation source features",
-        )
+        consumed = source["consumed"]
+        inputs = {}
+        for name, record in consumed.items():
+            data = _stable_regular_file_bytes(record["path"], label=f"Evaluation input {name}")
+            if hashlib.sha256(data).hexdigest() != record["sha256"]:
+                raise TabularOutputTransactionError(f"Evaluation input {name} changed during verification.")
+            inputs[name] = data
         try:
-            source_reader = csv.DictReader(
-                source_features_bytes.decode("utf-8").splitlines(),
-                delimiter="\t",
+            from research_platform.analysis.prediction import validate_tabular_evaluation
+
+            validate_tabular_evaluation(
+                evaluation_bytes=checked["evaluation.json"],
+                split_settings=manifest["settings"]["preprocessing"],
+                model_bytes=inputs["model"],
+                split_bytes=inputs["split_manifest"],
+                features_bytes=inputs["features_table"],
+                table_path=consumed["features_table"]["path"],
+                target_column=target,
+                feature_columns=features,
             )
-            source_feature_rows = [dict(row) for row in source_reader]
-        except (UnicodeDecodeError, csv.Error) as exc:
-            raise TabularOutputTransactionError("Evaluation source features are malformed.") from exc
-        if any(
-            not isinstance(prediction, dict)
-            or set(prediction) != {"actual", "predicted", "probability", "row_number"}
-            or prediction.get("row_number") != index
-            or prediction.get("actual") not in {0, 1}
-            or prediction.get("predicted") not in {0, 1}
-            or not _is_finite_json_number(prediction.get("probability"))
-            or not 0.0 <= float(prediction["probability"]) <= 1.0
-            or test_rows[index] < 0
-            or test_rows[index] >= len(source_feature_rows)
-            or float(source_feature_rows[test_rows[index]][target]) != float(prediction["actual"])
-            for index, prediction in enumerate(predictions)
-        ):
-            raise TabularOutputTransactionError(
-                "Evaluation predictions conflict with source row identity or binary result structure."
-            )
+        except ImportError as exc:
+            raise TabularOutputTransactionError("Install research-analysis and research-ml to verify evaluation.") from exc
+        except (ValueError, RuntimeError) as exc:
+            raise TabularOutputTransactionError(f"Tabular evaluation verification failed. {exc}") from exc
         return _confirm_tabular_scientific_records(
             staging=staging,
             specs=specs,
             expected=validated_records,
+            tsv_memo=tsv_memo,
         )
 
-    split = _transaction_json(staging, "split.json", expected_sha256=digests["split.json"])
-    prep = _transaction_json(staging, "prep.json", expected_sha256=digests["prep.json"])
-    columns, feature_rows = _transaction_tsv_rows(
-        staging,
-        "features.tsv",
-        expected_sha256=digests["features.tsv"],
-    )
     source_reference = manifest.get("dataset", {}).get("feature_table")
     if not isinstance(source_reference, str) or not source_reference:
         raise TabularOutputTransactionError("The tabular source-table reference is incomplete.")
     source_path = _resolve_reference_path(context["workspace_root"], source_reference)
     source_bytes = _stable_regular_file_bytes(source_path, label="Tabular input table")
+    expected_source = manifest.get("source_digests", {}).get("input_table_sha256")
+    if expected_source is not None and hashlib.sha256(source_bytes).hexdigest() != expected_source:
+        raise TabularOutputTransactionError("The reviewed tabular input changed during cross-contract validation.")
     try:
-        source_reader = csv.reader(
-            source_bytes.decode("utf-8").splitlines(),
-            delimiter="," if source_path.suffix.casefold() == ".csv" else "\t",
+        from research_platform.analysis.prep import validate_tabular_preparation
+    except ImportError as exc:
+        raise TabularOutputTransactionError("Install research-analysis to verify tabular preparation.") from exc
+    settings = manifest.get("settings", {}).get("preprocessing", {})
+    try:
+        split, plan, prepared = validate_tabular_preparation(
+            source_bytes=source_bytes,
+            table_path=source_reference,
+            split_bytes=checked["split.json"],
+            plan_bytes=checked["prep.json"],
+            features_bytes=checked.pop("features.tsv"),
+            target_column=target,
+            feature_columns=features,
+            seed=settings.get("split_seed"),
+            test_fraction=settings.get("test_fraction"),
+            objective=settings.get("objective"),
+            unit_column=settings.get("unit_column"),
         )
-        source_columns = next(source_reader)
-        source_rows = [dict(zip(source_columns, row, strict=True)) for row in source_reader]
-    except (UnicodeDecodeError, csv.Error, StopIteration, ValueError) as exc:
-        raise TabularOutputTransactionError("The reviewed tabular input has no valid header.") from exc
-    expected_feature_columns = list(source_columns)
-    if "split_set" not in expected_feature_columns:
-        expected_feature_columns.append("split_set")
-    train_rows = split.get("train_rows")
-    test_rows = split.get("test_rows")
-    row_count = split.get("row_count")
-    preprocessing_settings = manifest.get("settings", {}).get("preprocessing", {})
-    if (
-        split.get("kind") != "tabular_split"
-        or split.get("table_path") != source_reference
-        or split.get("target_column") != target
-        or split.get("seed") != preprocessing_settings.get("split_seed")
-        or split.get("test_fraction") != preprocessing_settings.get("test_fraction")
-        or split.get("split_strategy") != "stratified_binary"
-        or isinstance(row_count, bool)
-        or not isinstance(row_count, int)
-        or row_count < 1
-        or not isinstance(train_rows, list)
-        or not isinstance(test_rows, list)
-        or any(isinstance(value, bool) or not isinstance(value, int) for value in train_rows + test_rows)
-        or set(train_rows) & set(test_rows)
-        or sorted(train_rows + test_rows) != list(range(row_count))
-    ):
-        raise TabularOutputTransactionError("Split output conflicts with its target or row-identity contract.")
-    if (
-        prep.get("kind") != "standardize_numeric"
-        or prep.get("table_path") != source_reference
-        or prep.get("target_column") != target
-        or prep.get("feature_columns") != features
-        or not isinstance(prep.get("statistics"), dict)
-        or set(prep["statistics"]) != set(features)
-        or len(prep["statistics"]) != len(features)
-        or any(
-            not isinstance(prep["statistics"].get(column), dict)
-            or set(prep["statistics"][column]) != {"mean", "std"}
-            or not _is_finite_json_number(prep["statistics"][column].get("mean"))
-            or not _is_finite_json_number(prep["statistics"][column].get("std"))
-            or float(prep["statistics"][column]["std"]) <= 0.0
-            for column in features
-        )
-    ):
-        raise TabularOutputTransactionError("Preprocessing output conflicts with the reviewed predictor contract.")
-    if (
-        len(feature_rows) != row_count
-        or len(source_rows) != row_count
-        or columns != expected_feature_columns
-        or target not in columns
-        or "split_set" not in columns
-    ):
-        raise TabularOutputTransactionError("Prepared feature output conflicts with the split row contract.")
-    if any(column not in columns for column in features):
-        raise TabularOutputTransactionError("Prepared feature output is missing a reviewed predictor.")
-    if any(
-        any(
-            not value.strip()
-            or not math.isfinite(float(value))
-            for column in features
-            for value in [row.get(column, "")]
-        )
-        for row in feature_rows
-    ):
-        raise TabularOutputTransactionError(
-            "Prepared feature output contains a blank, nonnumeric, or nonfinite reviewed predictor."
-        )
-    expected_membership = {index: "train" for index in train_rows} | {index: "test" for index in test_rows}
-    if any(row.get("split_set") != expected_membership[index] for index, row in enumerate(feature_rows)):
-        raise TabularOutputTransactionError("Prepared feature rows conflict with split membership.")
-    preserved_columns = [column for column in source_columns if column not in features]
-    if any(
-        any(feature_rows[index].get(column) != source_rows[index].get(column) for column in preserved_columns)
-        for index in range(row_count)
-    ):
-        raise TabularOutputTransactionError("Prepared feature output changed a row identity or non-predictor value.")
+    except ValueError as exc:
+        raise TabularOutputTransactionError(f"Tabular preparation verification failed. {exc}") from exc
 
+    del source_bytes
     if workflow == {"action": "train", "target": "model"}:
-        model = _transaction_json(
-            staging,
-            "model.json",
-            expected_sha256=digests["model.json"],
-        )
-        model_settings = manifest.get("settings", {}).get("model", {})
-        training_metrics = model.get("training_metrics")
-        if (
-            model.get("kind") != manifest.get("tool", {}).get("model")
-            or model.get("target_column") != target
-            or model.get("feature_columns") != features
-            or model.get("table_path") != "outputs/features.tsv"
-            or model.get("learning_rate") != model_settings.get("learning_rate", 0.2)
-            or model.get("iterations") != model_settings.get("iterations", 350)
-            or not _is_finite_json_number(model.get("intercept"))
-            or not isinstance(model.get("weights"), dict)
-            or set(model["weights"]) != set(features)
-            or len(model["weights"]) != len(features)
-            or not all(_is_finite_json_number(value) for value in model["weights"].values())
-            or not isinstance(training_metrics, dict)
-            or set(training_metrics) != {"accuracy"}
-            or not _is_finite_json_number(training_metrics.get("accuracy"))
-            or not 0.0 <= float(training_metrics["accuracy"]) <= 1.0
-        ):
-            raise TabularOutputTransactionError("Model output conflicts with its reviewed predictor or provenance contract.")
+        try:
+            from research_platform.analysis.prediction import validate_tabular_model
+
+            model_settings = manifest.get("settings", {}).get("model", {})
+            validate_tabular_model(
+                model_bytes=checked["model.json"],
+                rows=prepared,
+                split_manifest=split,
+                plan=plan,
+                target_column=target,
+                feature_columns=features,
+                table_path="outputs/features.tsv",
+                kind=manifest.get("tool", {}).get("model"),
+                learning_rate=model_settings.get("learning_rate", 0.2),
+                iterations=model_settings.get("iterations", 350),
+                positive_label=model_settings["positive_label"],
+            )
+        except ImportError as exc:
+            raise TabularOutputTransactionError("Install research-analysis and research-ml to verify training.") from exc
+        except (ValueError, RuntimeError) as exc:
+            raise TabularOutputTransactionError(f"Tabular model verification failed. {exc}") from exc
     return _confirm_tabular_scientific_records(
         staging=staging,
         specs=specs,
         expected=validated_records,
+        tsv_memo=tsv_memo,
     )
+
+
+def _launch_tabular_command(executable: str, *, script: bytes, cwd: Path, staging: Path) -> None:
+    expected = executable, "-s"
+    issued = list(expected)
+    output = str(staging)
+    env = {**os.environ, _TABULAR_OUTPUT_ROOT_VARIABLE: output}
+    try:
+        completed = subprocess.run(
+            issued, cwd=cwd, env=env, input=script, stdout=subprocess.DEVNULL, check=False,
+        )
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
+        raise TabularOutputTransactionError(f"Run launch failed: {exc}") from exc
+    code = getattr(completed, "returncode", None)
+    if not _matches_command(issued, expected) or not _matches_command(getattr(completed, "args", None), expected):
+        raise TabularOutputTransactionError("Tabular process arguments are missing or inconsistent.")
+    if type(env.get(_TABULAR_OUTPUT_ROOT_VARIABLE)) is not str or env[_TABULAR_OUTPUT_ROOT_VARIABLE] != output:
+        raise TabularOutputTransactionError("The tabular process output directory changed during execution.")
+    if type(code) is not int or not -255 <= code <= 255:
+        raise TabularOutputTransactionError("The tabular process did not return a valid integer exit status.")
+    if code:
+        raise TabularOutputTransactionError(f"Scientific command sequence exited nonzero ({code}).")
+
+
+def _check_local_tabular_inputs(
+    context: dict[str, Any], manifest: dict[str, Any], tsv_memo: _TsvParseMemo,
+) -> Callable[[], None]:
+    """Keep the checked input revisions through the following status sync or launch."""
+
+    def revisions() -> dict[Path, tuple[int, ...]]:
+        if manifest.get("input_run"):
+            run_id = manifest["input_run"]["run_id"]
+            root = run_path(context["paths"]["artifacts_root"], run_id)
+            return _training_revisions(context, run_id, root)
+        if "analysis" in manifest:
+            paths = [_resolve_reference_path(context["workspace_root"], manifest["analysis"]["config"]["input_table"])]
+        else:
+            paths = [Path(context["batch"]["path"]), Path(context["feature_table_path"])]
+        return {path: _tabular_file_revision(path.lstat()) for path in paths}
+
+    before = revisions()
+    _revalidate_tabular_source_inputs(context=context, manifest=manifest)
+    _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
+
+    def check() -> None:
+        if revisions() != before:
+            raise RunLifecycleError("Tabular inputs changed during local execution.")
+
+    check()
+    return check
 
 
 def _finalize_tabular_run(
     *,
     context: dict[str, Any],
+    tsv_memo: _TsvParseMemo,
     run_root_path: Path,
     manifest: dict[str, Any],
     execute_script: bytes,
@@ -14486,54 +14024,22 @@ def _finalize_tabular_run(
     mode: str,
     execute: bool,
     quiet: bool,
-    allow_existing_review: bool = False,
-    review_result: dict[str, Any] | None = None,
 ) -> int:
     run_id = str(manifest["run_id"])
     expected_workflow = dict(manifest["workflow"])
-    runs_root = run_root_path.parent
-    ensure_dir(runs_root)
     manifest["plan_identity"] = build_plan_identity(
         manifest,
         execute_script=execute_script,
         slurm_script=slurm_script,
     )
     requested_identity = dict(manifest["plan_identity"])
-    if review_result is not None:
-        review_result.update(
-            {
-                "plan_identity": requested_identity,
-                "workflow": expected_workflow,
-            }
-        )
     exists = path_entry_exists(run_root_path)
 
     if not execute:
-        if exists:
-            if allow_existing_review:
-                _inspect_tabular_reviewed_plan(
-                    context=context,
-                    run_id=run_id,
-                    requested_identity=requested_identity,
-                    expected_workflow=expected_workflow,
-                    allow_claim=False,
-                    allow_remote_material=True,
-                )
-                return 0
-            raise RunLifecycleError.for_reuse(run_id, "the run root already exists")
-        if path_entry_exists(claim_path(context["paths"]["artifacts_root"], run_id)):
-            raise RunLifecycleError.for_reuse(run_id, "an execution claim already exists")
-        try:
-            _write_new_tabular_run(
-                run_root_path=run_root_path,
-                manifest=manifest,
-                execute_script=execute_script,
-                slurm_script=slurm_script,
-                initial_state="planned",
-                mode=mode,
-            )
-        except FileExistsError as exc:
-            raise RunLifecycleError.for_reuse(run_id, "the run root was claimed concurrently") from exc
+        _write_new_tabular_run(
+            run_root_path=run_root_path, manifest=manifest, execute_script=execute_script,
+            slurm_script=slurm_script, mode=mode,
+        )
         if not quiet:
             print(json.dumps({"run_id": run_id, "manifest": str(run_root_path / "run-manifest.yaml"), "command": command}, indent=2))
         return 0
@@ -14554,154 +14060,58 @@ def _finalize_tabular_run(
     # Fail before claiming or creating a direct-execution run whenever current
     # configuration-owned inputs no longer match the reviewed request.
     _revalidate_tabular_source_inputs(context=context, manifest=manifest)
-    _revalidate_tabular_evaluation_input(context=context, manifest=manifest)
+    _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
     if exists:
-        _inspect_tabular_reviewed_plan(
-            context=context,
-            run_id=run_id,
-            requested_identity=requested_identity,
-            expected_workflow=expected_workflow,
-            allow_claim=False,
+        controls = LocalControls.read(
+            run_root_path, manifest_size=len(dump_yaml(manifest).encode()), script_size=len(execute_script),
         )
+        manifest = _tabular_control(controls.files["run-manifest.yaml"][1], run_id=run_id, label="run manifest")
+        _inspect_tabular_reviewed_plan(
+            context=context, run_id=run_id, manifest=manifest,
+            expected_workflow=expected_workflow, local=controls,
+        )
+        if manifest["plan_identity"] != requested_identity:
+            raise RunLifecycleError.for_reuse(run_id, "the requested configuration or reviewed command plan has changed")
 
+    final_root = run_root_path / TABULAR_FINAL_OUTPUT_DIRECTORY
     claim = acquire_execution_claim(context["paths"]["artifacts_root"], run_id)
     staging: TabularOwnedStaging | None = None
     running_persisted = False
     promotion_committed = False
-    reviewed_execute_script = execute_script
-    run_root_identity: tuple[int, int] | None = None
     try:
-        if exists:
-            try:
-                stored_manifest, _, run_root_path = _inspect_tabular_reviewed_plan(
-                    context=context,
-                    run_id=run_id,
-                    requested_identity=requested_identity,
-                    expected_workflow=expected_workflow,
-                    allow_claim=True,
-                )
-            except BaseException:
-                claim.release()
-                raise
-            manifest = stored_manifest
-        else:
-            if path_entry_exists(run_root_path):
-                claim.release()
-                raise RunLifecycleError.for_reuse(run_id, "the run root was claimed concurrently")
-            try:
-                _write_new_tabular_run(
-                    run_root_path=run_root_path,
-                    manifest=manifest,
-                    execute_script=execute_script,
-                    slurm_script=slurm_script,
-                    initial_state="planned",
-                    mode="local",
-                )
-            except FileExistsError as exc:
-                claim.release()
-                raise RunLifecycleError.for_reuse(run_id, "the run root was claimed concurrently") from exc
-
-        run_root_identity = _real_directory_identity(
-            run_root_path,
-            label="Tabular run root",
-        )
-        reviewed_execute_script = _stable_regular_file_bytes(
-            run_root_path / "execute.sh",
-            label="Reviewed tabular execution script",
-        )
-        try:
-            verified_identity = verify_plan_identity(
-                manifest,
-                execute_script=reviewed_execute_script,
+        if not exists:
+            controls = _write_new_tabular_run(
+                run_root_path=run_root_path, manifest=manifest, execute_script=execute_script,
+                slurm_script=slurm_script, mode="local", claim=claim,
             )
-        except (TypeError, ValueError) as exc:
-            raise RunLifecycleError.for_reuse(
-                run_id,
-                "the reviewed execution script changed after the execution claim was acquired",
-            ) from exc
-        if verified_identity != requested_identity:
-            raise RunLifecycleError.for_reuse(
-                run_id,
-                "the reviewed execution script changed after the execution claim was acquired",
-            )
-
-        # Close the claim/check race before announcing that computation began.
-        _revalidate_tabular_source_inputs(context=context, manifest=manifest)
-        _revalidate_tabular_evaluation_input(context=context, manifest=manifest)
-        _require_unchanged_real_directory(
-            run_root_path,
-            expected_identity=run_root_identity,
-            label="Tabular run root",
-        )
+        controls.verify(claim)
         preflight_tabular_transaction_root(run_root_path)
-        try:
-            _write_tabular_terminal_status(
-                run_root_path=run_root_path,
-                run_id=run_id,
-                state="running",
-                mode="local",
-            )
-        except _TabularStatusPersistenceError as exc:
-            if exc.replacement_committed or exc.recovery_path is not None:
-                print(
-                    json.dumps(
-                        {
-                            "error": "Running-status durability is uncertain; the execution claim is retained for recovery.",
-                            "run_id": run_id,
-                            "claim": str(claim.path),
-                            "recovery_path": str(exc.recovery_path or (run_root_path / "status.yaml")),
-                            "detail": str(exc),
-                        },
-                        indent=2,
-                    )
-                )
-                return 1
-            raise
+        check_inputs = _check_local_tabular_inputs(context, manifest, tsv_memo)
+        _write_tabular_terminal_status(
+            controls=controls, claim=claim, state="running", check_evidence=check_inputs,
+        )
         running_persisted = True
+        controls.verify(claim)
+        check_inputs()
         staging = create_tabular_staging(run_root_path)
 
         if shutil.which(command[0]) is None:
             raise TabularOutputTransactionError(f"{command[0]} not found on PATH")
-        execution_environment = dict(os.environ)
-        execution_environment[_TABULAR_OUTPUT_ROOT_VARIABLE] = str(staging.path)
-        _revalidate_tabular_source_inputs(context=context, manifest=manifest)
-        _revalidate_tabular_evaluation_input(context=context, manifest=manifest)
-        _require_unchanged_real_directory(
-            run_root_path,
-            expected_identity=run_root_identity,
-            label="Tabular run root",
+        _check_local_tabular_inputs(context, manifest, tsv_memo)
+        controls.verify(claim, staging)
+        _launch_tabular_command(
+            command[0], script=execute_script, cwd=context["workspace_root"], staging=staging.path,
         )
-        if _stable_regular_file_bytes(
-            run_root_path / "execute.sh",
-            label="Reviewed tabular execution script",
-        ) != reviewed_execute_script:
-            raise RunLifecycleError.for_reuse(
-                run_id,
-                "the reviewed execution script changed immediately before launch",
-            )
-        try:
-            completed = subprocess.run(
-                [command[0], "-s"],
-                cwd=context["workspace_root"],
-                env=execution_environment,
-                input=reviewed_execute_script,
-                check=False,
-            )
-        except OSError as exc:
-            raise TabularOutputTransactionError(f"Run launch failed: {exc}") from exc
-        if completed.returncode != 0:
-            raise TabularOutputTransactionError(
-                f"Scientific command sequence exited nonzero ({completed.returncode})."
-            )
 
         validated_records = _validate_tabular_scientific_contract(
             context=context,
+            tsv_memo=tsv_memo,
             staging=staging,
             manifest=manifest,
             specs=transaction_specs,
         )
         _revalidate_tabular_source_inputs(context=context, manifest=manifest)
-        _revalidate_tabular_evaluation_input(context=context, manifest=manifest)
+        _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
         plan_identity = manifest["plan_identity"]
         transaction_manifest = seal_tabular_staged_transaction(
             staging,
@@ -14712,46 +14122,52 @@ def _finalize_tabular_run(
             plan_identity_schema=str(plan_identity["schema_version"]),
             plan_identity_sha256=str(plan_identity["sha256"]),
             expected_records=validated_records,
+            _tsv_memo=tsv_memo,
         )
         _revalidate_tabular_source_inputs(context=context, manifest=manifest)
-        _revalidate_tabular_evaluation_input(context=context, manifest=manifest)
-        _require_unchanged_real_directory(
-            run_root_path,
-            expected_identity=run_root_identity,
-            label="Tabular run root",
-        )
-        validate_sealed_tabular_transaction(
+        _revalidate_tabular_evaluation_input(context=context, manifest=manifest, tsv_memo=tsv_memo)
+        controls.verify(claim, staging)
+        _, sealed_digest = validate_sealed_tabular_transaction(
             staging,
             outputs=transaction_specs,
             expected_manifest=transaction_manifest,
+            _tsv_memo=tsv_memo,
         )
-        _revalidate_tabular_source_inputs(context=context, manifest=manifest)
-        _revalidate_tabular_evaluation_input(context=context, manifest=manifest)
-        _require_unchanged_real_directory(
-            run_root_path,
-            expected_identity=run_root_identity,
-            label="Tabular run root",
-        )
-        promote_tabular_staging_no_replace(
-            staging,
-            run_root_path / TABULAR_FINAL_OUTPUT_DIRECTORY,
-        )
+        check_inputs = _check_local_tabular_inputs(context, manifest, tsv_memo)
+        controls.verify(claim, staging)
+        promote_tabular_staging_no_replace(staging, final_root)
         promotion_committed = True
+        promoted = TabularOwnedStaging(path=final_root, device=staging.device, inode=staging.inode)
         staging = None
+        controls.verify(claim, promoted)
+        evidence = [final_root, final_root / "transaction-manifest.json"]
+        evidence.extend(final_root / spec.relative_path for spec in transaction_specs)
+        revisions = [_tabular_file_revision(path.lstat()) for path in evidence]
+
+        def check_success() -> None:
+            check_inputs()
+            if [_tabular_file_revision(path.lstat()) for path in evidence] != revisions:
+                raise RunLifecycleError("Committed tabular outputs changed during status publication.")
+
+        _, promoted_digest = validate_sealed_tabular_transaction(
+            promoted,
+            outputs=transaction_specs,
+            expected_manifest=transaction_manifest,
+            _tsv_memo=tsv_memo,
+        )
+        if promoted_digest != sealed_digest:
+            raise TabularOutputTransactionError("The transaction manifest changed during promotion.")
         try:
             _write_tabular_terminal_status(
-                run_root_path=run_root_path,
-                run_id=run_id,
-                state="succeeded",
-                mode="local",
+                controls=controls, claim=claim, state="succeeded", output=promoted,
+                check_evidence=check_success, transaction_manifest_sha256=promoted_digest,
             )
+            controls.verify(claim, promoted)
+            check_success()
+        except KeyboardInterrupt:
+            raise
         except BaseException as exc:
-            status_detail = (
-                "status.yaml may already read 'succeeded', but its durability is uncertain"
-                if isinstance(exc, _TabularStatusPersistenceError) and exc.replacement_committed
-                else "the last confirmed durable state is 'running'"
-            )
-            recovery_paths = [str(run_root_path / TABULAR_FINAL_OUTPUT_DIRECTORY)]
+            recovery_paths = [str(final_root)]
             if isinstance(exc, _TabularStatusPersistenceError) and exc.recovery_path is not None:
                 recovery_paths.append(str(exc.recovery_path))
             print(
@@ -14759,19 +14175,19 @@ def _finalize_tabular_run(
                     {
                         "error": (
                             "Outputs were committed, but durable success-status persistence failed; "
-                            "the execution claim is retained for recovery."
+                            "preserve the run and any remaining claim for recovery."
                         ),
                         "run_id": run_id,
                         "claim": str(claim.path),
-                        "recovery_path": str(run_root_path / TABULAR_FINAL_OUTPUT_DIRECTORY),
+                        "recovery_path": str(final_root),
                         "recovery_paths": recovery_paths,
                         "detail": str(exc),
-                        "status_detail": status_detail,
+                        "status_detail": "Inspect status.yaml. Durability of the success record is uncertain.",
                     },
                     indent=2,
                 )
             )
-            return 1
+            return 130 if isinstance(exc.__cause__, KeyboardInterrupt) else 1
         try:
             claim.release()
         except RunLifecycleError as exc:
@@ -14787,44 +14203,35 @@ def _finalize_tabular_run(
                 )
             )
             return 1
-        if not quiet:
-            print(
-                json.dumps(
-                    {
-                        "run_id": run_id,
-                        "manifest": str(run_root_path / "run-manifest.yaml"),
-                        "transaction_manifest": str(
-                            run_root_path / TABULAR_FINAL_OUTPUT_DIRECTORY / "transaction-manifest.json"
-                        ),
-                        "return_code": 0,
-                    },
-                    indent=2,
-                )
-            )
-        return 0
     except KeyboardInterrupt as exc:
+        # A rename or claim removal can finish before its Python flag is set.
+        remaining: list[Path] = []
         status_error: str | None = None
         try:
-            if run_root_path.is_dir() and not run_root_path.is_symlink():
+            paths = [claim.path, final_root]
+            if staging is not None:
+                paths.append(staging.path)
+            remaining = [path for path in paths if path_entry_exists(path)]
+            if (
+                running_persisted
+                and not promotion_committed
+                and final_root not in remaining
+                and (staging is None or staging.path in remaining)
+            ):
                 _write_tabular_terminal_status(
-                    run_root_path=run_root_path,
-                    run_id=run_id,
-                    state="failed",
-                    mode="local",
+                    controls=controls, claim=claim, state="failed", output=staging,
                 )
+                controls.verify(claim, staging)
         except BaseException as write_error:
             status_error = str(write_error)
-        recovery_paths = [str(claim.path)]
-        if staging is not None:
-            recovery_paths.append(str(staging.path))
-        if promotion_committed:
-            recovery_paths.append(str(run_root_path / TABULAR_FINAL_OUTPUT_DIRECTORY))
+            if isinstance(write_error, _TabularStatusPersistenceError) and write_error.recovery_path is not None:
+                remaining.append(write_error.recovery_path)
         print(
             json.dumps(
                 {
-                    "error": "Run interrupted; the execution claim and recovery evidence are retained.",
+                    "error": "Run interrupted. Inspect status.yaml and preserve the listed recovery paths.",
                     "run_id": run_id,
-                    "recovery_paths": recovery_paths,
+                    "recovery_paths": [str(path) for path in remaining],
                     "status_error": status_error,
                     "detail": str(exc),
                 },
@@ -14851,7 +14258,7 @@ def _finalize_tabular_run(
             print(
                 json.dumps(
                     {
-                        "error": "Tabular output promotion is committed or uncertain; the claim is retained for recovery.",
+                        "error": "Tabular output promotion is committed or uncertain. Preserve the run and any claim for recovery.",
                         "run_id": run_id,
                         "claim": str(claim.path),
                         "recovery_path": str(recovery_path),
@@ -14860,7 +14267,7 @@ def _finalize_tabular_run(
                     indent=2,
                 )
             )
-            return 1
+            return 130 if isinstance(exc.__cause__, KeyboardInterrupt) else 1
 
         if (
             isinstance(exc, _TabularStatusPersistenceError)
@@ -14869,7 +14276,7 @@ def _finalize_tabular_run(
             print(
                 json.dumps(
                     {
-                        "error": "Tabular status replacement is committed or uncertain; the claim is retained for recovery.",
+                        "error": "Tabular status replacement is committed or uncertain. Preserve the run and any claim for recovery.",
                         "run_id": run_id,
                         "claim": str(claim.path),
                         "recovery_path": str(exc.recovery_path or (run_root_path / "status.yaml")),
@@ -14878,7 +14285,7 @@ def _finalize_tabular_run(
                     indent=2,
                 )
             )
-            return 1
+            return 130 if isinstance(exc.__cause__, KeyboardInterrupt) else 1
 
         if (
             isinstance(exc, TabularOutputTransactionError)
@@ -14899,6 +14306,9 @@ def _finalize_tabular_run(
             )
             return 1
 
+        if not running_persisted and isinstance(exc.__cause__, KeyboardInterrupt):
+            print(json.dumps({"error": str(exc), "run_id": run_id, "claim": str(claim.path)}))
+            return 130
         if not running_persisted:
             claim.release()
             if isinstance(exc, RunLifecycleError):
@@ -14927,26 +14337,25 @@ def _finalize_tabular_run(
                 )
                 return 1
         try:
-            _write_tabular_terminal_status(
-                run_root_path=run_root_path,
-                run_id=run_id,
-                state="failed",
-                mode="local",
-            )
+            _write_tabular_terminal_status(controls=controls, claim=claim, state="failed")
+            controls.verify(claim)
         except BaseException as status_error:
+            temporary = status_error.recovery_path if isinstance(status_error, _TabularStatusPersistenceError) else None
             print(
                 json.dumps(
                     {
                         "error": "Tabular execution failed and terminal-status persistence requires recovery.",
                         "run_id": run_id,
                         "claim": str(claim.path),
+                        "recovery_path": str(temporary or (run_root_path / "status.yaml")),
                         "detail": str(exc),
                         "status_error": str(status_error),
                     },
                     indent=2,
                 )
             )
-            return 1
+            interrupted = isinstance(status_error, KeyboardInterrupt) or isinstance(status_error.__cause__, KeyboardInterrupt)
+            return 130 if interrupted else 1
         try:
             claim.release()
         except RunLifecycleError as claim_error:
@@ -14966,21 +14375,44 @@ def _finalize_tabular_run(
         print(json.dumps({"error": str(exc), "run_id": run_id}, indent=2))
         return 1
 
+    if not quiet:
+        try:
+            print(
+                json.dumps(
+                    {
+                        "run_id": run_id,
+                        "manifest": str(run_root_path / "run-manifest.yaml"),
+                        "transaction_manifest": str(final_root / "transaction-manifest.json"),
+                        "outputs": {
+                            spec.logical_name: str(final_root / spec.relative_path) for spec in transaction_specs
+                        },
+                        "return_code": 0,
+                    },
+                    indent=2,
+                ),
+                flush=True,
+            )
+        except (OSError, ValueError, KeyboardInterrupt) as exc:
+            sys.stderr.write(f"Run {run_id!r} succeeded but its result could not be printed. Inspect {final_root}.\n")
+            return 130 if isinstance(exc, KeyboardInterrupt) else 1
+    return 0
+
 
 def _finalize_run(
     *,
     context: dict[str, Any],
-    run_root_path: Path,
+    reservation: RunReservation,
     manifest: dict[str, Any],
     command: list[str],
     mode: str,
     execute: bool,
-    log_dir: Path,
     manifest_path: Path,
     job_name: str,
     hpc_connection: dict[str, str] | None = None,
     quiet: bool = False,
+    review_result: dict | None = None,
 ) -> int:
+    run_root_path = reservation.root
     manifest, slurm_script_bytes = _complete_run_manifest(
         context=context,
         run_root_path=run_root_path,
@@ -14991,29 +14423,24 @@ def _finalize_run(
         hpc_connection=hpc_connection,
     )
     if slurm_script_bytes is not None:
-        script_path = run_root_path / "submit.sbatch"
-        script_path.write_bytes(slurm_script_bytes)
-    write_run_manifest(run_root_path, manifest)
-    write_status(run_root_path, {"run_id": manifest["run_id"], "state": "planned" if mode != "local" or not execute else "running", "last_updated": _timestamp(), "job_id": "", "mode": mode})
+        manifest["plan_identity"] = build_plan_identity(
+            manifest, execute_script=None, slurm_script=slurm_script_bytes,
+        )
+    state = "running" if mode == "local" and execute else "planned"
+    _publish_initial_run(reservation, manifest, state, mode, None, slurm_script_bytes)
+    if review_result is not None:
+        review_result.update(manifest)
 
     if mode == "local" and execute:
-        if shutil.which(command[0]) is None:
-            print(json.dumps({"error": f"{command[0]} not found on PATH", "command": command}, indent=2))
-            return 1
-        completed = subprocess.run(command, cwd=context["workspace_root"], check=False)
-        write_status(
-            run_root_path,
-            {
-                "run_id": manifest["run_id"],
-                "state": "succeeded" if completed.returncode == 0 else "failed",
-                "last_updated": _timestamp(),
-                "job_id": "",
-                "mode": mode,
-            },
-        )
-        if not quiet:
-            print(json.dumps({"run_id": manifest["run_id"], "manifest": str(manifest_path), "return_code": completed.returncode}, indent=2))
-        return completed.returncode
+        from .runtime_local import execute as execute_local_bids
+
+        code, error = execute_local_bids(reservation, context["workspace_root"], manifest["workflow"]["action"], command)
+        if error or not quiet:
+            report = {"run_id": manifest["run_id"], "manifest": str(manifest_path), "return_code": code}
+            if error:
+                report["error"] = error
+            print(json.dumps(report, indent=2))
+        return code
 
     if not quiet:
         print(json.dumps({"run_id": manifest["run_id"], "manifest": str(manifest_path), "command": command}, indent=2))
@@ -15025,83 +14452,106 @@ def _load_run(context: dict[str, Any], run_id: str) -> tuple[dict[str, Any], dic
     return read_run_manifest(run_root_path), read_status(run_root_path), run_root_path
 
 
-def _load_legacy_tabular_input_run(context: dict[str, Any], run_id: str) -> dict[str, Any]:
-    """Preserve the pre-transaction remote planning boundary for SLURM plans."""
+def _load_slurm_tabular_input_run(
+    context: dict[str, Any], run_id: str, *, connection: dict[str, str] | None, manifest: dict[str, Any],
+) -> dict[str, Any]:
+    """Check the local training plan only. No scheduler or remote output is consulted."""
 
-    run_root_path = run_path(context["paths"]["artifacts_root"], run_id)
     try:
-        manifest = read_run_manifest(run_root_path)
-    except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
-        raise RunLifecycleError(f"Input run {run_id!r} could not be loaded: {exc}") from exc
-    workflow = manifest.get("workflow")
-    if manifest.get("slice") != "tabular" or workflow != {"action": "train", "target": "model"}:
-        raise RunLifecycleError(f"Input run {run_id!r} must be a tabular train-model run.")
-    if manifest.get("project", {}).get("name") != context["project"]["name"]:
-        raise RunLifecycleError(f"Input run {run_id!r} belongs to a different project.")
-    if manifest.get("batch", {}).get("name") != context["batch"]["name"]:
-        raise RunLifecycleError(
-            f"Input run {run_id!r} does not match batch {context['batch']['name']!r}."
+        root = _inspect_tabular_reviewed_plan(
+            context=context, run_id=run_id, manifest=manifest,
+            expected_workflow={"action": "train", "target": "model"},
         )
-    outputs = manifest.get("outputs")
-    if not isinstance(outputs, dict):
-        raise RunLifecycleError(f"Input run {run_id!r} has no output plan.")
-    missing = [name for name in ("split_manifest", "features_table", "model") if not outputs.get(name)]
-    if missing:
-        raise RunLifecycleError(
-            f"Input run {run_id!r} is missing planned outputs: {', '.join(missing)}."
+        if not manifest.get("training_sha256"):
+            raise RunLifecycleError("Use an unsubmitted SLURM training plan with a training digest.")
+        # Rebuild from the current workspace and source bytes with the original scientific choices.
+        settings = manifest["settings"]
+        if not isinstance(settings["model"], dict) or not isinstance(settings["preprocessing"], dict):
+            raise RunLifecycleError("Invalid training settings.")
+        frozen = {
+            **context,
+            "models": {"default": settings["model"]},
+            "preprocessing": {**context["preprocessing"], **settings["preprocessing"]},
+        }
+        _, expected, script, slurm = _render_tabular_plan(
+            context=frozen, run_id=run_id, mode="slurm", input_run=None, connection=connection,
+            run_action="train", run_target="model", dry_run=manifest["execution"]["dry_run"],
         )
-    return {"run_id": run_id, "run_root": run_root_path, "manifest": manifest}
+        if build_plan_identity(expected, execute_script=script, slurm_script=slurm) != manifest["plan_identity"]:
+            raise RunLifecycleError(
+                "Check the source, batch, remote workspace, SSH target and transfer filters against the training plan."
+            )
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise RunLifecycleError(
+            f"Invalid SLURM training plan {run_id!r}. Regenerate it with a new run id. {exc}"
+        ) from exc
+    return {"run_id": run_id, "run_root": root, "manifest": manifest}
 
 
-def _load_tabular_input_run(context: dict[str, Any], run_id: str) -> dict[str, Any]:
-    run_root_path = run_path(context["paths"]["artifacts_root"], run_id)
+def _training_revisions(context: dict[str, Any], run_id: str, root: Path) -> dict[Path, tuple[int, ...]]:
+    _require_real_directory(root, run_id=run_id, label="input run root")
+    attempts.require_unused(root)
+    if path_entry_exists(claim_path(context["paths"]["artifacts_root"], run_id)):
+        raise RunLifecycleError.for_reuse(run_id, "the input run has an execution claim")
+    if tabular_staging_entries(root):
+        raise RunLifecycleError.for_reuse(run_id, "the input run has transaction recovery residue")
+    paths = [root, Path(context["batch"]["path"]), Path(context["feature_table_path"])]
+    revisions = {path: _tabular_file_revision(path.lstat()) for path in paths}
+    for path in root.iterdir():
+        info = path.lstat()
+        if path.name in {"run-manifest.yaml", "status.yaml", "execute.sh", "submit.sbatch"}:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RunLifecycleError.for_reuse(run_id, f"{path.name} must be a single-link regular file")
+        revisions[path] = _tabular_file_revision(info)
+        if path.name == TABULAR_FINAL_OUTPUT_DIRECTORY and stat.S_ISDIR(info.st_mode):
+            for output in path.iterdir():
+                revisions[output] = _tabular_file_revision(output.lstat())
+    return revisions
+
+
+@contextmanager
+def _stable_training_run(context: dict[str, Any], run_id: str, root: Path) -> Iterator[None]:
+    """Detect changes around receipt verification or SLURM reconstruction without rereading large inputs."""
+
     try:
-        _require_real_directory(run_root_path, run_id=run_id, label="input run root")
-        run_root_identity = _real_directory_identity(
-            run_root_path,
-            label="Input training run root",
-        )
-        if path_entry_exists(claim_path(context["paths"]["artifacts_root"], run_id)):
-            raise RunLifecycleError.for_reuse(run_id, "the input run has an execution claim")
-        if tabular_staging_entries(run_root_path):
-            raise RunLifecycleError.for_reuse(run_id, "the input run has transaction recovery residue")
+        before = _training_revisions(context, run_id, root)
+        yield
+        if _training_revisions(context, run_id, root) != before:
+            raise RunLifecycleError.for_reuse(run_id, "the input training run or its sources changed during verification")
+    except RunLifecycleError:
+        raise
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise RunLifecycleError.for_reuse(run_id, f"the input training transaction is invalid: {exc}") from exc
+
+
+def _load_tabular_input_run(
+    context: dict[str, Any], run_id: str, *, tsv_memo: _TsvParseMemo,
+    allow_slurm_plan: bool = False, connection: dict[str, str] | None = None,
+    check_until: ExitStack | None = None,
+) -> dict[str, Any]:
+    run_root_path = run_path(context["paths"]["artifacts_root"], run_id)
+    # Planning keeps the same guard through rendering. Revalidation checks immediately on return.
+    with ExitStack() as reading:
+        guard = check_until if check_until is not None else reading
+        guard.enter_context(_stable_training_run(context, run_id, run_root_path))
         manifest_bytes = _require_real_file(
             run_root_path / "run-manifest.yaml",
             run_id=run_id,
             label="input run manifest",
         )
-        status_bytes = _require_real_file(
-            run_root_path / "status.yaml",
-            run_id=run_id,
-            label="input run status",
-        )
-        execute_bytes = _require_real_file(
-            run_root_path / "execute.sh",
-            run_id=run_id,
-            label="input reviewed execution script",
-        )
-        try:
-            manifest = parse_yaml(manifest_bytes.decode("utf-8"), resolve_env=False)
-            status = parse_yaml(status_bytes.decode("utf-8"), resolve_env=False)
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise RunLifecycleError.for_reuse(run_id, "the input control files are malformed") from exc
-        if not isinstance(manifest, dict) or not isinstance(status, dict):
-            raise RunLifecycleError.for_reuse(run_id, "the input control files are not mappings")
-        if manifest.get("run_id") != run_id or status.get("run_id") != run_id:
-            raise RunLifecycleError.for_reuse(run_id, "the input control files identify another run")
-        required_status_keys = {"run_id", "state", "last_updated", "job_id", "mode"}
-        if not required_status_keys.issubset(status) or not all(
-            isinstance(status.get(key), str) for key in required_status_keys
-        ):
-            raise RunLifecycleError.for_reuse(run_id, "the input run status is incomplete")
-        workflow = manifest.get("workflow")
-        if manifest.get("slice") != "tabular" or workflow != {"action": "train", "target": "model"}:
-            raise RunLifecycleError.for_reuse(run_id, "the input is not a local tabular train-model run")
-        if status.get("state") != "succeeded" or status.get("mode") != "local":
-            raise RunLifecycleError.for_reuse(run_id, "the input training transaction is not locally succeeded")
+        manifest = _tabular_control(manifest_bytes, run_id=run_id, label="input run manifest")
         execution = manifest.get("execution")
-        if not isinstance(execution, dict) or execution.get("mode") not in {"plan", "local"}:
-            raise RunLifecycleError.for_reuse(run_id, "the input training plan is remote or malformed")
+        if allow_slurm_plan and isinstance(execution, dict) and execution.get("mode") == "slurm":
+            return _load_slurm_tabular_input_run(context, run_id, connection=connection, manifest=manifest)
+        status_bytes = _require_real_file(run_root_path / "status.yaml", run_id=run_id, label="input run status")
+        status = _checked_tabular_status(status_bytes, run_id=run_id, manifest=manifest, state="succeeded")
+        execute_bytes = _require_real_file(
+            run_root_path / "execute.sh", run_id=run_id, label="input reviewed execution script",
+        )
+        if manifest.get("slice") != "tabular" or manifest.get("workflow") != {"action": "train", "target": "model"}:
+            raise RunLifecycleError.for_reuse(run_id, "the input is not a local tabular train-model run")
+        if not isinstance(manifest.get("project"), dict) or not isinstance(manifest.get("batch"), dict):
+            raise RunLifecycleError.for_reuse(run_id, "the input project and batch must be mappings")
         if manifest.get("project", {}).get("name") != context["project"]["name"]:
             raise RunLifecycleError.for_reuse(run_id, "the input run belongs to a different project")
         expected_project_root = to_workspace_relative(
@@ -15158,20 +14608,13 @@ def _load_tabular_input_run(context: dict[str, Any], run_id: str) -> dict[str, A
             expected_workflow_action="train",
             expected_workflow_target="model",
             expected_plan_identity=compact_plan_identity,
+            _tsv_memo=tsv_memo,
         )
-        _require_unchanged_real_directory(
-            run_root_path,
-            expected_identity=run_root_identity,
-            label="Input training run root",
-        )
-        if path_entry_exists(claim_path(context["paths"]["artifacts_root"], run_id)):
-            raise RunLifecycleError.for_reuse(run_id, "the input run acquired an execution claim during validation")
-        if tabular_staging_entries(run_root_path):
-            raise RunLifecycleError.for_reuse(run_id, "the input run acquired transaction recovery residue during validation")
-    except (FileNotFoundError, OSError, ValueError, RuntimeError, TabularOutputTransactionError) as exc:
-        if isinstance(exc, RunLifecycleError):
-            raise
-        raise RunLifecycleError.for_reuse(run_id, f"the input training transaction is invalid: {exc}") from exc
+        if status.get("transaction_manifest_sha256") != transaction_digest:
+            raise RunLifecycleError(
+                f"The status of training run {run_id!r} has no matching transaction manifest digest. "
+                "Preserve the run and train again with a new run id."
+            )
 
     records_by_name = {record.logical_name: record for record in records}
     consumed: dict[str, dict[str, Any]] = {}
@@ -15194,71 +14637,26 @@ def _load_tabular_input_run(context: dict[str, Any], run_id: str) -> dict[str, A
     }
 
 
-def _stable_regular_file_bytes(path: Path, *, label: str) -> bytes:
-    """Read one regular nonsymlink file while detecting in-read replacement."""
-
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise RunLifecycleError(f"{label} could not be opened safely: {path}") from exc
-    try:
-        before = os.fstat(descriptor)
-        import stat
-
-        if not stat.S_ISREG(before.st_mode):
-            raise RunLifecycleError(f"{label} is not a regular file: {path}")
-        chunks: list[bytes] = []
-        while True:
-            chunk = os.read(descriptor, 1024 * 1024)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        after = os.fstat(descriptor)
-        if (
-            before.st_dev,
-            before.st_ino,
-            before.st_size,
-            before.st_mtime_ns,
-            before.st_ctime_ns,
-        ) != (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
-            after.st_ctime_ns,
-        ):
-            raise RunLifecycleError(f"{label} changed while it was hashed: {path}")
-        current = os.lstat(path)
-        if stat.S_ISLNK(current.st_mode) or (current.st_dev, current.st_ino) != (after.st_dev, after.st_ino):
-            raise RunLifecycleError(f"{label} changed filesystem identity while it was hashed: {path}")
-        return b"".join(chunks)
-    finally:
-        os.close(descriptor)
-
-
 def _stable_regular_file_sha256(path: Path, *, label: str) -> str:
     return hashlib.sha256(_stable_regular_file_bytes(path, label=label)).hexdigest()
 
 
-def _revalidate_tabular_evaluation_input(*, context: dict[str, Any], manifest: dict[str, Any]) -> None:
+def _revalidate_tabular_evaluation_input(
+    *, context: dict[str, Any], manifest: dict[str, Any], tsv_memo: _TsvParseMemo,
+) -> dict[str, Any] | None:
     if manifest.get("workflow") != {"action": "evaluate", "target": "model"}:
         return
     stored = manifest.get("input_run")
     if not isinstance(stored, dict) or not isinstance(stored.get("run_id"), str):
         raise RunLifecycleError("The evaluation plan has no complete input-run attestation.")
-    current = _load_tabular_input_run(context, stored["run_id"])
+    current = _load_tabular_input_run(context, stored["run_id"], tsv_memo=tsv_memo)
     predictor = _tabular_input_predictor_contract(run_id=current["run_id"], manifest=current["manifest"])
     expected = _tabular_evaluation_input_block(input_run=current, predictor_contract=predictor)
     if stored != expected:
         raise RunLifecycleError(
             "The successful training transaction changed after evaluation planning; choose a new evaluation run id."
         )
+    return current
 
 
 def _revalidate_tabular_source_inputs(*, context: dict[str, Any], manifest: dict[str, Any]) -> None:
@@ -15309,71 +14707,6 @@ def _run_resource_workload_key(action: str, target: str) -> str:
     return mapping[(action, target)]
 
 
-def _snakemake_resource_args(*, rule_name: str, resources: dict[str, Any], slurm_time: Any = None) -> list[str]:
-    mem_mb = int(resources["ram_gb"]) * 1024
-    threads = int(resources.get("threads", resources["cpus"]))
-    cpus_per_task = int(resources["cpus"])
-    resource_args = [
-        "--set-threads",
-        f"{rule_name}={threads}",
-        "--set-resources",
-        f"{rule_name}:mem_mb={mem_mb}",
-        f"{rule_name}:cpus_per_task={cpus_per_task}",
-    ]
-    runtime_value = _slurm_time_to_snakemake_runtime(slurm_time)
-    if runtime_value is not None:
-        resource_args.append(f"{rule_name}:runtime={runtime_value}")
-    return resource_args
-
-
-def _snakemake_core_args(*, resources: dict[str, Any]) -> list[str]:
-    threads = int(resources.get("threads", resources["cpus"]))
-    n_jobs = int(resources.get("n_jobs", 1))
-    return ["--cores", str(max(1, threads * n_jobs))]
-
-
-def _slurm_time_to_snakemake_runtime(value: Any) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-
-    days = 0
-    time_text = text
-    if "-" in time_text:
-        day_text, time_text = time_text.split("-", 1)
-        if not re.fullmatch(r"\d+", day_text):
-            return None
-        days = int(day_text)
-
-    hours = 0
-    minutes = 0
-    seconds = 0
-    parts = time_text.split(":")
-    if len(parts) == 3 and all(re.fullmatch(r"\d+", part) for part in parts):
-        hours, minutes, seconds = (int(part) for part in parts)
-    elif len(parts) == 2 and all(re.fullmatch(r"\d+", part) for part in parts):
-        hours, minutes = (int(part) for part in parts)
-    elif len(parts) == 1 and re.fullmatch(r"\d+", parts[0]):
-        minutes = int(parts[0])
-    else:
-        return None
-
-    duration_parts: list[str] = []
-    if days:
-        duration_parts.append(f"{days}d")
-    if hours:
-        duration_parts.append(f"{hours}h")
-    if minutes:
-        duration_parts.append(f"{minutes}m")
-    if seconds:
-        duration_parts.append(f"{seconds}s")
-    if not duration_parts:
-        duration_parts.append("1m")
-    return "".join(duration_parts)
-
-
 def _resolve_reference_path(workspace_root: Path, value: str) -> Path:
     candidate = Path(value)
     if candidate.is_absolute():
@@ -15381,55 +14714,84 @@ def _resolve_reference_path(workspace_root: Path, value: str) -> Path:
     return (workspace_root / candidate).resolve()
 
 
-def _resolve_bids_selection(args: argparse.Namespace, context: dict[str, Any]) -> dict[str, str | None]:
-    return {
-        "task_id": _first_nonempty(
-            getattr(args, "task_id", None),
-            context["preprocessing"].get("task_id"),
-            context["preprocessing"].get("task"),
-            context["preprocessing"].get("task_label"),
-            context["dataset"].get("task_id"),
-            context["dataset"].get("task"),
-            context["dataset"].get("task_label"),
-        ),
-        "run_id": _first_nonempty(
-            getattr(args, "row_run_id", None),
-            context["preprocessing"].get("run_id"),
-            context["dataset"].get("run_id"),
-        ),
-        "session_id": _first_nonempty(
-            context["preprocessing"].get("session_id"),
-            context["dataset"].get("session_id"),
-        ),
-        "subject_id": _first_nonempty(
-            context["preprocessing"].get("subject_id"),
-            context["dataset"].get("subject_id"),
-        ),
-    }
+def _resolve_bids_selection(overrides: dict[str, object], context: dict[str, Any]) -> dict[str, object]:
+    return bids_batches.preprocessing_selection(
+        overrides, context.get("preprocessing", {}), context.get("dataset", {})
+    )
 
 
-def _resolve_analysis_selection(args: argparse.Namespace, context: dict[str, Any]) -> dict[str, str | None]:
-    return {
-        "task_id": _first_nonempty(
-            getattr(args, "task_id", None),
-            context["analysis_stage"].get("task_id"),
-            context["dataset"].get("task_id"),
-            context["dataset"].get("task"),
-        ),
-        "run_id": _first_nonempty(
-            getattr(args, "row_run_id", None),
-            context["analysis_stage"].get("run_id"),
-            context["dataset"].get("run_id"),
-        ),
-        "session_id": _first_nonempty(
-            context["analysis_stage"].get("session_id"),
-            context["dataset"].get("session_id"),
-        ),
-        "subject_id": _first_nonempty(
-            context["analysis_stage"].get("subject_id"),
-            context["dataset"].get("subject_id"),
-        ),
-    }
+def _select_preprocessing_rows(
+    context: dict[str, Any], rows: list[dict[str, str]], selectors: dict[str, object]
+) -> list[dict[str, str]]:
+    if selectors:
+        _check_preprocessing_scope(context, None, selectors)
+    fields = getattr(context["tool_adapter"], "fill_blank_batch_fields", ())
+    return bids_batches.select_preprocessing_rows(
+        rows, selectors, fill_fields=fields if isinstance(fields, tuple) else (),
+    )
+
+
+def _check_preprocessing_scope(context: dict, rows: list[dict] | None, selectors: dict) -> str | None:
+    config = context.get("preprocessing", {})
+    return bids_run.check_scope(context["tool_adapter"], rows, selectors, {
+        "options": config.get("tool_options", {}), "output": config.get("output", {}),
+    })
+
+
+def _discover_preprocessing_rows(context: dict[str, Any], selectors: dict[str, object]) -> list[dict[str, str]]:
+    adapter = context["tool_adapter"]
+    root = str(context["input_derivative_root"])
+    try:
+        if callable(getattr(type(adapter), "discover_selected_rows", None)):
+            rows = adapter.discover_selected_rows(
+                derivative_root=root, selectors=selectors,
+                tool_options=context.get("preprocessing", {}).get("tool_options") or {},
+            )
+        else:
+            rows = adapter.discover_batch_rows(
+                derivative_root=root, selectors=_single_value_bids_selectors(selectors),
+            )
+    except ValueError as exc:
+        raise bids_batches.BatchError(str(exc)) from exc
+    selected = _select_preprocessing_rows(context, rows, selectors)
+    _check_preprocessing_scope(context, selected, selectors)
+    return selected
+
+
+def _read_analysis_table(
+    path: Path, *, expected_rows: list[dict[str, str]] | None = None
+) -> manifests.ManifestTable:
+    try:
+        table = bids_batches.read_table(path, strict=True)
+    except (ValueError, OSError) as exc:
+        raise SystemExit(f"Invalid analysis batch {path}: {exc}") from exc
+    if expected_rows is not None:
+        columns = tuple(dict.fromkeys((*bids_batches.COLUMNS, *expected_rows[0])))
+        if table.columns != columns or list(table.rows) != expected_rows:
+            raise SystemExit(f"Analysis batch changed while planning: {path}. Review the rows and replan.")
+    return table
+
+
+def _resolve_analysis_selection(
+    overrides: dict[str, object], context: dict[str, Any]
+) -> dict[str, object]:
+    return bids_batches.analysis_selection(overrides, context.get("analysis_stage", {}), context.get("dataset", {}))
+
+
+def _discover_analysis_rows(
+    context: dict[str, Any], selectors: dict[str, object]
+) -> list[dict[str, str]]:
+    try:
+        rows = context["tool_adapter"].discover_batch_rows(
+            derivative_root=str(context["input_derivative_root"]),
+            selectors=_single_value_bids_selectors(selectors),
+            context=context | {"analysis_selectors": selectors},
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    if not rows:
+        raise SystemExit(f"No matching derivative-backed rows were discovered for {selectors}. Check the input patterns.")
+    return _filter_bids_rows(rows, selectors)
 
 
 def _bids_selector_values(args: argparse.Namespace) -> dict[str, object]:
@@ -15441,51 +14803,47 @@ def _bids_selector_values(args: argparse.Namespace) -> dict[str, object]:
     }
 
 
-def _discover_bids_batch_for_submit(args: argparse.Namespace, *, context: dict[str, Any]) -> dict[str, Any]:
-    rows = context["tool_adapter"].discover_batch_rows(
-        derivative_root=str(context["input_derivative_root"]),
-        selectors=_resolve_bids_selection(args, context),
-    )
-    rows = _filter_bids_rows(rows, _bids_run_batch_filters(args))
+def _discover_bids_batch_for_submit(
+    context: dict[str, Any], selectors: dict[str, object]
+) -> tuple[dict[str, Any], manifests.ManifestTable]:
+    rows = _discover_preprocessing_rows(context, selectors)
     if not rows:
         raise SystemExit(json.dumps({"error": "No matching BIDS rows were discovered."}, indent=2))
 
     batch_name = context["batch"]["name"]
     batch_path = Path(context["batch"]["path"])
-    _write_batch_manifest(batch_path, rows)
+    expected_batch = bids_batches.publish(batch_path, rows, discovery=True)
     return {
         "batch_name": batch_name,
         "batch_path": to_workspace_relative(batch_path, context["workspace_root"]),
         "row_count": len(rows),
-    }
+    }, expected_batch
 
 
-def _discover_analysis_bids_batch_for_submit(args: argparse.Namespace, *, context: dict[str, Any]) -> dict[str, Any]:
-    rows = context["tool_adapter"].discover_batch_rows(
-        derivative_root=str(context["input_derivative_root"]),
-        selectors=_resolve_analysis_selection(args, context),
-        context=context,
-    )
-    rows = _filter_bids_rows(rows, _bids_run_batch_filters(args))
-    if not rows:
-        raise SystemExit(json.dumps({"error": "No matching derivative-backed rows were discovered."}, indent=2))
-
+def _discover_analysis_bids_batch_for_submit(
+    args: argparse.Namespace, *, context: dict[str, Any]
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    selectors = _resolve_analysis_selection(_bids_run_batch_filters(args), context)
+    rows = _discover_analysis_rows(context, selectors)
     batch_name = context["batch"]["name"]
     batch_path = Path(context["batch"]["path"])
-    _write_batch_manifest(batch_path, rows)
+    bids_batches.publish(batch_path, rows, discovery=True)
     return {
         "batch_name": batch_name,
         "batch_path": to_workspace_relative(batch_path, context["workspace_root"]),
         "row_count": len(rows),
-    }
+    }, rows
 
 
 def _manifest_hpc_connection_hint(args: argparse.Namespace) -> dict[str, str] | None:
-    return build_manifest_hpc_connection_hint(
-        profile_name=getattr(args, "profile", None),
-        role=getattr(args, "role", None),
-        config_path=getattr(args, "config", None),
+    role = getattr(args, "role", None)
+    config = getattr(args, "config", None)
+    connection = build_manifest_hpc_connection_hint(
+        profile_name=getattr(args, "profile", None), role=role, config_path=config,
     )
+    if connection is None and (role is not None or config is not None):
+        raise RunLifecycleError("--role and --config require --profile or a configured SSH profile.")
+    return connection
 
 
 def _validate_project_init_name(value: str) -> str:
@@ -15537,8 +14895,18 @@ def _validate_remote_posix_root(value: str | None, *, label: str) -> str | None:
     return str(path)
 
 
+def _bids_command_options(project: str) -> tuple[str, str]:
+    separator = "=" if project.startswith("-") else " "
+    try:
+        run_id = validate_run_id(f"{project}-submit")
+    except RunLifecycleError:
+        run_id = "example-submit"
+    return f"--project{separator}{shlex.quote(project)}", shlex.quote(run_id)
+
+
 def _render_project_init_summary(payload: dict[str, Any]) -> list[str]:
     project_name = str(payload["project_name"])
+    project, run_id = _bids_command_options(project_name)
     created_files = [str(path) for path in payload["created_files"]]
     lines = [
         f"Initialized BIDS preprocessing project: {project_name}",
@@ -15552,12 +14920,14 @@ def _render_project_init_summary(payload: dict[str, Any]) -> list[str]:
         [
             "",
             "Next commands",
-            f"- rp config validate --project {project_name}",
-            f"- rp hpc sync data --project {project_name} --profile <profile>",
-            f"- rp run submit preprocess bids --project {project_name} --discover --run-id {project_name}-submit",
+            "- Choose a unique run ID and use it for the plan and execution.",
+            f"- rp config validate {project}",
+            "- Replace example-profile with the same SSH profile in every command.",
+            f"- rp hpc sync data {project} --profile example-profile",
+            f"- rp run submit preprocess bids {project} --profile example-profile --discover --run-id {run_id}",
             "- Review the rendered sync and submission plans before authorizing remote changes.",
-            f"- rp hpc sync data --project {project_name} --profile <profile> --execute",
-            f"- rp run submit preprocess bids --project {project_name} --discover --run-id {project_name}-submit --execute",
+            f"- rp hpc sync data {project} --profile example-profile --execute",
+            f"- rp run submit preprocess bids {project} --profile example-profile --run-id {run_id} --execute",
         ]
     )
     return lines
@@ -15565,6 +14935,7 @@ def _render_project_init_summary(payload: dict[str, Any]) -> list[str]:
 
 def _render_analysis_project_init_summary(payload: dict[str, Any]) -> list[str]:
     project_name = str(payload["project_name"])
+    project, run_id = _bids_command_options(project_name)
     created_files = [str(path) for path in payload["created_files"]]
     lines = [
         f"Initialized BIDS analysis project: {project_name}",
@@ -15575,19 +14946,26 @@ def _render_analysis_project_init_summary(payload: dict[str, Any]) -> list[str]:
         lines.append(f"Template: {payload['template']}")
     if payload.get("template_reason") is not None:
         lines.append(f"Template reason: {payload['template_reason']}")
+    command = "rp"
     if payload.get("hpc_target") is not None:
-        lines.append(f"HPC target: {payload['hpc_target']}")
+        command = f"RESEARCH_HPC_TARGET={shlex.quote(payload['hpc_target'])} rp"
+        lines.extend([
+            "Setup used the requested target's defaults. Select the site again for later commands.",
+            "Each example sets RESEARCH_HPC_TARGET for that command only.",
+            "Check the SSH profile and remote paths before planning or submitting.",
+        ])
     lines.extend(["", "Created files"])
     lines.extend(f"- {to_workspace_relative(path, workspace_root())}" for path in created_files)
     lines.extend(
         [
             "",
             "Next commands",
-            f"- rp config validate --project {project_name}",
-            f"- rp batch discover analysis bids --project {project_name} --stage first_level",
-            f"- rp run submit analysis bids --project {project_name} --stage first_level --discover --run-id {project_name}-submit",
+            "- Choose a unique run ID and use it for the plan and execution.",
+            f"- {command} config validate {project}",
+            f"- {command} batch discover analysis bids {project} --stage first_level",
+            f"- {command} run submit analysis bids {project} --stage first_level --discover --run-id {run_id}",
             "- Review the rendered submission plan before authorizing remote changes.",
-            f"- rp run submit analysis bids --project {project_name} --stage first_level --discover --run-id {project_name}-submit --execute",
+            f"- {command} run submit analysis bids {project} --stage first_level --run-id {run_id} --execute",
         ]
     )
     return lines
@@ -15619,6 +14997,8 @@ def _render_tabular_model_project_init_summary(payload: dict[str, Any]) -> list[
             "Next commands",
             f"- rp config validate --project {project_name}",
             f"- edit project/{project_name}/manifests/batches/{payload['default_batch']}.tsv",
+            f"- set objective and unit_column in project/{project_name}/config/preprocessing.yaml",
+            f"- set ordered predictors in models.default.feature_columns in project/{project_name}/config/models.yaml",
             f"- rp run plan preprocess tabular --project {project_name} --run-id {project_name}-preprocess",
         ]
     )
@@ -15630,97 +15010,25 @@ def _write_tabular_batch_manifest_template(path: Path) -> None:
     path.write_text("feature_table\ttarget_column\n", encoding="utf-8")
 
 
-def _render_bids_submit_summary(
-    *,
-    context: dict[str, Any],
-    run_id: str,
-    stage_execution: dict[str, Any],
-    submit_execution: dict[str, Any],
-    discovery_report: dict[str, Any] | None,
-) -> list[str]:
-    stage_result = "staged" if stage_execution.get("ok") else "stage-failed"
-    submit_result = "submitted" if submit_execution.get("ok") else "submit-failed"
-    lines = [
-        "BIDS submit summary",
-        f"Project: {context['project']['name']}",
-        f"Tool: {context['preprocessing']['tool']}",
-        f"Adapter: {context['preprocessing']['tool_adapter']}",
-        f"Batch: {to_workspace_relative(Path(context['batch']['path']), context['workspace_root'])}",
-    ]
-    if discovery_report is not None:
-        lines.append(f"Discovered rows: {discovery_report['row_count']}")
-    lines.extend(
-        [
-            f"Run id: {run_id}",
-            f"Stage result: {stage_result}",
-            f"Submit result: {submit_result}",
-            f"Submit job id: {submit_execution.get('job_id') or '(none)'}",
-        ]
-    )
-    return lines
-
-
-def _render_analysis_bids_submit_summary(
-    *,
-    context: dict[str, Any],
-    run_id: str,
-    stage_execution: dict[str, Any],
-    submit_execution: dict[str, Any],
-    discovery_report: dict[str, Any] | None,
-) -> list[str]:
-    stage_result = "staged" if stage_execution.get("ok") else "stage-failed"
-    submit_result = "submitted" if submit_execution.get("ok") else "submit-failed"
-    lines = [
-        "BIDS analysis submit summary",
-        f"Project: {context['project']['name']}",
-        f"Stage: {context['analysis_stage_name']}",
-        f"Tool: {context['analysis_tool_name']}",
-        f"Adapter: {context['analysis_tool']['adapter']}",
-        f"Batch: {to_workspace_relative(Path(context['batch']['path']), context['workspace_root'])}",
-    ]
-    if discovery_report is not None:
-        lines.append(f"Discovered rows: {discovery_report['row_count']}")
-    lines.extend(
-        [
-            f"Run id: {run_id}",
-            f"Stage result: {stage_result}",
-            f"Submit result: {submit_result}",
-            f"Submit job id: {submit_execution.get('job_id') or '(none)'}",
-        ]
-    )
-    return lines
-
-
-def _write_batch_manifest(
-    path: Path,
-    rows: list[dict[str, str]],
-    *,
-    columns: tuple[str, ...] | list[str] = (),
-) -> None:
-    from .manifests import write_manifest_table
-
-    write_manifest_table(
-        path,
-        rows,
-        columns=columns,
-        preferred_columns=("subject_id", "session_id", "task_id", "run_id"),
-    )
-
-
-def _first_nonempty(*values: Any) -> str | None:
-    for value in values:
-        normalized = _normalize_optional_cli_value(value)
-        if normalized is not None:
-            return normalized
-    return None
+def _print_bids_submit_summary(manifest: dict, submitted: dict, discovery: dict | None) -> None:
+    print("BIDS analysis submit summary" if "analysis" in manifest else "BIDS submit summary")
+    print(f"Project: {manifest['project']['name']}")
+    if "analysis" in manifest:
+        print(f"Stage: {manifest['analysis']['stage']}")
+    print(f"Tool: {manifest['tool']['name']}")
+    print(f"Adapter: {manifest['tool']['adapter']}")
+    print(f"Batch: {manifest['batch']['path']}")
+    if discovery:
+        print(f"Discovered rows: {discovery['row_count']}")
+    print(f"Run id: {manifest['run_id']}")
+    print("Stage result: staged")
+    print("Submit result: submitted" if submitted["ok"] else "Submit result: submit-uncertain")
 
 
 def _read_tsv(path: Path) -> list[dict[str, str]]:
-    from .manifests import read_manifest_table
-
     return [
         {key: resolve_env_value(value) or "" for key, value in row.items()}
-        for row in read_manifest_table(path).rows
+        for row in manifests.read_manifest_table(path).rows
     ]
 
 

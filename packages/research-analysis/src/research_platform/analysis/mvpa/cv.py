@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 
-from .contracts import CrossValidationSpec, PatternDataset
+from .contracts import CrossValidationSpec, PatternDataset, _unique_labels
 
 
 def condition_order(dataset: PatternDataset, explicit_order: Sequence[str] | None = None) -> tuple[str, ...]:
@@ -11,11 +11,11 @@ def condition_order(dataset: PatternDataset, explicit_order: Sequence[str] | Non
 
 
 def _condition_order(dataset: PatternDataset, explicit_order: Sequence[str] | None = None) -> tuple[str, ...]:
-    observed_order = _first_seen(observation.condition_id for observation in dataset.observations)
+    observed_order = tuple(dict.fromkeys(observation.condition_id for observation in dataset.observations))
     if explicit_order is None:
         return observed_order
 
-    requested_order = _validated_order(explicit_order, label="condition_order")
+    requested_order = _unique_labels(explicit_order, field_name="condition_order")
     observed = set(observed_order)
     requested = set(requested_order)
     missing = [condition_id for condition_id in observed_order if condition_id not in requested]
@@ -39,11 +39,13 @@ def validate_cross_validation(
     spec: CrossValidationSpec,
     condition_order: Sequence[str] | None = None,
 ) -> tuple[str, ...]:
+    if not isinstance(spec, CrossValidationSpec):
+        raise ValueError("spec must be a CrossValidationSpec.")
     resolved_condition_order = _condition_order(dataset, explicit_order=condition_order)
     if len(resolved_condition_order) < 2:
         raise ValueError("Cross-validation requires at least two conditions.")
 
-    units = _first_seen(observation.cv_unit for observation in dataset.observations)
+    units = tuple(dict.fromkeys(observation.cv_unit for observation in dataset.observations))
     if len(units) < spec.minimum_units:
         raise ValueError(
             f"Cross-validation requires at least {spec.minimum_units} CV units; found {len(units)}."
@@ -64,32 +66,6 @@ def validate_cross_validation(
                 )
 
     return resolved_condition_order
-
-
-def _first_seen(values: Iterable[object]) -> tuple[str, ...]:
-    ordered: OrderedDict[str, None] = OrderedDict()
-    for value in values:
-        ordered[str(value)] = None
-    return tuple(ordered)
-
-
-def _validated_order(values: Sequence[str], *, label: str) -> tuple[str, ...]:
-    ordered: list[str] = []
-    seen: set[str] = set()
-    duplicates: list[str] = []
-    for value in values:
-        condition_id = str(value).strip()
-        if not condition_id:
-            raise ValueError(f"{label} must not contain empty condition ids.")
-        if condition_id in seen and condition_id not in duplicates:
-            duplicates.append(condition_id)
-        seen.add(condition_id)
-        ordered.append(condition_id)
-    if not ordered:
-        raise ValueError(f"{label} must contain at least one condition id.")
-    if duplicates:
-        raise ValueError(f"{label} must be unique: {', '.join(duplicates)}.")
-    return tuple(ordered)
 
 
 __all__ = [

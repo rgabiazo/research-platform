@@ -2,10 +2,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
+from fractions import Fraction
 from itertools import combinations
 import math
 from pathlib import Path
+import sys
 from typing import Any
+
+from .._numeric import integer_weights
+from ._distance import _PreparedMean, distance_ratio, pairwise_sum
+from ._identifiers import cv_identities
+from .contracts import _count, _float_tuple, _non_empty_label, _ordered_tuple, _real_number
 
 
 ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1 = "manual_diagonal_crossnobis_v1"
@@ -41,11 +48,17 @@ class ManualCrossnobisRun:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "run_id", _non_empty_label(self.run_id, field_name="run_id"))
-        object.__setattr__(self, "condition_a", _float_tuple(self.condition_a, field_name="condition_a"))
-        object.__setattr__(self, "condition_b", _float_tuple(self.condition_b, field_name="condition_b"))
-        object.__setattr__(self, "sigma_squared", _float_tuple(self.sigma_squared, field_name="sigma_squared"))
-        _validate_optional_count(self.event_count_a, field_name="event_count_a")
-        _validate_optional_count(self.event_count_b, field_name="event_count_b")
+        for name in ("condition_a", "condition_b", "sigma_squared"):
+            raw = getattr(self, name)
+            if name != "sigma_squared" and isinstance(raw, _PreparedMean):
+                continue
+            object.__setattr__(self, name, _float_tuple(raw, field_name=name, allow_nonfinite=True))
+        for name in ("event_count_a", "event_count_b"):
+            count = getattr(self, name)
+            if count is not None:
+                object.__setattr__(self, name, _count(count, field_name=name))
+        if not isinstance(self.excluded, bool):
+            raise ValueError("excluded must be a boolean.")
 
 
 @dataclass(frozen=True)
@@ -145,11 +158,30 @@ def compute_manual_diagonal_crossnobis_v1(
     dot products divided by the number of retained voxels.
     """
 
-    run_rows = tuple(runs)
+    run_rows = _ordered_tuple(runs, field_name="runs")
+    if any(not isinstance(run, ManualCrossnobisRun) for run in run_rows):
+        raise ValueError("runs must contain ManualCrossnobisRun values.")
+    cv_identities([run.run_id for run in run_rows], "run", field_name="run_id")
+    return _compute_manual_diagonal(
+        run_rows, min_events=min_events, min_valid_voxels=min_valid_voxels,
+        noise_nonpositive_policy=noise_nonpositive_policy,
+        warn_dropped_feature_fraction=warn_dropped_feature_fraction,
+    )
+
+
+def _compute_manual_diagonal(
+    run_rows: Sequence[ManualCrossnobisRun],
+    *,
+    min_events: int | None,
+    min_valid_voxels: int,
+    noise_nonpositive_policy: str,
+    warn_dropped_feature_fraction: float,
+) -> ManualCrossnobisResult:
+    """Calculate after the caller verifies the identities of its runs or prepared folds."""
     if min_events is not None:
-        _validate_optional_count(min_events, field_name="min_events")
-    if min_valid_voxels < 1:
-        raise ValueError("min_valid_voxels must be at least 1.")
+        min_events = _count(min_events, field_name="min_events")
+    # Spatial centering leaves no contrast when only one feature remains.
+    min_valid_voxels = max(2, _count(min_valid_voxels, field_name="min_valid_voxels", minimum=1))
     resolved_noise_policy = _normalize_noise_nonpositive_policy(noise_nonpositive_policy)
     warn_fraction = _validated_warn_dropped_feature_fraction(warn_dropped_feature_fraction)
 
@@ -200,6 +232,10 @@ def compute_manual_diagonal_crossnobis_v1(
                 )
             )
             continue
+        if resolved_noise_policy == NOISE_NONPOSITIVE_POLICY_STRICT and any(
+            value < 0 and math.isfinite(value) for value in run.sigma_squared
+        ):
+            raise ValueError(f"Run {run.run_id!r} has a negative variance. Check sigma_squared.")
         valid_runs.append(run)
         run_qc.append(
             ManualCrossnobisRunQc(
@@ -227,16 +263,12 @@ def compute_manual_diagonal_crossnobis_v1(
             errors=("Manual diagonal crossnobis requires at least two valid runs.",),
         )
 
-    sigma_pool = _mean_sigma_squared(valid_runs, feature_count=n_voxels_raw)
-    feature_filter = _manual_feature_filter(
-        valid_runs,
-        sigma_pool=sigma_pool,
-        feature_count=n_voxels_raw,
-        noise_nonpositive_policy=resolved_noise_policy,
-    )
+    sigma_pool = _mean_sigma_squared(valid_runs, noise_nonpositive_policy=resolved_noise_policy)
+    feature_filter = _manual_feature_filter(valid_runs, sigma_pool=sigma_pool)
     run_qc = _run_qc_with_feature_filter(
         run_qc,
         runs=valid_runs,
+        sigma_pool=sigma_pool,
         feature_filter=feature_filter,
         noise_nonpositive_policy=resolved_noise_policy,
     )
@@ -270,25 +302,21 @@ def compute_manual_diagonal_crossnobis_v1(
             ),
         )
 
-    centered_by_run = {
-        run.run_id: _centered_normalized_difference(run, sigma_pool=sigma_pool, indexes=feature_filter.indexes)
-        for run in valid_runs
-    }
-    pair_details: list[ManualCrossnobisRunPairDetail] = []
-    for left, right in combinations(valid_runs, 2):
-        dot_product = _dot(centered_by_run[left.run_id], centered_by_run[right.run_id])
-        distance = dot_product / len(feature_filter.indexes)
-        pair_details.append(
-            ManualCrossnobisRunPairDetail(
-                run_id_i=left.run_id,
-                run_id_j=right.run_id,
-                dot_product=dot_product,
-                n_voxels_used=len(feature_filter.indexes),
-                distance=distance,
-            )
+    indexes = feature_filter.indexes
+    width = len(indexes)
+    dots = _run_pair_dots(valid_runs, indexes, [sigma_pool[i] for i in indexes])
+    pair_details = [
+        ManualCrossnobisRunPairDetail(
+            run_id_i=left.run_id,
+            run_id_j=right.run_id,
+            dot_product=distance_ratio(dot.numerator, dot.denominator),
+            n_voxels_used=width,
+            distance=distance_ratio(dot.numerator, dot.denominator * width),
         )
-
-    crossnobis = sum(pair.distance for pair in pair_details) / len(pair_details)
+        for (left, right), dot in zip(combinations(valid_runs, 2), dots, strict=True)
+    ]
+    total = pairwise_sum(dots)
+    crossnobis = distance_ratio(total.numerator, total.denominator * width * len(pair_details))
     return _result(
         status="ok",
         crossnobis=crossnobis,
@@ -321,56 +349,160 @@ def _event_threshold_failure_reason(run: ManualCrossnobisRun, *, min_events: int
     return None
 
 
-def _mean_sigma_squared(runs: Sequence[ManualCrossnobisRun], *, feature_count: int) -> tuple[float, ...]:
-    sums = [0.0] * feature_count
-    for run in runs:
-        for index, value in enumerate(run.sigma_squared):
-            sums[index] += value
-    return tuple(value / len(runs) for value in sums)
+def _mean_sigma_squared(
+    runs: Sequence[ManualCrossnobisRun], *, noise_nonpositive_policy: str,
+) -> tuple[Fraction, ...]:
+    pooled = []
+    drop_features = noise_nonpositive_policy == NOISE_NONPOSITIVE_POLICY_DROP_FEATURES
+    for values in zip(*(run.sigma_squared for run in runs), strict=True):
+        if not all(map(math.isfinite, values)) or (drop_features and min(values) <= 0):
+            pooled.append(Fraction(0))
+            continue
+        weights, scale = integer_weights(values)
+        pooled.append(Fraction(sum(weights), scale * len(values)))
+    return tuple(pooled)
+
+
+@dataclass(frozen=True)
+class _CenteredRun:
+    weights: list[int]
+    denominator: int
+    error: int
+    absolute_sum: int
 
 
 def _centered_normalized_difference(
-    run: ManualCrossnobisRun,
-    *,
-    sigma_pool: Sequence[float],
-    indexes: Sequence[int],
-) -> tuple[float, ...]:
-    normalized = tuple(
-        (run.condition_a[index] - run.condition_b[index]) / math.sqrt(sigma_pool[index])
-        for index in indexes
-    )
-    mean_value = sum(normalized) / len(normalized)
-    return tuple(value - mean_value for value in normalized)
+    run: ManualCrossnobisRun, indexes: Sequence[int], inverse: Sequence[int], exact: bool, bits: int,
+) -> _CenteredRun:
+    width = len(indexes)
+    values = [vector[i] for vector in (run.condition_a, run.condition_b) for i in indexes]
+    weights, scale = integer_weights(values)
+    normalized = [(weights[i] - weights[i + width]) * q for i, q in enumerate(inverse)]
+    # Flooring the inverse introduces less than one unit of error times
+    # the contrast magnitude. Subtracting the mean can double this bound.
+    error = 0 if exact else 2 * width * (max(weights) - min(weights))
+    total = sum(normalized)
+    centered = [width * value - total for value in normalized]
+    return _CenteredRun(centered, (width * scale) << bits, error, sum(map(abs, centered)))
+
+
+def _uncertain(value: Fraction, error: Fraction, divisor: int) -> bool:
+    if not error:
+        return False
+    if abs(value) <= error:
+        return True
+    try:
+        lower = float((abs(value) - error) / divisor)
+    except OverflowError as exc:
+        raise ValueError("Manual distance overflow. Rescale the features or variances.") from exc
+    try:
+        return lower != float((abs(value) + error) / divisor)
+    except OverflowError:
+        return True
+
+
+def _exact_dot(
+    left: ManualCrossnobisRun, right: ManualCrossnobisRun, indexes: Sequence[int], variances: Sequence[Fraction],
+) -> Fraction | None:
+    # The centered dot is sum(x*y/V) minus the product of the two
+    # normalized sums divided by width. Combine like denominators first.
+    products = []
+    sums: dict[Fraction, tuple[Fraction, Fraction]] = {}
+    for i, variance in zip(indexes, variances, strict=True):
+        x = Fraction(left.condition_a[i]) - Fraction(left.condition_b[i])
+        y = Fraction(right.condition_a[i]) - Fraction(right.condition_b[i])
+        if x or y:
+            products.append(x * y / variance)
+            a, b = sums.get(variance, (Fraction(), Fraction()))
+            sums[variance] = a + x, b + y
+    if not any(a for a, _ in sums.values()) or not any(b for _, b in sums.values()):
+        return pairwise_sum(products)
+
+    # A common square root cancels when all active SD ratios are rational.
+    base = next(v for v, (a, b) in sums.items() if a or b)
+    left_terms, right_terms = [], []
+    for variance, (a, b) in sums.items():
+        if not a and not b:
+            continue
+        ratio = variance / base
+        root = Fraction(math.isqrt(ratio.numerator), math.isqrt(ratio.denominator))
+        if root * root != ratio:
+            return None
+        left_terms.append(a / root)
+        right_terms.append(b / root)
+    correction = pairwise_sum(left_terms) * pairwise_sum(right_terms) / (len(indexes) * base)
+    return pairwise_sum(products) - correction
+
+
+def _run_pair_dots(
+    runs: Sequence[ManualCrossnobisRun], indexes: Sequence[int], variances: Sequence[Fraction],
+) -> list[Fraction]:
+    # Start with two mantissas of precision below the least contrast bit
+    # after division by the largest standard deviation. Refine only on ambiguity.
+    exponent = max(v.numerator.bit_length() - v.denominator.bit_length() for v in variances)
+    bits = 2 * sys.float_info.mant_dig + max(0, (exponent + 1) // 2)
+    while bits <= 4 * sys.float_info.max_exp:
+        dots = _bounded_dots(runs, indexes, variances, bits)
+        if dots is not None:
+            return dots
+        bits *= 2
+    raise ValueError("Could not resolve manual distance rounding. Check the contrasts and pooled variances.")
+
+
+def _bounded_dots(
+    runs: Sequence[ManualCrossnobisRun], indexes: Sequence[int], variances: Sequence[Fraction], bits: int,
+) -> list[Fraction] | None:
+    width = len(indexes)
+    # All runs use the same pooled inverse SD at this precision.
+    inverse = []
+    exact = True
+    for variance in variances:
+        square = variance.denominator << (2 * bits)
+        q = math.isqrt(square // variance.numerator)
+        inverse.append(q)
+        exact = exact and q * q * variance.numerator == square
+    centered = [_centered_normalized_difference(run, indexes, inverse, exact, bits) for run in runs]
+    dots = []
+    total_error = Fraction()
+    for i, j in combinations(range(len(runs)), 2):
+        a, b = centered[i], centered[j]
+        scale = a.denominator * b.denominator
+        dot = Fraction(sum(x * y for x, y in zip(a.weights, b.weights, strict=True)), scale)
+        # Bound both linear error terms and the product of the two errors.
+        error = Fraction(
+            a.absolute_sum * b.error + b.absolute_sum * a.error + width * a.error * b.error, scale,
+        )
+        if _uncertain(dot, error, 1) or _uncertain(dot, error, width):
+            dot = _exact_dot(runs[i], runs[j], indexes, variances)
+            if dot is None:
+                return None
+        else:
+            total_error += error
+        dots.append(dot)
+    if total_error and _uncertain(pairwise_sum(dots), total_error, width * len(dots)):
+        dots = []
+        for left, right in combinations(runs, 2):
+            dot = _exact_dot(left, right, indexes, variances)
+            if dot is None:
+                return None
+            dots.append(dot)
+    return dots
 
 
 def _finite_difference(run: ManualCrossnobisRun, index: int) -> bool:
     return math.isfinite(run.condition_a[index]) and math.isfinite(run.condition_b[index])
 
 
-def _valid_pooled_sigma(value: float) -> bool:
-    return math.isfinite(value) and value > 0.0
-
-
-def _valid_single_sigma(value: float) -> bool:
-    return math.isfinite(value) and value > 0.0
-
-
 def _manual_feature_filter(
-    runs: Sequence[ManualCrossnobisRun],
-    *,
-    sigma_pool: Sequence[float],
-    feature_count: int,
-    noise_nonpositive_policy: str,
+    runs: Sequence[ManualCrossnobisRun], *, sigma_pool: Sequence[Fraction],
 ) -> _ManualFeatureFilter:
+    feature_count = len(sigma_pool)
     valid_indexes: list[int] = []
     dropped_noise = 0
     dropped_nonfinite_features = 0
     dropped_any = 0
     for index in range(feature_count):
-        if noise_nonpositive_policy == NOISE_NONPOSITIVE_POLICY_DROP_FEATURES:
-            noise_valid = all(_valid_single_sigma(run.sigma_squared[index]) for run in runs)
-        else:
-            noise_valid = _valid_pooled_sigma(sigma_pool[index])
+        noise_valid = sigma_pool[index] > 0
         feature_valid = all(_finite_difference(run, index) for run in runs)
         if noise_valid and feature_valid:
             valid_indexes.append(index)
@@ -394,6 +526,7 @@ def _run_qc_with_feature_filter(
     run_qc: Sequence[ManualCrossnobisRunQc],
     *,
     runs: Sequence[ManualCrossnobisRun],
+    sigma_pool: Sequence[Fraction],
     feature_filter: _ManualFeatureFilter,
     noise_nonpositive_policy: str,
 ) -> list[ManualCrossnobisRunQc]:
@@ -404,7 +537,10 @@ def _run_qc_with_feature_filter(
         if run is None or row.status != "valid":
             resolved.append(row)
             continue
-        nonpositive_noise_count = sum(1 for value in run.sigma_squared if not _valid_single_sigma(value))
+        dropped_noise_count = sum(
+            1 for value, pooled in zip(run.sigma_squared, sigma_pool, strict=True)
+            if not math.isfinite(value) or (value <= 0 and pooled == 0)
+        )
         nonfinite_feature_count = sum(
             1 for index in range(len(run.condition_a)) if not _finite_difference(run, index)
         )
@@ -418,7 +554,7 @@ def _run_qc_with_feature_filter(
                 excluded=row.excluded,
                 original_feature_count=len(run.condition_a),
                 retained_feature_count=len(feature_filter.indexes),
-                dropped_noise_feature_count=nonpositive_noise_count,
+                dropped_noise_feature_count=dropped_noise_count,
                 dropped_nonfinite_feature_count=nonfinite_feature_count,
                 dropped_feature_count=feature_filter.dropped_feature_count,
                 dropped_feature_fraction=feature_filter.dropped_feature_fraction,
@@ -445,13 +581,6 @@ def _feature_filter_warnings(
         f"{feature_filter.dropped_feature_count} feature(s) "
         f"({feature_filter.dropped_feature_fraction:.3f}) because noise or feature values were invalid.",
     )
-
-
-def _dot(left: Sequence[float], right: Sequence[float]) -> float:
-    value = sum(left_value * right_value for left_value, right_value in zip(left, right))
-    if not math.isfinite(value):
-        raise ValueError("Manual diagonal crossnobis dot product must be finite.")
-    return value
 
 
 def _raw_feature_count(runs: Sequence[ManualCrossnobisRun]) -> int:
@@ -543,49 +672,11 @@ def _normalize_noise_nonpositive_policy(policy: str) -> str:
 
 
 def _validated_warn_dropped_feature_fraction(value: float) -> float:
-    if isinstance(value, bool):
-        raise ValueError("warn_dropped_feature_fraction must be between 0 and 1.")
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("warn_dropped_feature_fraction must be between 0 and 1.") from exc
-    if not math.isfinite(numeric) or numeric < 0.0 or numeric > 1.0:
-        raise ValueError("warn_dropped_feature_fraction must be between 0 and 1.")
+    message = "warn_dropped_feature_fraction must be between 0 and 1."
+    numeric = _real_number(value, message=message)
+    if not 0.0 <= numeric <= 1.0:
+        raise ValueError(message)
     return numeric
-
-
-def _non_empty_label(value: object, *, field_name: str) -> str:
-    label = str(value).strip()
-    if not label:
-        raise ValueError(f"{field_name} must be a non-empty value.")
-    return label
-
-
-def _float_tuple(values: Sequence[float], *, field_name: str) -> tuple[float, ...]:
-    if isinstance(values, (str, bytes)):
-        raise ValueError(f"{field_name} must contain numeric values.")
-    try:
-        raw_values = tuple(values)
-    except TypeError as exc:
-        raise ValueError(f"{field_name} must contain numeric values.") from exc
-    result: list[float] = []
-    for value in raw_values:
-        if isinstance(value, bool):
-            raise ValueError(f"{field_name} must contain numeric values.")
-        try:
-            result.append(float(value))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{field_name} must contain numeric values.") from exc
-    if not result:
-        raise ValueError(f"{field_name} must contain at least one value.")
-    return tuple(result)
-
-
-def _validate_optional_count(value: int | None, *, field_name: str) -> None:
-    if value is None:
-        return
-    if isinstance(value, bool) or int(value) != value or value < 0:
-        raise ValueError(f"{field_name} must be a non-negative integer when provided.")
 
 
 def _json_safe_dataclass(value: Any) -> dict[str, Any]:

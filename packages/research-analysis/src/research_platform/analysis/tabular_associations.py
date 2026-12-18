@@ -12,11 +12,12 @@ backends.
 
 from __future__ import annotations
 
-import csv
 import hashlib
+import inspect
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
+from decimal import Decimal, InvalidOperation, localcontext
 import math
 from pathlib import Path
 from typing import Any, ClassVar
@@ -26,6 +27,11 @@ from research_platform.utils.text import (
     non_empty_text as _non_empty_text,
 )
 
+from . import _least_squares
+from ._family_membership import Membership, family_membership
+from ._identity import validate_header
+from ._numeric import average_ranks as _average_ranks, benjamini_hochberg, pearson as _pearson
+from ._tabular import _rows_from_bytes, _unique_object, finite_float, read_input_bytes
 from .publication_tables import (
     NumericFormatSpec,
     PValueFormatSpec,
@@ -147,6 +153,29 @@ _REPEATED_MEASURES_METADATA_KEYS = (
 )
 
 
+def _declared_name(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(f"{field} must be nonblank text without surrounding whitespace.")
+    return value
+
+
+def _policy_names(value: Any, field: str, *, levels: bool = False) -> tuple[str, ...]:
+    if isinstance(value, str):
+        value = (value,)
+    if isinstance(value, bytes) or not isinstance(value, Sequence):
+        raise TypeError(f"{field} must be text or a sequence of text values.")
+    if levels:
+        if any(not isinstance(item, str) or not item.strip() for item in value):
+            raise ValueError(f"{field} requires nonblank text levels.")
+        return tuple(value)
+    return tuple(_declared_name(item, field) for item in value)
+
+
+def _check_flag(value: Any, field: str) -> None:
+    if not isinstance(value, bool):
+        raise TypeError(f"{field} must be boolean.")
+
+
 @dataclass(frozen=True)
 class ColumnSpec:
     """Declared column metadata for a source table."""
@@ -158,7 +187,10 @@ class ColumnSpec:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "column_name", _non_empty_text(self.column_name, field_name="column_name"))
+        _check_flag(self.required, "required")
+        if "integer_only" in self.metadata:
+            _check_flag(self.metadata["integer_only"], "integer_only")
+        object.__setattr__(self, "column_name", _declared_name(self.column_name, "column_name"))
         object.__setattr__(self, "value_type", _non_empty_text(self.value_type, field_name="value_type"))
         object.__setattr__(self, "role", _optional_text(self.role))
         object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
@@ -184,11 +216,11 @@ class CategoricalValidationPolicy:
             supported=SUPPORTED_CATEGORICAL_VALIDATION_POLICIES,
         )
         object.__setattr__(self, "policy", policy)
+        _check_flag(self.allow_unlisted, "allow_unlisted")
+        _check_flag(self.case_sensitive, "case_sensitive")
         normalized_values = {
-            _non_empty_text(column, field_name="categorical validation column"): tuple(
-                _non_empty_text(value, field_name="categorical allowed value") for value in values
-            )
-            for column, values in self.allowed_values.items()
+            _declared_name(column, "categorical validation column"): _policy_names(values, "allowed_values", levels=True)
+            for column, values in _as_mapping(self.allowed_values, field_name="allowed_values").items()
         }
         object.__setattr__(self, "allowed_values", normalized_values)
         object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
@@ -214,6 +246,7 @@ class NumericValidationPolicy:
             supported=SUPPORTED_NUMERIC_VALIDATION_POLICIES,
         )
         object.__setattr__(self, "policy", policy)
+        _check_flag(self.integer_only, "integer_only")
         if self.min_value is not None:
             object.__setattr__(self, "min_value", _finite_number(self.min_value, field_name="min_value"))
         if self.max_value is not None:
@@ -239,13 +272,11 @@ class TabularSchemaSpec:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "subject_id_column",
-            _non_empty_text(self.subject_id_column, field_name="subject_id_column"),
-        )
-        object.__setattr__(self, "session_column", _optional_text(self.session_column))
-        object.__setattr__(self, "timepoint_column", _optional_text(self.timepoint_column))
+        _declared_name(self.subject_id_column, "subject_id_column")
+        if self.session_column is not None:
+            _declared_name(self.session_column, "session_column")
+        if self.timepoint_column is not None:
+            _declared_name(self.timepoint_column, "timepoint_column")
         columns = tuple(_coerce_column_spec(column) for column in self.columns)
         duplicate_columns = _duplicates([column.column_name for column in columns])
         if duplicate_columns:
@@ -274,8 +305,8 @@ class TabularSchemaSpec:
 class TabularSourceSpec:
     """Declared source table metadata.
 
-    ``path`` and ``root_ref`` are metadata only. They are not resolved, opened,
-    checked for existence, or written by this module.
+    Planning does not open paths. Execution uses a supplied path when
+    records are absent. Root references remain unresolved metadata.
     """
 
     source_id: str
@@ -290,11 +321,15 @@ class TabularSourceSpec:
         object.__setattr__(self, "source_id", _non_empty_text(self.source_id, field_name="source_id"))
         object.__setattr__(self, "schema", _coerce_schema_spec(self.schema))
         object.__setattr__(self, "format", _optional_text(self.format))
-        object.__setattr__(self, "path", _optional_text(self.path))
+        object.__setattr__(self, "path", _source_setting({"path": self.path}, "path"))
         object.__setattr__(self, "root_ref", _optional_text(self.root_ref))
         backend = _normalized_choice(self.backend, field_name="backend", supported=SUPPORTED_TABULAR_ASSOCIATION_BACKENDS)
         object.__setattr__(self, "backend", backend)
-        object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
+        metadata = _json_safe_mapping(self.metadata)
+        row_key = _source_setting(metadata, "row_key", "rows_key")
+        if row_key:
+            metadata["row_key"] = row_key
+        object.__setattr__(self, "metadata", metadata)
 
     def to_dict(self) -> dict[str, Any]:
         return _json_safe_dataclass(self)
@@ -312,9 +347,9 @@ class AssociationVariableSpec:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "variable_id", _non_empty_text(self.variable_id, field_name="variable_id"))
-        object.__setattr__(self, "source_id", _non_empty_text(self.source_id, field_name="source_id"))
-        object.__setattr__(self, "column_name", _non_empty_text(self.column_name, field_name="column_name"))
+        _declared_name(self.variable_id, "variable_id")
+        _declared_name(self.source_id, "source_id")
+        object.__setattr__(self, "column_name", _declared_name(self.column_name, "column_name"))
         object.__setattr__(self, "role", _non_empty_text(self.role, field_name="role"))
         object.__setattr__(self, "label", _optional_text(self.label))
         object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
@@ -382,18 +417,12 @@ class RepeatedMeasuresSpec:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "source_id", _non_empty_text(self.source_id, field_name="source_id"))
-        object.__setattr__(
-            self,
-            "subject_id_column",
-            _non_empty_text(self.subject_id_column, field_name="subject_id_column"),
-        )
-        object.__setattr__(self, "session_column", _optional_text(self.session_column))
-        object.__setattr__(self, "timepoint_column", _optional_text(self.timepoint_column))
-        object.__setattr__(
-            self,
-            "unit_columns",
-            tuple(_non_empty_text(column, field_name="unit_columns") for column in self.unit_columns),
-        )
+        _declared_name(self.subject_id_column, "subject_id_column")
+        if self.session_column is not None:
+            _declared_name(self.session_column, "session_column")
+        if self.timepoint_column is not None:
+            _declared_name(self.timepoint_column, "timepoint_column")
+        object.__setattr__(self, "unit_columns", _policy_names(self.unit_columns, "unit_columns"))
         if not self.planned_only or self.executable:
             raise ValueError("RepeatedMeasuresSpec is schema-only and must remain planned-only/non-executable.")
         object.__setattr__(self, "planned_only", True)
@@ -419,11 +448,7 @@ class MissingDataPolicy:
             supported=SUPPORTED_MISSING_DATA_POLICIES,
         )
         object.__setattr__(self, "strategy", strategy)
-        object.__setattr__(
-            self,
-            "required_roles",
-            tuple(_non_empty_text(role, field_name="required_roles") for role in self.required_roles),
-        )
+        object.__setattr__(self, "required_roles", _policy_names(self.required_roles, "required_roles"))
         object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
 
     def to_dict(self) -> dict[str, Any]:
@@ -445,11 +470,7 @@ class DuplicateSubjectPolicy:
             supported=SUPPORTED_DUPLICATE_SUBJECT_POLICIES,
         )
         object.__setattr__(self, "strategy", strategy)
-        object.__setattr__(
-            self,
-            "key_columns",
-            tuple(_non_empty_text(column, field_name="key_columns") for column in self.key_columns),
-        )
+        object.__setattr__(self, "key_columns", _policy_names(self.key_columns, "key_columns"))
         object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
 
     def to_dict(self) -> dict[str, Any]:
@@ -492,16 +513,8 @@ class StandardizationPolicy:
             supported=SUPPORTED_STANDARDIZATION_METHODS,
         )
         object.__setattr__(self, "method", method)
-        object.__setattr__(
-            self,
-            "variable_ids",
-            tuple(_non_empty_text(variable_id, field_name="variable_ids") for variable_id in self.variable_ids),
-        )
-        object.__setattr__(
-            self,
-            "group_by",
-            tuple(_non_empty_text(grouping_id, field_name="group_by") for grouping_id in self.group_by),
-        )
+        object.__setattr__(self, "variable_ids", _policy_names(self.variable_ids, "variable_ids"))
+        object.__setattr__(self, "group_by", _policy_names(self.group_by, "group_by"))
         object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
 
     def to_dict(self) -> dict[str, Any]:
@@ -523,11 +536,7 @@ class TransformationPolicy:
             supported=SUPPORTED_TRANSFORMATION_METHODS,
         )
         object.__setattr__(self, "method", method)
-        object.__setattr__(
-            self,
-            "variable_ids",
-            tuple(_non_empty_text(variable_id, field_name="variable_ids") for variable_id in self.variable_ids),
-        )
+        object.__setattr__(self, "variable_ids", _policy_names(self.variable_ids, "variable_ids"))
         object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
 
     def to_dict(self) -> dict[str, Any]:
@@ -554,24 +563,28 @@ class AssociationMethodSpec:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "method_id", _non_empty_text(self.method_id, field_name="method_id"))
+        _declared_name(self.method_id, "method_id")
         method_name = _normalized_choice(
             self.method_name,
             field_name="association method",
             supported=SUPPORTED_ASSOCIATION_METHODS,
         )
         object.__setattr__(self, "method_name", method_name)
-        object.__setattr__(self, "outcome_ids", _text_tuple(self.outcome_ids, field_name="outcome_ids"))
-        object.__setattr__(self, "predictor_ids", _text_tuple(self.predictor_ids, field_name="predictor_ids"))
-        object.__setattr__(self, "covariate_ids", _text_tuple(self.covariate_ids, field_name="covariate_ids"))
-        object.__setattr__(self, "grouping_ids", _text_tuple(self.grouping_ids, field_name="grouping_ids"))
-        object.__setattr__(self, "family_id", _optional_text(self.family_id))
+        for key in ("outcome_ids", "predictor_ids", "covariate_ids", "grouping_ids"):
+            object.__setattr__(self, key, _policy_names(getattr(self, key), key))
+        if self.family_id is not None:
+            _declared_name(self.family_id, "family_id")
         object.__setattr__(self, "output_id", _optional_text(self.output_id))
         if not self.planned_only or self.executable:
             raise ValueError("AssociationMethodSpec is schema-only and must remain planned-only/non-executable.")
         object.__setattr__(self, "planned_only", True)
         object.__setattr__(self, "executable", False)
         object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
+        for ids, keys in ((self.covariate_ids, _COVARIATE_KEYS), (self.grouping_ids, _GROUPING_ROLE_KEYS)):
+            if ids:
+                for key in keys:
+                    if key in self.metadata and _modifier_value(key, self.metadata[key]) != list(ids):
+                        raise ValueError(f"Method {keys[0]} conflicts with metadata.{key}.")
 
     def is_deferred(self) -> bool:
         return self.method_name in DEFERRED_ASSOCIATION_METHODS
@@ -1186,8 +1199,8 @@ class AssociationFamilySpec:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "family_id", _non_empty_text(self.family_id, field_name="family_id"))
-        object.__setattr__(self, "method_ids", _text_tuple(self.method_ids, field_name="method_ids"))
+        _declared_name(self.family_id, "family_id")
+        object.__setattr__(self, "method_ids", _policy_names(self.method_ids, "method_ids"))
         object.__setattr__(self, "description", _optional_text(self.description))
         object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
 
@@ -1205,7 +1218,7 @@ class MultipleTestingSpec:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "family_id", _non_empty_text(self.family_id, field_name="family_id"))
+        _declared_name(self.family_id, "family_id")
         method = _normalized_choice(
             self.method,
             field_name="multiple-testing method",
@@ -1356,7 +1369,7 @@ class TabularAssociationWorkflowSpec:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "workflow_id", _non_empty_text(self.workflow_id, field_name="workflow_id"))
+        _declared_name(self.workflow_id, "workflow_id")
         object.__setattr__(self, "name", _optional_text(self.name) or self.workflow_id)
         object.__setattr__(self, "description", _optional_text(self.description))
         object.__setattr__(self, "sources", tuple(_coerce_source_spec(source) for source in self.sources))
@@ -1685,9 +1698,9 @@ class TabularSourceInventorySpec:
         object.__setattr__(self, "source_id", _non_empty_text(self.source_id, field_name="source_id"))
         source_format = _optional_text(self.source_format)
         object.__setattr__(self, "source_format", source_format.lower() if source_format else None)
-        object.__setattr__(self, "path", _optional_text(self.path))
-        object.__setattr__(self, "required", bool(self.required))
-        object.__setattr__(self, "row_key", _optional_text(self.row_key))
+        object.__setattr__(self, "path", _source_setting({"path": self.path}, "path"))
+        _check_flag(self.required, "required")
+        object.__setattr__(self, "row_key", _declared_row_key({"row_key": self.row_key}, self.metadata))
         object.__setattr__(self, "metadata", _json_safe_mapping(self.metadata))
 
     def to_dict(self) -> dict[str, Any]:
@@ -1962,12 +1975,12 @@ class TabularCategoricalQcRow(_TabularQcRowMixin):
         object.__setattr__(self, "column_name", _non_empty_text(self.column_name, field_name="column_name"))
         object.__setattr__(self, "role", _optional_text(self.role))
         object.__setattr__(self, "policy", _non_empty_text(self.policy, field_name="policy"))
-        object.__setattr__(self, "allowed_values", _text_tuple(self.allowed_values, field_name="allowed_values"))
+        object.__setattr__(self, "allowed_values", _policy_names(self.allowed_values, "allowed_values", levels=True))
         object.__setattr__(self, "allow_unlisted", bool(self.allow_unlisted))
         object.__setattr__(self, "case_sensitive", bool(self.case_sensitive))
         object.__setattr__(self, "observed_level_count", int(self.observed_level_count))
         object.__setattr__(self, "unknown_level_count", int(self.unknown_level_count))
-        object.__setattr__(self, "unknown_levels", _text_tuple(self.unknown_levels, field_name="unknown_levels"))
+        object.__setattr__(self, "unknown_levels", _policy_names(self.unknown_levels, "unknown_levels", levels=True))
         object.__setattr__(self, "status", _non_empty_text(self.status, field_name="status"))
         object.__setattr__(self, "code", _non_empty_text(self.code, field_name="code"))
         object.__setattr__(self, "message", _non_empty_text(self.message, field_name="message"))
@@ -2223,8 +2236,18 @@ class AssociationPairPlanRow(_TabularQcRowMixin):
         object.__setattr__(self, "output_written", False)
 
 
+@dataclass(frozen=True, kw_only=True)
+class _ObservationFields(_TabularQcRowMixin):
+    """Unit counts describe eligible rows, even when a fit subsequently fails."""
+
+    participant_count: int | None = None
+    repeated_observation_count: int | None = None
+    weighting: str = "observation"
+    independence_assessed: bool = False
+
+
 @dataclass(frozen=True)
-class CorrelationAssociationResultRow(_TabularQcRowMixin):
+class CorrelationAssociationResultRow(_ObservationFields):
     """Computed or deferred Pearson/Spearman association result row."""
 
     workflow_id: str
@@ -2264,6 +2287,7 @@ class CorrelationAssociationResultRow(_TabularQcRowMixin):
     output_written: bool = False
 
     def __post_init__(self) -> None:
+        _validate_result_identifiers(vars(self))
         object.__setattr__(self, "workflow_id", _non_empty_text(self.workflow_id, field_name="workflow_id"))
         object.__setattr__(self, "pair_id", _non_empty_text(self.pair_id, field_name="pair_id"))
         object.__setattr__(self, "method_id", _non_empty_text(self.method_id, field_name="method_id"))
@@ -2310,7 +2334,7 @@ class CorrelationAssociationResultRow(_TabularQcRowMixin):
 
 
 @dataclass(frozen=True)
-class CorrelationComputationQcRow(_TabularQcRowMixin):
+class CorrelationComputationQcRow(_ObservationFields):
     """Computation QC for one Pearson/Spearman pair."""
 
     workflow_id: str
@@ -2646,7 +2670,7 @@ class AdjustedAssociationPairPlanRow(_TabularQcRowMixin):
 
 
 @dataclass(frozen=True)
-class AdjustedAssociationResultRow(_TabularQcRowMixin):
+class AdjustedAssociationResultRow(_ObservationFields):
     """Computed or deferred residualized Pearson-style partial association row."""
 
     workflow_id: str
@@ -2685,6 +2709,7 @@ class AdjustedAssociationResultRow(_TabularQcRowMixin):
     output_written: bool = False
 
     def __post_init__(self) -> None:
+        _validate_result_identifiers(vars(self))
         object.__setattr__(self, "workflow_id", _non_empty_text(self.workflow_id, field_name="workflow_id"))
         object.__setattr__(self, "pair_id", _non_empty_text(self.pair_id, field_name="pair_id"))
         object.__setattr__(self, "method_id", _non_empty_text(self.method_id, field_name="method_id"))
@@ -2730,7 +2755,7 @@ class AdjustedAssociationResultRow(_TabularQcRowMixin):
 
 
 @dataclass(frozen=True)
-class RegressionAssociationResultRow(_TabularQcRowMixin):
+class RegressionAssociationResultRow(_ObservationFields):
     """Computed or deferred OLS primary-predictor association row."""
 
     workflow_id: str
@@ -2750,7 +2775,7 @@ class RegressionAssociationResultRow(_TabularQcRowMixin):
     covariate_columns: Sequence[str]
     covariate_count: int
     model_parameter_count: int
-    residual_degrees_of_freedom: int
+    residual_degrees_of_freedom: int | None
     n_total: int
     n_used: int
     n_missing_outcome: int
@@ -2771,6 +2796,7 @@ class RegressionAssociationResultRow(_TabularQcRowMixin):
     output_written: bool = False
 
     def __post_init__(self) -> None:
+        _validate_result_identifiers(vars(self))
         object.__setattr__(self, "workflow_id", _non_empty_text(self.workflow_id, field_name="workflow_id"))
         object.__setattr__(self, "pair_id", _non_empty_text(self.pair_id, field_name="pair_id"))
         object.__setattr__(self, "method_id", _non_empty_text(self.method_id, field_name="method_id"))
@@ -2793,7 +2819,6 @@ class RegressionAssociationResultRow(_TabularQcRowMixin):
         for field_name in (
             "covariate_count",
             "model_parameter_count",
-            "residual_degrees_of_freedom",
             "n_total",
             "n_used",
             "n_missing_outcome",
@@ -2805,6 +2830,8 @@ class RegressionAssociationResultRow(_TabularQcRowMixin):
             "n_bool_numeric",
         ):
             object.__setattr__(self, field_name, int(getattr(self, field_name)))
+        if self.residual_degrees_of_freedom is not None:
+            object.__setattr__(self, "residual_degrees_of_freedom", int(self.residual_degrees_of_freedom))
         object.__setattr__(self, "statistic_name", _non_empty_text(self.statistic_name, field_name="statistic_name"))
         if self.statistic_value is not None:
             object.__setattr__(self, "statistic_value", _finite_number(self.statistic_value, field_name="statistic_value"))
@@ -2818,7 +2845,7 @@ class RegressionAssociationResultRow(_TabularQcRowMixin):
 
 
 @dataclass(frozen=True)
-class AdjustedAssociationComputationQcRow(_TabularQcRowMixin):
+class AdjustedAssociationComputationQcRow(_ObservationFields):
     """Computation QC for one adjusted/regression association pair."""
 
     workflow_id: str
@@ -3389,7 +3416,11 @@ class RepeatedMeasuresFactorSummaryRow(_TabularQcRowMixin):
         object.__setattr__(self, "method_name", _non_empty_text(self.method_name, field_name="method_name"))
         object.__setattr__(self, "factor_column", _non_empty_text(self.factor_column, field_name="factor_column"))
         object.__setattr__(self, "level_count", int(self.level_count))
-        object.__setattr__(self, "levels", _text_tuple(self.levels, field_name="levels"))
+        # Observed labels must match the exact keys in both count mappings.
+        levels = (self.levels,) if isinstance(self.levels, str) else tuple(self.levels)
+        if any(not isinstance(level, str) or not level.strip() for level in levels):
+            raise ValueError("Observed levels must be nonblank strings.")
+        object.__setattr__(self, "levels", levels)
         object.__setattr__(
             self,
             "observations_by_level",
@@ -3703,56 +3734,42 @@ class _ModelResultRowBase(_TabularQcRowMixin):
     output_written: bool = False
     no_output_written: bool = True
     output_paths_written: Sequence[str] = ()
+    row_id: str | None = None
+    pair_id: str | None = None
+    association_id: str | None = None
+    outcome_source_id: str | None = None
+    predictor_source_id: str | None = None
+    covariate_source_ids: Sequence[str] | None = None
+    p_value_field: str = "p_value"
+    n: int | None = None
+    n_used: int | None = None
+    n_total: int | None = None
 
     def __post_init__(self) -> None:
+        _validate_result_identifiers(vars(self))
         object.__setattr__(
             self,
             "result_kind",
             _non_empty_text(self._ROW_KIND or self.result_kind, field_name="result_kind"),
         )
-        for field_name in (
-            "workflow_id",
-            "result_row_id",
-            "result_id",
-            "model_id",
-            "model_plan_id",
-            "method_id",
-            "method_name",
-            "method_kind",
-            "family_id",
-            "source_id",
-            "outcome_id",
-            "outcome_column",
-            "predictor_id",
-            "predictor_column",
-            "term_id",
-            "term_label",
-            "comparison_id",
-            "contrast_id",
-            "grouping_id",
-            "cluster_id",
-            "statistic_name",
-            "effect_size_name",
-            "model_fit_metric_name",
-        ):
+        for field_name in _MODEL_RESULT_TEXT_FIELDS:
             object.__setattr__(self, field_name, _optional_text(getattr(self, field_name)))
         object.__setattr__(self, "covariate_ids", _text_tuple(self.covariate_ids, field_name="covariate_ids"))
         object.__setattr__(self, "covariate_columns", _text_tuple(self.covariate_columns, field_name="covariate_columns"))
+        _p_field_name(self.p_value_field)
+        low, high = self.ci_low, self.ci_high
         for field_name in _MODEL_RESULT_NUMERIC_FIELDS:
             value = getattr(self, field_name)
             if value is not None:
                 object.__setattr__(self, field_name, _model_result_numeric_value(value, field_name=field_name))
-        for field_name in _MODEL_RESULT_COUNT_FIELDS:
-            value = getattr(self, field_name)
+        for key in _SAMPLE_COUNTS:
+            value = getattr(self, key)
             if value is not None:
-                object.__setattr__(self, field_name, _model_result_count_value(value, field_name=field_name))
-        for field_name in ("p_value", "q_value"):
-            value = getattr(self, field_name)
-            if value is not None and (float(value) < 0.0 or float(value) > 1.0):
-                raise ValueError(f"{field_name} must be in [0, 1].")
-        if self.confidence_level is not None and (float(self.confidence_level) <= 0.0 or float(self.confidence_level) > 1.0):
-            raise ValueError("confidence_level must be in (0, 1].")
-        if self.ci_low is not None and self.ci_high is not None and float(self.ci_low) > float(self.ci_high):
+                count = _sample_count(value)
+                if count is None:
+                    raise ValueError(f"{key} must be a finite non-negative integer.")
+                object.__setattr__(self, key, count)
+        if low is not None and high is not None and _qc_decimal(low) > _qc_decimal(high):
             raise ValueError("ci_low must be less than or equal to ci_high.")
         object.__setattr__(self, "status", _optional_text(self.status) or "supplied")
         object.__setattr__(self, "warnings", _model_result_message_tuple(self.warnings, field_name="warnings"))
@@ -4038,6 +4055,8 @@ class AssociationMultiplicityFamilyPlanRow(_TabularQcRowMixin):
     plan_only: bool = True
     will_write: bool = False
     output_written: bool = False
+    n_planned: int | None = None
+    n_matched: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "workflow_id", _non_empty_text(self.workflow_id, field_name="workflow_id"))
@@ -4059,8 +4078,42 @@ class AssociationMultiplicityFamilyPlanRow(_TabularQcRowMixin):
         object.__setattr__(self, "output_written", False)
 
 
+@dataclass(frozen=True, kw_only=True)
+class _MultiplicitySourceFields(_TabularQcRowMixin):
+    pair_id: str | None = None
+    n: int | None = None
+    n_used: int | None = None
+    n_total: int | None = None
+    observation_count: int | None = None
+    participant_count: int | None = None
+    cluster_count: int | None = None
+    row_id: str | None = None
+    association_id: str | None = None
+    result_id: str | None = None
+    result_kind: str | None = None
+    model_id: str | None = None
+    model_plan_id: str | None = None
+    term_id: str | None = None
+    term_label: str | None = None
+    comparison_id: str | None = None
+    contrast_id: str | None = None
+    grouping_id: str | None = None
+    cluster_id: str | None = None
+    coefficient: float | int | None = None
+    model_fit_metric_name: str | None = None
+    model_fit_metric_value: float | int | None = None
+    effect_size_name: str | None = None
+    effect_size: float | int | None = None
+    outcome_source_id: str | None = None
+    predictor_source_id: str | None = None
+    outcome_column: str | None = None
+    predictor_column: str | None = None
+    covariate_source_ids: Sequence[str] | None = None
+    covariate_columns: Sequence[str] | None = None
+
+
 @dataclass(frozen=True)
-class AssociationMultiplicityInputRow(_TabularQcRowMixin):
+class AssociationMultiplicityInputRow(_MultiplicitySourceFields):
     """Sanitized supplied association/result row metadata for multiplicity."""
 
     workflow_id: str
@@ -4091,6 +4144,7 @@ class AssociationMultiplicityInputRow(_TabularQcRowMixin):
     output_written: bool = False
 
     def __post_init__(self) -> None:
+        _validate_result_identifiers(vars(self))
         object.__setattr__(self, "workflow_id", _non_empty_text(self.workflow_id, field_name="workflow_id"))
         object.__setattr__(self, "family_id", _optional_text(self.family_id))
         object.__setattr__(self, "multiple_testing_method", _optional_text(self.multiple_testing_method))
@@ -4125,7 +4179,7 @@ class AssociationMultiplicityInputRow(_TabularQcRowMixin):
 
 
 @dataclass(frozen=True)
-class AssociationMultiplicityResultRow(_TabularQcRowMixin):
+class AssociationMultiplicityResultRow(_MultiplicitySourceFields):
     """Step 11F multiplicity result row with existing p-values and optional q-values."""
 
     workflow_id: str
@@ -4158,8 +4212,12 @@ class AssociationMultiplicityResultRow(_TabularQcRowMixin):
     plan_only: bool = False
     will_write: bool = False
     output_written: bool = False
+    family_digest: str | None = None
+    p_value_field: str = "p_value"
+    n_planned: int | None = None
 
     def __post_init__(self) -> None:
+        _validate_result_identifiers(vars(self))
         object.__setattr__(self, "workflow_id", _non_empty_text(self.workflow_id, field_name="workflow_id"))
         object.__setattr__(self, "family_id", _optional_text(self.family_id))
         object.__setattr__(self, "multiple_testing_method", _optional_text(self.multiple_testing_method))
@@ -4265,6 +4323,8 @@ class AssociationMultiplicityMethodSummaryRow(_TabularQcRowMixin):
     plan_only: bool = True
     will_write: bool = False
     output_written: bool = False
+    n_planned: int | None = None
+    n_matched: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "workflow_id", _non_empty_text(self.workflow_id, field_name="workflow_id"))
@@ -4478,6 +4538,11 @@ class AssociationPublicationTableRow(_TabularQcRowMixin):
     plan_only: bool = False
     will_write: bool = False
     output_written: bool = False
+    row_id: str | None = None
+    association_id: str | None = None
+    result_id: str | None = None
+    participant_count: int | None = None
+    repeated_observation_count: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "workflow_id", _non_empty_text(self.workflow_id, field_name="workflow_id"))
@@ -4509,6 +4574,13 @@ class AssociationPublicationTableRow(_TabularQcRowMixin):
             value = getattr(self, field_name)
             if value is not None:
                 object.__setattr__(self, field_name, int(value))
+        for field_name in ("participant_count", "repeated_observation_count"):
+            value = getattr(self, field_name)
+            if value is not None:
+                count = _sample_count(value)
+                if count is None:
+                    raise ValueError(f"{field_name} must be a non-negative integer.")
+                object.__setattr__(self, field_name, count)
         object.__setattr__(self, "input_row_index", int(self.input_row_index))
         object.__setattr__(
             self,
@@ -4616,6 +4688,9 @@ class AssociationPublicationMultiplicityTableRow(_TabularQcRowMixin):
     plan_only: bool = False
     will_write: bool = False
     output_written: bool = False
+    row_id: str | None = None
+    association_id: str | None = None
+    result_id: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "workflow_id", _non_empty_text(self.workflow_id, field_name="workflow_id"))
@@ -4878,7 +4953,7 @@ def parse_tabular_association_workflow_document(
 
     workflow = _coerce_workflow_spec(document)
     rows = _validate_workflow(workflow)
-    errors = [row.message for row in rows if row.status == "error"]
+    errors = _validation_errors(rows)
     if errors:
         raise ValueError("; ".join(errors))
     return workflow
@@ -5068,16 +5143,10 @@ def plan_tabular_association_qc(
 
     try:
         workflow = _coerce_workflow_spec(_unwrap_tabular_association_workflow_document(document))
-        inventory_specs = _coerce_source_inventory_specs(source_inventory_specs)
+        spec_by_id, _ = _source_inputs(workflow, source_inventory_specs)
     except (TypeError, ValueError) as exc:
         workflow_id = _best_effort_qc_workflow_id(document)
-        error_row = AssociationValidationRow(
-            level="error",
-            status="error",
-            code="workflow_parse_error",
-            message=str(exc),
-            location="workflow",
-        )
+        error_row = _source_input_error(exc)
         return TabularAssociationQcPlan(
             schema_version=SCHEMA_VERSION,
             workflow_id=workflow_id,
@@ -5098,7 +5167,7 @@ def plan_tabular_association_qc(
     validation_rows = _validate_workflow(workflow)
     source_inventory_rows = _planned_source_inventory_rows(
         workflow,
-        spec_by_id=_source_inventory_specs_by_id(inventory_specs),
+        spec_by_id=spec_by_id,
     )
     warnings = tuple(row.message for row in validation_rows if row.status == "warning")
     errors = tuple(row.message for row in validation_rows if row.status == "error")
@@ -5114,7 +5183,7 @@ def plan_tabular_association_qc(
         warnings=warnings,
         errors=errors,
         workflow_validation_rows=validation_rows,
-        source_inventory_specs=inventory_specs,
+        source_inventory_specs=tuple(spec_by_id.values()),
         source_inventory_rows=source_inventory_rows,
         provenance_rows=_qc_provenance_rows(
             workflow,
@@ -5139,17 +5208,10 @@ def run_tabular_association_qc(
 
     try:
         workflow = _coerce_workflow_spec(_unwrap_tabular_association_workflow_document(document))
-        inventory_specs = _coerce_source_inventory_specs(source_inventory_specs)
-        rows_by_id = _coerce_source_rows_by_id(source_rows_by_id)
+        spec_by_id, rows_by_id = _source_inputs(workflow, source_inventory_specs, source_rows_by_id)
     except (TypeError, ValueError) as exc:
         workflow_id = _best_effort_qc_workflow_id(document)
-        error_row = AssociationValidationRow(
-            level="error",
-            status="error",
-            code="workflow_parse_error",
-            message=str(exc),
-            location="workflow",
-        )
+        error_row = _source_input_error(exc)
         return TabularAssociationQcResult(
             schema_version=SCHEMA_VERSION,
             workflow_id=workflow_id,
@@ -5176,7 +5238,6 @@ def run_tabular_association_qc(
         )
 
     workflow_validation_rows = _validate_workflow(workflow)
-    spec_by_id = _source_inventory_specs_by_id(inventory_specs)
 
     source_inventory_rows: list[TabularSourceInventoryRow] = []
     source_load_rows: list[TabularSourceLoadRow] = []
@@ -5293,7 +5354,7 @@ def plan_tabular_association_correlations(
         )
 
     workflow_validation_rows = _validate_workflow(workflow)
-    pair_plan_rows = _correlation_pair_plan_rows(workflow)
+    pair_plan_rows = _correlation_pair_plan_rows(workflow, _validation_errors(workflow_validation_rows))
     method_summary_rows = _correlation_method_summary_rows(
         workflow,
         pair_plan_rows=pair_plan_rows,
@@ -5301,7 +5362,7 @@ def plan_tabular_association_correlations(
         executed=False,
         plan_only=True,
     )
-    warnings, errors = _correlation_messages(
+    warnings, errors = _association_messages(
         workflow_validation_rows=workflow_validation_rows,
         pair_plan_rows=pair_plan_rows,
         source_load_rows=(),
@@ -5347,24 +5408,17 @@ def run_tabular_association_correlations(
 ) -> TabularAssociationCorrelationResult:
     """Compute bounded Pearson/Spearman rows from supplied records or small sources.
 
-    The function writes nothing, does not mutate source rows, and keeps runtime
-    execution on the standard-library records backend even when pandas or Polars
-    are declared as future schema backends.
+    Rows stay on the records backend without dataframe imports, writes or
+    mutation.
     """
 
     try:
         workflow = _coerce_workflow_spec(_unwrap_tabular_association_workflow_document(document))
-        inventory_specs = _coerce_source_inventory_specs(source_inventory_specs)
-        rows_by_id = _coerce_source_rows_by_id(source_rows_by_id)
+        _validate_supplied_qc(workflow.workflow_id, qc_result)
+        spec_by_id, rows_by_id = _source_inputs(workflow, source_inventory_specs, source_rows_by_id)
     except (TypeError, ValueError) as exc:
         workflow_id = _best_effort_qc_workflow_id(document)
-        error_row = AssociationValidationRow(
-            level="error",
-            status="error",
-            code="workflow_parse_error",
-            message=str(exc),
-            location="workflow",
-        )
+        error_row = _source_input_error(exc)
         return TabularAssociationCorrelationResult(
             schema_version=SCHEMA_VERSION,
             workflow_id=workflow_id,
@@ -5393,26 +5447,12 @@ def run_tabular_association_correlations(
         )
 
     workflow_validation_rows = _validate_workflow(workflow)
-    pair_plan_rows = _correlation_pair_plan_rows(workflow)
-    spec_by_id = _source_inventory_specs_by_id(inventory_specs)
+    pair_plan_rows = _correlation_pair_plan_rows(workflow, _validation_errors(workflow_validation_rows))
     qc_mode = "supplied" if qc_result is not None else "run_inline"
 
-    loaded_by_id: dict[str, dict[str, Any]] = {}
-    source_inventory_rows: list[TabularSourceInventoryRow] = []
-    source_load_rows: list[TabularSourceLoadRow] = []
-    input_qc_summary_rows: list[AssociationInputQcSummaryRow] = []
-
-    for source in workflow.sources:
-        loaded_source = _load_qc_source(
-            workflow=workflow,
-            source=source,
-            source_rows_by_id=rows_by_id,
-            inventory_spec=spec_by_id.get(source.source_id),
-        )
-        loaded_by_id[source.source_id] = loaded_source
-        source_inventory_rows.append(_source_inventory_row(workflow, source, loaded_source))
-        source_load_rows.append(_source_load_row(workflow, source, loaded_source))
-        input_qc_summary_rows.append(_association_input_qc_summary_row(workflow, source, loaded_source))
+    loaded_by_id, source_inventory_rows, source_load_rows, input_qc_summary_rows = _association_inputs(
+        workflow, pair_plan_rows, workflow_validation_rows, rows_by_id, spec_by_id
+    )
 
     computation_qc_rows: list[CorrelationComputationQcRow] = []
     result_rows: list[CorrelationAssociationResultRow] = []
@@ -5439,7 +5479,7 @@ def run_tabular_association_correlations(
         executed=True,
         plan_only=False,
     )
-    warnings, errors = _correlation_messages(
+    warnings, errors = _association_messages(
         workflow_validation_rows=workflow_validation_rows,
         pair_plan_rows=pair_plan_rows,
         source_load_rows=source_load_rows,
@@ -5521,7 +5561,7 @@ def plan_tabular_association_adjusted(
         )
 
     workflow_validation_rows = _validate_workflow(workflow)
-    pair_plan_rows = _adjusted_pair_plan_rows(workflow)
+    pair_plan_rows = _adjusted_pair_plan_rows(workflow, _validation_errors(workflow_validation_rows))
     method_summary_rows = _adjusted_method_summary_rows(
         workflow,
         pair_plan_rows=pair_plan_rows,
@@ -5529,7 +5569,7 @@ def plan_tabular_association_adjusted(
         executed=False,
         plan_only=True,
     )
-    warnings, errors = _adjusted_messages(
+    warnings, errors = _association_messages(
         workflow_validation_rows=workflow_validation_rows,
         pair_plan_rows=pair_plan_rows,
         source_load_rows=(),
@@ -5575,24 +5615,17 @@ def run_tabular_association_adjusted(
 ) -> TabularAssociationAdjustedResult:
     """Compute bounded partial/regression rows from supplied records or small sources.
 
-    The function writes nothing, does not mutate source rows, and keeps runtime
-    execution on the standard-library records backend even when pandas or Polars
-    are declared as future schema backends.
+    Rows stay on the records backend without dataframe imports, writes or
+    mutation. Multiple regression and partial correlation load NumPy on demand.
     """
 
     try:
         workflow = _coerce_workflow_spec(_unwrap_tabular_association_workflow_document(document))
-        inventory_specs = _coerce_source_inventory_specs(source_inventory_specs)
-        rows_by_id = _coerce_source_rows_by_id(source_rows_by_id)
+        _validate_supplied_qc(workflow.workflow_id, qc_result)
+        spec_by_id, rows_by_id = _source_inputs(workflow, source_inventory_specs, source_rows_by_id)
     except (TypeError, ValueError) as exc:
         workflow_id = _best_effort_qc_workflow_id(document)
-        error_row = AssociationValidationRow(
-            level="error",
-            status="error",
-            code="workflow_parse_error",
-            message=str(exc),
-            location="workflow",
-        )
+        error_row = _source_input_error(exc)
         return TabularAssociationAdjustedResult(
             schema_version=SCHEMA_VERSION,
             workflow_id=workflow_id,
@@ -5623,26 +5656,12 @@ def run_tabular_association_adjusted(
         )
 
     workflow_validation_rows = _validate_workflow(workflow)
-    pair_plan_rows = _adjusted_pair_plan_rows(workflow)
-    spec_by_id = _source_inventory_specs_by_id(inventory_specs)
+    pair_plan_rows = _adjusted_pair_plan_rows(workflow, _validation_errors(workflow_validation_rows))
     qc_mode = "supplied" if qc_result is not None else "run_inline"
 
-    loaded_by_id: dict[str, dict[str, Any]] = {}
-    source_inventory_rows: list[TabularSourceInventoryRow] = []
-    source_load_rows: list[TabularSourceLoadRow] = []
-    input_qc_summary_rows: list[AssociationInputQcSummaryRow] = []
-
-    for source in workflow.sources:
-        loaded_source = _load_qc_source(
-            workflow=workflow,
-            source=source,
-            source_rows_by_id=rows_by_id,
-            inventory_spec=spec_by_id.get(source.source_id),
-        )
-        loaded_by_id[source.source_id] = loaded_source
-        source_inventory_rows.append(_source_inventory_row(workflow, source, loaded_source))
-        source_load_rows.append(_source_load_row(workflow, source, loaded_source))
-        input_qc_summary_rows.append(_association_input_qc_summary_row(workflow, source, loaded_source))
+    loaded_by_id, source_inventory_rows, source_load_rows, input_qc_summary_rows = _association_inputs(
+        workflow, pair_plan_rows, workflow_validation_rows, rows_by_id, spec_by_id
+    )
 
     computation_qc_rows: list[AdjustedAssociationComputationQcRow] = []
     result_rows: list[AdjustedAssociationResultRow | RegressionAssociationResultRow] = []
@@ -5675,7 +5694,7 @@ def run_tabular_association_adjusted(
         executed=True,
         plan_only=False,
     )
-    warnings, errors = _adjusted_messages(
+    warnings, errors = _association_messages(
         workflow_validation_rows=workflow_validation_rows,
         pair_plan_rows=pair_plan_rows,
         source_load_rows=source_load_rows,
@@ -5817,17 +5836,11 @@ def run_tabular_association_repeated_measures_design_qc(
 
     try:
         workflow = _coerce_workflow_spec(_unwrap_tabular_association_workflow_document(document))
-        inventory_specs = _coerce_source_inventory_specs(source_inventory_specs)
-        rows_by_id = _coerce_source_rows_by_id(source_rows_by_id)
+        _validate_supplied_qc(workflow.workflow_id, qc_result)
+        spec_by_id, rows_by_id = _source_inputs(workflow, source_inventory_specs, source_rows_by_id)
     except (TypeError, ValueError) as exc:
         workflow_id = _best_effort_qc_workflow_id(document)
-        error_row = AssociationValidationRow(
-            level="error",
-            status="error",
-            code="workflow_parse_error",
-            message=str(exc),
-            location="workflow",
-        )
+        error_row = _source_input_error(exc)
         return TabularAssociationRepeatedMeasuresDesignQcResult(
             schema_version=SCHEMA_VERSION,
             repeated_measures_plan_version=TABULAR_ASSOCIATION_REPEATED_MEASURES_PLAN_VERSION,
@@ -5859,7 +5872,6 @@ def run_tabular_association_repeated_measures_design_qc(
 
     workflow_validation_rows = _validate_workflow(workflow)
     model_plan_rows = _repeated_measures_model_plan_rows(workflow)
-    spec_by_id = _source_inventory_specs_by_id(inventory_specs)
     qc_mode = "supplied" if qc_result is not None else "run_inline"
 
     source_inventory_rows: list[TabularSourceInventoryRow] = []
@@ -5871,12 +5883,18 @@ def run_tabular_association_repeated_measures_design_qc(
     for source in workflow.sources:
         if source.source_id not in source_ids_to_load:
             continue
+        plans = [plan for plan in model_plan_rows if plan.source_id == source.source_id]
+        columns = _repeated_design_columns_from_plan_rows(workflow, source, plans)
+        factor_types: dict[str, str | None] = dict.fromkeys(columns["repeated_factor_columns"])
         loaded_source = _load_qc_source(
             workflow=workflow,
             source=source,
             source_rows_by_id=rows_by_id,
             inventory_spec=spec_by_id.get(source.source_id),
+            model_plan_rows=plans,
+            factor_types=factor_types,
         )
+        loaded_source["invalid_factors"] = {column for column, kind in factor_types.items() if kind == "invalid"}
         loaded_by_id[source.source_id] = loaded_source
         source_inventory_rows.append(_source_inventory_row(workflow, source, loaded_source))
         source_load_rows.append(_source_load_row(workflow, source, loaded_source))
@@ -6112,108 +6130,15 @@ def normalize_tabular_association_model_result_rows(
 def plan_tabular_association_multiplicity(
     document: Mapping[str, Any] | TabularAssociationWorkflowSpec,
     *,
-    result_rows: Sequence[Mapping[str, Any]] = (),
+    result_rows: Sequence[Mapping[str, Any]] | None = None,
     p_value_field: str = "p_value",
     p_value_policy: str = "warn",
 ) -> TabularAssociationMultiplicityPlan:
     """Return a no-write multiple-testing/FDR plan without computing q-values."""
 
-    del result_rows
-    try:
-        workflow = _coerce_workflow_spec(_unwrap_tabular_association_workflow_document(document))
-        p_value_field = _non_empty_text(p_value_field, field_name="p_value_field")
-        p_value_policy = _normalized_choice(
-            p_value_policy,
-            field_name="p-value policy",
-            supported=SUPPORTED_P_VALUE_POLICIES,
-        )
-    except (TypeError, ValueError) as exc:
-        workflow_id = _best_effort_qc_workflow_id(document)
-        error_row = AssociationValidationRow(
-            level="error",
-            status="error",
-            code="workflow_parse_error",
-            message=str(exc),
-            location="workflow",
-        )
-        return TabularAssociationMultiplicityPlan(
-            schema_version=SCHEMA_VERSION,
-            workflow_id=workflow_id,
-            valid=False,
-            executed=False,
-            plan_only=True,
-            will_write=False,
-            output_written=False,
-            status="error",
-            p_value_field="p_value",
-            p_value_policy="warn",
-            warnings=(),
-            errors=(str(exc),),
-            workflow_validation_rows=(error_row,),
-            family_plan_rows=(),
-            qc_rows=(),
-            method_summary_rows=(),
-            provenance_rows=_multiplicity_provenance_rows_for_error(
-                workflow_id,
-                executed=False,
-                plan_only=True,
-                input_row_count=0,
-                qc_mode="planned",
-            ),
-        )
-
-    workflow_validation_rows = _validate_workflow(workflow)
-    family_plan_rows = _multiplicity_family_plan_rows(workflow)
-    qc_rows = _multiplicity_plan_qc_rows(workflow, family_plan_rows)
-    method_summary_rows = _multiplicity_method_summary_rows(
-        workflow,
-        family_plan_rows=family_plan_rows,
-        family_counts={},
-        adjusted_by_family={},
-        p_value_policy=p_value_policy,
-        executed=False,
-        plan_only=True,
-    )
-    warnings, errors = _multiplicity_messages(
-        workflow_validation_rows=workflow_validation_rows,
-        family_plan_rows=family_plan_rows,
-        qc_rows=qc_rows,
-        result_rows=(),
-        method_summary_rows=method_summary_rows,
-    )
-    status = "error" if errors else ("warning" if warnings else "ok")
-    return TabularAssociationMultiplicityPlan(
-        schema_version=SCHEMA_VERSION,
-        workflow_id=workflow.workflow_id,
-        valid=not errors,
-        executed=False,
-        plan_only=True,
-        will_write=False,
-        output_written=False,
-        status=status,
-        p_value_field=p_value_field,
-        p_value_policy=p_value_policy,
-        warnings=warnings,
-        errors=errors,
-        workflow_validation_rows=workflow_validation_rows,
-        family_plan_rows=family_plan_rows,
-        qc_rows=qc_rows,
-        method_summary_rows=method_summary_rows,
-        provenance_rows=_multiplicity_provenance_rows(
-            workflow,
-            executed=False,
-            plan_only=True,
-            input_row_count=0,
-            family_count=len(family_plan_rows),
-            adjusted_row_count=0,
-            missing_p_value_count=0,
-            invalid_p_value_count=0,
-            correction_method_count=_multiplicity_correction_method_count(family_plan_rows),
-            qc_mode="planned",
-            p_value_field=p_value_field,
-            p_value_policy=p_value_policy,
-        ),
-    )
+    return TabularAssociationMultiplicityPlan(**_multiplicity_payload(
+        document, result_rows, p_value_field, p_value_policy, plan_only=True
+    ))
 
 
 def run_tabular_association_multiplicity(
@@ -6229,118 +6154,132 @@ def run_tabular_association_multiplicity(
     p-values, and keeps runtime execution on standard-library record mappings.
     """
 
+    return TabularAssociationMultiplicityResult(**_multiplicity_payload(
+        document, result_rows, p_value_field, p_value_policy, plan_only=False
+    ))
+
+
+def _multiplicity_payload(
+    document: Mapping[str, Any] | TabularAssociationWorkflowSpec,
+    result_rows: Sequence[Mapping[str, Any]] | None,
+    p_value_field: str,
+    p_value_policy: str,
+    *,
+    plan_only: bool,
+) -> dict[str, Any]:
+    supplied = result_rows is not None or not plan_only
+    flags = {"executed": not plan_only, "plan_only": plan_only}
+    qc_mode = "planned" if plan_only else "run_supplied_rows"
+    row_infos = ()
     try:
         workflow = _coerce_workflow_spec(_unwrap_tabular_association_workflow_document(document))
-        p_value_field = _non_empty_text(p_value_field, field_name="p_value_field")
+        p_value_field = _p_field_name(p_value_field)
         p_value_policy = _normalized_choice(
             p_value_policy,
             field_name="p-value policy",
             supported=SUPPORTED_P_VALUE_POLICIES,
         )
-        supplied_rows = _coerce_association_result_rows(result_rows)
+        workflow_id = workflow.workflow_id
+        workflow_validation_rows = _validate_workflow(workflow)
+        errors = _validation_errors(workflow_validation_rows)
+        if not errors and supplied:
+            supplied_rows = _coerce_association_result_rows(result_rows)
+            context = _multiplicity_family_context(workflow)
+            row_infos = tuple(
+                _multiplicity_row_info(
+                    workflow=workflow,
+                    row=row,
+                    input_row_index=input_row_index,
+                    p_value_field=p_value_field,
+                    p_value_policy=p_value_policy,
+                    context=context,
+                )
+                for input_row_index, row in enumerate(supplied_rows)
+            )
+            _association_index(row_infos, "result_rows", _shared_scope(row_infos), require_id=False)
     except (TypeError, ValueError) as exc:
         workflow_id = _best_effort_qc_workflow_id(document)
         error_row = AssociationValidationRow(
             level="error",
             status="error",
-            code="workflow_parse_error",
+            code=exc.code if isinstance(exc, _AssociationMismatch) else "workflow_parse_error",
             message=str(exc),
-            location="workflow",
+            location=exc.rowset if isinstance(exc, _AssociationMismatch) else "workflow",
         )
-        return TabularAssociationMultiplicityResult(
+        workflow_validation_rows = (error_row,)
+        errors = (str(exc),)
+        p_value_field, p_value_policy = "p_value", "warn"
+    if errors:
+        return dict(
             schema_version=SCHEMA_VERSION,
             workflow_id=workflow_id,
             valid=False,
-            executed=True,
-            plan_only=False,
+            **flags,
             will_write=False,
             output_written=False,
             status="error",
-            p_value_field="p_value",
-            p_value_policy="warn",
-            warnings=(),
-            errors=(str(exc),),
-            workflow_validation_rows=(error_row,),
+            p_value_field=p_value_field,
+            p_value_policy=p_value_policy,
+            warnings=tuple(row.message for row in workflow_validation_rows if row.status == "warning"),
+            errors=errors,
+            workflow_validation_rows=workflow_validation_rows,
             family_plan_rows=(),
-            input_rows=(),
-            result_rows=(),
+            **({} if plan_only else {"input_rows": (), "result_rows": ()}),
             qc_rows=(),
             method_summary_rows=(),
             provenance_rows=_multiplicity_provenance_rows_for_error(
                 workflow_id,
-                executed=True,
-                plan_only=False,
+                **flags,
                 input_row_count=0,
-                qc_mode="run_supplied_rows",
+                qc_mode=qc_mode,
             ),
         )
 
-    workflow_validation_rows = _validate_workflow(workflow)
-    family_plan_rows = _multiplicity_family_plan_rows(workflow)
-    context = _multiplicity_family_context(workflow)
-    row_infos = tuple(
-        _multiplicity_row_info(
-            workflow=workflow,
-            row=row,
-            input_row_index=input_row_index,
-            p_value_field=p_value_field,
-            p_value_policy=p_value_policy,
-            context=context,
-        )
-        for input_row_index, row in enumerate(supplied_rows)
-    )
     family_counts = _multiplicity_family_counts(row_infos)
-    q_values_by_index = _benjamini_hochberg_q_values_by_index(row_infos, family_plan_rows)
-    adjusted_by_family: dict[str, int] = {}
-    for input_row_index in q_values_by_index:
-        family_id = row_infos[input_row_index]["family_id"]
-        if family_id is not None:
-            adjusted_by_family[family_id] = adjusted_by_family.get(family_id, 0) + 1
-
-    input_rows = tuple(_multiplicity_input_row(info) for info in row_infos)
-    result_rows = tuple(
+    unresolved = any(info["family_code"] in {"missing_family_id", "undeclared_family_id"} for info in row_infos)
+    family_plan_rows = _multiplicity_family_plan_rows(
+        workflow, family_counts, family_membership(
+            workflow, row_infos, deferred=DEFERRED_ASSOCIATION_METHODS,
+            partial=METHOD_PARTIAL_CORRELATION,
+            unsupported={m.method_id for m in workflow.methods
+                         if m.method_name not in DEFERRED_ASSOCIATION_METHODS and _method_deferrals(m)},
+        ),
+        supplied=supplied, unresolved=unresolved, p_value_policy=p_value_policy,
+    )
+    by_family = {row.family_id: row for row in family_plan_rows}
+    q_values = {} if plan_only else _benjamini_hochberg_q_values_by_index(row_infos, family_plan_rows)
+    adjusted = {
+        family: counts["n_family_total"] for family, counts in family_counts.items()
+        if not plan_only and family in by_family and by_family[family].executable
+    }
+    results = () if plan_only else tuple(
         _multiplicity_result_row(
-            info,
-            family_counts=family_counts,
-            q_values_by_index=q_values_by_index,
-            adjusted_by_family=adjusted_by_family,
-            p_value_policy=p_value_policy,
+            info, family_counts=family_counts, q_values_by_index=q_values,
+            adjusted_by_family=adjusted, family=by_family.get(info["family_id"]),
         )
         for info in row_infos
     )
-    qc_rows = _multiplicity_run_qc_rows(
-        workflow=workflow,
-        row_infos=row_infos,
-        family_plan_rows=family_plan_rows,
-        family_counts=family_counts,
-        adjusted_by_family=adjusted_by_family,
-        p_value_policy=p_value_policy,
+    qc_rows = _multiplicity_qc_rows(
+        workflow, row_infos, family_plan_rows, family_counts, adjusted, **flags
     )
     method_summary_rows = _multiplicity_method_summary_rows(
-        workflow,
-        family_plan_rows=family_plan_rows,
-        family_counts=family_counts,
-        adjusted_by_family=adjusted_by_family,
-        p_value_policy=p_value_policy,
-        executed=True,
-        plan_only=False,
+        family_plan_rows=family_plan_rows, family_counts=family_counts, adjusted_by_family=adjusted, **flags
     )
     warnings, errors = _multiplicity_messages(
         workflow_validation_rows=workflow_validation_rows,
         family_plan_rows=family_plan_rows,
         qc_rows=qc_rows,
-        result_rows=result_rows,
+        result_rows=results,
         method_summary_rows=method_summary_rows,
     )
     status = "error" if errors else ("warning" if warnings else "ok")
     missing_p_value_count = sum(1 for info in row_infos if info["p_value_status"] == "missing")
     invalid_p_value_count = sum(1 for info in row_infos if info["p_value_status"] == "invalid")
-    return TabularAssociationMultiplicityResult(
+    return dict(
         schema_version=SCHEMA_VERSION,
         workflow_id=workflow.workflow_id,
         valid=not errors,
-        executed=True,
-        plan_only=False,
+        **flags,
         will_write=False,
         output_written=False,
         status=status,
@@ -6350,21 +6289,22 @@ def run_tabular_association_multiplicity(
         errors=errors,
         workflow_validation_rows=workflow_validation_rows,
         family_plan_rows=family_plan_rows,
-        input_rows=input_rows,
-        result_rows=result_rows,
+        **({} if plan_only else {
+            "input_rows": tuple(_multiplicity_input_row(info) for info in row_infos),
+            "result_rows": _bind_multiplicity_families(results),
+        }),
         qc_rows=qc_rows,
         method_summary_rows=method_summary_rows,
         provenance_rows=_multiplicity_provenance_rows(
             workflow,
-            executed=True,
-            plan_only=False,
-            input_row_count=len(supplied_rows),
+            **flags,
+            input_row_count=len(row_infos),
             family_count=len(family_plan_rows),
-            adjusted_row_count=len(q_values_by_index),
+            adjusted_row_count=len(q_values),
             missing_p_value_count=missing_p_value_count,
             invalid_p_value_count=invalid_p_value_count,
             correction_method_count=_multiplicity_correction_method_count(family_plan_rows),
-            qc_mode="run_supplied_rows",
+            qc_mode=qc_mode,
             p_value_field=p_value_field,
             p_value_policy=p_value_policy,
         ),
@@ -6385,10 +6325,15 @@ _MODEL_RESULT_NUMERIC_FIELDS = (
     "model_fit_metric_value",
 )
 
-_MODEL_RESULT_COUNT_FIELDS = ("observation_count", "participant_count", "cluster_count")
+_SAMPLE_COUNTS = ("n", "n_used", "n_total", "observation_count", "participant_count", "cluster_count")
 
 _MODEL_RESULT_TEXT_FIELDS = (
     "workflow_id",
+    "row_id",
+    "pair_id",
+    "association_id",
+    "outcome_source_id",
+    "predictor_source_id",
     "result_row_id",
     "result_id",
     "model_id",
@@ -6434,11 +6379,11 @@ def _tabular_association_model_result_payload(
     qc_mode: str,
 ) -> dict[str, Any]:
     resolved_workflow_id = _optional_text(workflow_id) or "unresolved-workflow"
-    raw_rows, row_count, malformed_count, qc_rows = _coerce_model_result_rows(
+    raw_rows, row_count, qc_rows = _coerce_model_result_rows(
         model_result_rows,
         workflow_id=resolved_workflow_id,
     )
-    resolved_workflow_id = _resolve_model_result_workflow_id(workflow_id, raw_rows)
+    resolved_workflow_id = _resolve_model_result_workflow_id(workflow_id, raw_rows.values())
 
     model_plan_ids, model_plan_qc_rows = _model_result_plan_reference_ids(
         model_plan_rows,
@@ -6452,8 +6397,7 @@ def _tabular_association_model_result_payload(
     qc_rows.extend(design_qc_rows)
 
     normalized_rows: list[_ModelResultRowBase] = []
-    invalid_row_indexes: set[int] = set()
-    for input_row_index, row in enumerate(raw_rows):
+    for input_row_index, row in raw_rows.items():
         normalized_row, row_qc_rows = _normalize_model_result_row(
             row,
             input_row_index=input_row_index,
@@ -6465,7 +6409,6 @@ def _tabular_association_model_result_payload(
         )
         qc_rows.extend(row_qc_rows)
         if any(qc_row.status == "error" for qc_row in row_qc_rows):
-            invalid_row_indexes.add(input_row_index)
             continue
         if normalized_row is not None:
             normalized_rows.append(normalized_row)
@@ -6475,7 +6418,7 @@ def _tabular_association_model_result_payload(
     for row in normalized_rows:
         kind_counts[row.result_kind] = kind_counts.get(row.result_kind, 0) + 1
 
-    invalid_row_count = malformed_count + len(invalid_row_indexes)
+    invalid_row_count = row_count - len(normalized_rows)
     warnings, errors = _model_result_container_messages(qc_rows)
     status = "error" if errors else ("warning" if warnings else "ok")
     return {
@@ -6492,7 +6435,8 @@ def _tabular_association_model_result_payload(
         "status": status,
         "warnings": warnings,
         "errors": errors,
-        "model_result_rows": tuple(normalized_rows),
+        # Never expose a smaller family as if every intended row had passed.
+        "model_result_rows": () if errors else tuple(normalized_rows),
         "qc_rows": tuple(qc_rows),
         "provenance_rows": _model_result_provenance_rows(
             workflow_id=resolved_workflow_id,
@@ -6520,10 +6464,10 @@ def _coerce_model_result_rows(
     value: Sequence[Any],
     *,
     workflow_id: str,
-) -> tuple[tuple[dict[str, Any], ...], int, int, list[ModelResultQcRow]]:
+) -> tuple[dict[int, dict[str, Any]], int, list[ModelResultQcRow]]:
     qc_rows: list[ModelResultQcRow] = []
     if value is None:
-        return (), 0, 0, qc_rows
+        return {}, 0, qc_rows
     if isinstance(value, (str, bytes, Mapping)):
         message = "model_result_rows must be a sequence of mapping/result rows, not a single mapping or string."
         qc_rows.append(
@@ -6536,7 +6480,7 @@ def _coerce_model_result_rows(
                 errors=(message,),
             )
         )
-        return (), 1, 1, qc_rows
+        return {}, 1, qc_rows
     try:
         items = tuple(value)
     except TypeError:
@@ -6551,15 +6495,13 @@ def _coerce_model_result_rows(
                 errors=(message,),
             )
         )
-        return (), 1, 1, qc_rows
+        return {}, 1, qc_rows
 
-    rows: list[dict[str, Any]] = []
-    malformed_count = 0
+    rows: dict[int, dict[str, Any]] = {}
     for input_row_index, item in enumerate(items):
         try:
-            row = _model_result_mapping_from_object(item)
+            rows[input_row_index] = _model_result_mapping_from_object(item)
         except (TypeError, ValueError) as exc:
-            malformed_count += 1
             message = f"malformed_model_result_row: row {input_row_index} is not a supported mapping/result row ({exc})."
             qc_rows.append(
                 _model_result_qc_row(
@@ -6571,9 +6513,7 @@ def _coerce_model_result_rows(
                     errors=(message,),
                 )
             )
-            continue
-        rows.append(row)
-    return tuple(rows), len(items), malformed_count, qc_rows
+    return rows, len(items), qc_rows
 
 
 def _model_result_mapping_from_object(value: Any) -> dict[str, Any]:
@@ -6606,7 +6546,7 @@ def _normalize_model_result_row(
     }
     row_workflow_id = text_values["workflow_id"] or workflow_id
     result_kind = _model_result_optional_text_from_row(row, "result_kind")
-    result_row_id = text_values["result_row_id"] or _model_result_optional_text_from_row(row, "row_id")
+    result_row_id = text_values["result_row_id"]
     result_id = text_values["result_id"]
     model_id = text_values["model_id"]
     model_plan_id = text_values["model_plan_id"]
@@ -6645,7 +6585,7 @@ def _normalize_model_result_row(
 
     for identifier_name, identifier_value in (
         ("workflow_id", row_workflow_id),
-        ("result_row_id_or_result_id", result_row_id or result_id),
+        ("association_identifier", _association_row_optional_text(row, *_ASSOCIATION_IDS)),
         ("model_id_or_model_plan_id", model_id or model_plan_id),
     ):
         if not identifier_value:
@@ -6739,60 +6679,25 @@ def _normalize_model_result_row(
     for field_name in _MODEL_RESULT_NUMERIC_FIELDS:
         if field_name not in row or _is_missing_value(row.get(field_name)):
             continue
-        status, number = _finite_float(row.get(field_name))
-        if status != "valid" or number is None:
-            code = "malformed_supplied_numeric_field"
-            if field_name == "p_value":
-                code = "invalid_supplied_p_value"
-            elif field_name == "q_value":
-                code = "invalid_supplied_q_value"
-            message = f"{code}: {field_name} must be a finite numeric value."
+        try:
+            numeric_values[field_name] = _model_result_numeric_value(row[field_name], field_name=field_name)
+        except ValueError as exc:
+            code = {
+                "p_value": "invalid_supplied_p_value",
+                "q_value": "invalid_supplied_q_value",
+                "confidence_level": "invalid_supplied_confidence_interval",
+            }.get(field_name, "malformed_supplied_numeric_field")
+            message = f"{code}: {exc}"
             add_qc(status="error", code=code, message=message, field_name=field_name, errors=(message,))
-            continue
-        if field_name == "p_value" and (number < 0.0 or number > 1.0):
-            message = "invalid_supplied_p_value: p_value must be in [0, 1]."
-            add_qc(status="error", code="invalid_supplied_p_value", message=message, field_name=field_name, errors=(message,))
-            continue
-        if field_name == "q_value" and (number < 0.0 or number > 1.0):
-            message = "invalid_supplied_q_value: q_value must be in [0, 1]."
-            add_qc(status="error", code="invalid_supplied_q_value", message=message, field_name=field_name, errors=(message,))
-            continue
-        if field_name == "confidence_level" and (number <= 0.0 or number > 1.0):
-            message = "invalid_supplied_confidence_interval: confidence_level must be in (0, 1]."
-            add_qc(
-                status="error",
-                code="invalid_supplied_confidence_interval",
-                message=message,
-                field_name=field_name,
-                errors=(message,),
-            )
-            continue
-        numeric_values[field_name] = _model_result_numeric_value(row.get(field_name), field_name=field_name)
 
     if numeric_values["ci_low"] is not None and numeric_values["ci_high"] is not None:
-        if float(numeric_values["ci_low"]) > float(numeric_values["ci_high"]):
+        if _qc_decimal(row["ci_low"]) > _qc_decimal(row["ci_high"]):
             message = "invalid_supplied_confidence_interval: ci_low must be less than or equal to ci_high."
             add_qc(
                 status="error",
                 code="invalid_supplied_confidence_interval",
                 message=message,
                 field_name="ci_low",
-                errors=(message,),
-            )
-
-    count_values: dict[str, int | None] = {field_name: None for field_name in _MODEL_RESULT_COUNT_FIELDS}
-    for field_name in _MODEL_RESULT_COUNT_FIELDS:
-        if field_name not in row or _is_missing_value(row.get(field_name)):
-            continue
-        try:
-            count_values[field_name] = _model_result_count_value(row.get(field_name), field_name=field_name)
-        except ValueError:
-            message = f"malformed_supplied_numeric_field: {field_name} must be a finite non-negative integer."
-            add_qc(
-                status="error",
-                code="malformed_supplied_numeric_field",
-                message=message,
-                field_name=field_name,
                 errors=(message,),
             )
 
@@ -6819,7 +6724,24 @@ def _normalize_model_result_row(
     )
     qc_rows.extend(metadata_qc_rows)
 
-    if ("p_value" in row or "q_value" in row) and not text_values["family_id"]:
+    try:
+        identity = _validate_association_identity(
+            dict(row, status=status_value), workflow_id, "model_result_rows", input_row_index
+        )
+    except _AssociationMismatch as exc:
+        add_qc(status="error", code=exc.code, message=str(exc), field_name=exc.field_name, errors=(str(exc),))
+        return None, tuple(qc_rows)
+
+    p_field = row.get("p_value_field", "p_value")
+    if p_field != "p_value" and not _is_missing_value(row.get(p_field)):
+        status, raw_p, _ = _p_value_from_row(row, p_value_field=p_field)
+        if status != "valid" or numeric_values["p_value"] not in (None, raw_p):
+            message = f"Check {p_field} and p_value for a single valid raw p-value."
+            add_qc(status="error", code="invalid_supplied_p_value", message=message, errors=(message,))
+        else:
+            numeric_values["p_value"] = raw_p
+
+    if ("p_value" in row or "q_value" in row or p_field in row) and not identity.get("family_id"):
         message = "missing_multiplicity_family_id: family_id is needed for downstream multiplicity compatibility."
         add_qc(status="warning", code="missing_multiplicity_family_id", message=message, field_name="family_id", warnings=(message,))
 
@@ -6828,45 +6750,14 @@ def _normalize_model_result_row(
 
     row_class = _MODEL_RESULT_ROW_CLASSES[str(result_kind)]
     normalized_row = row_class(
+        **{key: identity.get(key) for key in _MODEL_RESULT_TEXT_FIELDS if key != "workflow_id"},
         workflow_id=row_workflow_id,
-        result_row_id=result_row_id,
-        result_id=result_id,
-        model_id=model_id,
-        model_plan_id=model_plan_id,
-        method_id=text_values["method_id"],
-        method_name=text_values["method_name"],
-        method_kind=text_values["method_kind"],
-        family_id=text_values["family_id"],
-        source_id=text_values["source_id"],
-        outcome_id=text_values["outcome_id"],
-        outcome_column=text_values["outcome_column"],
-        predictor_id=text_values["predictor_id"],
-        predictor_column=text_values["predictor_column"],
-        covariate_ids=_model_result_text_tuple_from_row(row, "covariate_ids"),
-        covariate_columns=_model_result_text_tuple_from_row(row, "covariate_columns"),
-        term_id=text_values["term_id"],
-        term_label=text_values["term_label"],
-        comparison_id=text_values["comparison_id"],
-        contrast_id=text_values["contrast_id"],
-        grouping_id=text_values["grouping_id"],
-        cluster_id=text_values["cluster_id"],
-        statistic_name=text_values["statistic_name"],
-        statistic_value=numeric_values["statistic_value"],
-        coefficient=numeric_values["coefficient"],
-        standard_error=numeric_values["standard_error"],
-        p_value=numeric_values["p_value"],
-        q_value=numeric_values["q_value"],
-        ci_low=numeric_values["ci_low"],
-        ci_high=numeric_values["ci_high"],
-        confidence_level=numeric_values["confidence_level"],
-        effect_size=numeric_values["effect_size"],
-        effect_size_name=text_values["effect_size_name"],
-        degrees_of_freedom=numeric_values["degrees_of_freedom"],
-        model_fit_metric_name=text_values["model_fit_metric_name"],
-        model_fit_metric_value=numeric_values["model_fit_metric_value"],
-        observation_count=count_values["observation_count"],
-        participant_count=count_values["participant_count"],
-        cluster_count=count_values["cluster_count"],
+        p_value_field=p_field,
+        covariate_ids=identity.get("covariate_ids", ()),
+        covariate_source_ids=identity.get("covariate_source_ids"),
+        covariate_columns=identity.get("covariate_columns", ()),
+        **numeric_values,
+        **{key: identity.get(key) for key in _SAMPLE_COUNTS},
         status=status_value,
         warnings=warning_values,
         errors=error_values,
@@ -6926,33 +6817,26 @@ def _model_result_optional_text_from_row(row: Mapping[str, Any], field_name: str
     return str(row[field_name]).strip() or None
 
 
-def _model_result_text_tuple_from_row(row: Mapping[str, Any], field_name: str) -> tuple[str, ...]:
-    if field_name not in row or _is_missing_value(row.get(field_name)):
-        return ()
-    try:
-        return _text_tuple(row.get(field_name), field_name=field_name)
-    except (TypeError, ValueError):
-        return ()
-
-
 def _model_result_numeric_value(value: Any, *, field_name: str) -> float | int:
-    if isinstance(value, bool) or _nonfinite_token(value) is not None:
-        raise ValueError(f"{field_name} must be a finite numeric value.")
-    if isinstance(value, (float, int)):
-        if not math.isfinite(float(value)):
-            raise ValueError(f"{field_name} must be a finite numeric value.")
-        return value
     status, number = _finite_float(value)
     if status != "valid" or number is None:
         raise ValueError(f"{field_name} must be a finite numeric value.")
-    return float(number)
-
-
-def _model_result_count_value(value: Any, *, field_name: str) -> int:
-    status, number = _finite_float(value)
-    if status != "valid" or number is None or number < 0 or not float(number).is_integer():
-        raise ValueError(f"{field_name} must be a finite non-negative integer.")
-    return int(number)
+    if field_name in {"p_value", "q_value", "confidence_level"}:
+        exact = _qc_decimal(value) if isinstance(value, (str, Decimal)) else value
+        if field_name == "confidence_level":
+            if not 0 < exact <= 1:
+                raise ValueError("confidence_level must be in (0, 1].")
+        elif not 0 <= exact <= 1:
+            raise ValueError(f"{field_name} must be in [0, 1].")
+        return number
+    if field_name in {"standard_error", "degrees_of_freedom"} and number < 0:
+        raise ValueError(f"{field_name} must be non-negative.")
+    # Check binary64 range before expanding any exponent. Preserve signed zero.
+    if isinstance(value, (str, Decimal)) and number and number.is_integer():
+        exact = _qc_decimal(value)
+        if exact == exact.to_integral_value():
+            return int(exact)
+    return value if isinstance(value, int) else number
 
 
 def _model_result_message_tuple(value: Any, *, field_name: str) -> tuple[str, ...]:
@@ -7060,7 +6944,7 @@ def _model_result_metadata_from_row(
         )
 
 
-def _resolve_model_result_workflow_id(workflow_id: str | None, rows: Sequence[Mapping[str, Any]]) -> str:
+def _resolve_model_result_workflow_id(workflow_id: str | None, rows: Iterable[Mapping[str, Any]]) -> str:
     explicit = _optional_text(workflow_id)
     if explicit:
         return explicit
@@ -7076,10 +6960,10 @@ def _model_result_plan_reference_ids(
     *,
     workflow_id: str,
 ) -> tuple[set[str], tuple[ModelResultQcRow, ...]]:
-    rows, _, _, qc_rows = _coerce_model_result_rows(model_plan_rows, workflow_id=workflow_id)
+    rows, _, qc_rows = _coerce_model_result_rows(model_plan_rows, workflow_id=workflow_id)
     plan_ids = {
         str(model_plan_id)
-        for row in rows
+        for row in rows.values()
         for model_plan_id in (_model_result_optional_text_from_row(row, "model_plan_id"),)
         if model_plan_id
     }
@@ -7256,7 +7140,7 @@ def _model_result_provenance_rows(
 def plan_tabular_association_publication_tables(
     association_rows: Sequence[Any] = (),
     *,
-    multiplicity_rows: Sequence[Any] = (),
+    multiplicity_rows: Sequence[Any] | None = None,
     qc_rows: Sequence[Any] = (),
     missingness_rows: Sequence[Any] = (),
     provenance_rows: Sequence[Any] = (),
@@ -7286,7 +7170,7 @@ def plan_tabular_association_publication_tables(
 def build_tabular_association_publication_tables(
     association_rows: Sequence[Any] = (),
     *,
-    multiplicity_rows: Sequence[Any] = (),
+    multiplicity_rows: Sequence[Any] | None = None,
     qc_rows: Sequence[Any] = (),
     missingness_rows: Sequence[Any] = (),
     provenance_rows: Sequence[Any] = (),
@@ -7386,11 +7270,16 @@ _ASSOCIATION_PUBLICATION_STANDARD_FIELDS = frozenset(
         "n_rows",
         "n_used",
         "n_total",
+        "participant_count",
+        "repeated_observation_count",
         "status",
         "warnings",
         "errors",
         "result_row_id",
         "pair_id",
+        "row_id",
+        "association_id",
+        "result_id",
         "input_row_index",
         "executed",
         "plan_only",
@@ -7403,7 +7292,7 @@ _ASSOCIATION_PUBLICATION_STANDARD_FIELDS = frozenset(
 def _tabular_association_publication_payload(
     *,
     association_rows: Sequence[Any],
-    multiplicity_rows: Sequence[Any],
+    multiplicity_rows: Sequence[Any] | None,
     qc_rows: Sequence[Any],
     missingness_rows: Sequence[Any],
     provenance_rows: Sequence[Any],
@@ -7444,16 +7333,6 @@ def _tabular_association_publication_payload(
         errors.append(str(exc))
 
     input_counts = {name: len(rows) for name, rows in normalized_rowsets.items()}
-    input_summary_rows = _publication_input_summary_rows(
-        workflow_id=resolved_workflow_id,
-        source_rowset_names=source_names,
-        rowsets=normalized_rowsets,
-        executed=executed,
-        plan_only=plan_only,
-        status="error" if errors else "ok",
-        errors=errors,
-    )
-
     association_table_rows: tuple[AssociationPublicationTableRow, ...] = ()
     qc_table_rows: tuple[AssociationPublicationQcTableRow, ...] = ()
     missingness_table_rows: tuple[AssociationPublicationMissingnessTableRow, ...] = ()
@@ -7462,30 +7341,61 @@ def _tabular_association_publication_payload(
     association_machine_rows: tuple[Mapping[str, Any], ...] = ()
     column_mappings: tuple[Mapping[str, Any], ...] = ()
 
-    if not errors:
-        association_source_rows = _publication_association_source_rows(
-            normalized_rowsets["association_rows"],
-            warnings=warnings,
-        )
+    if not errors or normalized_rowsets["association_rows"]:
+        association_source_rows = ()
         multiplicity_source_rows = normalized_rowsets["multiplicity_rows"]
-        matches = _publication_multiplicity_matches(
-            association_rows=association_source_rows,
-            multiplicity_rows=multiplicity_source_rows,
-        )
-        warnings.extend(matches["warnings"])
+        matches = {}
+        try:
+            # Only expose rows once the whole batch has passed the identity checks.
+            association_source_rows = _publication_association_source_rows(
+                normalized_rowsets["association_rows"], warnings=warnings
+            )
+            if errors:
+                if multiplicity_rows is None:
+                    association_source_rows = ()
+                raise _AssociationMismatch("association_rows", 0, "conflicting_workflow", errors[0])
+            if multiplicity_rows is None:
+                for index, row in enumerate(association_source_rows):
+                    _sample_count_evidence(row, "association_rows", index)
+                    if not _successful_association(row) and any(
+                        not _is_missing_value(row.get(key))
+                        for key in (*_ESTIMATE_KEYS, "estimate", "q_value", *_raw_p_fields(row))
+                    ):
+                        raise _AssociationMismatch(
+                            "association_rows", index, "invalid_association_identity",
+                            "contains statistics without a successful executed result.",
+                        )
+            else:
+                matches = _publication_multiplicity_matches(
+                    association_source_rows, multiplicity_source_rows, resolved_workflow_id
+                )
+        except _AssociationMismatch as exc:
+            errors.append(str(exc))
+            multiplicity_source_rows = ()
+            qc_table_rows = (AssociationPublicationQcTableRow(
+                workflow_id=resolved_workflow_id,
+                rowset_name=exc.rowset,
+                input_row_index=exc.index,
+                status="error",
+                code=exc.code,
+                message=str(exc),
+                errors=(str(exc),),
+                executed=executed,
+                plan_only=plan_only,
+            ),)
         association_table_rows = tuple(
             _association_publication_table_row(
                 workflow_id=resolved_workflow_id,
                 row=row,
                 row_position=row_position,
-                match=matches["matches"].get(row_position),
+                match=matches.get(row_position),
                 executed=executed,
                 plan_only=plan_only,
                 warnings=warnings,
             )
             for row_position, row in enumerate(association_source_rows)
         )
-        qc_table_rows = _publication_qc_table_rows(
+        qc_table_rows += _publication_qc_table_rows(
             workflow_id=resolved_workflow_id,
             rows=normalized_rowsets["qc_rows"],
             executed=executed,
@@ -7520,6 +7430,16 @@ def _tabular_association_publication_payload(
 
     status = "error" if errors else ("warning" if warnings else "ok")
     valid = not errors
+    input_summary_rows = _publication_input_summary_rows(
+        workflow_id=resolved_workflow_id,
+        source_rowset_names=source_names,
+        rowsets=normalized_rowsets,
+        executed=executed,
+        plan_only=plan_only,
+        status="error" if errors else "ok",
+        errors=errors,
+    )
+
     manifest_row_count = len(_PUBLICATION_OUTPUT_TABLE_NAMES)
     supplied_provenance_rows = _publication_supplied_provenance_rows(
         workflow_id=resolved_workflow_id,
@@ -7615,19 +7535,23 @@ def _coerce_publication_rows(value: Any, *, field_name: str) -> tuple[dict[str, 
         rows = tuple(value)
     except TypeError as exc:
         raise TypeError(f"{field_name} must be an iterable sequence of mapping/dataclass rows.") from exc
-    return tuple(_publication_row_mapping(row, field_name=f"{field_name}[{index}]") for index, row in enumerate(rows))
+    mappings = tuple(_publication_row_mapping(row, field_name=f"{field_name}[{i}]") for i, row in enumerate(rows))
+    if field_name in {"association_rows", "multiplicity_rows"}:
+        # Retain invalid numeric evidence until matching. Output rows sanitize it separately.
+        return mappings
+    return tuple(_publication_json_safe_mapping(row) for row in mappings)
 
 
 def _publication_row_mapping(value: Any, *, field_name: str) -> dict[str, Any]:
     if isinstance(value, Mapping):
-        return {str(key): _publication_json_safe(item) for key, item in value.items()}
+        return dict(value)
     if hasattr(value, "to_dict"):
         row_dict = value.to_dict()
         if not isinstance(row_dict, Mapping):
             raise TypeError(f"{field_name}.to_dict() did not return a mapping.")
-        return {str(key): _publication_json_safe(item) for key, item in row_dict.items()}
+        return dict(row_dict)
     if is_dataclass(value):
-        return {field_.name: _publication_json_safe(getattr(value, field_.name)) for field_ in fields(value)}
+        return {item.name: getattr(value, item.name) for item in fields(value)}
     raise TypeError(f"{field_name} must be a mapping or dataclass-style row.")
 
 
@@ -7706,6 +7630,7 @@ def _publication_association_source_rows(
 ) -> tuple[dict[str, Any], ...]:
     normalized: list[dict[str, Any]] = []
     for row_position, row in enumerate(rows):
+        _validate_association_declarations(row, "association_rows", row_position)
         row_dict = dict(row)
         input_row_index = _publication_int_or_none(row.get("input_row_index"), field_name="input_row_index")
         if input_row_index is None:
@@ -7718,108 +7643,382 @@ def _publication_association_source_rows(
     return tuple(normalized)
 
 
+_ASSOCIATION_IDS = ("result_row_id", "pair_id", "row_id", "association_id", "result_id")
+_FAMILY_KEYS = ("family_id", "multiple_testing_family_id", "comparison_family_id")
+_METHOD_KEYS = ("method_name", "association_method", "method", "correlation_method")
+_COVARIATE_FIELDS = (
+    ("covariate_ids", "covariate_id"),
+    ("covariate_source_ids", "covariate_source_id"),
+    ("covariate_columns", "covariate_column"),
+)
+_IDENTITY_KEYS = (*_MODEL_RESULT_TEXT_FIELDS, "result_kind")
+_ESTIMATE_KEYS = ("statistic_value", "coefficient", "model_fit_metric_value", "effect_size")
+_CORRECTION_FIELDS = frozenset({
+    "family_digest", "n_planned", "n_family_total", "n_adjusted", "n_valid_p", "n_invalid_p", "n_missing_p",
+})
+_MATCH_FIELDS = ("multiplicity_match_field", "multiplicity_match_value", "multiplicity_input_row_index")
+
+
+def _has_correction_receipt(row: Mapping[str, Any]) -> bool:
+    return (
+        not _CORRECTION_FIELDS.isdisjoint(row)
+        or row.get("code") == "benjamini_hochberg_adjusted"
+        or any(not _is_missing_value(row.get(key)) for key in _MATCH_FIELDS)
+    )
+
+
+def _validate_result_identifiers(row: Mapping[str, Any]) -> None:
+    """Validate original identifiers before optional text conversion removes padding."""
+    for key in (*_IDENTITY_KEYS, *_FAMILY_KEYS, *_METHOD_KEYS):
+        value = row.get(key)
+        if _is_missing_value(value):
+            continue
+        if key in ("term_label", "statistic_name", "effect_size_name", "model_fit_metric_name"):
+            if not isinstance(value, str):
+                raise ValueError(f"Expected text for {key}.")
+        else:
+            _declared_name(value, key)
+    for keys in _COVARIATE_FIELDS:
+        for key in keys:
+            value = row.get(key)
+            if not _is_missing_value(value):
+                _policy_names(value, key)
+
+
+class _AssociationMismatch(ValueError):
+    def __init__(self, rowset: str, index: int, code: str, message: str, *, field_name: str | None = None):
+        self.field_name = field_name
+        self.rowset = rowset
+        self.index = index
+        self.code = code
+        super().__init__(f"{rowset}[{index}] {message}")
+
+
+def _association_identity(row: Mapping[str, Any]) -> dict[str, Any]:
+    identity = {key: _optional_text(row.get(key)) for key in _IDENTITY_KEYS}
+    identity["family_id"] = _association_row_optional_text(row, *_FAMILY_KEYS)
+    identity["method_name"] = _association_row_optional_text(row, *_METHOD_KEYS)
+    for key, alias in _COVARIATE_FIELDS:
+        value = row.get(key) if row.get(key) is not None else row.get(alias)
+        if value is not None:
+            identity[key] = _publication_text_tuple(value)
+    # Normalized model rows default an omitted list of column names to an empty tuple.
+    if row.get("supplied_only") and identity.get("covariate_columns") == ():
+        del identity["covariate_columns"]
+    return {key: value for key, value in identity.items() if value is not None}
+
+
+def _sample_count(value: Any) -> int | None:
+    if _finite_float(value)[0] != "valid":
+        return None
+    # Validate decimal text before rounding can hide a fractional or changed count.
+    if isinstance(value, str):
+        try:
+            value = Decimal(value)
+        except InvalidOperation:
+            return None
+    return int(value) if value >= 0 and int(value) == value else None
+
+
+def _validate_used_count(row: Mapping[str, Any], rowset: str, index: int) -> None:
+    used, total = row.get("n_used"), row.get("n_total")
+    if used is not None and total is not None and used > total:
+        raise _AssociationMismatch(rowset, index, "invalid_count", "n_used cannot exceed n_total.")
+
+
+def _sample_count_evidence(row: Mapping[str, Any], rowset: str, index: int) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    keys = (*_SAMPLE_COUNTS, "n_rows")
+    if rowset in {"association_rows", "multiplicity_rows"}:
+        keys += ("repeated_observation_count",)
+    for key in keys:
+        if _is_missing_value(row.get(key)):
+            continue
+        count = _sample_count(row[key])
+        if count is None:
+            code = "malformed_supplied_numeric_field" if rowset == "model_result_rows" else "invalid_association_identity"
+            raise _AssociationMismatch(rowset, index, code, f"{key} must be a non-negative integer.", field_name=key)
+        if key == "n_rows" and counts.get("n", count) != count:
+            raise _AssociationMismatch(rowset, index, "invalid_association_identity", "has conflicting n and n_rows.")
+        counts["n" if key == "n_rows" else key] = count
+    _validate_used_count(counts, rowset, index)
+    return counts
+
+
+def _successful_association(row: Mapping[str, Any]) -> bool:
+    return (
+        row.get("status", "ok") in ("ok", "warning", "supplied")
+        and not row.get("errors")
+        and row.get("excluded", False) is False
+        and row.get("eligible", True) is True
+        and row.get("valid", True) is True
+        and row.get("plan_only", False) is False
+        and row.get("executed", True) is True
+    )
+
+
+def _validate_association_declarations(row: Mapping[str, Any], rowset: str, index: int) -> None:
+    def invalid(message: str) -> _AssociationMismatch:
+        return _AssociationMismatch(rowset, index, "invalid_association_identity", message)
+
+    if rowset != "multiplicity_rows" and _has_correction_receipt(row):
+        raise _AssociationMismatch(
+            rowset, index, "already_adjusted",
+            "contains a correction receipt. Supply all original uncorrected results.",
+        )
+    try:
+        _validate_result_identifiers(row)
+    except (TypeError, ValueError) as exc:
+        raise invalid(str(exc)) from exc
+    for key, alias in _COVARIATE_FIELDS:
+        if row.get(key) is not None and row.get(alias) is not None:
+            if _publication_text_tuple(row[key]) != _publication_text_tuple(row[alias]):
+                raise invalid(f"has conflicting {key} and {alias}.")
+    for keys in (_FAMILY_KEYS, _METHOD_KEYS):
+        if len({text for key in keys if (text := _optional_text(row.get(key)))}) > 1:
+            raise invalid(f"has conflicting aliases for {keys[0]}.")
+
+
+def _validate_association_identity(
+    row: Mapping[str, Any], workflow_id: str, rowset: str, index: int
+) -> dict[str, Any]:
+    def invalid(message: str) -> _AssociationMismatch:
+        return _AssociationMismatch(rowset, index, "invalid_association_identity", message)
+
+    # Publication checks its original associations before any projection, even without correction.
+    if rowset != "association_rows":
+        _validate_association_declarations(row, rowset, index)
+    identity = _association_identity(row)
+    identity.update(_sample_count_evidence(row, rowset, index))
+    for key in _ESTIMATE_KEYS:
+        if not _is_missing_value(row.get(key)):
+            try:
+                identity[key] = _model_result_numeric_value(row[key], field_name=key)
+            except ValueError as exc:
+                raise invalid(str(exc)) from exc
+    try:
+        _p_field_name(row.get("p_value_field", "p_value"))
+    except ValueError as exc:
+        raise _AssociationMismatch(rowset, index, "invalid_p_field", str(exc)) from exc
+    if identity.get("workflow_id", workflow_id) != workflow_id:
+        raise invalid("conflicts with the publication or analysis workflow_id.")
+    if (rowset != "result_rows" and not _successful_association(row)) or (
+        rowset == "multiplicity_rows" and row.get("status", "ok") != "ok"
+    ):
+        raise invalid("requires a successful executed result without errors.")
+    return identity
+
+
+def _family_digest(rows: Sequence[Mapping[str, Any]]) -> str:
+    # Bind the actual hypotheses, correction and values, independent of presentation order.
+    ignored = {"input_row_index", "family_digest", "warnings", "executed", "plan_only", "will_write", "output_written"}
+    keys = [item.name for item in fields(AssociationMultiplicityResultRow) if item.name not in ignored]
+    records = sorted(
+        json.dumps([_publication_json_safe(row.get(key)) for key in keys], sort_keys=True, allow_nan=False)
+        for row in rows
+    )
+    return hashlib.sha256("\n".join(records).encode()).hexdigest()
+
+
+def _bind_multiplicity_families(
+    rows: Sequence[AssociationMultiplicityResultRow],
+) -> tuple[dict[str, Any], ...]:
+    results = tuple(row.to_dict() for row in rows)
+    families: dict[str | None, list[dict[str, Any]]] = {}
+    for row in results:
+        families.setdefault(row["family_id"], []).append(row)
+    for group in families.values():
+        digest = _family_digest(group)
+        for row in group:
+            row["family_digest"] = digest
+    return results
+
+
+_SUPPLIED_ONLY = (
+    "supplied_family_only: Adjustment covers the supplied results. "
+    "Check the intended family independently. Planned membership could not be verified."
+)
+
+
+def _validate_publication_families(
+    rows: Sequence[Mapping[str, Any]], identities: Sequence[Mapping[str, Any]]
+) -> set[str]:
+    families: dict[str | None, list[int]] = {}
+    for index, (row, identity) in enumerate(zip(rows, identities)):
+        if _p_value_from_row(row, p_value_field="q_value")[0] != "valid":
+            raise _AssociationMismatch("multiplicity_rows", index, "invalid_q_value", "requires a valid q_value.")
+        if row.get("code") not in (None, "adjusted", "benjamini_hochberg_adjusted", "ok"):
+            raise _AssociationMismatch("multiplicity_rows", index, "invalid_correction", "is not an adjusted result.")
+        families.setdefault(identity.get("family_id"), []).append(index)
+    complete: set[str] = set()
+    for family, positions in families.items():
+        group = [rows[position] for position in positions]
+        methods = {
+            _multiplicity_correction_method(_optional_text(row.get(key)))
+            for row in group for key in ("correction_method", "multiple_testing_method")
+            if _optional_text(row.get(key))
+        }
+        if len(methods) > 1 or "none" in methods:
+            raise _AssociationMismatch(
+                "multiplicity_rows", positions[0], "invalid_correction", "check the family's correction method."
+            )
+        # A stripped or partial producer result must never become an external correction.
+        if not any(_has_correction_receipt(row) for row in group):
+            continue
+        digest = _family_digest(group)
+        for index in positions:
+            row = rows[index]
+            if (
+                not family or row.get("family_digest") != digest
+                or row.get("n_planned") not in (None, len(group))
+                or row.get("n_family_total") != len(group) or row.get("n_adjusted") != len(group)
+                or row.get("n_valid_p") != len(group) or row.get("n_missing_p") != 0 or row.get("n_invalid_p") != 0
+                or row.get("correction_method") != "benjamini_hochberg"
+                or _optional_text(row.get("multiple_testing_method")) not in BENJAMINI_HOCHBERG_METHODS
+                or row.get("code") != "benjamini_hochberg_adjusted"
+            ):
+                raise _AssociationMismatch(
+                    "multiplicity_rows", index, "invalid_correction_family",
+                    f"requires the complete, unmodified correction results for family {family!r}.",
+                )
+        complete.add(family)
+    return complete
+
+
+def _same_scope(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    return all(left[key] == right[key] for key in ("family_id", "method_id") if left.get(key) and right.get(key))
+
+
+def _shared_scope(*groups: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+    # Partial evidence must still be compared to every candidate in the namespace.
+    return tuple(
+        key for key in ("family_id", "method_id") if all(row.get(key) for group in groups for row in group)
+    )
+
+
+def _association_index(
+    identities: Sequence[Mapping[str, Any]], rowset: str, scope: tuple[str, ...], *, require_id: bool = True
+) -> dict[tuple[str, ...], list[int]]:
+    positions: dict[tuple[str, ...], list[int]] = {}
+    for index, identity in enumerate(identities):
+        if require_id and not any(identity.get(key) for key in _ASSOCIATION_IDS):
+            raise _AssociationMismatch(rowset, index, "missing_identity", "requires a stable association identifier.")
+        prefix = tuple(identity[field] for field in scope)
+        for key in _ASSOCIATION_IDS:
+            if not identity.get(key):
+                continue
+            matches = positions.setdefault((*prefix, key, identity[key]), [])
+            if any(_same_scope(identity, identities[other]) for other in matches):
+                raise _AssociationMismatch(rowset, index, "duplicate_identity", f"has a duplicate {key} within scope.")
+            matches.append(index)
+    return positions
+
+
+def _p_field_name(value: Any) -> str:
+    name = _declared_name(value, "p_value_field")
+    if name == "q_value":
+        raise ValueError("p_value_field cannot select q_value. Supply the raw p-value.")
+    return name
+
+
+def _raw_p_fields(*rows: Mapping[str, Any]) -> tuple[str, ...]:
+    fields = ["p_value"]
+    for row in rows:
+        name = row.get("p_value_field")
+        if isinstance(name, str) and name.strip() and name not in fields:
+            fields.append(name)
+    return tuple(fields)
+
+
+def _publication_raw_p(
+    row: Mapping[str, Any], warnings: list[str], *related: Mapping[str, Any]
+) -> float | None:
+    try:
+        _p_field_name(row.get("p_value_field", "p_value"))
+    except ValueError as exc:
+        warnings.append(str(exc))
+        return None
+    values = []
+    for key in _raw_p_fields(row, *related):
+        status, value, message = _p_value_from_row(row, p_value_field=key)
+        if status == "invalid":
+            warnings.append(f"{message} Value omitted.")
+            return None
+        if value is not None:
+            if values and value != values[0]:
+                warnings.append(f"Conflicting raw p-values for {key} and p_value. Value omitted.")
+                return None
+            values.append(value)
+    return values[0] if values else None
+
+
+def _validate_matched_p_values(
+    association: Mapping[str, Any], correction: Mapping[str, Any], index: int, position: int
+) -> None:
+    observed = set()
+    for key in _raw_p_fields(association, correction):
+        for row in (association, correction):
+            status, value, _ = _p_value_from_row(row, p_value_field=key)
+            if value is not None:
+                observed.add(value)
+            if status == "invalid" or len(observed) > 1:
+                raise _AssociationMismatch(
+                    "association_rows", index, "conflicting_p_value",
+                    f"check {key} against multiplicity_rows[{position}].",
+                )
+
+
 def _publication_multiplicity_matches(
-    *,
     association_rows: Sequence[Mapping[str, Any]],
     multiplicity_rows: Sequence[Mapping[str, Any]],
-) -> dict[str, Any]:
-    warnings: list[str] = []
-    match_by_position: dict[int, Mapping[str, Any] | None] = {}
-    association_indexes = {
-        key: _publication_key_index(association_rows, key, use_default_input_index=False)
-        for key in ("result_row_id", "pair_id", "input_row_index")
-    }
-    multiplicity_indexes = {
-        key: _publication_key_index(multiplicity_rows, key, use_default_input_index=False)
-        for key in ("result_row_id", "pair_id", "input_row_index")
-    }
-    for row_position, row in enumerate(association_rows):
-        match_by_position[row_position] = _publication_match_for_row(
-            row=row,
-            row_position=row_position,
-            association_indexes=association_indexes,
-            multiplicity_indexes=multiplicity_indexes,
-            multiplicity_rows=multiplicity_rows,
-            warnings=warnings,
-        )
-    return {"matches": match_by_position, "warnings": tuple(_unique_text(warnings))}
-
-
-def _publication_key_index(
-    rows: Sequence[Mapping[str, Any]],
-    key_name: str,
-    *,
-    use_default_input_index: bool,
-) -> dict[Any, tuple[int, ...]]:
-    positions_by_key: dict[Any, list[int]] = {}
-    for position, row in enumerate(rows):
-        key = _publication_match_key(row, key_name, default_input_index=position if use_default_input_index else None)
-        if key is None:
-            continue
-        positions_by_key.setdefault(key, []).append(position)
-    return {key: tuple(positions) for key, positions in positions_by_key.items()}
-
-
-def _publication_match_for_row(
-    *,
-    row: Mapping[str, Any],
-    row_position: int,
-    association_indexes: Mapping[str, Mapping[Any, Sequence[int]]],
-    multiplicity_indexes: Mapping[str, Mapping[Any, Sequence[int]]],
-    multiplicity_rows: Sequence[Mapping[str, Any]],
-    warnings: list[str],
-) -> Mapping[str, Any] | None:
-    blocked_by_ambiguity = False
-    for key_name in ("result_row_id", "pair_id", "input_row_index"):
-        key = _publication_match_key(row, key_name, default_input_index=None)
-        if key is None:
-            continue
-        association_positions = tuple(association_indexes[key_name].get(key, ()))
-        if len(association_positions) > 1:
-            warnings.append(
-                f"Association publication q_value match for {key_name}={key!r} is ambiguous across association rows."
-            )
-            blocked_by_ambiguity = True
-            continue
-        multiplicity_positions = tuple(multiplicity_indexes[key_name].get(key, ()))
-        if len(multiplicity_positions) > 1:
-            warnings.append(
-                f"Association publication q_value match for {key_name}={key!r} is ambiguous across multiplicity rows."
-            )
-            blocked_by_ambiguity = True
-            continue
-        if len(multiplicity_positions) == 1:
-            multiplicity_position = multiplicity_positions[0]
-            return {
-                "row": multiplicity_rows[multiplicity_position],
-                "match_field": key_name,
-                "match_value": key,
-                "multiplicity_position": multiplicity_position,
-            }
-    if blocked_by_ambiguity:
-        return None
-    if row_position < len(multiplicity_rows):
-        return {
-            "row": multiplicity_rows[row_position],
-            "match_field": "position",
-            "match_value": row_position,
-            "multiplicity_position": row_position,
+    workflow_id: str,
+) -> dict[int, Mapping[str, Any]]:
+    associations = [
+        _validate_association_identity(row, workflow_id, "association_rows", i)
+        for i, row in enumerate(association_rows)
+    ]
+    corrections = [
+        _validate_association_identity(row, workflow_id, "multiplicity_rows", i)
+        for i, row in enumerate(multiplicity_rows)
+    ]
+    scope = _shared_scope(associations, corrections)
+    _association_index(associations, "association_rows", scope)
+    lookup = _association_index(corrections, "multiplicity_rows", scope)
+    complete = _validate_publication_families(multiplicity_rows, corrections)
+    matches = {}
+    used = set()
+    for index, identity in enumerate(associations):
+        prefix = tuple(identity[field] for field in scope)
+        candidates = {
+            position
+            for key in _ASSOCIATION_IDS if key in identity
+            for position in lookup.get((*prefix, key, identity[key]), ())
+            if _same_scope(identity, corrections[position])
         }
-    return None
-
-
-def _publication_match_key(
-    row: Mapping[str, Any],
-    key_name: str,
-    *,
-    default_input_index: int | None,
-) -> str | int | None:
-    if key_name == "input_row_index":
-        return _publication_int_or_none(
-            row.get("input_row_index", default_input_index),
-            field_name="input_row_index",
-        )
-    return _optional_text(row.get(key_name))
+        if len(candidates) != 1 or not used.isdisjoint(candidates):
+            raise _AssociationMismatch(
+                "association_rows", index, "unmatched_correction",
+                "requires one unique correction with a shared identifier, family and method.",
+            )
+        position = candidates.pop()
+        correction = corrections[position]
+        for key in identity:
+            if key in correction and identity[key] != correction[key]:
+                raise _AssociationMismatch("association_rows", index, "conflicting_identity", f"conflicts on {key}.")
+        _validate_used_count(identity | correction, "association_rows", index)
+        row = multiplicity_rows[position]
+        _validate_matched_p_values(association_rows[index], row, index, position)
+        key = next(key for key in _ASSOCIATION_IDS if key in identity and key in correction)
+        matches[index] = {"row": row, "match_field": key, "match_value": identity[key]}
+        used.add(position)
+    displayed_families = complete.intersection(corrections[index].get("family_id") for index in used)
+    for index, correction in enumerate(corrections):
+        if index not in used and correction.get("family_id") not in displayed_families:
+            raise _AssociationMismatch(
+                "multiplicity_rows", index, "extra_correction",
+                "has no association in the display or verified correction family.",
+            )
+    return matches
 
 
 def _association_publication_table_row(
@@ -7834,25 +8033,20 @@ def _association_publication_table_row(
 ) -> AssociationPublicationTableRow:
     row_warnings = list(_publication_messages(row.get("warnings")))
     row_errors = list(_publication_messages(row.get("errors")))
-    matched_row: Mapping[str, Any] | None = None
-    match_field: str | None = None
-    match_value: str | int | None = None
-    multiplicity_position: int | None = None
-    if match is not None:
-        matched_row = _as_mapping(match["row"], field_name="multiplicity match row")
-        match_field = _optional_text(match.get("match_field"))
-        match_value = _publication_json_safe_scalar(match.get("match_value"))
-        multiplicity_position = _publication_int_or_none(
-            match.get("multiplicity_position"),
-            field_name="multiplicity_position",
-        )
-
-    p_value = _publication_p_like_or_none(row.get("p_value"), field_name="p_value", warnings=row_warnings)
-    if p_value is None and matched_row is not None:
-        p_value = _publication_p_like_or_none(matched_row.get("p_value"), field_name="p_value", warnings=row_warnings)
-    q_value = None
-    if matched_row is not None:
-        q_value = _publication_p_like_or_none(matched_row.get("q_value"), field_name="q_value", warnings=row_warnings)
+    participant_count = _sample_count(row.get("participant_count"))
+    repeated_count = _sample_count(row.get("repeated_observation_count"))
+    if not _successful_association(row):
+        # Keep failed rows available for QC without exposing statistics through extra fields.
+        row = {key: value for key, value in row.items() if key in _ASSOCIATION_PUBLICATION_STANDARD_FIELDS}
+        row = dict(row, statistic_value=None, p_value=None, q_value=None,
+                   status="deferred" if row.get("status") == "deferred" else "error")
+        match = None
+    matched_row = match["row"] if match else {}
+    if match and (not matched_row.get("family_digest") or matched_row.get("n_planned") is None):
+        row_warnings.append(_SUPPLIED_ONLY)
+    identity = _association_identity(row)
+    p_value = _publication_raw_p(row, row_warnings, matched_row)
+    q_value = _publication_number_or_none(matched_row.get("q_value"), field_name="q_value", warnings=row_warnings)
     statistic_value = _publication_number_or_none(
         row.get("statistic_value"),
         field_name="statistic_value",
@@ -7861,34 +8055,45 @@ def _association_publication_table_row(
     input_row_index = _publication_int_or_none(row.get("input_row_index"), field_name="input_row_index")
     if input_row_index is None:
         input_row_index = row_position
+    extras = _publication_extra_fields(row)
+    for key in _ESTIMATE_KEYS:
+        if key in extras:
+            extras[key] = _publication_number_or_none(row[key], field_name=key, warnings=row_warnings)
     warnings.extend(row_warnings)
     return AssociationPublicationTableRow(
         workflow_id=_optional_text(row.get("workflow_id")) or workflow_id,
-        method_id=_optional_text(row.get("method_id")),
-        method_kind=_optional_text(row.get("method_kind")),
-        method_name=_optional_text(row.get("method_name")) or _optional_text(row.get("correlation_method")),
-        family_id=_optional_text(_first_present(row, "family_id", "multiple_testing_family_id", "comparison_family_id")),
+        method_id=identity.get("method_id") or _optional_text(matched_row.get("method_id")),
+        method_kind=identity.get("method_kind") or _optional_text(matched_row.get("method_kind")),
+        method_name=identity.get("method_name") or _optional_text(matched_row.get("method_name")),
+        family_id=identity.get("family_id") or _association_row_optional_text(matched_row, *_FAMILY_KEYS),
         source_id=_optional_text(row.get("source_id")),
         outcome_id=_optional_text(row.get("outcome_id")),
         predictor_id=_optional_text(row.get("predictor_id")),
-        covariate_ids=_publication_text_tuple(row.get("covariate_ids")),
+        covariate_ids=identity.get("covariate_ids", ()),
         statistic_name=_optional_text(row.get("statistic_name")),
         statistic_value=statistic_value,
         p_value=p_value,
         q_value=q_value,
-        n=_publication_int_or_none(_first_present(row, "n", "n_rows"), field_name="n"),
-        n_used=_publication_int_or_none(row.get("n_used"), field_name="n_used"),
-        n_total=_publication_int_or_none(row.get("n_total"), field_name="n_total"),
+        n=_sample_count(row.get("n_rows") if _is_missing_value(row.get("n")) else row["n"]),
+        n_used=_sample_count(row.get("n_used")),
+        n_total=_sample_count(row.get("n_total")),
+        participant_count=participant_count,
+        repeated_observation_count=repeated_count,
         status=_optional_text(row.get("status")) or "ok",
         warnings=row_warnings,
         errors=row_errors,
         result_row_id=_optional_text(row.get("result_row_id")),
         pair_id=_optional_text(row.get("pair_id")),
         input_row_index=input_row_index,
-        multiplicity_match_field=match_field,
-        multiplicity_match_value=match_value,
-        multiplicity_input_row_index=multiplicity_position,
-        extra_fields=_publication_extra_fields(row),
+        row_id=identity.get("row_id"),
+        association_id=identity.get("association_id"),
+        result_id=identity.get("result_id"),
+        multiplicity_match_field=match["match_field"] if match else None,
+        multiplicity_match_value=match["match_value"] if match else None,
+        multiplicity_input_row_index=_publication_int_or_none(
+            matched_row.get("input_row_index"), field_name="input_row_index"
+        ),
+        extra_fields=extras,
         executed=executed,
         plan_only=plan_only,
     )
@@ -7968,15 +8173,20 @@ def _publication_multiplicity_table_rows(
     table_rows: list[AssociationPublicationMultiplicityTableRow] = []
     for index, row in enumerate(rows):
         row_warnings = list(_publication_messages(row.get("warnings")))
-        p_value = _publication_p_like_or_none(row.get("p_value"), field_name="p_value", warnings=row_warnings)
-        q_value = _publication_p_like_or_none(row.get("q_value"), field_name="q_value", warnings=row_warnings)
+        if (not row.get("family_digest") or row.get("n_planned") is None) and _SUPPLIED_ONLY not in row_warnings:
+            row_warnings.append(_SUPPLIED_ONLY)
+        p_value = _publication_raw_p(row, row_warnings)
+        q_value = _publication_number_or_none(row.get("q_value"), field_name="q_value", warnings=row_warnings)
         warnings.extend(row_warnings)
         table_rows.append(
             AssociationPublicationMultiplicityTableRow(
                 workflow_id=_optional_text(row.get("workflow_id")) or workflow_id,
-                family_id=_optional_text(row.get("family_id")),
+                family_id=_association_row_optional_text(row, *_FAMILY_KEYS),
                 result_row_id=_optional_text(row.get("result_row_id")),
                 pair_id=_optional_text(row.get("pair_id")),
+                row_id=_optional_text(row.get("row_id")),
+                association_id=_optional_text(row.get("association_id")),
+                result_id=_optional_text(row.get("result_id")),
                 input_row_index=_publication_int_or_none(row.get("input_row_index"), field_name="input_row_index"),
                 p_value=p_value,
                 q_value=q_value,
@@ -8165,11 +8375,27 @@ def _default_association_publication_table_spec(
                 column_type="numeric",
                 numeric_format=NumericFormatSpec(precision=0),
             ),
+            PublicationColumnSpec(
+                output_name="participant_count",
+                source="participant_count",
+                column_type="numeric",
+                numeric_format=NumericFormatSpec(precision=0),
+            ),
+            PublicationColumnSpec(
+                output_name="repeated_observation_count",
+                source="repeated_observation_count",
+                column_type="numeric",
+                numeric_format=NumericFormatSpec(precision=0),
+            ),
             PublicationColumnSpec(output_name="status", source="status"),
             PublicationColumnSpec(output_name="warnings", source="warnings"),
             PublicationColumnSpec(output_name="errors", source="errors"),
             PublicationColumnSpec(output_name="result_row_id", source="result_row_id"),
             PublicationColumnSpec(output_name="pair_id", source="pair_id"),
+            PublicationColumnSpec(output_name="row_id", source="row_id"),
+            PublicationColumnSpec(output_name="association_id", source="association_id"),
+            PublicationColumnSpec(output_name="result_id", source="result_id"),
+            PublicationColumnSpec(output_name="multiplicity_match_field", source="multiplicity_match_field"),
             PublicationColumnSpec(
                 output_name="input_row_index",
                 source="input_row_index",
@@ -8217,15 +8443,14 @@ def _publication_messages(value: Any) -> tuple[str, ...]:
     return tuple(text for item in values if (text := _optional_text(item)) is not None)
 
 
-def _publication_p_like_or_none(value: Any, *, field_name: str, warnings: list[str]) -> float | None:
-    number = _publication_number_or_none(value, field_name=field_name, warnings=warnings)
-    if number is None:
+def _publication_number_or_none(value: Any, *, field_name: str, warnings: list[str]) -> float | int | None:
+    if _is_missing_value(value):
         return None
-    number_float = float(number)
-    if number_float < 0.0 or number_float > 1.0:
-        warnings.append(f"{field_name} value {number!r} is outside [0, 1] and was omitted.")
+    try:
+        return _model_result_numeric_value(value, field_name=field_name)
+    except ValueError as exc:
+        warnings.append(f"{exc} Value omitted.")
         return None
-    return number_float
 
 
 def _publication_int_or_none(value: Any, *, field_name: str) -> int | None:
@@ -8253,42 +8478,6 @@ def _publication_int_or_none(value: Any, *, field_name: str) -> int | None:
     return None
 
 
-def _publication_number_or_none(value: Any, *, field_name: str, warnings: list[str]) -> float | int | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, bool):
-        warnings.append(f"{field_name} value {value!r} is not numeric and was omitted.")
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            warnings.append(f"{field_name} value is non-finite and was omitted.")
-            return None
-        return value
-    if isinstance(value, str):
-        stripped = value.strip()
-        if not stripped:
-            return None
-        try:
-            number = float(stripped)
-        except ValueError:
-            warnings.append(f"{field_name} value {value!r} is not numeric and was omitted.")
-            return None
-        if not math.isfinite(number):
-            warnings.append(f"{field_name} value is non-finite and was omitted.")
-            return None
-        if stripped.startswith(("-", "+")):
-            unsigned = stripped[1:]
-        else:
-            unsigned = stripped
-        if unsigned.isdecimal():
-            return int(number)
-        return number
-    warnings.append(f"{field_name} value {value!r} is not numeric and was omitted.")
-    return None
-
-
 def _publication_json_safe_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
     return {str(key): _publication_json_safe(item) for key, item in value.items()}
 
@@ -8301,6 +8490,8 @@ def _publication_json_safe_scalar(value: Any) -> Any:
 
 
 def _publication_json_safe(value: Any) -> Any:
+    if value is None or type(value) in (str, int, bool) or (type(value) is float and math.isfinite(value)):
+        return value
     if is_dataclass(value):
         return {field_.name: _publication_json_safe(getattr(value, field_.name)) for field_ in fields(value)}
     if isinstance(value, Path):
@@ -8329,16 +8520,16 @@ def _unique_text(values: Sequence[str]) -> tuple[str, ...]:
 
 def _multiplicity_family_plan_rows(
     workflow: TabularAssociationWorkflowSpec,
+    counts: Mapping[str, Mapping[str, int]],
+    membership: Mapping[str, Membership],
+    *,
+    supplied: bool,
+    unresolved: bool,
+    p_value_policy: str,
 ) -> tuple[AssociationMultiplicityFamilyPlanRow, ...]:
     family_by_id = {family.family_id: family for family in workflow.families}
     multiple_testing_by_id = {spec.family_id: spec for spec in workflow.multiple_testing}
-    ordered_family_ids: list[str] = []
-    for family in workflow.families:
-        if family.family_id not in ordered_family_ids:
-            ordered_family_ids.append(family.family_id)
-    for spec in workflow.multiple_testing:
-        if spec.family_id not in ordered_family_ids:
-            ordered_family_ids.append(spec.family_id)
+    ordered_family_ids = dict.fromkeys((*family_by_id, *multiple_testing_by_id))
 
     rows: list[AssociationMultiplicityFamilyPlanRow] = []
     for family_id in ordered_family_ids:
@@ -8349,18 +8540,57 @@ def _multiplicity_family_plan_rows(
         correction_method = _multiplicity_correction_method(multiple_testing_method)
         warnings: tuple[str, ...] = ()
         errors: tuple[str, ...] = ()
-        executable = spec is not None and multiple_testing_method in BENJAMINI_HOCHBERG_METHODS
-        deferred = not executable
-        status = "planned" if executable else "deferred"
-        code = "multiple_testing_family_planned" if executable else "multiple_testing_method_deferred"
+        group = counts.get(family_id, {})
+        members = membership.get(family_id)
+        executable = False
         if spec is None:
             code = "missing_multiple_testing_spec"
             warnings = (f"{code}: family {family_id!r} has no MultipleTestingSpec declaration.",)
-        elif not executable:
-            warnings = (
-                f"multiple_testing_method_deferred: method {multiple_testing_method!r} for family {family_id!r} "
-                "is declared but not implemented in Step 11F.",
+        elif correction_method != "benjamini_hochberg":
+            code = "multiple_testing_method_deferred"
+            warnings = (f"{code}: {multiple_testing_method!r} is not enabled for family {family_id!r}.",)
+        elif supplied and not group:
+            code = "no_supplied_rows"
+            if not counts:
+                warnings = (f"{code}: supply the intended results for family {family_id!r}.",)
+        elif unresolved:
+            code = "unresolved_membership"
+            warnings = (f"{code}: resolve every supplied family ID before adjusting family {family_id!r}.",)
+        elif group and (group["n_ineligible"] or group["n_valid_p"] != group["n_family_total"]):
+            code = "incomplete_family"
+            message = f"{code}: supply successful results and valid p-values for every member of {family_id!r}."
+            if group["n_ineligible"] or p_value_policy == "error":
+                errors = (message,)
+            else:
+                warnings = (message,)
+        elif group and members and members.missing_methods:
+            code = "incomplete_family"
+            missing = ", ".join(repr(method_id) for method_id in members.missing_methods)
+            message = f"{code}: {family_id!r} has no identified results for declared methods {missing}."
+            if p_value_policy == "error":
+                errors = (message,)
+            else:
+                warnings = (message,)
+        elif members and (
+            members.mixed_scope
+            or (members.planned is not None and group and not members.complete(group["n_family_total"]))
+        ):
+            code = "incomplete_family"
+            message = (
+                f"{code}: {family_id!r} matched {members.matched} of {members.planned} planned pairs "
+                f"across {group.get('n_family_total', 0)} supplied results. Supply each method, outcome, predictor "
+                "and adjustment exactly once. Separate externally defined families."
             )
+            if p_value_policy == "error":
+                errors = (message,)
+            else:
+                warnings = (message,)
+        else:
+            executable = True
+            code = "multiple_testing_family_planned"
+            if members is None or members.planned is None:
+                code = "supplied_family_only"
+                warnings = (_SUPPLIED_ONLY,)
         rows.append(
             AssociationMultiplicityFamilyPlanRow(
                 workflow_id=workflow.workflow_id,
@@ -8368,42 +8598,16 @@ def _multiplicity_family_plan_rows(
                 multiple_testing_method=multiple_testing_method,
                 correction_method=correction_method,
                 method_ids=method_ids,
+                n_planned=members.planned if members else None,
+                n_matched=members.matched if members and supplied else None,
                 declared_in_families=family is not None,
                 declared_in_multiple_testing=spec is not None,
                 executable=executable,
-                deferred=deferred,
-                status=status,
+                deferred=not executable,
+                status="planned" if executable else ("error" if errors else "deferred"),
                 code=code,
                 warnings=warnings,
                 errors=errors,
-                executed=False,
-                plan_only=True,
-            )
-        )
-    return tuple(rows)
-
-
-def _multiplicity_plan_qc_rows(
-    workflow: TabularAssociationWorkflowSpec,
-    family_plan_rows: Sequence[AssociationMultiplicityFamilyPlanRow],
-) -> tuple[AssociationMultiplicityQcRow, ...]:
-    rows: list[AssociationMultiplicityQcRow] = []
-    for row in family_plan_rows:
-        if row.code not in {"missing_multiple_testing_spec", "multiple_testing_method_deferred"}:
-            continue
-        message = row.warnings[0] if row.warnings else _multiplicity_qc_message(row.code)
-        rows.append(
-            AssociationMultiplicityQcRow(
-                workflow_id=workflow.workflow_id,
-                family_id=row.family_id,
-                multiple_testing_method=row.multiple_testing_method,
-                correction_method=row.correction_method,
-                result_row_id=None,
-                input_row_index=None,
-                status="warning",
-                code=row.code,
-                message=message,
-                warnings=(message,),
                 executed=False,
                 plan_only=True,
             )
@@ -8427,9 +8631,64 @@ def _multiplicity_family_context(workflow: TabularAssociationWorkflowSpec) -> di
         "multiple_testing_by_id": {spec.family_id: spec for spec in workflow.multiple_testing},
         "method_by_id": {method.method_id: method for method in workflow.methods},
         "method_to_family_ids": method_to_family_ids,
+        "outcomes": {var.variable_id: var for var in workflow.outcomes},
+        "predictors": {var.variable_id: var for var in workflow.predictors},
+        "covariates": {var.variable_id: var for var in workflow.covariates},
         "declared_family_ids": {family.family_id for family in workflow.families}
         | {spec.family_id for spec in workflow.multiple_testing},
     }
+
+
+def _resolve_supplied_variables(
+    identity: dict[str, Any], method: AssociationMethodSpec | None, context: Mapping[str, Any], index: int
+) -> None:
+    """Bind only variables named on the supplied row to their declared source and column."""
+
+    def conflict(key: str) -> _AssociationMismatch:
+        return _AssociationMismatch(
+            "result_rows", index, "invalid_association_identity",
+            f"check {key} against the workflow's variable and method declarations.",
+        )
+
+    def bind(key: str, expected: str | tuple[str, ...]) -> None:
+        if identity.setdefault(key, expected) != expected:
+            raise conflict(key)
+
+    deferred = method is not None and method.is_deferred()
+    for role in ("outcome", "predictor"):
+        key = f"{role}_id"
+        variable_id = identity.get(key)
+        allowed = getattr(method, f"{role}_ids", ())
+        if variable_id and allowed and variable_id not in allowed:
+            raise conflict(key)
+        variable = context[f"{role}s"].get(variable_id)
+        if variable is None:
+            continue
+        bind(f"{role}_column", variable.column_name)
+        bind(f"{role}_source_id", variable.source_id)
+
+    covariate_ids = identity.get("covariate_ids", ())
+    declared_ids = method.covariate_ids if method else ()
+    if declared_ids and covariate_ids:
+        if deferred and covariate_ids != declared_ids:
+            raise conflict("covariate_ids in declared order")
+        if not deferred and not set(covariate_ids).issubset(declared_ids):
+            raise conflict("covariate_ids")
+    lookup_ids = covariate_ids or (declared_ids if deferred else ())
+    covariates = [context["covariates"][key] for key in lookup_ids if key in context["covariates"]]
+    if covariates:
+        if len(covariates) != len(lookup_ids):
+            raise conflict("covariate_ids")
+        if covariate_ids or identity.get("covariate_columns"):
+            bind("covariate_columns", tuple(variable.column_name for variable in covariates))
+        if covariate_ids or identity.get("covariate_source_ids"):
+            bind("covariate_source_ids", tuple(variable.source_id for variable in covariates))
+    if method is not None and not deferred:
+        for key in ("outcome_source_id", "predictor_source_id"):
+            if key in identity:
+                bind("source_id", identity[key])
+        for source_id in identity.get("covariate_source_ids", ()):
+            bind("source_id", source_id)
 
 
 def _multiplicity_row_info(
@@ -8447,10 +8706,11 @@ def _multiplicity_row_info(
     declared_family_ids: set[str] = context["declared_family_ids"]
     method_to_family_ids: Mapping[str, list[str]] = context["method_to_family_ids"]
 
-    method_id = _association_row_optional_text(row, "method_id")
+    identity = _validate_association_identity(row, workflow.workflow_id, "result_rows", input_row_index)
+    method_id = identity.get("method_id")
     method = method_by_id.get(method_id or "")
     family_id, family_code, family_message = _resolve_multiplicity_family_id(
-        row=row,
+        family_id=identity.get("family_id") or (method.family_id if method else None),
         method_id=method_id,
         method_to_family_ids=method_to_family_ids,
         declared_family_ids=declared_family_ids,
@@ -8460,39 +8720,82 @@ def _multiplicity_row_info(
     multiple_testing_spec = multiple_testing_by_id.get(family_id or "")
     multiple_testing_method = multiple_testing_spec.method if multiple_testing_spec is not None else None
     correction_method = _multiplicity_correction_method(multiple_testing_method)
-    p_value_status, p_value, p_value_message = _p_value_from_row(row, p_value_field=p_value_field)
-    method_name = _association_row_optional_text(row, "method_name", "association_method", "method")
-    method_kind = _association_row_optional_text(row, "method_kind")
+    declared_p_field = row.get("p_value_field")
+    if declared_p_field and p_value_field == "p_value":
+        p_value_field = declared_p_field
+    # Normalized models preserve the original field name but store the value in p_value.
+    source_field = p_value_field
+    if declared_p_field == p_value_field and _is_missing_value(row.get(source_field)):
+        source_field = "p_value"
+    p_value_status, p_value, p_value_message = _p_value_from_row(row, p_value_field=source_field)
+    for key in _raw_p_fields(row):
+        if key != source_field and not _is_missing_value(row.get(key)):
+            status, other_p, _ = _p_value_from_row(row, p_value_field=key)
+            if status != "valid" or p_value != other_p:
+                raise _AssociationMismatch(
+                    "result_rows", input_row_index, "conflicting_p_value",
+                    f"check {source_field} against {key} before correction.",
+                )
+    method_name = identity.get("method_name")
+    method_kind = identity.get("method_kind")
+    if method_id is not None and method is None:
+        raise _AssociationMismatch("result_rows", input_row_index, "invalid_association_identity", "unknown method_id.")
+    _resolve_supplied_variables(identity, method, context, input_row_index)
     if method is not None:
         method_name = method_name or method.method_name
-        method_kind = method_kind or _multiplicity_method_kind(method.method_name)
-    method_deferred = multiple_testing_method is not None and multiple_testing_method not in BENJAMINI_HOCHBERG_METHODS
-    method_deferred_message = ""
-    if method_deferred:
-        method_deferred_message = (
-            f"multiple_testing_method_deferred: method {multiple_testing_method!r} for family {family_id!r} "
-            "is declared but not implemented in Step 11F."
-        )
+        expected_kind = _multiplicity_method_kind(method.method_name)
+        method_kind = method_kind or expected_kind
+        allowed_kinds = {expected_kind, method.method_name}
+        if method.method_name == METHOD_PARTIAL_CORRELATION:
+            allowed_kinds.add("adjusted")
+        memberships = method_to_family_ids.get(method.method_id, ())
+        family = family_by_id.get(family_id)
+        restricted = bool(memberships or (family and family.method_ids))
+        if (
+            method_name != method.method_name or method_kind not in allowed_kinds
+            or (family_id and method.family_id and family_id != method.family_id)
+            or (family_id and restricted and family_id not in memberships)
+        ):
+            raise _AssociationMismatch(
+                "result_rows", input_row_index, "invalid_association_identity",
+                "check the declared method, method_kind and family for this method_id.",
+            )
+    successful = _successful_association(row)
+    code, message = family_code, family_message
+    status = "deferred" if code else "ok"
+    if not successful:
+        status = "error"
+        code = "ineligible_result"
+        message = f"{code}: result_rows[{input_row_index}] must be a successful result before adjustment."
+    elif not code and correction_method != "benjamini_hochberg":
+        status = "deferred"
+        code = "multiple_testing_method_deferred"
+        message = f"{code}: {multiple_testing_method!r} is not enabled for family {family_id!r}."
+    elif not code and p_value_status != "valid":
+        status = "error" if p_value_policy == "error" else "warning"
+        code = f"{p_value_status}_p_value"
+        message = p_value_message
     return {
-        "workflow_id": _association_row_optional_text(row, "workflow_id") or workflow.workflow_id,
+        "workflow_id": workflow.workflow_id,
         "family_id": family_id,
         "family_code": family_code,
-        "family_message": family_message,
         "multiple_testing_method": multiple_testing_method,
         "correction_method": correction_method,
-        "method_deferred": method_deferred,
-        "method_deferred_message": method_deferred_message,
-        "result_row_id": _association_row_optional_text(row, "result_row_id", "row_id", "pair_id", "association_id"),
+        "status": status,
+        "code": code,
+        "message": message,
+        "result_row_id": identity.get("result_row_id"),
+        **{key.name: identity.get(key.name) for key in fields(_MultiplicitySourceFields)},
         "input_row_index": input_row_index,
         "method_id": method_id,
         "method_kind": method_kind,
         "method_name": method_name,
-        "source_id": _association_row_optional_text(row, "source_id"),
-        "outcome_id": _association_row_optional_text(row, "outcome_id"),
-        "predictor_id": _association_row_optional_text(row, "predictor_id"),
-        "covariate_ids": _association_row_text_tuple(row, "covariate_ids", "covariate_id"),
-        "statistic_name": _association_row_optional_text(row, "statistic_name"),
-        "statistic_value": _association_row_finite_number(row, "statistic_value"),
+        "source_id": identity.get("source_id"),
+        "outcome_id": identity.get("outcome_id"),
+        "predictor_id": identity.get("predictor_id"),
+        "covariate_ids": identity.get("covariate_ids", ()),
+        "statistic_name": identity.get("statistic_name"),
+        "statistic_value": identity.get("statistic_value"),
         "p_value_field": p_value_field,
         "p_value_status": p_value_status,
         "p_value": p_value,
@@ -8503,18 +8806,14 @@ def _multiplicity_row_info(
 
 def _resolve_multiplicity_family_id(
     *,
-    row: Mapping[str, Any],
+    family_id: str | None,
     method_id: str | None,
     method_to_family_ids: Mapping[str, list[str]],
     declared_family_ids: set[str],
     family_by_id: Mapping[str, AssociationFamilySpec],
     multiple_testing_by_id: Mapping[str, MultipleTestingSpec],
 ) -> tuple[str | None, str | None, str | None]:
-    for key in ("multiple_testing_family_id", "comparison_family_id", "family_id"):
-        family_id = _association_row_optional_text(row, key)
-        if family_id:
-            break
-    else:
+    if family_id is None:
         family_matches = tuple(method_to_family_ids.get(method_id or "", ()))
         family_id = family_matches[0] if len(family_matches) == 1 else None
         if family_matches and family_id is None:
@@ -8553,62 +8852,26 @@ def _association_row_optional_text(row: Mapping[str, Any], *keys: str) -> str | 
     return None
 
 
-def _association_row_text_tuple(row: Mapping[str, Any], *keys: str) -> tuple[str, ...]:
-    for key in keys:
-        if key in row and not _is_missing_value(row[key]):
-            try:
-                return _text_tuple(row[key], field_name=key)
-            except (TypeError, ValueError):
-                return ()
-    return ()
-
-
-def _association_row_finite_number(row: Mapping[str, Any], key: str) -> float | None:
-    if key not in row:
-        return None
-    status, number = _finite_float_or_missing(row.get(key))
-    return number if status == "valid" else None
-
-
 def _p_value_from_row(row: Mapping[str, Any], *, p_value_field: str) -> tuple[str, float | None, str]:
     if p_value_field not in row or _is_missing_value(row.get(p_value_field)):
         return "missing", None, f"missing_p_value: row has no valid {p_value_field!r} value."
-    value = row.get(p_value_field)
-    if isinstance(value, bool):
-        return "invalid", None, f"invalid_p_value: {p_value_field!r} cannot be a boolean value."
-    status, number = _finite_float(value)
-    if status != "valid" or number is None:
-        return "invalid", None, f"invalid_p_value: {p_value_field!r} must be a finite numeric value in [0, 1]."
-    if number < 0.0 or number > 1.0:
-        return "invalid", None, f"invalid_p_value: {p_value_field!r} must be in [0, 1]."
-    return "valid", float(number), "valid_p_value: p-value was supplied by the input row."
+    try:
+        number = _model_result_numeric_value(row[p_value_field], field_name="p_value")
+    except ValueError as exc:
+        return "invalid", None, f"invalid_p_value: check {p_value_field!r}. {exc}"
+    return "valid", number, "valid_p_value: p-value was supplied by the input row."
 
 
 def _multiplicity_input_row(info: Mapping[str, Any]) -> AssociationMultiplicityInputRow:
-    status = "ok" if info["p_value_status"] == "valid" else "warning"
-    code = "valid_p_value"
-    warnings: tuple[str, ...] = ()
-    errors: tuple[str, ...] = ()
-    if info["p_value_status"] == "missing":
-        code = "missing_p_value"
-        if info["p_value_policy"] == "error":
-            status = "error"
-            errors = (str(info["p_value_message"]),)
-        else:
-            warnings = (str(info["p_value_message"]),)
-    elif info["p_value_status"] == "invalid":
-        code = "invalid_p_value"
-        if info["p_value_policy"] == "error":
-            status = "error"
-            errors = (str(info["p_value_message"]),)
-        else:
-            warnings = (str(info["p_value_message"]),)
+    status = info["status"]
+    message = info["message"]
     return AssociationMultiplicityInputRow(
         workflow_id=str(info["workflow_id"]),
         family_id=info["family_id"],
         multiple_testing_method=info["multiple_testing_method"],
         correction_method=info["correction_method"],
         result_row_id=info["result_row_id"],
+        **{key.name: info[key.name] for key in fields(_MultiplicitySourceFields)},
         input_row_index=int(info["input_row_index"]),
         method_id=info["method_id"],
         method_kind=info["method_kind"],
@@ -8623,9 +8886,9 @@ def _multiplicity_input_row(info: Mapping[str, Any]) -> AssociationMultiplicityI
         p_value=info["p_value"],
         p_value_status=str(info["p_value_status"]),
         status=status,
-        code=code,
-        warnings=warnings,
-        errors=errors,
+        code=info["code"] or "valid_p_value",
+        warnings=(message,) if message and status != "error" else (),
+        errors=(message,) if status == "error" else (),
     )
 
 
@@ -8637,9 +8900,11 @@ def _multiplicity_family_counts(row_infos: Sequence[Mapping[str, Any]]) -> dict[
             continue
         family_counts = counts.setdefault(
             str(family_id),
-            {"n_family_total": 0, "n_valid_p": 0, "n_missing_p": 0, "n_invalid_p": 0},
+            {"n_family_total": 0, "n_valid_p": 0, "n_missing_p": 0, "n_invalid_p": 0, "n_ineligible": 0},
         )
         family_counts["n_family_total"] += 1
+        if info["code"] == "ineligible_result":
+            family_counts["n_ineligible"] += 1
         if info["p_value_status"] == "valid":
             family_counts["n_valid_p"] += 1
         elif info["p_value_status"] == "missing":
@@ -8653,31 +8918,15 @@ def _benjamini_hochberg_q_values_by_index(
     row_infos: Sequence[Mapping[str, Any]],
     family_plan_rows: Sequence[AssociationMultiplicityFamilyPlanRow],
 ) -> dict[int, float]:
+    eligible = {row.family_id for row in family_plan_rows if row.executable}
+    groups: dict[str, list[int]] = {}
+    for index, info in enumerate(row_infos):
+        if info["family_id"] in eligible:
+            groups.setdefault(info["family_id"], []).append(index)
     q_values: dict[int, float] = {}
-    executable_family_ids = {row.family_id for row in family_plan_rows if row.executable and row.correction_method == "benjamini_hochberg"}
-    for family_id in executable_family_ids:
-        family_p_values: list[tuple[int, float]] = []
-        for info in row_infos:
-            if info["family_id"] != family_id or info["family_code"] is not None or info["method_deferred"]:
-                continue
-            if info["p_value_status"] == "valid" and info["p_value"] is not None:
-                family_p_values.append((int(info["input_row_index"]), float(info["p_value"])))
-        q_values.update(_benjamini_hochberg_q_values(family_p_values))
-    return q_values
-
-
-def _benjamini_hochberg_q_values(indexed_p_values: Sequence[tuple[int, float]]) -> dict[int, float]:
-    if not indexed_p_values:
-        return {}
-    sorted_values = sorted(indexed_p_values, key=lambda item: (item[1], item[0]))
-    total = len(sorted_values)
-    q_values: dict[int, float] = {}
-    running_min = 1.0
-    for rank_from_one, (input_row_index, p_value) in reversed(tuple(enumerate(sorted_values, start=1))):
-        adjusted = p_value * total / rank_from_one
-        if adjusted < running_min:
-            running_min = adjusted
-        q_values[input_row_index] = min(1.0, max(0.0, running_min))
+    for indices in groups.values():
+        values = [row_infos[index]["p_value"] for index in indices]
+        q_values.update(zip(indices, benjamini_hochberg(values), strict=True))
     return q_values
 
 
@@ -8687,7 +8936,7 @@ def _multiplicity_result_row(
     family_counts: Mapping[str, Mapping[str, int]],
     q_values_by_index: Mapping[int, float],
     adjusted_by_family: Mapping[str, int],
-    p_value_policy: str,
+    family: AssociationMultiplicityFamilyPlanRow | None,
 ) -> AssociationMultiplicityResultRow:
     family_id = info["family_id"]
     counts = family_counts.get(str(family_id), {}) if family_id is not None else {}
@@ -8698,46 +8947,24 @@ def _multiplicity_result_row(
     n_adjusted = int(adjusted_by_family.get(str(family_id), 0)) if family_id is not None else 0
     input_row_index = int(info["input_row_index"])
     q_value = q_values_by_index.get(input_row_index)
-    warnings: list[str] = []
-    errors: list[str] = []
-    status = "ok"
-    code = "benjamini_hochberg_adjusted" if q_value is not None else "not_adjusted"
-    if info["family_code"] is not None:
-        status = "deferred"
-        code = str(info["family_code"])
-        warnings.append(str(info["family_message"]))
-    elif info["method_deferred"]:
-        status = "deferred"
-        code = "multiple_testing_method_deferred"
-        warnings.append(str(info["method_deferred_message"]))
-    elif info["p_value_status"] == "missing":
-        code = "missing_p_value"
-        message = str(info["p_value_message"])
-        if p_value_policy == "error":
-            status = "error"
-            errors.append(message)
-        else:
-            status = "warning"
-            warnings.append(message)
-    elif info["p_value_status"] == "invalid":
-        code = "invalid_p_value"
-        message = str(info["p_value_message"])
-        if p_value_policy == "error":
-            status = "error"
-            errors.append(message)
-        else:
-            status = "warning"
-            warnings.append(message)
-    elif q_value is None:
-        status = "deferred"
-        code = "no_valid_p_values" if n_valid_p == 0 else "multiple_testing_not_adjusted"
-        warnings.append(_multiplicity_qc_message(code))
+    status = info["status"]
+    code = info["code"] or "benjamini_hochberg_adjusted"
+    message = info["message"]
+    if q_value is None and not info["code"]:
+        assert family is not None and not family.executable
+        status, code = family.status, family.code
+        message = (family.errors or family.warnings)[0]
+    if q_value is not None and family and family.n_planned is None:
+        message = _SUPPLIED_ONLY
     return AssociationMultiplicityResultRow(
+        n_planned=family.n_planned if family else None,
         workflow_id=str(info["workflow_id"]),
+        p_value_field=info["p_value_field"],
         family_id=family_id,
         multiple_testing_method=info["multiple_testing_method"],
         correction_method=info["correction_method"],
         result_row_id=info["result_row_id"],
+        **{key.name: info[key.name] for key in fields(_MultiplicitySourceFields)},
         input_row_index=input_row_index,
         method_id=info["method_id"],
         method_kind=info["method_kind"],
@@ -8757,200 +8984,102 @@ def _multiplicity_result_row(
         n_adjusted=n_adjusted,
         status=status,
         code=code,
-        warnings=_unique_texts(warnings),
-        errors=_unique_texts(errors),
+        warnings=(message,) if message and status != "error" else (),
+        errors=(message,) if status == "error" else (),
     )
 
 
-def _multiplicity_run_qc_rows(
-    *,
+def _multiplicity_qc_rows(
     workflow: TabularAssociationWorkflowSpec,
     row_infos: Sequence[Mapping[str, Any]],
     family_plan_rows: Sequence[AssociationMultiplicityFamilyPlanRow],
     family_counts: Mapping[str, Mapping[str, int]],
     adjusted_by_family: Mapping[str, int],
-    p_value_policy: str,
+    *,
+    executed: bool,
+    plan_only: bool,
 ) -> tuple[AssociationMultiplicityQcRow, ...]:
     rows: list[AssociationMultiplicityQcRow] = []
-    for info in row_infos:
-        row_code: str | None = None
-        message = ""
-        status = "warning"
-        if info["family_code"] is not None:
-            row_code = str(info["family_code"])
-            message = str(info["family_message"])
-        elif info["method_deferred"]:
-            row_code = "multiple_testing_method_deferred"
-            message = str(info["method_deferred_message"])
-        elif info["p_value_status"] in {"missing", "invalid"}:
-            row_code = "missing_p_value" if info["p_value_status"] == "missing" else "invalid_p_value"
-            message = str(info["p_value_message"])
-            if p_value_policy == "error":
-                status = "error"
-        if row_code is None:
-            continue
-        family_id = info["family_id"]
-        counts = family_counts.get(str(family_id), {}) if family_id is not None else {}
-        rows.append(
-            AssociationMultiplicityQcRow(
-                workflow_id=str(info["workflow_id"]),
-                family_id=family_id,
-                multiple_testing_method=info["multiple_testing_method"],
-                correction_method=info["correction_method"],
-                result_row_id=info["result_row_id"],
-                input_row_index=int(info["input_row_index"]),
-                status=status,
-                code=row_code,
-                message=message,
-                n_family_total=int(counts.get("n_family_total", 0)),
-                n_valid_p=int(counts.get("n_valid_p", 0)),
-                n_missing_p=int(counts.get("n_missing_p", 0)),
-                n_invalid_p=int(counts.get("n_invalid_p", 0)),
-                n_adjusted=int(adjusted_by_family.get(str(family_id), 0)) if family_id is not None else 0,
-                warnings=(message,) if status == "warning" else (),
-                errors=(message,) if status == "error" else (),
-            )
-        )
 
-    for family_plan_row in family_plan_rows:
-        counts = family_counts.get(family_plan_row.family_id, {})
-        n_family_total = int(counts.get("n_family_total", 0))
-        n_valid_p = int(counts.get("n_valid_p", 0))
-        n_missing_p = int(counts.get("n_missing_p", 0))
-        n_invalid_p = int(counts.get("n_invalid_p", 0))
-        n_adjusted = int(adjusted_by_family.get(family_plan_row.family_id, 0))
-        if family_plan_row.executable and n_adjusted:
-            rows.append(
-                AssociationMultiplicityQcRow(
-                    workflow_id=workflow.workflow_id,
-                    family_id=family_plan_row.family_id,
-                    multiple_testing_method=family_plan_row.multiple_testing_method,
-                    correction_method=family_plan_row.correction_method,
-                    result_row_id=None,
-                    input_row_index=None,
-                    status="ok",
-                    code="benjamini_hochberg_adjusted",
-                    message="Benjamini-Hochberg q-values were computed for valid p-values in this family.",
-                    n_family_total=n_family_total,
-                    n_valid_p=n_valid_p,
-                    n_missing_p=n_missing_p,
-                    n_invalid_p=n_invalid_p,
-                    n_adjusted=n_adjusted,
-                )
+    def add(
+        family_id: str | None, method: str | None, code: str, message: str, status: str,
+        *, row_id: str | None = None, index: int | None = None,
+    ) -> None:
+        counts = family_counts.get(family_id, {})
+        rows.append(AssociationMultiplicityQcRow(
+            workflow_id=workflow.workflow_id,
+            family_id=family_id,
+            multiple_testing_method=method,
+            correction_method=_multiplicity_correction_method(method),
+            result_row_id=row_id,
+            input_row_index=index,
+            status=status,
+            code=code,
+            message=message,
+            n_family_total=counts.get("n_family_total", 0),
+            n_valid_p=counts.get("n_valid_p", 0),
+            n_missing_p=counts.get("n_missing_p", 0),
+            n_invalid_p=counts.get("n_invalid_p", 0),
+            n_adjusted=adjusted_by_family.get(family_id, 0),
+            warnings=(message,) if status == "warning" else (),
+            errors=(message,) if status == "error" else (),
+            executed=executed,
+            plan_only=plan_only,
+        ))
+
+    for info in row_infos:
+        if info["code"]:
+            add(
+                info["family_id"], info["multiple_testing_method"], info["code"], info["message"],
+                "error" if info["status"] == "error" else "warning",
+                row_id=info["result_row_id"], index=info["input_row_index"],
             )
-        elif family_plan_row.executable and n_family_total and n_valid_p == 0:
-            message = "no_valid_p_values: no valid p-values were available for this family."
-            rows.append(
-                AssociationMultiplicityQcRow(
-                    workflow_id=workflow.workflow_id,
-                    family_id=family_plan_row.family_id,
-                    multiple_testing_method=family_plan_row.multiple_testing_method,
-                    correction_method=family_plan_row.correction_method,
-                    result_row_id=None,
-                    input_row_index=None,
-                    status="warning",
-                    code="no_valid_p_values",
-                    message=message,
-                    n_family_total=n_family_total,
-                    n_valid_p=n_valid_p,
-                    n_missing_p=n_missing_p,
-                    n_invalid_p=n_invalid_p,
-                    n_adjusted=0,
-                    warnings=(message,),
-                )
-            )
+    for family in family_plan_rows:
+        key, method = family.family_id, family.multiple_testing_method
+        if family.errors or family.warnings:
+            status = "error" if family.errors else "warning"
+            add(key, method, family.code, (family.errors or family.warnings)[0], status)
+            if family.code == "incomplete_family" and key in family_counts and not family_counts[key]["n_valid_p"]:
+                add(key, method, "no_valid_p_values", f"No valid p-values were supplied for {key!r}.", status)
+        elif adjusted_by_family.get(key):
+            add(key, method, "benjamini_hochberg_adjusted", "Adjusted the complete supplied family.", "ok")
     return tuple(rows)
 
 
 def _multiplicity_method_summary_rows(
-    workflow: TabularAssociationWorkflowSpec,
     *,
     family_plan_rows: Sequence[AssociationMultiplicityFamilyPlanRow],
     family_counts: Mapping[str, Mapping[str, int]],
     adjusted_by_family: Mapping[str, int],
-    p_value_policy: str,
     executed: bool,
     plan_only: bool,
 ) -> tuple[AssociationMultiplicityMethodSummaryRow, ...]:
-    del workflow
-    rows: list[AssociationMultiplicityMethodSummaryRow] = []
-    for plan_row in family_plan_rows:
-        counts = family_counts.get(plan_row.family_id, {})
-        n_family_total = int(counts.get("n_family_total", 0))
-        n_valid_p = int(counts.get("n_valid_p", 0))
-        n_missing_p = int(counts.get("n_missing_p", 0))
-        n_invalid_p = int(counts.get("n_invalid_p", 0))
-        n_adjusted = int(adjusted_by_family.get(plan_row.family_id, 0))
-        warnings = list(plan_row.warnings)
-        errors = list(plan_row.errors)
-        code = plan_row.code
-        status = "ok" if plan_row.executable else plan_row.status
-        if executed and plan_row.executable:
-            if n_adjusted:
-                code = "benjamini_hochberg_adjusted"
-                status = "ok"
-            elif n_family_total and n_valid_p == 0:
-                code = "no_valid_p_values"
-                status = "warning"
-                warnings.append("no_valid_p_values: no valid p-values were available for this family.")
-            if n_missing_p:
-                message = f"missing_p_value: observed {n_missing_p} rows without valid p-values in this family."
-                if p_value_policy == "error":
-                    status = "error"
-                    errors.append(message)
-                else:
-                    status = "warning" if status == "ok" else status
-                    warnings.append(message)
-            if n_invalid_p:
-                message = f"invalid_p_value: observed {n_invalid_p} rows with invalid p-values in this family."
-                if p_value_policy == "error":
-                    status = "error"
-                    errors.append(message)
-                else:
-                    status = "warning" if status == "ok" else status
-                    warnings.append(message)
-        rows.append(
-            AssociationMultiplicityMethodSummaryRow(
-                workflow_id=plan_row.workflow_id,
-                family_id=plan_row.family_id,
-                multiple_testing_method=plan_row.multiple_testing_method,
-                correction_method=plan_row.correction_method,
-                executable=plan_row.executable,
-                deferred=plan_row.deferred,
-                n_family_total=n_family_total,
-                n_valid_p=n_valid_p,
-                n_missing_p=n_missing_p,
-                n_invalid_p=n_invalid_p,
-                n_adjusted=n_adjusted,
-                status=status,
-                code=code,
-                warnings=_unique_texts(warnings),
-                errors=_unique_texts(errors),
-                executed=executed,
-                plan_only=plan_only,
-            )
-        )
+    rows = []
+    for family in family_plan_rows:
+        counts = family_counts.get(family.family_id, {})
+        adjusted = adjusted_by_family.get(family.family_id, 0)
+        rows.append(AssociationMultiplicityMethodSummaryRow(
+            workflow_id=family.workflow_id,
+            family_id=family.family_id,
+            multiple_testing_method=family.multiple_testing_method,
+            correction_method=family.correction_method,
+            executable=family.executable,
+            deferred=family.deferred,
+            n_planned=family.n_planned,
+            n_matched=family.n_matched,
+            n_family_total=counts.get("n_family_total", 0),
+            n_valid_p=counts.get("n_valid_p", 0),
+            n_missing_p=counts.get("n_missing_p", 0),
+            n_invalid_p=counts.get("n_invalid_p", 0),
+            n_adjusted=adjusted,
+            status="ok" if family.executable else family.status,
+            code="benjamini_hochberg_adjusted" if adjusted else family.code,
+            warnings=family.warnings,
+            errors=family.errors,
+            executed=executed,
+            plan_only=plan_only,
+        ))
     return tuple(rows)
-
-
-def _multiplicity_qc_message(code: str) -> str:
-    if code == "missing_p_value":
-        return "missing_p_value: no valid input p-value was supplied."
-    if code == "invalid_p_value":
-        return "invalid_p_value: supplied p-value is not a finite numeric value in [0, 1]."
-    if code == "missing_family_id":
-        return "missing_family_id: association result row has no resolvable family id."
-    if code == "undeclared_family_id":
-        return "undeclared_family_id: resolved family id is not declared by families or multiple_testing."
-    if code == "missing_multiple_testing_spec":
-        return "missing_multiple_testing_spec: resolved association family has no MultipleTestingSpec declaration."
-    if code == "multiple_testing_method_deferred":
-        return "multiple_testing_method_deferred: declared multiple-testing method is not implemented in Step 11F."
-    if code == "no_valid_p_values":
-        return "no_valid_p_values: no valid p-values were available for this family."
-    if code == "benjamini_hochberg_adjusted":
-        return "benjamini_hochberg_adjusted: q-values were computed from supplied p-values."
-    return f"{code}: multiplicity QC issue."
 
 
 def _multiplicity_messages(
@@ -9107,14 +9236,7 @@ def _repeated_measures_model_plan_rows(workflow: TabularAssociationWorkflowSpec)
                         *(factor.column_name for factor in model_design.within_subject_factors if factor.column_name),
                     )
                 )
-                cluster_columns = _metadata_text_values(
-                    method.metadata,
-                    repeated_metadata,
-                    keys=("cluster_columns", "cluster_column", "cluster", "clusters", "cluster_ids"),
-                )
-                cluster_columns = _unique_texts(
-                    (*cluster_columns, *(cluster.column_name for cluster in model_design.cluster_terms if cluster.column_name))
-                )
+                cluster_columns = _cluster_columns(method, repeated_metadata, model_design)
                 fixed_effect_metadata = _metadata_subset(
                     method.metadata,
                     keys=("fixed_effects", "fixed_effect_terms", "fixed_effect_metadata", "fixed_effect_term_ids"),
@@ -9359,6 +9481,13 @@ def _repeated_measures_columns_for_source(
     }
 
 
+_FACTOR_COLUMN_KEYS = (
+    "repeated_factor_columns", "repeated_factor_column", "factor_columns", "factor_column",
+    "within_subject_factor_columns", "within_subject_factors",
+)
+_CLUSTER_COLUMN_KEYS = ("cluster_columns", "cluster_column", "cluster", "clusters", "cluster_ids")
+
+
 def _repeated_measures_factor_columns(
     *,
     method: AssociationMethodSpec,
@@ -9368,21 +9497,15 @@ def _repeated_measures_factor_columns(
     factor_columns: list[str] = []
     if timepoint_column:
         factor_columns.append(timepoint_column)
-    factor_columns.extend(
-        _metadata_text_values(
-            method.metadata,
-            repeated_metadata,
-            keys=(
-                "repeated_factor_columns",
-                "repeated_factor_column",
-                "factor_columns",
-                "factor_column",
-                "within_subject_factor_columns",
-                "within_subject_factors",
-            ),
-        )
-    )
+    factor_columns.extend(_metadata_text_values(method.metadata, repeated_metadata, keys=_FACTOR_COLUMN_KEYS))
     return _unique_texts(factor_columns)
+
+
+def _cluster_columns(
+    method: AssociationMethodSpec, repeated_metadata: Mapping[str, Any], design: ModelDesignMetadataSpec,
+) -> tuple[str, ...]:
+    columns = _metadata_text_values(method.metadata, repeated_metadata, keys=_CLUSTER_COLUMN_KEYS)
+    return _unique_texts((*columns, *(term.column_name for term in design.cluster_terms if term.column_name)))
 
 
 def _metadata_text_values(
@@ -10008,23 +10131,15 @@ def _last_present_metadata_value(sources: Sequence[Mapping[str, Any]], *keys: st
     return value
 
 
+_DESIGN_ALIASES = (
+    "model_design_id", "design_id", "formula", "model_formula",
+    "variable_ids", "variables", "variable_id", "factor_ids", "factors", "factor_id",
+)
+
+
 def _model_design_extra_metadata(sources: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
     metadata: dict[str, Any] = {}
-    known = set(_REPEATED_MEASURES_METADATA_KEYS) | {
-        "model_design_id",
-        "design_id",
-        "id",
-        "formula",
-        "model_formula",
-        "family",
-        "link",
-        "variable_ids",
-        "variables",
-        "variable_id",
-        "factor_ids",
-        "factors",
-        "factor_id",
-    }
+    known = {*_REPEATED_MEASURES_METADATA_KEYS, *_DESIGN_ALIASES, "id", "family", "link"}
     for source in sources:
         if isinstance(source.get("metadata"), Mapping):
             metadata.update(_json_safe_mapping(source["metadata"]))
@@ -10422,6 +10537,14 @@ def _repeated_measures_design_rows_for_method_source(
 
     qc_rows: list[RepeatedMeasuresDesignQcRow] = []
     missing_required_messages: list[str] = []
+    invalid_factors = loaded_source["invalid_factors"].intersection(repeated_factor_columns)
+    for column in sorted(invalid_factors):
+        message = f"Repeated factor {column!r} must contain only text, only booleans or only finite numbers."
+        qc_rows.append(_repeated_design_qc_row(
+            workflow=workflow, source_id=source.source_id, method=method,
+            status="error", code="invalid_repeated_factor", message=message,
+            row_count=len(rows), errors=(message,), metadata={"column_name": column},
+        ))
     if rows:
         for column_name, roles in required_columns_by_role.items():
             if column_name in observed_columns:
@@ -10454,13 +10577,23 @@ def _repeated_measures_design_rows_for_method_source(
     missing_subject_count = _missing_column_value_count(rows, subject_id_column)
     missing_repeated_key_count = _missing_repeated_key_count(rows, repeated_unit_columns)
     duplicate_count, duplicate_keys = _duplicate_repeated_unit_count(rows, repeated_unit_columns)
-    cluster_count = _cluster_count(rows, cluster_columns)
+    cluster_count, missing_clusters = _cluster_count(rows, cluster_columns)
     balanced_design, imbalance_indicator = _repeated_design_balance(
         rows,
         subject_id_column=subject_id_column,
         factor_columns=repeated_factor_columns,
         participant_counts=participant_counts,
+        incomplete_keys=bool(missing_subject_count or missing_repeated_key_count or duplicate_count or invalid_factors),
     )
+
+    if missing_clusters:
+        message = f"Missing cluster identifiers in {missing_clusters} rows. Only complete cluster keys were counted."
+        qc_rows.append(_repeated_design_qc_row(
+            workflow=workflow, source_id=source.source_id, method=method,
+            status="warning", code="missing_cluster_keys", message=message,
+            row_count=len(rows), participant_count=participant_count, warnings=(message,),
+            metadata={"cluster_columns": cluster_columns, "missing_count": missing_clusters},
+        ))
 
     if not rows:
         message = "empty_source_rows: source has zero rows for repeated-measures design QC."
@@ -10557,15 +10690,20 @@ def _repeated_measures_design_rows_for_method_source(
                 warnings=(message,),
             )
         )
-    if not balanced_design and rows:
-        message = f"imbalanced_repeated_design: {imbalance_indicator or 'repeated observations are imbalanced'}."
+    if not balanced_design:
+        if imbalance_indicator == "not_assessable":
+            code = "repeated_design_not_assessable"
+            message = "Assessing balance requires observations, complete unique repeated keys and complete factor levels."
+        else:
+            code = "imbalanced_repeated_design"
+            message = f"Unequal observed participant counts for {imbalance_indicator}."
         qc_rows.append(
             _repeated_design_qc_row(
                 workflow=workflow,
                 source_id=source.source_id,
                 method=method,
                 status="warning",
-                code="imbalanced_repeated_design",
+                code=code,
                 message=message,
                 row_count=len(rows),
                 participant_count=participant_count,
@@ -10580,7 +10718,7 @@ def _repeated_measures_design_rows_for_method_source(
         method=method,
         rows=rows,
         subject_id_column=subject_id_column,
-        factor_columns=repeated_factor_columns,
+        factor_columns=tuple(c for c in repeated_factor_columns if c not in invalid_factors),
     )
     status = "error" if any(row.status == "error" for row in qc_rows) else (
         "warning" if any(row.status in {"warning", "deferred"} for row in qc_rows) else "ok"
@@ -10720,8 +10858,7 @@ def _participant_observation_counts(
         value = row.get(subject_id_column)
         if _is_missing_value(value):
             continue
-        participant_id = _safe_value_repr(value)
-        counts[participant_id] = counts.get(participant_id, 0) + 1
+        counts[value] = counts.get(value, 0) + 1
     return counts
 
 
@@ -10743,28 +10880,28 @@ def _duplicate_repeated_unit_count(
 ) -> tuple[int, tuple[str, ...]]:
     if not repeated_unit_columns:
         return 0, ()
-    counts: dict[str, int] = {}
+    counts: dict[tuple[str, ...], int] = {}
     for row in rows:
-        values = tuple(row.get(column) for column in repeated_unit_columns)
-        if any(_is_missing_value(value) for value in values):
-            continue
-        key = _key_value_repr(values)
-        counts[key] = counts.get(key, 0) + 1
-    duplicate_keys = tuple(key for key, count in counts.items() if count > 1)
+        key = tuple(row.get(column) for column in repeated_unit_columns)
+        if not any(_is_missing_value(value) for value in key):
+            counts[key] = counts.get(key, 0) + 1
+    duplicate_keys = tuple(_key_value_repr(key) for key, count in counts.items() if count > 1)
     duplicate_count = sum(count - 1 for count in counts.values() if count > 1)
     return duplicate_count, duplicate_keys
 
 
-def _cluster_count(rows: Sequence[Mapping[str, Any]], cluster_columns: Sequence[str]) -> int:
+def _cluster_count(rows: Sequence[Mapping[str, Any]], cluster_columns: Sequence[str]) -> tuple[int, int]:
     if not cluster_columns:
-        return 0
-    clusters: set[str] = set()
+        return 0, 0
+    clusters: set[tuple[str, ...]] = set()
+    missing = 0
     for row in rows:
         values = tuple(row.get(column) for column in cluster_columns)
         if any(_is_missing_value(value) for value in values):
+            missing += 1
             continue
-        clusters.add(_key_value_repr(values))
-    return len(clusters)
+        clusters.add(values)
+    return len(clusters), missing
 
 
 def _repeated_design_balance(
@@ -10773,26 +10910,25 @@ def _repeated_design_balance(
     subject_id_column: str | None,
     factor_columns: Sequence[str],
     participant_counts: Mapping[str, int],
+    incomplete_keys: bool,
 ) -> tuple[bool, str | None]:
-    if not rows or not participant_counts:
-        return True, None
+    if not rows or not subject_id_column or incomplete_keys:
+        return False, "not_assessable"
     indicators: list[str] = []
     if len(set(participant_counts.values())) > 1:
         indicators.append("observation_count_by_participant")
-    if subject_id_column:
-        for factor_column in factor_columns:
-            level_sets: dict[str, tuple[str, ...]] = {}
-            for row in rows:
-                participant_value = row.get(subject_id_column)
-                factor_value = row.get(factor_column)
-                if _is_missing_value(participant_value) or _is_missing_value(factor_value):
-                    continue
-                participant_id = _safe_value_repr(participant_value)
-                current = set(level_sets.get(participant_id, ()))
-                current.add(_safe_value_repr(factor_value))
-                level_sets[participant_id] = tuple(sorted(current))
-            if level_sets and len({levels for levels in level_sets.values()}) > 1:
-                indicators.append(f"levels_by_participant:{factor_column}")
+    for factor_column in factor_columns:
+        counts = {person: {} for person in participant_counts}
+        for row in rows:
+            value = row.get(factor_column)
+            if _is_missing_value(value):
+                return False, "not_assessable"
+            level = _safe_value_repr(value)
+            person_counts = counts[row[subject_id_column]]
+            person_counts[level] = person_counts.get(level, 0) + 1
+        reference = next(iter(counts.values()))
+        if any(levels != reference for levels in counts.values()):
+            indicators.append(f"level_counts_by_participant:{factor_column}")
     if indicators:
         return False, ",".join(indicators)
     return True, None
@@ -10822,7 +10958,7 @@ def _repeated_factor_summary_rows(
             if subject_id_column:
                 participant_value = row.get(subject_id_column)
                 if not _is_missing_value(participant_value):
-                    participants_by_level_sets.setdefault(level, set()).add(_safe_value_repr(participant_value))
+                    participants_by_level_sets.setdefault(level, set()).add(participant_value)
         levels = tuple(observations_by_level.keys())
         participants_by_level = {level: len(participants_by_level_sets.get(level, set())) for level in levels}
         warnings: list[str] = []
@@ -11194,29 +11330,78 @@ def _adjusted_method_count(workflow: TabularAssociationWorkflowSpec) -> int:
     return len(_adjusted_methods(workflow))
 
 
-def _adjusted_pair_plan_rows(workflow: TabularAssociationWorkflowSpec) -> tuple[AdjustedAssociationPairPlanRow, ...]:
+def _preprocessing_targets(workflow: TabularAssociationWorkflowSpec) -> dict[str, set[str]]:
+    """An absent or unresolvable target list may affect every computed pair."""
+    declared = {
+        item.variable_id
+        for group in (workflow.outcomes, workflow.predictors, workflow.covariates, workflow.groupings)
+        for item in group
+    }
+    targets = {}
+    for name, policy in (
+        ("transformation", workflow.transformation_policy),
+        ("standardization", workflow.standardization_policy),
+    ):
+        if policy.method != "none":
+            ids = set(policy.variable_ids)
+            targets[f"{name}_deferred"] = ids if ids and ids <= declared else declared
+    return targets
+
+
+def _pair_deferrals(
+    method: AssociationMethodSpec,
+    method_deferrals: Mapping[str, str],
+    targets: Mapping[str, set[str]],
+    source_id: str | None,
+    outcome: AssociationVariableSpec,
+    predictor: AssociationVariableSpec,
+    covariates: Sequence[AssociationVariableSpec] = (),
+) -> dict[str, str]:
+    reasons = {}
+    if source_id is None:
+        kind = "correlation" if method.method_name in {METHOD_PEARSON, METHOD_SPEARMAN} else "adjusted_association"
+        reasons[f"cross_source_{kind}_deferred"] = (
+            f"The model for {outcome.variable_id!r} and {predictor.variable_id!r} requires an unsupported join."
+        )
+    elif method.method_name in {METHOD_PARTIAL_CORRELATION, METHOD_REGRESSION}:
+        columns = (outcome.column_name, predictor.column_name, *(item.column_name for item in covariates))
+        if len(set(columns)) != len(columns):
+            reasons["duplicate_adjusted_columns"] = "Use distinct columns for the outcome, predictor and each covariate."
+    if method.method_name == METHOD_PARTIAL_CORRELATION and not covariates:
+        reasons["missing_partial_covariates"] = f"Method {method.method_id!r} requires at least one covariate."
+    reasons.update(method_deferrals)
+    if targets:
+        active = {outcome.variable_id, predictor.variable_id, *(item.variable_id for item in covariates)}
+        for code, ids in targets.items():
+            if active & ids:
+                reasons[code] = (
+                    "The declared preprocessing may affect this estimate and is not implemented. "
+                    "Check variable_ids or provide preprocessed inputs with the policy disabled."
+                )
+    return reasons
+
+
+def _adjusted_pair_plan_rows(
+    workflow: TabularAssociationWorkflowSpec, errors: tuple[str, ...]
+) -> tuple[AdjustedAssociationPairPlanRow, ...]:
     outcome_by_id = {outcome.variable_id: outcome for outcome in workflow.outcomes}
     predictor_by_id = {predictor.variable_id: predictor for predictor in workflow.predictors}
     covariate_by_id = {covariate.variable_id: covariate for covariate in workflow.covariates}
     rows: list[AdjustedAssociationPairPlanRow] = []
+    targets = _preprocessing_targets(workflow)
     for method in _adjusted_methods(workflow):
         outcomes = _resolved_method_variables(method.outcome_ids, tuple(workflow.outcomes), outcome_by_id)
         predictors = _resolved_method_variables(method.predictor_ids, tuple(workflow.predictors), predictor_by_id)
         covariates = _adjusted_method_covariates(method, workflow, covariate_by_id)
-        method_deferred_codes = _adjusted_method_deferred_codes(method)
+        method_deferrals = _method_deferrals(method)
         for outcome in outcomes:
             for predictor in predictors:
-                deferred_codes: list[str] = []
                 source_ids = {outcome.source_id, predictor.source_id, *(covariate.source_id for covariate in covariates)}
-                if len(source_ids) != 1:
-                    deferred_codes.append("cross_source_adjusted_association_deferred")
-                if method.method_name == METHOD_PARTIAL_CORRELATION and not covariates:
-                    deferred_codes.append("missing_partial_covariates")
-                deferred_codes.extend(method_deferred_codes)
-                deferred = bool(deferred_codes)
-                code = deferred_codes[0] if deferred else "adjusted_association_pair_planned"
-                warnings = tuple(_adjusted_deferred_message(code, method, outcome, predictor) for code in deferred_codes)
                 source_id = next(iter(source_ids)) if len(source_ids) == 1 else None
+                reasons = _pair_deferrals(
+                    method, method_deferrals, targets, source_id, outcome, predictor, covariates
+                )
+                deferred = bool(reasons)
                 rows.append(
                     AdjustedAssociationPairPlanRow(
                         workflow_id=workflow.workflow_id,
@@ -11236,12 +11421,12 @@ def _adjusted_pair_plan_rows(workflow: TabularAssociationWorkflowSpec) -> tuple[
                         covariate_source_ids=tuple(covariate.source_id for covariate in covariates),
                         covariate_columns=tuple(covariate.column_name for covariate in covariates),
                         covariate_count=len(covariates),
-                        executable=not deferred,
+                        executable=not deferred and not errors,
                         deferred=deferred,
-                        status="deferred" if deferred else "planned",
-                        code=code,
-                        warnings=warnings,
-                        errors=(),
+                        status="error" if errors else ("deferred" if deferred else "planned"),
+                        code="invalid_workflow" if errors else next(iter(reasons), "adjusted_association_pair_planned"),
+                        warnings=tuple(f"{code}: {reason}" for code, reason in reasons.items()),
+                        errors=errors,
                     )
                 )
     return tuple(rows)
@@ -11263,79 +11448,127 @@ def _adjusted_method_kind(method: AssociationMethodSpec) -> str:
     return method.method_name
 
 
-def _adjusted_method_deferred_codes(method: AssociationMethodSpec) -> tuple[str, ...]:
-    codes: list[str] = []
+_GROUPING_ROLE_KEYS = ("grouping_ids", "groupings", "grouping_id")
+_GROUPING_KEYS = ("grouping", "group_by", *_GROUPING_ROLE_KEYS)
+_STRATIFICATION_KEYS = ("stratification", "stratify", "strata", "stratification_ids")
+_REPEATED_KEYS = ("repeated", "repeated_measures", "repeated_measures_ids")
+_MIXED_KEYS = ("mixed", "mixed_model", "random_effects")
+_COVARIATE_KEYS = ("covariate_ids", "covariates", "covariate_id")
+_CORRELATION_MODIFIERS = (
+    ("partial_correlation_deferred", ("partial", "partial_correlation")),
+    ("adjusted_correlation_deferred", ("adjusted", "adjustment", "adjustment_ids")),
+    ("covariate_adjusted_correlation_deferred", _COVARIATE_KEYS),
+    ("grouped_correlation_deferred", _GROUPING_KEYS),
+    ("stratified_correlation_deferred", _STRATIFICATION_KEYS),
+    ("repeated_measures_correlation_deferred", _REPEATED_KEYS),
+    ("mixed_model_correlation_deferred", _MIXED_KEYS),
+)
+_ADJUSTED_MODIFIERS = (
+    ("grouped_adjusted_association_deferred", _GROUPING_KEYS),
+    ("rank_adjusted_association_deferred", ("rank", "spearman", "rank_adjusted", "partial_spearman")),
+    ("stratified_adjusted_association_deferred", _STRATIFICATION_KEYS),
+    ("repeated_measures_adjusted_association_deferred", _REPEATED_KEYS),
+    ("mixed_model_adjusted_association_deferred", _MIXED_KEYS),
+    ("generalized_linear_model_deferred", ("glm", "generalized_linear_model", "link")),
+    ("interaction_model_deferred", ("interaction", "interactions", "interaction_terms")),
+    ("mediation_model_deferred", ("mediation", "mediator", "mediators")),
+    ("moderation_model_deferred", ("moderation", "moderator", "moderators")),
+    ("categorical_encoding_deferred", ("categorical_encoding", "dummy_encoding", "one_hot", "contrasts")),
+    ("nonlinear_model_deferred", ("nonlinear", "non_linear", "spline", "polynomial")),
+    ("machine_learning_model_deferred", ("machine_learning", "ml", "estimator")),
+    ("robust_or_clustered_uncertainty_deferred", ("robust", "robust_se", "clustered_se", "cluster", "clusters")),
+)
+_METHOD_OPTIONS = {
+    key for _, keys in (*_CORRELATION_MODIFIERS, *_ADJUSTED_MODIFIERS) for key in keys
+} | set(_REPEATED_MEASURES_METADATA_KEYS) | {"model_type"}
+_DESIGN_OPTIONS = (*_REPEATED_MEASURES_METADATA_KEYS, *_DESIGN_ALIASES, *_FACTOR_COLUMN_KEYS, *_CLUSTER_COLUMN_KEYS)
+_ESTIMATOR_OPTIONS = _METHOD_OPTIONS.union(_DESIGN_OPTIONS)
+# Concrete variable references stay on the spec. Do not turn covariates into
+# unsupported metadata on a model which implements covariate adjustment.
+_ROLE_KEYS = {*_COVARIATE_KEYS, *_GROUPING_ROLE_KEYS}
+
+
+def _modifier_value(key: str, value: Any) -> Any:
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if key == "model_type" and normalized in ("linear", "ordinary_least_squares"):
+            return "ols"
+        if key in {"model_type", "model_family", "family", "link_function", "link"}:
+            return normalized
+        if key.endswith("_ids") or key in _DESIGN_OPTIONS or key in (
+            *_GROUPING_KEYS, *_STRATIFICATION_KEYS, *_COVARIATE_KEYS,
+        ):
+            # A grouping label like "0" or "no" is not a disabled flag.
+            return [value] if value.strip() else []
+        if normalized in {"", "0", "false", "no", "none", "null"}:
+            return False
+    return value
+
+
+def _method_metadata(mapping: Mapping[str, Any], method_name: str) -> dict[str, Any]:
+    metadata = dict(_as_metadata(mapping.get("metadata", {})))
+    # Top-level family identifies a correction family. Only metadata.family
+    # describes the model. Keep repeated-model declarations on their own parser.
+    keys = _METHOD_OPTIONS if method_name in DEFERRED_ASSOCIATION_METHODS else _ESTIMATOR_OPTIONS
+    for key in sorted(keys.intersection(mapping) - _ROLE_KEYS):
+        direct = _json_safe(mapping[key])
+        if key in metadata and _modifier_value(key, metadata[key]) != _modifier_value(key, direct):
+            raise ValueError(f"Method {key} conflicts with metadata.{key}.")
+        metadata[key] = direct
+    return metadata
+
+
+def _method_deferrals(method: AssociationMethodSpec) -> dict[str, str]:
+    correlation = method.method_name in {METHOD_PEARSON, METHOD_SPEARMAN}
+    checks = _CORRELATION_MODIFIERS if correlation else _ADJUSTED_MODIFIERS
+    options = {
+        key: _modifier_value(key, value) for key, value in method.metadata.items()
+        if key in _ESTIMATOR_OPTIONS or key == "family"
+    }
+    if correlation and method.covariate_ids:
+        options["covariate_ids"] = method.covariate_ids
     if method.grouping_ids:
-        codes.append("grouped_adjusted_association_deferred")
-    metadata_checks = (
-        ("rank_adjusted_association_deferred", ("rank", "spearman", "rank_adjusted", "partial_spearman")),
-        ("stratified_adjusted_association_deferred", ("stratification", "stratify", "strata", "stratification_ids")),
-        ("repeated_measures_adjusted_association_deferred", ("repeated", "repeated_measures", "repeated_measures_ids")),
-        ("mixed_model_adjusted_association_deferred", ("mixed", "mixed_model", "random_effects")),
-        ("generalized_linear_model_deferred", ("glm", "generalized_linear_model", "link")),
-        ("interaction_model_deferred", ("interaction", "interactions", "interaction_terms")),
-        ("mediation_model_deferred", ("mediation", "mediator", "mediators")),
-        ("moderation_model_deferred", ("moderation", "moderator", "moderators")),
-        ("categorical_encoding_deferred", ("categorical_encoding", "dummy_encoding", "one_hot", "contrasts")),
-        ("nonlinear_model_deferred", ("nonlinear", "non_linear", "spline", "polynomial")),
-        ("machine_learning_model_deferred", ("machine_learning", "ml", "estimator")),
-        ("robust_or_clustered_uncertainty_deferred", ("robust", "robust_se", "clustered_se", "cluster", "clusters")),
-    )
-    for code, keys in metadata_checks:
-        if code in codes:
-            continue
-        if any(_metadata_truthy(method.metadata.get(key)) for key in keys):
-            codes.append(code)
-    model_type = method.metadata.get("model_type")
-    if method.method_name == METHOD_REGRESSION and isinstance(model_type, str):
-        normalized = model_type.strip().lower()
-        if normalized and normalized not in {"ols", "linear", "ordinary_least_squares"}:
-            codes.append("unsupported_regression_model_deferred")
-    return tuple(codes)
-
-
-def _adjusted_deferred_message(
-    code: str,
-    method: AssociationMethodSpec,
-    outcome: AssociationVariableSpec,
-    predictor: AssociationVariableSpec,
-) -> str:
-    if code == "cross_source_adjusted_association_deferred":
-        return (
-            f"{code}: outcome {outcome.variable_id!r}, predictor {predictor.variable_id!r}, "
-            "or covariates come from different sources; general joins are not implemented."
+        options["grouping_ids"] = method.grouping_ids
+    # Consume only options the declared estimator actually implements.
+    if method.method_name == METHOD_SPEARMAN:
+        for key in ("spearman", "rank"):
+            if options.get(key) is True:
+                options.pop(key)
+    if method.method_name == METHOD_PARTIAL_CORRELATION:
+        for key in ("partial", "partial_correlation"):
+            if options.get(key) is True:
+                options.pop(key)
+    if method.method_name == METHOD_REGRESSION:
+        if options.get("model_type") == "ols":
+            options.pop("model_type")
+        for key in ("family", "model_family"):
+            if options.get(key) in ("normal", "gaussian"):
+                options.pop(key)
+        if options.get("link_function") == "identity":
+            options.pop("link_function")
+    reasons = {}
+    for code, keys in (
+        *checks,
+        ("unsupported_regression_model_deferred", ("model_type",)),
+        ("model_design_deferred", (*_DESIGN_OPTIONS, "family")),
+    ):
+        active = [key for key in keys if options.pop(key, None)]
+        if active:
+            reasons[code] = f"Method {method.method_id!r} does not support {', '.join(active)}."
+    if not correlation:
+        for key in _COVARIATE_KEYS:
+            if options.pop(key, None) and not method.covariate_ids:
+                reasons["undeclared_covariates_deferred"] = f"Declare covariate_ids on method {method.method_id!r}."
+        if method.covariate_ids and options.get("adjustment_ids") == list(method.covariate_ids):
+            options.pop("adjustment_ids")
+        if method.covariate_ids and options.get("adjusted") is True:
+            options.pop("adjusted")
+    remaining = sorted(key for key, value in options.items() if value)
+    if remaining:
+        reasons["unsupported_method_options_deferred"] = (
+            f"Method {method.method_id!r} does not support {', '.join(remaining)}."
         )
-    if code == "missing_partial_covariates":
-        return f"{code}: partial association method {method.method_id!r} requires at least one covariate."
-    if code == "grouped_adjusted_association_deferred":
-        return f"{code}: method {method.method_id!r} declares grouping behavior."
-    if code == "rank_adjusted_association_deferred":
-        return f"{code}: method {method.method_id!r} declares rank or partial-Spearman behavior."
-    if code == "stratified_adjusted_association_deferred":
-        return f"{code}: method {method.method_id!r} declares stratified behavior."
-    if code == "repeated_measures_adjusted_association_deferred":
-        return f"{code}: method {method.method_id!r} declares repeated-measures behavior."
-    if code == "mixed_model_adjusted_association_deferred":
-        return f"{code}: method {method.method_id!r} declares mixed-model behavior."
-    if code == "generalized_linear_model_deferred":
-        return f"{code}: method {method.method_id!r} declares generalized-linear-model behavior."
-    if code == "interaction_model_deferred":
-        return f"{code}: method {method.method_id!r} declares interaction behavior."
-    if code == "mediation_model_deferred":
-        return f"{code}: method {method.method_id!r} declares mediation behavior."
-    if code == "moderation_model_deferred":
-        return f"{code}: method {method.method_id!r} declares moderation behavior."
-    if code == "categorical_encoding_deferred":
-        return f"{code}: method {method.method_id!r} declares categorical encoding behavior."
-    if code == "nonlinear_model_deferred":
-        return f"{code}: method {method.method_id!r} declares non-linear behavior."
-    if code == "machine_learning_model_deferred":
-        return f"{code}: method {method.method_id!r} declares machine-learning behavior."
-    if code == "robust_or_clustered_uncertainty_deferred":
-        return f"{code}: method {method.method_id!r} declares robust or clustered uncertainty behavior."
-    if code == "unsupported_regression_model_deferred":
-        return f"{code}: method {method.method_id!r} declares a non-OLS regression model."
-    return f"{code}: method {method.method_id!r} declares unsupported adjusted/regression behavior."
+    return reasons
 
 
 def _adjusted_pair_id(
@@ -11407,7 +11640,7 @@ def _empty_adjusted_result_row(
             covariate_columns=pair.covariate_columns,
             covariate_count=pair.covariate_count,
             model_parameter_count=model_parameter_count,
-            residual_degrees_of_freedom=0 - model_parameter_count,
+            residual_degrees_of_freedom=None,
             n_total=0,
             n_used=0,
             n_missing_outcome=0,
@@ -11467,7 +11700,6 @@ def _empty_adjusted_qc_row(
     errors: Sequence[str],
 ) -> AdjustedAssociationComputationQcRow:
     model_parameter_count = 2 + pair.covariate_count if pair.method_name == METHOD_REGRESSION else None
-    residual_degrees_of_freedom = 0 - model_parameter_count if model_parameter_count is not None else None
     return AdjustedAssociationComputationQcRow(
         workflow_id=pair.workflow_id,
         pair_id=pair.pair_id,
@@ -11492,7 +11724,7 @@ def _empty_adjusted_qc_row(
         n_invalid_numeric=0,
         n_bool_numeric=0,
         model_parameter_count=model_parameter_count,
-        residual_degrees_of_freedom=residual_degrees_of_freedom,
+        residual_degrees_of_freedom=None,
         status=status,
         code=code,
         message=message,
@@ -11510,11 +11742,12 @@ def _computed_adjusted_result_row(
     source_rows = tuple(loaded_source["rows"])
     counts, outcome_values, predictor_values, covariate_rows = _adjusted_numeric_counts(
         source_rows,
+        subject_column=loaded_source["subject_id_column"],
         outcome_column=pair.outcome_column,
         predictor_column=pair.predictor_column,
         covariate_columns=pair.covariate_columns,
     )
-    warnings, errors = _adjusted_exclusion_messages(workflow, counts, source_id=pair.source_id)
+    warnings, errors = _association_exclusion_messages(workflow, pair, loaded_source, counts)
     observed_columns = set(loaded_source["observed_columns"])
     required_columns = (pair.outcome_column, pair.predictor_column, *pair.covariate_columns)
     missing_columns = tuple(column for column in required_columns if column not in observed_columns)
@@ -11522,6 +11755,8 @@ def _computed_adjusted_result_row(
         code = "adjusted_association_column_not_observed"
         errors.append(f"{code}: required association columns were not observed: {', '.join(missing_columns)}.")
         return _final_adjusted_rows(pair, counts, code, warnings, errors, statistic_value=None)
+    if errors:
+        return _final_adjusted_rows(pair, counts, errors[0].partition(":")[0], warnings, errors, statistic_value=None)
     if pair.method_name == METHOD_REGRESSION:
         return _computed_regression_result_row(
             pair=pair,
@@ -11563,24 +11798,29 @@ def _computed_partial_result_row(
         code = "underdetermined_covariate_design"
         errors.append(f"{code}: more complete rows than intercept-plus-covariate parameters are required.")
     else:
-        design = _design_matrix(covariate_rows, include_predictor=None)
-        outcome_residuals = _ols_residuals(design, outcome_values)
-        predictor_residuals = _ols_residuals(design, predictor_values)
-        if outcome_residuals is None or predictor_residuals is None:
-            code = "singular_covariate_design"
-            errors.append(f"{code}: covariate residualization design matrix is singular or collinear.")
+        try:
+            outcome_residuals, predictor_residuals, sensitive = _least_squares.partial_residuals(
+                covariate_rows, outcome_values, predictor_values
+            )
+        except _least_squares.FitError as exc:
+            code = "singular_covariate_design" if exc.code == "singular_design_matrix" else exc.code
+            errors.append(f"{code}: {exc}")
         else:
-            statistic_value, variance_code = _pearson_coefficient(
+            statistic_value, error = _association_pearson(
                 outcome_residuals,
                 predictor_residuals,
                 zero_outcome_code="zero_residual_variance_outcome",
                 zero_predictor_code="zero_residual_variance_predictor",
             )
-            if variance_code is not None:
-                code = variance_code
-                errors.append(f"{variance_code}: partial association is undefined when one residual vector has zero variance.")
-    result_row, qc_row = _final_adjusted_rows(pair, counts, code, warnings, errors, statistic_value=statistic_value)
-    return result_row, qc_row
+            if error:
+                code, detail = error
+                errors.append(f"{code}: {detail}")
+            else:
+                if sensitive:
+                    warnings.append("Small residuals make this partial correlation sensitive to roundoff.")
+                if counts["n_used"] == parameter_count + 1:
+                    warnings.append("The residual space is one-dimensional. Partial r is ±1 in exact arithmetic.")
+    return _final_adjusted_rows(pair, counts, code, warnings, errors, statistic_value=statistic_value)
 
 
 def _computed_regression_result_row(
@@ -11596,41 +11836,30 @@ def _computed_regression_result_row(
     code = "regression_association_computed"
     statistic_value: float | None = None
     model_parameter_count = 2 + pair.covariate_count
-    residual_degrees_of_freedom = counts["n_used"] - model_parameter_count
     if counts["n_used"] < 2:
         code = "too_few_valid_rows"
         errors.append(f"{code}: at least two complete finite numeric rows are required.")
     elif counts["n_used"] < model_parameter_count:
         code = "underdetermined_design_matrix"
         errors.append(f"{code}: complete rows are fewer than intercept, predictor, and covariate parameters.")
+    elif min(outcome_values) == max(outcome_values):
+        code = "zero_variance_outcome"
+        errors.append(f"{code}: regression association is undefined when the outcome has zero variance.")
+    elif min(predictor_values) == max(predictor_values):
+        code = "zero_variance_predictor"
+        errors.append(f"{code}: regression association is undefined when the predictor has zero variance.")
     else:
-        outcome_variance_code = _zero_variance_code(outcome_values, "zero_variance_outcome")
-        predictor_variance_code = _zero_variance_code(predictor_values, "zero_variance_predictor")
-        if outcome_variance_code is not None:
-            code = outcome_variance_code
-            errors.append(f"{outcome_variance_code}: regression association is undefined when the outcome has zero variance.")
-        elif predictor_variance_code is not None:
-            code = predictor_variance_code
-            errors.append(f"{predictor_variance_code}: regression association is undefined when the predictor has zero variance.")
+        design = [(x, *controls) for x, controls in zip(predictor_values, covariate_rows, strict=True)]
+        try:
+            fit = _least_squares.coefficients(design, outcome_values, primary_only=True)
+            statistic_value = _least_squares.reported_value(fit[1])
+        except _least_squares.FitError as exc:
+            code = exc.code
+            errors.append(f"{code}: {exc}")
         else:
-            design = _design_matrix(covariate_rows, include_predictor=predictor_values)
-            coefficients = _ols_coefficients(design, outcome_values)
-            if coefficients is None:
-                code = "singular_design_matrix"
-                errors.append(f"{code}: regression design matrix is singular or collinear.")
-            else:
-                statistic_value = coefficients[1]
-    result_row, qc_row = _final_adjusted_rows(
-        pair,
-        counts,
-        code,
-        warnings,
-        errors,
-        statistic_value=statistic_value,
-        model_parameter_count=model_parameter_count,
-        residual_degrees_of_freedom=residual_degrees_of_freedom,
-    )
-    return result_row, qc_row
+            if counts["n_used"] == model_parameter_count:
+                warnings.append("No residual degrees of freedom remain. Residual variance cannot be estimated.")
+    return _final_adjusted_rows(pair, counts, code, warnings, errors, statistic_value=statistic_value)
 
 
 def _final_adjusted_rows(
@@ -11641,18 +11870,14 @@ def _final_adjusted_rows(
     errors: Sequence[str],
     *,
     statistic_value: float | None,
-    model_parameter_count: int | None = None,
-    residual_degrees_of_freedom: int | None = None,
 ) -> tuple[AdjustedAssociationResultRow | RegressionAssociationResultRow, AdjustedAssociationComputationQcRow]:
     status = "error" if errors else ("warning" if warnings else "ok")
     message = _adjusted_qc_message(code, status, method_name=pair.method_name)
-    qc_model_parameter_count = model_parameter_count
-    qc_residual_degrees_of_freedom = residual_degrees_of_freedom
+    parameter_count = residual_df = None
     if pair.method_name == METHOD_REGRESSION:
-        parameter_count = model_parameter_count if model_parameter_count is not None else 2 + pair.covariate_count
-        residual_df = residual_degrees_of_freedom if residual_degrees_of_freedom is not None else counts["n_used"] - parameter_count
-        qc_model_parameter_count = parameter_count
-        qc_residual_degrees_of_freedom = residual_df
+        parameter_count = 2 + pair.covariate_count
+        if statistic_value is not None:
+            residual_df = counts["n_used"] - parameter_count
         result_row: AdjustedAssociationResultRow | RegressionAssociationResultRow = RegressionAssociationResultRow(
             workflow_id=pair.workflow_id,
             pair_id=pair.pair_id,
@@ -11674,6 +11899,7 @@ def _final_adjusted_rows(
             residual_degrees_of_freedom=residual_df,
             n_total=counts["n_total"],
             n_used=counts["n_used"],
+            **_eligible_units(counts),
             n_missing_outcome=counts["n_missing_outcome"],
             n_missing_predictor=counts["n_missing_predictor"],
             n_missing_covariates=counts["n_missing_covariates"],
@@ -11707,6 +11933,7 @@ def _final_adjusted_rows(
             covariate_count=pair.covariate_count,
             n_total=counts["n_total"],
             n_used=counts["n_used"],
+            **_eligible_units(counts),
             n_missing_outcome=counts["n_missing_outcome"],
             n_missing_predictor=counts["n_missing_predictor"],
             n_missing_covariates=counts["n_missing_covariates"],
@@ -11736,6 +11963,7 @@ def _final_adjusted_rows(
         covariate_count=pair.covariate_count,
         n_total=counts["n_total"],
         n_used=counts["n_used"],
+        **_eligible_units(counts),
         n_missing_outcome=counts["n_missing_outcome"],
         n_missing_predictor=counts["n_missing_predictor"],
         n_missing_covariates=counts["n_missing_covariates"],
@@ -11743,8 +11971,8 @@ def _final_adjusted_rows(
         n_nonfinite=counts["n_nonfinite"],
         n_invalid_numeric=counts["n_invalid_numeric"],
         n_bool_numeric=counts["n_bool_numeric"],
-        model_parameter_count=qc_model_parameter_count,
-        residual_degrees_of_freedom=qc_residual_degrees_of_freedom,
+        model_parameter_count=parameter_count,
+        residual_degrees_of_freedom=residual_df,
         status=status,
         code=code,
         message=message,
@@ -11757,6 +11985,7 @@ def _final_adjusted_rows(
 def _adjusted_numeric_counts(
     rows: Sequence[Mapping[str, Any]],
     *,
+    subject_column: str,
     outcome_column: str,
     predictor_column: str,
     covariate_columns: Sequence[str],
@@ -11775,6 +12004,7 @@ def _adjusted_numeric_counts(
     outcome_values: list[float] = []
     predictor_values: list[float] = []
     covariate_values: list[tuple[float, ...]] = []
+    participants: set[str | None] = set()
     for row in rows:
         outcome_status, outcome_number = _finite_float_or_missing(row.get(outcome_column))
         predictor_status, predictor_number = _finite_float_or_missing(row.get(predictor_column))
@@ -11814,140 +12044,11 @@ def _adjusted_numeric_counts(
             predictor_values.append(predictor_number)
             covariate_values.append(tuple(float(number) for number in covariate_numbers if number is not None))
             counts["n_used"] += 1
+            participant = row.get(subject_column)
+            participants.add(None if _is_missing_value(participant) else participant)
+    counts["n_identified"] = len(participants) - int(None in participants)
+    counts["unknown_identity"] = int(None in participants)
     return counts, tuple(outcome_values), tuple(predictor_values), tuple(covariate_values)
-
-
-def _adjusted_exclusion_messages(
-    workflow: TabularAssociationWorkflowSpec,
-    counts: Mapping[str, int],
-    *,
-    source_id: str | None,
-) -> tuple[list[str], list[str]]:
-    warnings: list[str] = []
-    errors: list[str] = []
-    source = next((candidate for candidate in workflow.sources if candidate.source_id == source_id), None)
-    strict_numeric = source.schema.numeric_validation.policy == "strict" if source is not None else False
-    missing_count = counts["n_missing_listwise"]
-    if missing_count:
-        strategy = workflow.missing_data_policy.strategy
-        message = f"Observed {missing_count} rows with listwise missing values."
-        if strategy == "error":
-            errors.append(f"missing_data_policy_error: {message}")
-        elif strategy in {"listwise", "pairwise", "drop_rows"}:
-            warnings.append(f"missing_data_policy_deferred: {message} Listwise complete rows were used for this bounded run.")
-        else:
-            warnings.append(f"missing_values_allowed: {message}")
-
-    nonfinite_count = counts["n_nonfinite"]
-    if nonfinite_count:
-        strategy = workflow.nonfinite_policy.strategy
-        message = f"Observed {nonfinite_count} non-finite numeric tokens."
-        if strategy == "error":
-            errors.append(f"nonfinite_values_observed: {message}")
-        elif strategy == "coerce_missing":
-            warnings.append(f"nonfinite_values_coerced_missing: {message}")
-        elif strategy == "drop_rows":
-            warnings.append(f"nonfinite_values_dropped: {message}")
-        else:
-            warnings.append(f"nonfinite_values_excluded: {message}")
-
-    invalid_count = counts["n_invalid_numeric"]
-    bool_count = counts["n_bool_numeric"]
-    if invalid_count:
-        message = f"Observed {invalid_count} invalid numeric values."
-        if strict_numeric:
-            errors.append(f"numeric_values_invalid: {message}")
-        else:
-            warnings.append(f"numeric_values_invalid: {message}")
-    if bool_count:
-        message = f"Observed {bool_count} boolean values in numeric association columns."
-        if strict_numeric:
-            errors.append(f"bool_numeric_values_invalid: {message}")
-        else:
-            warnings.append(f"bool_numeric_values_invalid: {message}")
-    return warnings, errors
-
-
-def _design_matrix(
-    covariate_rows: Sequence[Sequence[float]],
-    *,
-    include_predictor: Sequence[float] | None,
-) -> tuple[tuple[float, ...], ...]:
-    rows: list[tuple[float, ...]] = []
-    for index, covariates in enumerate(covariate_rows):
-        values: list[float] = [1.0]
-        if include_predictor is not None:
-            values.append(float(include_predictor[index]))
-        values.extend(float(value) for value in covariates)
-        rows.append(tuple(values))
-    return tuple(rows)
-
-
-def _ols_residuals(
-    design: Sequence[Sequence[float]],
-    response: Sequence[float],
-) -> tuple[float, ...] | None:
-    coefficients = _ols_coefficients(design, response)
-    if coefficients is None:
-        return None
-    residuals: list[float] = []
-    for row, value in zip(design, response):
-        fitted = sum(coefficient * predictor for coefficient, predictor in zip(coefficients, row))
-        residuals.append(value - fitted)
-    return tuple(residuals)
-
-
-def _ols_coefficients(
-    design: Sequence[Sequence[float]],
-    response: Sequence[float],
-) -> tuple[float, ...] | None:
-    if not design:
-        return None
-    column_count = len(design[0])
-    if column_count == 0 or any(len(row) != column_count for row in design):
-        return None
-    xtx = [[0.0 for _ in range(column_count)] for _ in range(column_count)]
-    xty = [0.0 for _ in range(column_count)]
-    for row, value in zip(design, response):
-        for column_index in range(column_count):
-            xty[column_index] += row[column_index] * value
-            for other_index in range(column_count):
-                xtx[column_index][other_index] += row[column_index] * row[other_index]
-    return _solve_linear_system(xtx, xty)
-
-
-def _solve_linear_system(matrix: Sequence[Sequence[float]], vector: Sequence[float]) -> tuple[float, ...] | None:
-    size = len(vector)
-    if size == 0 or len(matrix) != size or any(len(row) != size for row in matrix):
-        return None
-    augmented = [list(row) + [float(vector[index])] for index, row in enumerate(matrix)]
-    tolerance = 1e-12
-    for pivot_index in range(size):
-        pivot_row = max(range(pivot_index, size), key=lambda row_index: abs(augmented[row_index][pivot_index]))
-        pivot_value = augmented[pivot_row][pivot_index]
-        if abs(pivot_value) <= tolerance:
-            return None
-        if pivot_row != pivot_index:
-            augmented[pivot_index], augmented[pivot_row] = augmented[pivot_row], augmented[pivot_index]
-        pivot_value = augmented[pivot_index][pivot_index]
-        for column_index in range(pivot_index, size + 1):
-            augmented[pivot_index][column_index] /= pivot_value
-        for row_index in range(size):
-            if row_index == pivot_index:
-                continue
-            factor = augmented[row_index][pivot_index]
-            if factor == 0.0:
-                continue
-            for column_index in range(pivot_index, size + 1):
-                augmented[row_index][column_index] -= factor * augmented[pivot_index][column_index]
-    return tuple(augmented[index][size] for index in range(size))
-
-
-def _zero_variance_code(values: Sequence[float], code: str) -> str | None:
-    if len(values) < 2:
-        return None
-    mean = sum(values) / len(values)
-    return code if sum((value - mean) * (value - mean) for value in values) == 0.0 else None
 
 
 def _adjusted_qc_message(code: str, status: str, *, method_name: str) -> str:
@@ -11962,6 +12063,8 @@ def _adjusted_qc_message(code: str, status: str, *, method_name: str) -> str:
         return f"{label} could not be computed because the design matrix is underdetermined."
     if code in {"singular_covariate_design", "singular_design_matrix"}:
         return f"{label} could not be computed because the design matrix is singular."
+    if code.startswith("zero_residual_variance_"):
+        return "Partial association requires nonzero, numerically resolved residuals for both variables."
     if code.startswith("zero_"):
         return f"{label} could not be computed because a required variable has zero variance."
     if code == "adjusted_association_column_not_observed":
@@ -12027,48 +12130,6 @@ def _adjusted_method_summary_rows(
             )
         )
     return tuple(rows)
-
-
-def _adjusted_messages(
-    *,
-    workflow_validation_rows: Sequence[AssociationValidationRow],
-    pair_plan_rows: Sequence[AdjustedAssociationPairPlanRow],
-    source_load_rows: Sequence[TabularSourceLoadRow],
-    input_qc_summary_rows: Sequence[AssociationInputQcSummaryRow],
-    computation_qc_rows: Sequence[AdjustedAssociationComputationQcRow],
-    result_rows: Sequence[AdjustedAssociationResultRow | RegressionAssociationResultRow],
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    warnings: list[str] = []
-    errors: list[str] = []
-
-    def add_status(status: str, message: str) -> None:
-        if not message:
-            return
-        if status == "error":
-            errors.append(message)
-        elif status == "warning":
-            warnings.append(message)
-
-    for row in workflow_validation_rows:
-        add_status(row.status, row.message)
-    for row in pair_plan_rows:
-        warnings.extend(row.warnings)
-        errors.extend(row.errors)
-    for row in source_load_rows:
-        warnings.extend(row.warnings)
-        errors.extend(row.errors)
-    for row in input_qc_summary_rows:
-        warnings.extend(row.warnings)
-        errors.extend(row.errors)
-    for row in computation_qc_rows:
-        warnings.extend(row.warnings)
-        errors.extend(row.errors)
-        if row.status in {"error", "warning"}:
-            add_status(row.status, row.message)
-    for row in result_rows:
-        warnings.extend(row.warnings)
-        errors.extend(row.errors)
-    return _unique_texts(warnings), _unique_texts(errors)
 
 
 def _adjusted_provenance_rows(
@@ -12143,24 +12204,24 @@ def _correlation_method_count(workflow: TabularAssociationWorkflowSpec) -> int:
     return len(_correlation_methods(workflow))
 
 
-def _correlation_pair_plan_rows(workflow: TabularAssociationWorkflowSpec) -> tuple[AssociationPairPlanRow, ...]:
+def _correlation_pair_plan_rows(
+    workflow: TabularAssociationWorkflowSpec, errors: tuple[str, ...]
+) -> tuple[AssociationPairPlanRow, ...]:
     outcome_by_id = {outcome.variable_id: outcome for outcome in workflow.outcomes}
     predictor_by_id = {predictor.variable_id: predictor for predictor in workflow.predictors}
     rows: list[AssociationPairPlanRow] = []
+    targets = _preprocessing_targets(workflow)
     for method in _correlation_methods(workflow):
         outcomes = _resolved_method_variables(method.outcome_ids, tuple(workflow.outcomes), outcome_by_id)
         predictors = _resolved_method_variables(method.predictor_ids, tuple(workflow.predictors), predictor_by_id)
-        method_deferred_codes = _correlation_method_deferred_codes(method)
+        method_deferrals = _method_deferrals(method)
         for outcome in outcomes:
             for predictor in predictors:
-                deferred_codes: list[str] = []
-                if outcome.source_id != predictor.source_id:
-                    deferred_codes.append("cross_source_correlation_deferred")
-                deferred_codes.extend(method_deferred_codes)
-                deferred = bool(deferred_codes)
-                code = deferred_codes[0] if deferred else "correlation_pair_planned"
-                warnings = tuple(_correlation_deferred_message(code, method, outcome, predictor) for code in deferred_codes)
                 source_id = outcome.source_id if outcome.source_id == predictor.source_id else None
+                reasons = _pair_deferrals(
+                    method, method_deferrals, targets, source_id, outcome, predictor
+                )
+                deferred = bool(reasons)
                 rows.append(
                     AssociationPairPlanRow(
                         workflow_id=workflow.workflow_id,
@@ -12176,12 +12237,12 @@ def _correlation_pair_plan_rows(workflow: TabularAssociationWorkflowSpec) -> tup
                         predictor_id=predictor.variable_id,
                         predictor_source_id=predictor.source_id,
                         predictor_column=predictor.column_name,
-                        executable=not deferred,
+                        executable=not deferred and not errors,
                         deferred=deferred,
-                        status="deferred" if deferred else "planned",
-                        code=code,
-                        warnings=warnings,
-                        errors=(),
+                        status="error" if errors else ("deferred" if deferred else "planned"),
+                        code="invalid_workflow" if errors else next(iter(reasons), "correlation_pair_planned"),
+                        warnings=tuple(f"{code}: {reason}" for code, reason in reasons.items()),
+                        errors=errors,
                     )
                 )
     return tuple(rows)
@@ -12197,67 +12258,6 @@ def _resolved_method_variables(
     return tuple(variable_by_id[variable_id] for variable_id in requested_ids if variable_id in variable_by_id)
 
 
-def _correlation_method_deferred_codes(method: AssociationMethodSpec) -> tuple[str, ...]:
-    codes: list[str] = []
-    if method.covariate_ids:
-        codes.append("covariate_adjusted_correlation_deferred")
-    if method.grouping_ids:
-        codes.append("grouped_correlation_deferred")
-    metadata_checks = (
-        ("partial_correlation_deferred", ("partial", "partial_correlation")),
-        ("adjusted_correlation_deferred", ("adjusted", "adjustment", "adjustment_ids")),
-        ("covariate_adjusted_correlation_deferred", ("covariates", "covariate_ids")),
-        ("grouped_correlation_deferred", ("grouping", "groupings", "group_by", "grouping_ids")),
-        ("stratified_correlation_deferred", ("stratification", "stratify", "strata", "stratification_ids")),
-        ("repeated_measures_correlation_deferred", ("repeated", "repeated_measures", "repeated_measures_ids")),
-        ("mixed_model_correlation_deferred", ("mixed", "mixed_model", "random_effects")),
-    )
-    for code, keys in metadata_checks:
-        if code in codes:
-            continue
-        if any(_metadata_truthy(method.metadata.get(key)) for key in keys):
-            codes.append(code)
-    return tuple(codes)
-
-
-def _metadata_truthy(value: Any) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return value.strip().lower() not in {"", "0", "false", "no", "none", "null"}
-    if isinstance(value, (Sequence, Mapping)) and not isinstance(value, (str, bytes)):
-        return bool(value)
-    return bool(value)
-
-
-def _correlation_deferred_message(
-    code: str,
-    method: AssociationMethodSpec,
-    outcome: AssociationVariableSpec,
-    predictor: AssociationVariableSpec,
-) -> str:
-    if code == "cross_source_correlation_deferred":
-        return (
-            f"{code}: outcome {outcome.variable_id!r} and predictor {predictor.variable_id!r} "
-            "come from different sources; general joins are not implemented."
-        )
-    if code == "covariate_adjusted_correlation_deferred":
-        return f"{code}: method {method.method_id!r} declares covariate-adjusted behavior."
-    if code == "grouped_correlation_deferred":
-        return f"{code}: method {method.method_id!r} declares grouping behavior."
-    if code == "stratified_correlation_deferred":
-        return f"{code}: method {method.method_id!r} declares stratified behavior."
-    if code == "partial_correlation_deferred":
-        return f"{code}: method {method.method_id!r} declares partial-correlation behavior."
-    if code == "repeated_measures_correlation_deferred":
-        return f"{code}: method {method.method_id!r} declares repeated-measures behavior."
-    if code == "mixed_model_correlation_deferred":
-        return f"{code}: method {method.method_id!r} declares mixed-model behavior."
-    return f"{code}: method {method.method_id!r} declares unsupported correlation behavior."
-
-
 def _correlation_pair_id(
     method: AssociationMethodSpec,
     outcome: AssociationVariableSpec,
@@ -12266,28 +12266,85 @@ def _correlation_pair_id(
     return f"{method.method_id}::{outcome.variable_id}::{predictor.variable_id}"
 
 
+def _pair_columns(pair: AssociationPairPlanRow | AdjustedAssociationPairPlanRow) -> tuple[str, ...]:
+    covariates = pair.covariate_columns if isinstance(pair, AdjustedAssociationPairPlanRow) else ()
+    return (pair.outcome_column, pair.predictor_column, *covariates)
+
+
+def _association_inputs(
+    workflow: TabularAssociationWorkflowSpec,
+    pairs: Sequence[AssociationPairPlanRow | AdjustedAssociationPairPlanRow],
+    validation: Sequence[AssociationValidationRow],
+    rows_by_id: Mapping[str, Any],
+    spec_by_id: Mapping[str, TabularSourceInventorySpec],
+) -> tuple[dict[str, dict[str, Any]], list[TabularSourceInventoryRow], list[TabularSourceLoadRow],
+           list[AssociationInputQcSummaryRow]]:
+    requested: dict[str, set[str]] = {}
+    for pair in pairs:
+        if not pair.deferred and pair.source_id:
+            requested.setdefault(pair.source_id, set()).update(_pair_columns(pair))
+    failures = tuple(f"{row.code}: {row.message}" for row in validation if row.status == "error")
+    loaded_by_id: dict[str, dict[str, Any]] = {}
+    source_inventory_rows: list[TabularSourceInventoryRow] = []
+    source_load_rows: list[TabularSourceLoadRow] = []
+    input_qc_summary_rows: list[AssociationInputQcSummaryRow] = []
+
+    for source in workflow.sources:
+        loaded_source = _load_qc_source(
+            workflow=workflow,
+            source=source,
+            source_rows_by_id=rows_by_id,
+            active_only=True,
+            inventory_spec=spec_by_id.get(source.source_id),
+        )
+        loaded_by_id[source.source_id] = loaded_source
+        source_inventory_rows.append(_source_inventory_row(workflow, source, loaded_source))
+        source_load_rows.append(_source_load_row(workflow, source, loaded_source))
+        loaded_source["subject_id_column"] = source.schema.subject_id_column
+        loaded_source["strict_numeric"] = source.schema.numeric_validation.policy == "strict"
+        loaded_source["workflow_errors"] = failures
+        input_qc_summary_rows.append(_association_input_qc_summary_row(
+            workflow, source, loaded_source, requested.get(source.source_id, set())
+        ))
+    return loaded_by_id, source_inventory_rows, source_load_rows, input_qc_summary_rows
+
+
 def _association_input_qc_summary_row(
     workflow: TabularAssociationWorkflowSpec,
     source: TabularSourceSpec,
-    loaded_source: Mapping[str, Any],
+    loaded_source: dict[str, Any],
+    measurements: set[str],
 ) -> AssociationInputQcSummaryRow:
     missingness_rows: tuple[TabularMissingnessRow, ...] = ()
     duplicate_rows: tuple[TabularDuplicateRow, ...] = ()
     nonfinite_rows: tuple[TabularNonFiniteRow, ...] = ()
     numeric_qc_rows: tuple[TabularNumericQcRow, ...] = ()
+    categorical_rows: tuple[TabularCategoricalQcRow, ...] = ()
+    keys = {source.schema.subject_id_column, *workflow.duplicate_subject_policy.key_columns}
+    relevant = keys | measurements
     if loaded_source["load_status"] in {"loaded", "empty"}:
-        missingness_rows = _missingness_rows_for_source(workflow, source, loaded_source)
-        duplicate_rows = _duplicate_rows_for_source(workflow, source, loaded_source)
-        nonfinite_rows = _nonfinite_rows_for_source(workflow, source, loaded_source)
-        numeric_qc_rows = _numeric_qc_rows_for_source(workflow, source, loaded_source)
+        missingness_rows = _missingness_rows_for_source(workflow, source, loaded_source, measurements=measurements)
+        duplicate_rows = _duplicate_rows_for_source(workflow, source, loaded_source, active_only=True)
+        nonfinite_rows = _nonfinite_rows_for_source(workflow, source, loaded_source, relevant=relevant)
+        numeric_columns = measurements | {
+            col.column_name for col in source.schema.columns if col.column_name in keys and _is_numeric_declared(col)
+        }
+        numeric_qc_rows = _numeric_qc_rows_for_source(workflow, source, loaded_source, measurements=numeric_columns)
+        categorical_rows = _categorical_qc_rows_for_source(workflow, source, loaded_source, relevant=relevant)
 
     warnings = list(loaded_source["warnings"])
     errors = list(loaded_source["errors"])
-    for row in (*missingness_rows, *duplicate_rows, *nonfinite_rows, *numeric_qc_rows):
+    # Source-wide key failures apply to every pair. Measurement errors stay local.
+    by_column: dict[str | None, dict[str, str]] = {}
+    for row in (*missingness_rows, *duplicate_rows, *nonfinite_rows, *numeric_qc_rows, *categorical_rows):
         if row.status == "error":
             errors.append(row.message)
+            name = None if isinstance(row, TabularDuplicateRow) or row.column_name in keys else row.column_name
+            by_column.setdefault(name, {})[row.code] = f"{row.code}: {row.message}"
         elif row.status == "warning":
             warnings.append(row.message)
+    loaded_source["qc_errors"] = by_column
+    loaded_source["duplicate_warning"] = duplicate_rows[0].message if duplicate_rows and duplicate_rows[0].status == "warning" else None
     status = "error" if errors else ("warning" if warnings else "ok")
     return AssociationInputQcSummaryRow(
         workflow_id=workflow.workflow_id,
@@ -12443,12 +12500,15 @@ def _computed_correlation_result_row(
     loaded_source: Mapping[str, Any],
 ) -> tuple[CorrelationAssociationResultRow, CorrelationComputationQcRow]:
     source_rows = tuple(loaded_source["rows"])
+    rank = pair.method_name == METHOD_SPEARMAN
     counts, outcome_values, predictor_values = _correlation_numeric_pair_counts(
         source_rows,
+        subject_column=loaded_source["subject_id_column"],
         outcome_column=pair.outcome_column,
         predictor_column=pair.predictor_column,
+        rank=rank,
     )
-    warnings, errors = _correlation_exclusion_messages(workflow, counts, source_id=pair.source_id)
+    warnings, errors = _association_exclusion_messages(workflow, pair, loaded_source, counts)
     code = "correlation_computed"
     statistic_name = _correlation_statistic_name(pair.method_name)
     statistic_value: float | None = None
@@ -12464,29 +12524,24 @@ def _computed_correlation_result_row(
     if missing_columns:
         code = "correlation_column_not_observed"
         errors.append(f"{code}: required association columns were not observed: {', '.join(missing_columns)}.")
+    elif errors:
+        code = errors[0].partition(":")[0]
     elif counts["n_used"] < 2:
         code = "too_few_valid_pairs"
         errors.append(f"{code}: at least two complete finite numeric pairs are required.")
     else:
-        if pair.method_name == METHOD_SPEARMAN:
-            outcome_ranks, tie_count_outcome, tie_group_count_outcome = _average_ranks(outcome_values)
-            predictor_ranks, tie_count_predictor, tie_group_count_predictor = _average_ranks(predictor_values)
-            statistic_value, variance_code = _pearson_coefficient(
-                outcome_ranks,
-                predictor_ranks,
-                zero_outcome_code="zero_variance_outcome_ranks",
-                zero_predictor_code="zero_variance_predictor_ranks",
-            )
-        else:
-            statistic_value, variance_code = _pearson_coefficient(
-                outcome_values,
-                predictor_values,
-                zero_outcome_code="zero_variance_outcome",
-                zero_predictor_code="zero_variance_predictor",
-            )
-        if variance_code is not None:
-            code = variance_code
-            errors.append(f"{variance_code}: correlation is undefined when one variable has zero variance.")
+        if rank:
+            outcome_values, tie_count_outcome, tie_group_count_outcome = _average_ranks(outcome_values)
+            predictor_values, tie_count_predictor, tie_group_count_predictor = _average_ranks(predictor_values)
+        statistic_value, error = _association_pearson(
+            outcome_values,
+            predictor_values,
+            zero_outcome_code="zero_variance_outcome_ranks" if rank else "zero_variance_outcome",
+            zero_predictor_code="zero_variance_predictor_ranks" if rank else "zero_variance_predictor",
+        )
+        if error:
+            code, detail = error
+            errors.append(f"{code}: {detail}")
 
     status = "error" if errors else ("warning" if warnings else "ok")
     message = _correlation_qc_message(code, status)
@@ -12507,6 +12562,7 @@ def _computed_correlation_result_row(
         predictor_column=pair.predictor_column,
         n_total=counts["n_total"],
         n_used=counts["n_used"],
+        **_eligible_units(counts),
         n_missing_outcome=counts["n_missing_outcome"],
         n_missing_predictor=counts["n_missing_predictor"],
         n_missing_pairwise=counts["n_missing_pairwise"],
@@ -12535,6 +12591,7 @@ def _computed_correlation_result_row(
         predictor_column=pair.predictor_column,
         n_total=counts["n_total"],
         n_used=counts["n_used"],
+        **_eligible_units(counts),
         n_missing_outcome=counts["n_missing_outcome"],
         n_missing_predictor=counts["n_missing_predictor"],
         n_missing_pairwise=counts["n_missing_pairwise"],
@@ -12557,9 +12614,12 @@ def _computed_correlation_result_row(
 def _correlation_numeric_pair_counts(
     rows: Sequence[Mapping[str, Any]],
     *,
+    subject_column: str,
     outcome_column: str,
     predictor_column: str,
-) -> tuple[dict[str, int], tuple[float, ...], tuple[float, ...]]:
+    rank: bool,
+) -> tuple[dict[str, int], list, list]:
+    """Collect complete pairs as binary floats for Pearson or decimals for ranking."""
     counts = {
         "n_total": len(rows),
         "n_used": 0,
@@ -12570,11 +12630,13 @@ def _correlation_numeric_pair_counts(
         "n_invalid_numeric": 0,
         "n_bool_numeric": 0,
     }
-    outcome_values: list[float] = []
-    predictor_values: list[float] = []
+    outcome_values = []
+    predictor_values = []
+    participants: set[str | None] = set()
     for row in rows:
-        outcome_status, outcome_number = _finite_float_or_missing(row.get(outcome_column))
-        predictor_status, predictor_number = _finite_float_or_missing(row.get(predictor_column))
+        outcome, predictor = row.get(outcome_column), row.get(predictor_column)
+        outcome_status, outcome_number = _finite_float_or_missing(outcome)
+        predictor_status, predictor_number = _finite_float_or_missing(predictor)
         if outcome_status == "missing":
             counts["n_missing_outcome"] += 1
         if predictor_status == "missing":
@@ -12590,11 +12652,16 @@ def _correlation_numeric_pair_counts(
                 counts["n_invalid_numeric"] += 1
             elif status == "invalid":
                 counts["n_invalid_numeric"] += 1
-        if outcome_status == "valid" and predictor_status == "valid" and outcome_number is not None and predictor_number is not None:
-            outcome_values.append(outcome_number)
-            predictor_values.append(predictor_number)
+        if outcome_number is not None and predictor_number is not None:
+            # Validate both methods in binary64, but rank the original measurements.
+            outcome_values.append(_qc_decimal(outcome) if rank else outcome_number)
+            predictor_values.append(_qc_decimal(predictor) if rank else predictor_number)
             counts["n_used"] += 1
-    return counts, tuple(outcome_values), tuple(predictor_values)
+            participant = row.get(subject_column)
+            participants.add(None if _is_missing_value(participant) else participant)
+    counts["n_identified"] = len(participants) - int(None in participants)
+    counts["unknown_identity"] = int(None in participants)
+    return counts, outcome_values, predictor_values
 
 
 def _finite_float_or_missing(value: Any) -> tuple[str, float | None]:
@@ -12603,26 +12670,46 @@ def _finite_float_or_missing(value: Any) -> tuple[str, float | None]:
     return _finite_float(value)
 
 
-def _correlation_exclusion_messages(
+def _eligible_units(counts: Mapping[str, int]) -> dict[str, int | None]:
+    known = not counts["unknown_identity"]
+    return {
+        "participant_count": counts["n_identified"] if known else None,
+        "repeated_observation_count": counts["n_used"] - counts["n_identified"] if known else None,
+    }
+
+
+def _association_exclusion_messages(
     workflow: TabularAssociationWorkflowSpec,
+    pair: AssociationPairPlanRow | AdjustedAssociationPairPlanRow,
+    loaded_source: Mapping[str, Any],
     counts: Mapping[str, int],
-    *,
-    source_id: str | None,
 ) -> tuple[list[str], list[str]]:
     warnings: list[str] = []
-    errors: list[str] = []
-    source = next((candidate for candidate in workflow.sources if candidate.source_id == source_id), None)
-    strict_numeric = source.schema.numeric_validation.policy == "strict" if source is not None else False
-    missing_count = counts["n_missing_pairwise"]
+    errors = list(loaded_source["workflow_errors"])
+    if counts["unknown_identity"]:
+        warnings.append("unknown_identity: Cannot count distinct units or assess independence.")
+    elif counts["n_used"] > counts["n_identified"]:
+        warnings.append(
+            f"repeated_observations: {counts['n_used']} eligible observations from "
+            f"{counts['n_identified']} distinct units in {loaded_source['subject_id_column']!r}. "
+            "Each observation has equal weight. Independence is unassessed. "
+            "Within-unit dependence can invalidate standard errors and p-values."
+        )
+    if loaded_source["duplicate_warning"]:
+        warnings.append(loaded_source["duplicate_warning"])
+    strict_numeric = loaded_source["strict_numeric"]
+    adjusted = isinstance(pair, AdjustedAssociationPairPlanRow)
+    missing_count = counts["n_missing_listwise" if adjusted else "n_missing_pairwise"]
     if missing_count:
         strategy = workflow.missing_data_policy.strategy
-        message = f"Observed {missing_count} rows with pairwise missing values."
+        scope = "this model" if adjusted else "this pair"
+        message = f"Observed {missing_count} incomplete rows for {scope}."
         if strategy == "error":
             errors.append(f"missing_data_policy_error: {message}")
-        elif strategy == "pairwise":
+        elif strategy == "pairwise" and not adjusted:
             warnings.append(f"pairwise_missing_values_dropped: {message}")
-        elif strategy in {"listwise", "drop_rows"}:
-            warnings.append(f"missing_data_policy_deferred: {message} Pairwise complete rows were used for this bounded run.")
+        elif strategy in {"listwise", "pairwise", "drop_rows"}:
+            warnings.append(f"missing_data_policy_deferred: {message} Only complete rows for {scope} are eligible.")
         else:
             warnings.append(f"missing_values_allowed: {message}")
 
@@ -12653,56 +12740,31 @@ def _correlation_exclusion_messages(
             errors.append(f"bool_numeric_values_invalid: {message}")
         else:
             warnings.append(f"bool_numeric_values_invalid: {message}")
+    for name in (None, *_pair_columns(pair)):
+        errors.extend(loaded_source["qc_errors"].get(name, {}).values())
     return warnings, errors
 
 
-def _pearson_coefficient(
+def _association_pearson(
     outcome_values: Sequence[float],
     predictor_values: Sequence[float],
     *,
     zero_outcome_code: str,
     zero_predictor_code: str,
-) -> tuple[float | None, str | None]:
-    n = len(outcome_values)
-    outcome_mean = sum(outcome_values) / n
-    predictor_mean = sum(predictor_values) / n
-    outcome_centered = tuple(value - outcome_mean for value in outcome_values)
-    predictor_centered = tuple(value - predictor_mean for value in predictor_values)
-    outcome_ss = sum(value * value for value in outcome_centered)
-    predictor_ss = sum(value * value for value in predictor_centered)
-    if outcome_ss == 0.0:
-        return None, zero_outcome_code
-    if predictor_ss == 0.0:
-        return None, zero_predictor_code
-    coefficient = sum(outcome * predictor for outcome, predictor in zip(outcome_centered, predictor_centered)) / math.sqrt(
-        outcome_ss * predictor_ss
-    )
-    if coefficient > 1.0 and coefficient <= 1.0 + 1e-12:
-        coefficient = 1.0
-    elif coefficient < -1.0 and coefficient >= -1.0 - 1e-12:
-        coefficient = -1.0
+) -> tuple[float | None, tuple[str, str] | None]:
+    try:
+        coefficient = _pearson(outcome_values, predictor_values)
+    except ValueError as exc:
+        if not all(map(math.isfinite, outcome_values)) or not all(map(math.isfinite, predictor_values)):
+            return None, ("invalid_residuals", "covariate adjustment produced nonfinite residuals.")
+        if all(value == outcome_values[0] for value in outcome_values):
+            return None, (zero_outcome_code, str(exc))
+        if all(value == predictor_values[0] for value in predictor_values):
+            return None, (zero_predictor_code, str(exc))
+        return None, ("correlation_not_representable", str(exc))
+    if not -1 <= coefficient <= 1:
+        return None, ("correlation_not_representable", "correlation outside [-1, 1].")
     return coefficient, None
-
-
-def _average_ranks(values: Sequence[float]) -> tuple[tuple[float, ...], int, int]:
-    indexed_values = sorted(enumerate(values), key=lambda item: item[1])
-    ranks = [0.0 for _ in values]
-    tie_count = 0
-    tie_group_count = 0
-    index = 0
-    while index < len(indexed_values):
-        end = index + 1
-        while end < len(indexed_values) and indexed_values[end][1] == indexed_values[index][1]:
-            end += 1
-        average_rank = ((index + 1) + end) / 2.0
-        for original_index, _value in indexed_values[index:end]:
-            ranks[original_index] = average_rank
-        group_size = end - index
-        if group_size > 1:
-            tie_count += group_size
-            tie_group_count += 1
-        index = end
-    return tuple(ranks), tie_count, tie_group_count
 
 
 def _correlation_statistic_name(method_name: str) -> str:
@@ -12786,14 +12848,14 @@ def _correlation_method_summary_rows(
     return tuple(rows)
 
 
-def _correlation_messages(
+def _association_messages(
     *,
     workflow_validation_rows: Sequence[AssociationValidationRow],
-    pair_plan_rows: Sequence[AssociationPairPlanRow],
+    pair_plan_rows: Sequence[AssociationPairPlanRow | AdjustedAssociationPairPlanRow],
     source_load_rows: Sequence[TabularSourceLoadRow],
     input_qc_summary_rows: Sequence[AssociationInputQcSummaryRow],
-    computation_qc_rows: Sequence[CorrelationComputationQcRow],
-    result_rows: Sequence[CorrelationAssociationResultRow],
+    computation_qc_rows: Sequence[CorrelationComputationQcRow | AdjustedAssociationComputationQcRow],
+    result_rows: Sequence[CorrelationAssociationResultRow | AdjustedAssociationResultRow | RegressionAssociationResultRow],
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     warnings: list[str] = []
     errors: list[str] = []
@@ -12903,11 +12965,38 @@ def _unique_texts(values: Sequence[str]) -> tuple[str, ...]:
     return tuple(result)
 
 
+def _aliases(
+    mapping: Mapping[str, Any], *keys: str, parse: Callable, default: Any = None, compare: Callable | None = None
+) -> Any:
+    """Compare declarations after resolving their supported shorthand forms."""
+    values = [parse(mapping[key]) for key in keys if mapping.get(key) is not None]
+    normalized = [compare(value) for value in values] if compare and len(values) > 1 else values
+    if any(value != normalized[0] for value in normalized[1:]):
+        raise ValueError(f"Conflicting declarations for {', '.join(keys)}.")
+    return values[0] if values else default
+
+
+def _testing_declarations(specs: Sequence[MultipleTestingSpec]) -> tuple:
+    return tuple((spec.family_id, _multiplicity_correction_method(spec.method), spec.metadata) for spec in specs)
+
+
 def _coerce_workflow_spec(document: Mapping[str, Any] | TabularAssociationWorkflowSpec) -> TabularAssociationWorkflowSpec:
     if isinstance(document, TabularAssociationWorkflowSpec):
         return document
     mapping = _as_mapping(document, field_name="workflow document")
-    workflow_id = _first_present(mapping, "workflow_id", "id", default=_first_present(mapping, "name", default=""))
+
+    def policy(spec_type: type, *keys: str) -> Any:
+        return _aliases(mapping, *keys, parse=lambda value: _policy_from_mapping(value, spec_type))
+
+    def declarations(key: str, alias: str, id_field: str, parse: Callable) -> tuple:
+        return _aliases(
+            mapping, key, alias,
+            parse=lambda value: tuple(parse(item) for item in _mapping_or_sequence_items(value, id_field)),
+            default=(),
+            compare=_testing_declarations if key == "multiple_testing" else None,
+        )
+
+    workflow_id = _declared_reference(mapping, "workflow_id", "id") or mapping.get("name", "")
     sources = tuple(_source_from_mapping(item) for item in _mapping_or_sequence_items(mapping.get("sources", ()), "source_id"))
     outcomes = tuple(_variable_from_mapping(item, OutcomeSpec) for item in _mapping_or_sequence_items(mapping.get("outcomes", ()), "variable_id"))
     predictors = tuple(
@@ -12945,32 +13034,14 @@ def _coerce_workflow_spec(document: Mapping[str, Any] | TabularAssociationWorkfl
         covariates=covariates,
         groupings=groupings,
         repeated_measures=repeated_measures,
-        missing_data_policy=_policy_from_mapping(
-            _first_present(mapping, "missing_data_policy", "missing_data"),
-            MissingDataPolicy,
-        ),
-        duplicate_subject_policy=_policy_from_mapping(
-            _first_present(mapping, "duplicate_subject_policy", "duplicate_subjects"),
-            DuplicateSubjectPolicy,
-        ),
-        nonfinite_policy=_policy_from_mapping(_first_present(mapping, "nonfinite_policy", "non_finite_policy"), NonFinitePolicy),
-        standardization_policy=_policy_from_mapping(
-            _first_present(mapping, "standardization_policy", "scaling_policy"),
-            StandardizationPolicy,
-        ),
-        transformation_policy=_policy_from_mapping(_first_present(mapping, "transformation_policy"), TransformationPolicy),
-        methods=tuple(
-            _method_from_mapping(item)
-            for item in _mapping_or_sequence_items(_first_present(mapping, "methods", "association_methods", default=()), "method_id")
-        ),
-        families=tuple(
-            _family_from_mapping(item)
-            for item in _mapping_or_sequence_items(_first_present(mapping, "families", "association_families", default=()), "family_id")
-        ),
-        multiple_testing=tuple(
-            _multiple_testing_from_mapping(item)
-            for item in _mapping_or_sequence_items(_first_present(mapping, "multiple_testing", "fdr_families", default=()), "family_id")
-        ),
+        missing_data_policy=policy(MissingDataPolicy, "missing_data_policy", "missing_data"),
+        duplicate_subject_policy=policy(DuplicateSubjectPolicy, "duplicate_subject_policy", "duplicate_subjects"),
+        nonfinite_policy=policy(NonFinitePolicy, "nonfinite_policy", "non_finite_policy"),
+        standardization_policy=policy(StandardizationPolicy, "standardization_policy", "scaling_policy"),
+        transformation_policy=policy(TransformationPolicy, "transformation_policy"),
+        methods=declarations("methods", "association_methods", "method_id", _method_from_mapping),
+        families=declarations("families", "association_families", "family_id", _family_from_mapping),
+        multiple_testing=declarations("multiple_testing", "fdr_families", "family_id", _multiple_testing_from_mapping),
         outputs=tuple(
             _output_from_mapping(item)
             for item in _mapping_or_sequence_items(_first_present(mapping, "outputs", "planned_outputs", default=()), "output_id")
@@ -12979,6 +13050,10 @@ def _coerce_workflow_spec(document: Mapping[str, Any] | TabularAssociationWorkfl
         backend=_first_present(mapping, "backend", default=BACKEND_RECORDS),
         metadata=_as_metadata(mapping.get("metadata", {})),
     )
+
+
+def _validation_errors(rows: Sequence[AssociationValidationRow]) -> tuple[str, ...]:
+    return tuple(row.message for row in rows if row.status == "error")
 
 
 def _validate_workflow(workflow: TabularAssociationWorkflowSpec) -> tuple[AssociationValidationRow, ...]:
@@ -13009,7 +13084,7 @@ def _validate_workflow(workflow: TabularAssociationWorkflowSpec) -> tuple[Associ
 
     for source in workflow.sources:
         add("ok", "source_declared", f"Source {source.source_id} is declared.", location=f"sources.{source.source_id}")
-        if source.schema.subject_id_column not in source_columns[source.source_id] and source_columns[source.source_id]:
+        if source.schema.subject_id_column not in source_columns[source.source_id]:
             add(
                 "error",
                 "missing_subject_column",
@@ -13183,8 +13258,10 @@ def _validate_workflow(workflow: TabularAssociationWorkflowSpec) -> tuple[Associ
             f"Multiple-testing family ids must be unique: {duplicate}.",
             location="multiple_testing",
         )
+    memberships: dict[str, list[str]] = {}
     for family in workflow.families:
         for method_id in family.method_ids:
+            memberships.setdefault(method_id, []).append(family.family_id)
             if method_id not in method_id_set:
                 add(
                     "error",
@@ -13192,6 +13269,17 @@ def _validate_workflow(workflow: TabularAssociationWorkflowSpec) -> tuple[Associ
                     f"Family {family.family_id!r} references unknown method {method_id!r}.",
                     location=f"families.{family.family_id}.method_ids",
                 )
+    restricted_families = {family.family_id for family in workflow.families if family.method_ids}
+    for method in workflow.methods:
+        declared = memberships.get(method.method_id, ())
+        restricted = bool(declared or method.family_id in restricted_families)
+        if (
+            len(declared) != len(set(declared))
+            or (not method.family_id and len(declared) > 1)
+            or (method.family_id and restricted and method.family_id not in declared)
+        ):
+            add("error", "ambiguous_method_family",
+                f"Declare one matching family for method {method.method_id!r}.", location="families")
     if workflow.families or workflow.multiple_testing:
         add("ok", "multiple_testing_families_declared", "Multiple-testing/FDR family declarations are metadata only.", location="families")
 
@@ -13269,6 +13357,9 @@ def _validate_method_variable_ids(
     )
     for role, values, field_name in role_fields:
         known_ids = variable_id_by_role[role]
+        for duplicate in _duplicates(values):
+            add("error", f"duplicate_method_{role}", f"Repeated {role} ID {duplicate!r} in method {method.method_id!r}.",
+                location=f"methods.{method.method_id}.{field_name}")
         for variable_id in values:
             if variable_id not in known_ids:
                 add(
@@ -13467,57 +13558,167 @@ def _best_effort_qc_workflow_id(document: Any) -> str:
     return _best_effort_workflow_id(document)
 
 
+def _source_setting(mapping: Mapping[str, Any], *keys: str) -> str | None:
+    """Resolve synonymous fields within one declaration, before applying overrides."""
+    values: set[str] = set()
+    for key in keys:
+        raw = mapping.get(key)
+        if raw is None:
+            continue
+        if key in {"path", "source_path"} and isinstance(raw, Path):
+            raw = str(raw)
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"Source {key} must be nonblank text.")
+        text = raw.strip()
+        if key in {"path", "source_path"} and raw != text:
+            raise ValueError("Source paths cannot start or end with whitespace. Check the filename and path.")
+        if key in {"row_key", "rows_key"} and raw != text:
+            raise ValueError("Remove surrounding whitespace from the JSON row_key and its object key.")
+        values.add(text.lower() if key in {"format", "source_format"} else text)
+    if len(values) > 1:
+        raise ValueError(f"Conflicting source settings for {', '.join(keys)}.")
+    return next(iter(values), None)
+
+
+def _declared_row_key(mapping: Mapping[str, Any], metadata: Mapping[str, Any]) -> str | None:
+    direct = _source_setting(mapping, "row_key", "rows_key")
+    nested = _source_setting(metadata, "row_key", "rows_key")
+    if direct and nested and direct != nested:
+        raise ValueError("Source row_key conflicts with the selector in metadata.")
+    return direct or nested
+
+
+def _keyed_source(source_id: str, item: Any) -> dict[str, Any]:
+    mapping = dict(_as_mapping(item, field_name="source"))
+    declared = _source_setting(mapping, "source_id", "id", "source")
+    if declared and declared != _optional_text(source_id):
+        raise ValueError(f"Source key {source_id!r} conflicts with declared source_id {declared!r}.")
+    mapping["source_id"] = source_id
+    return mapping
+
+
+def _source_declarations(value: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...]:
+    if any(key in value and not isinstance(value[key], Mapping) for key in ("source_id", "id", "source")):
+        return (value,)
+    return tuple(_keyed_source(key, item) for key, item in value.items())
+
+
 def _source_inventory_spec_from_mapping(value: Mapping[str, Any] | TabularSourceInventorySpec) -> TabularSourceInventorySpec:
     if isinstance(value, TabularSourceInventorySpec):
         return value
     mapping = _as_mapping(value, field_name="source inventory spec")
     return TabularSourceInventorySpec(
-        source_id=_first_present(mapping, "source_id", "id", "source", default=""),
-        source_format=_first_present(mapping, "source_format", "format"),
-        path=_first_present(mapping, "path", "source_path"),
-        required=bool(_first_present(mapping, "required", default=True)),
-        row_key=_first_present(mapping, "row_key", "rows_key"),
+        source_id=_source_setting(mapping, "source_id", "id", "source") or "",
+        source_format=_source_setting(mapping, "source_format", "format"),
+        path=_source_setting(mapping, "path", "source_path"),
+        required=mapping.get("required", True),
+        row_key=_source_setting(mapping, "row_key", "rows_key"),
         metadata=_as_metadata(mapping.get("metadata", {})),
     )
 
 
-def _coerce_source_inventory_specs(
-    value: Mapping[str, Any] | Sequence[Mapping[str, Any] | TabularSourceInventorySpec],
-) -> tuple[TabularSourceInventorySpec, ...]:
-    if value is None:
-        return ()
-    if isinstance(value, TabularSourceInventorySpec):
-        return (value,)
-    if isinstance(value, Mapping):
-        if any(key in value for key in ("source_id", "id", "source")):
-            return (_source_inventory_spec_from_mapping(value),)
-        specs: list[TabularSourceInventorySpec] = []
-        for source_id, item in value.items():
-            item_mapping = dict(_as_mapping(item, field_name="source inventory spec"))
-            item_mapping.setdefault("source_id", source_id)
-            specs.append(_source_inventory_spec_from_mapping(item_mapping))
-        return tuple(specs)
-    if isinstance(value, (str, bytes)):
+class _DuplicateSourceId(ValueError):
+    """Workflow or runtime inventory would select the same ID more than once."""
+
+
+def _source_input_error(exc: Exception) -> AssociationValidationRow:
+    duplicate = isinstance(exc, _DuplicateSourceId)
+    return AssociationValidationRow(
+        level="error",
+        status="error",
+        code="duplicate_source_id" if duplicate else "workflow_parse_error",
+        message=str(exc),
+        location="sources" if duplicate else "workflow",
+    )
+
+
+def _failed_qc_check(row: Mapping[str, Any], workflow_id: str, *, required: bool = True) -> bool:
+    return (
+        row.get("workflow_id", workflow_id) != workflow_id
+        or row.get("valid", True) is not True
+        or row.get("plan_only", False) is not False
+        or row.get("status", "ok") not in ("ok", "warning")
+        or row.get("level") == "error"
+        or bool(row.get("errors"))
+        or any(value != 0 for key, value in row.items()
+               if isinstance(key, str) and (key == "error_count" or key.endswith("_error_count")))
+        or row.get("load_status") == "planned"
+        or (row.get("load_status") in ("error", "missing", "unsupported") and row.get("required", required) is not False)
+    )
+
+
+def _validate_supplied_qc(workflow_id: str, result: Mapping[str, Any] | TabularAssociationQcResult | None) -> None:
+    """Supplied QC can veto execution but cannot certify the current input."""
+    if result is None:
+        return
+    qc = vars(result) if isinstance(result, TabularAssociationQcResult) else _as_mapping(result, field_name="qc_result")
+    if "workflow_id" in qc and qc["workflow_id"] != workflow_id:
+        raise ValueError("qc_result belongs to a different workflow.")
+    for key in ("valid", "plan_only", "executed", "will_write", "output_written"):
+        if key in qc and not isinstance(qc[key], bool):
+            raise ValueError(f"qc_result.{key} must be boolean.")
+    if _failed_qc_check(qc, workflow_id):
+        raise ValueError("Supply completed QC without errors for this workflow.")
+    if "status" not in qc:
+        if qc.get("valid") is not True or qc.get("workflow_id") != workflow_id:
+            raise ValueError("qc_result requires a successful status or a valid result for this workflow.")
+    # Inventory rows repeat the load status but omit the source's required flag.
+    optional = {
+        row["source_id"] for row in qc.get("source_load_rows", ())
+        if isinstance(row, Mapping) and row.get("required") is False and isinstance(row.get("source_id"), str)
+    }
+    for key, rows in qc.items():
+        if not isinstance(key, str) or not key.endswith("_rows"):
+            continue
+        if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+            raise ValueError(f"qc_result.{key} must be a sequence of checks.")
+        for row in rows:
+            if not isinstance(row, Mapping):
+                raise ValueError(f"qc_result.{key} requires mapping rows.")
+            if key == "provenance_rows":
+                if row.get("key") == "plan_only" and row.get("value") is not False:
+                    raise ValueError("Completed qc_result provenance requires plan_only=False.")
+                if row.get("key") == "workflow_id" and row.get("value") != workflow_id:
+                    raise ValueError("qc_result provenance belongs to a different workflow.")
+            required = key != "source_inventory_rows" or row.get("source_id") not in optional
+            if _failed_qc_check(row, workflow_id, required=required):
+                raise ValueError(f"qc_result.{key} contains a failed or invalid check.")
+
+
+def _source_inputs(
+    workflow: TabularAssociationWorkflowSpec,
+    specs: Mapping[str, Any] | Sequence[Mapping[str, Any] | TabularSourceInventorySpec] | TabularSourceInventorySpec,
+    source_rows_by_id: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, TabularSourceInventorySpec], Mapping[str, Any]]:
+    declared: set[str] = set()
+    for source in workflow.sources:
+        if source.source_id in declared:
+            raise _DuplicateSourceId(f"Source ids must be unique: {source.source_id}.")
+        declared.add(source.source_id)
+
+    if specs is None:
+        specs = ()
+    elif isinstance(specs, TabularSourceInventorySpec):
+        specs = (specs,)
+    elif isinstance(specs, Mapping):
+        specs = _source_declarations(specs)
+    elif isinstance(specs, (str, bytes)):
         raise TypeError("source_inventory_specs must be mappings, not strings.")
-    try:
-        return tuple(_source_inventory_spec_from_mapping(item) for item in value)
-    except TypeError as exc:
-        raise TypeError("source_inventory_specs must be a mapping or sequence of mappings.") from exc
-
-
-def _source_inventory_specs_by_id(
-    specs: Sequence[TabularSourceInventorySpec],
-) -> dict[str, TabularSourceInventorySpec]:
     by_id: dict[str, TabularSourceInventorySpec] = {}
-    for spec in specs:
+    for item in specs:
+        spec = _source_inventory_spec_from_mapping(item)
+        if spec.source_id in by_id:
+            raise _DuplicateSourceId(f"Duplicate source inventory entry for {spec.source_id!r}.")
         by_id[spec.source_id] = spec
-    return by_id
 
-
-def _coerce_source_rows_by_id(value: Any) -> Mapping[str, Any]:
-    if value is None:
-        return {}
-    return _as_mapping(value, field_name="source_rows_by_id")
+    rows = {} if source_rows_by_id is None else _as_mapping(source_rows_by_id, field_name="source_rows_by_id")
+    for field_name, supplied in (("source_inventory_specs", by_id), ("source_rows_by_id", rows)):
+        for source_id in supplied:
+            if source_id not in declared:
+                raise ValueError(
+                    f"Unknown source ID {source_id!r} in {field_name}. Use a declared workflow ID or remove this entry."
+                )
+    return by_id, rows
 
 
 def _coerce_row_source_adapter_spec(value: Any) -> TabularAssociationRowSourceAdapterSpec:
@@ -13539,38 +13740,47 @@ def _coerce_row_source_adapter_spec(value: Any) -> TabularAssociationRowSourceAd
     )
 
 
+def _check_inventory_names(names: Sequence[str]) -> None:
+    # Inventory rows trim names. Distinct source fields must remain distinguishable.
+    if names:
+        validate_header([name.strip() for name in names])
+
+
 def _coerce_row_source_records(
     row_source: Any,
     *,
     spec: TabularAssociationRowSourceAdapterSpec,
+    key_columns: Sequence[str] = (),
+    factor_types: dict[str, str | None] | None = None,
 ) -> TabularAssociationRowSourceResult:
-    row_source_kind, row_values, protocol_errors = _row_source_values(row_source)
-    observed_metadata_columns = _row_source_columns(row_source)
-    rows: tuple[dict[str, Any], ...] = ()
-    row_errors: tuple[str, ...] = ()
-    if not protocol_errors:
-        rows, row_errors = _records_from_row_values(row_values, row_source_kind=row_source_kind)
-    errors = (*protocol_errors, *row_errors)
-    observed_columns = _observed_columns_from_rows(rows, initial_columns=observed_metadata_columns)
-    if spec.include_input_row_index and not errors:
-        collision = any(spec.input_row_index_field in row for row in rows)
-        if collision:
-            errors = (
-                f"Input row index field {spec.input_row_index_field!r} already exists in at least one input record.",
-            )
-        else:
-            indexed_rows: list[dict[str, Any]] = []
-            for row_index, row in enumerate(rows):
-                copied = dict(row)
-                copied[spec.input_row_index_field] = row_index
-                indexed_rows.append(copied)
-            rows = tuple(indexed_rows)
-            observed_columns = _observed_columns_from_rows(rows, initial_columns=observed_columns)
+    row_source_kind = SOURCE_KIND_UNSUPPORTED
+    errors: tuple[str, ...] = ()
+    result_records: tuple[dict[str, Any], ...] = ()
+    result_observed_columns: tuple[str, ...] = ()
+    collision = False
+    try:
+        columns = _row_source_columns(row_source)
+        row_source_kind, row_values, errors = _row_source_values(row_source)
+        if not errors:
+            records = _records_from_row_values(row_values, columns, key_columns, factor_types)
+            if spec.include_input_row_index:
+                if any(spec.input_row_index_field == name.strip() for name in columns):
+                    collision = True
+                    raise ValueError(f"Input row index field {spec.input_row_index_field!r} already exists.")
+                if records:
+                    for index, record in enumerate(records):
+                        record[spec.input_row_index_field] = index
+                    columns[spec.input_row_index_field] = spec.input_row_index_field
+            result_observed_columns = tuple(columns)
+            _check_inventory_names(result_observed_columns)
+            result_records = records
+    except Exception as exc:
+        # User-supplied properties, iterators and conversions may raise arbitrary exceptions.
+        result_observed_columns = ()
+        errors = (f"Could not read row source: {exc}",)
     valid = not errors
     status = "ok" if valid else "error"
-    result_records: tuple[dict[str, Any], ...] = rows if valid else ()
     result_row_count = len(result_records)
-    result_observed_columns = _observed_columns_from_rows(result_records, initial_columns=observed_columns)
     result_spec = TabularAssociationRowSourceAdapterSpec(
         adapter_id=spec.adapter_id,
         requested_backend=spec.requested_backend,
@@ -13593,7 +13803,7 @@ def _coerce_row_source_records(
         else "Could not coerce row source into mapping records."
     )
     qc_code = "row_source_records_coerced" if valid else "row_source_records_unsupported"
-    if spec.include_input_row_index and errors and "already exists" in errors[0]:
+    if collision:
         qc_code = "row_source_input_row_index_collision"
     qc_rows = (
         TabularAssociationRowSourceQcRow(
@@ -13689,6 +13899,16 @@ def _row_source_error_result(
     )
 
 
+def _row_source_attribute(row_source: Any, name: str) -> Any:
+    try:
+        return getattr(row_source, name)
+    except AttributeError:
+        # A declared property that failed is not an absent protocol.
+        if inspect.getattr_static(row_source, name, None) is not None:
+            raise
+        return None
+
+
 def _row_source_values(row_source: Any) -> tuple[str, Any, tuple[str, ...]]:
     if row_source is None:
         return SOURCE_KIND_UNSUPPORTED, (), ("Row source is required.",)
@@ -13700,123 +13920,109 @@ def _row_source_values(row_source: Any) -> tuple[str, Any, tuple[str, ...]]:
         return "mapping_sequence", row_source, ()
 
     for method_name in ("to_dicts", "to_records"):
-        method = _safe_row_source_attr(row_source, method_name)
-        if method is None:
-            continue
-        if not callable(method):
-            continue
-        try:
-            return method_name, method(), ()
-        except Exception as exc:
-            return method_name, (), (f"Row source method {method_name}() failed: {exc}",)
+        method = _row_source_attribute(row_source, method_name)
+        if callable(method):
+            try:
+                return method_name, method(), ()
+            except Exception as exc:
+                return method_name, (), (f"Row source method {method_name}() failed: {exc}",)
 
-    iter_rows = _safe_row_source_attr(row_source, "iter_rows")
+    iter_rows = _row_source_attribute(row_source, "iter_rows")
     if callable(iter_rows):
         try:
             return "iter_rows_named", iter_rows(named=True), ()
-        except TypeError:
+        except TypeError as exc:
+            signature = inspect.signature(iter_rows)
             try:
+                signature.bind(named=True)
+            except TypeError:
                 return "iter_rows", iter_rows(), ()
-            except Exception as exc:
-                return "iter_rows", (), (f"Row source method iter_rows() failed: {exc}",)
-        except Exception as exc:
             return "iter_rows_named", (), (f"Row source method iter_rows(named=True) failed: {exc}",)
 
     for attr_name in ("rows", "records"):
-        value = _safe_row_source_attr(row_source, attr_name)
-        if value is None:
-            continue
-        if callable(value):
-            try:
-                value = value()
-            except Exception as exc:
-                return attr_name, (), (f"Row source {attr_name}() failed: {exc}",)
-        return attr_name, value, ()
+        value = _row_source_attribute(row_source, attr_name)
+        if value is not None:
+            return attr_name, value() if callable(value) else value, ()
 
     return SOURCE_KIND_UNSUPPORTED, (), ("Unsupported row source; expected mapping records or a generic record-producing protocol.",)
 
 
-def _safe_row_source_attr(row_source: Any, attr_name: str) -> Any:
-    try:
-        return getattr(row_source, attr_name)
-    except Exception:
-        return None
+def _row_source_columns(row_source: Any) -> dict[str, Any]:
+    columns = _row_source_attribute(row_source, "columns")
+    if columns is None or callable(columns):
+        return {}
+    if isinstance(columns, (str, bytes)):
+        raise ValueError("Expected a sequence of column names.")
+    labels = list(columns)
+    names = [str(label) for label in labels]
+    _check_inventory_names(names)
+    return dict(zip(names, labels, strict=True))
 
 
-def _records_from_row_values(row_values: Any, *, row_source_kind: str) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
-    if row_values is None:
-        return (), (f"Row-source protocol {row_source_kind!r} returned None.",)
-    if isinstance(row_values, (str, bytes)):
-        return (), (f"Row-source protocol {row_source_kind!r} returned a string or bytes value.",)
-    if isinstance(row_values, Mapping):
-        return (), (f"Row-source protocol {row_source_kind!r} returned a single mapping instead of rows.",)
-    try:
-        iterator = iter(row_values)
-    except TypeError:
-        return (), (f"Row-source protocol {row_source_kind!r} did not return iterable rows.",)
-
+def _records_from_row_values(
+    row_values: Any, columns: dict[str, Any], key_columns: Sequence[str],
+    factor_types: dict[str, str | None] | None,
+) -> tuple[dict[str, Any], ...]:
+    if row_values is None or isinstance(row_values, (str, bytes, Mapping)):
+        raise ValueError("Expected an iterable of records.")
     rows: list[dict[str, Any]] = []
-    errors: list[str] = []
-    row_index = 0
-    try:
-        for row_index, row in enumerate(iterator, start=1):
-            record, error = _record_from_row_object(row)
-            if error:
-                errors.append(f"Row-source protocol {row_source_kind!r} produced unsupported row {row_index}: {error}")
-            else:
-                rows.append(record)
-    except Exception as exc:
-        errors.append(f"Row-source protocol {row_source_kind!r} failed while yielding row {row_index + 1}: {exc}")
-    return tuple(rows), tuple(errors)
-
-
-def _record_from_row_object(row: Any) -> tuple[dict[str, Any], str | None]:
-    if isinstance(row, Mapping):
-        return _json_safe_record_mapping(row), None
-    if is_dataclass(row) and not isinstance(row, type):
-        return _json_safe_record_mapping({field_.name: getattr(row, field_.name) for field_ in fields(row)}), None
-    row_to_dict = _safe_row_source_attr(row, "to_dict")
-    if callable(row_to_dict):
+    key_types: dict[str, str | None] = dict.fromkeys(key_columns)
+    for index, row in enumerate(row_values, start=1):
         try:
-            row_mapping = row_to_dict()
+            if not isinstance(row, Mapping):
+                if is_dataclass(row) and not isinstance(row, type):
+                    row = {field_.name: getattr(row, field_.name) for field_ in fields(row)}
+                else:
+                    to_dict = getattr(row, "to_dict", None)
+                    if not callable(to_dict):
+                        raise ValueError("expected a mapping, dataclass or row with to_dict()")
+                    row = to_dict()
+                    if not isinstance(row, Mapping):
+                        raise ValueError("to_dict() did not return a mapping")
+            rows.append(_json_safe_record_mapping(row, columns, key_types, factor_types))
         except Exception as exc:
-            return {}, f"to_dict() failed: {exc}"
-        if not isinstance(row_mapping, Mapping):
-            return {}, "to_dict() did not return a mapping"
-        return _json_safe_record_mapping(row_mapping), None
-    return {}, "row is not a mapping, dataclass, or to_dict()-mapping object"
+            raise ValueError(f"unsupported row {index}: {exc}") from exc
+    return tuple(rows)
 
 
-def _json_safe_record_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
-    return {str(key): _row_source_json_safe(item) for key, item in value.items()}
+def _json_safe_record_mapping(
+    value: Mapping[Any, Any],
+    columns: dict[str, Any] | None = None,
+    key_types: dict[str, str | None] | None = None,
+    factor_types: dict[str, str | None] | None = None,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {}
+    for key, item in value.items():
+        name = str(key)
+        if not name.strip() or name in record:
+            raise ValueError("Mapping keys must be nonblank and unique as text.")
+        if columns is not None:
+            original = columns.setdefault(name, key)
+            if original is not key and (type(original) is not type(key) or original != key):
+                raise ValueError(f"Distinct column labels map to the same name {name!r}.")
+        if key_types and name in key_types:
+            record[name] = _observed_label(item, name, key_types)
+        elif factor_types and name in factor_types:
+            record[name] = _observed_label(item, name, factor_types, factor=True)
+        else:
+            record[name] = _row_source_json_safe(item)
+    return record
 
 
 def _row_source_json_safe(value: Any) -> Any:
+    if value is None or type(value) in (str, int, bool):
+        return value
+    if isinstance(value, float):
+        return _nonfinite_token(value) or value
     if is_dataclass(value) and not isinstance(value, type):
         return {field_.name: _row_source_json_safe(getattr(value, field_.name)) for field_ in fields(value)}
     if isinstance(value, Mapping):
-        return {str(key): _row_source_json_safe(item) for key, item in value.items()}
+        return _json_safe_record_mapping(value)
     if isinstance(value, (tuple, list)):
         return [_row_source_json_safe(item) for item in value]
-    if isinstance(value, float):
-        if math.isfinite(value):
-            return value
-        if math.isnan(value):
-            return "nan"
-        return "inf" if value > 0 else "-inf"
-    if isinstance(value, (str, int, bool)) or value is None:
+    if isinstance(value, (str, int, bool)):
         return value
     return str(value)
-
-
-def _row_source_columns(row_source: Any) -> tuple[str, ...]:
-    columns = _safe_row_source_attr(row_source, "columns")
-    if columns is None or callable(columns) or isinstance(columns, (str, bytes)):
-        return ()
-    try:
-        return _unique_texts(tuple(str(column) for column in columns if str(column)))
-    except TypeError:
-        return ()
 
 
 def _row_source_provenance_rows(
@@ -13933,19 +14139,74 @@ def _planned_source_inventory_rows(
     return tuple(rows)
 
 
+def _observed_label(
+    value: Any, column: str, types: dict[str, str | None], *, factor: bool = False,
+) -> str | None:
+    """Check active keys and factors before serialization can erase their type."""
+    if _is_missing_value(value):
+        return None
+    if isinstance(value, str):
+        kind, label = "text", value
+    elif factor and isinstance(value, bool):
+        kind, label = "boolean", "true" if value else "false"
+    else:
+        number = _qc_decimal(value) if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool) else None
+        kind = "numeric"
+        label = _decimal_key_label(number) if number is not None and number.is_finite() else None
+    if label is None or types[column] not in (None, kind):
+        if factor:
+            types[column] = "invalid"
+            return None
+        raise ValueError(f"Use only text or only finite numbers in identifier column {column!r}.")
+    types[column] = kind
+    return label
+
+
+def _decimal_key_label(value: Decimal) -> str:
+    # Decimal.normalize() can round long keys under the caller's precision.
+    if not value:
+        return "0"
+    sign, digits, exponent = value.as_tuple()
+    end = len(digits)
+    while digits[end - 1] == 0:
+        end -= 1
+    exact = Decimal((sign, digits[:end], exponent + len(digits) - end))
+    return format(exact, "f") if -6 <= exact.adjusted() < 21 else str(exact)
+
+
 def _load_qc_source(
     *,
     workflow: TabularAssociationWorkflowSpec,
     source: TabularSourceSpec,
     source_rows_by_id: Mapping[str, Any],
     inventory_spec: TabularSourceInventorySpec | None,
+    active_only: bool = False,
+    model_plan_rows: Sequence[RepeatedMeasuresModelPlanRow] = (),
+    factor_types: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
     required = inventory_spec.required if inventory_spec is not None else True
     source_format = _source_format(source, inventory_spec)
     path = _source_path(source, inventory_spec)
+    schema = source.schema
+    keys = [schema.subject_id_column, *workflow.duplicate_subject_policy.key_columns]
+    if not active_only:
+        keys.extend((schema.session_column, schema.timepoint_column))
+    repeated = workflow.repeated_measures
+    if not active_only and repeated is not None and repeated.source_id == source.source_id:
+        keys.extend((repeated.subject_id_column, repeated.session_column, repeated.timepoint_column, *repeated.unit_columns))
+        if not model_plan_rows:
+            for method in _repeated_measures_methods(workflow):
+                design, _ = _safe_model_design_metadata_for_method(method=method, repeated_metadata=repeated.metadata)
+                keys.extend(_cluster_columns(method, repeated.metadata, design))
+            keys.extend(_metadata_text_values(repeated.metadata, keys=("cluster_columns", "cluster_column", "cluster", "clusters")))
+    for plan in model_plan_rows:
+        if plan.source_id == source.source_id:
+            keys.extend(plan.cluster_columns)
+    key_columns = tuple(name for name in keys if name)
     if source.source_id in source_rows_by_id:
         return _load_in_memory_qc_source(
-            workflow=workflow,
+            key_columns=key_columns,
+            factor_types=factor_types,
             source=source,
             source_rows=source_rows_by_id[source.source_id],
             source_format=source_format,
@@ -13988,6 +14249,8 @@ def _load_qc_source(
         )
     return _load_file_qc_source(
         source=source,
+        key_columns=key_columns,
+        factor_types=factor_types,
         source_format=source_format,
         path=path,
         row_key=_source_row_key(source, inventory_spec),
@@ -13997,21 +14260,23 @@ def _load_qc_source(
 
 def _load_in_memory_qc_source(
     *,
-    workflow: TabularAssociationWorkflowSpec,
+    key_columns: Sequence[str],
+    factor_types: dict[str, str | None] | None,
     source: TabularSourceSpec,
     source_rows: Any,
     source_format: str | None,
     path: str | None,
     required: bool,
 ) -> dict[str, Any]:
-    del workflow
-    adapter_result = coerce_tabular_association_records(
-        source_rows,
+    spec = plan_tabular_association_row_source_adapter(
         requested_backend=source.backend,
         metadata={"source_id": source.source_id, "row_source": "source_rows_by_id"},
     )
+    adapter_result = _coerce_row_source_records(
+        source_rows, spec=spec, key_columns=key_columns, factor_types=factor_types,
+    )
     errors = [f"In-memory rows for source {source.source_id!r}: {error}" for error in adapter_result.errors]
-    rows = list(adapter_result.records)
+    rows = adapter_result.records
     observed_columns = tuple(adapter_result.observed_columns)
     warnings: list[str] = []
     load_status = "loaded"
@@ -14052,6 +14317,8 @@ def _load_in_memory_qc_source(
 def _load_file_qc_source(
     *,
     source: TabularSourceSpec,
+    key_columns: Sequence[str],
+    factor_types: dict[str, str | None] | None,
     source_format: str,
     path: str,
     row_key: str | None,
@@ -14060,52 +14327,38 @@ def _load_file_qc_source(
     source_path = Path(path)
     source_kind = _source_kind_from_format(source_format)
     provenance: dict[str, Any] = {"root_ref_resolved": False}
-    if not source_path.exists():
-        message = f"Source path for {source.source_id!r} does not exist."
-        warnings = (message,) if not required else ()
-        errors = () if not required else (message,)
-        return _loaded_source_payload(
-            source_kind=SOURCE_KIND_MISSING,
-            source_format=source_format,
-            path=path,
-            required=required,
-            load_status="missing",
-            rows=(),
-            observed_columns=(),
-            warnings=warnings,
-            errors=errors,
-            message=message,
-            provenance=provenance,
-        )
-    if source_path.is_dir():
-        message = f"Source path for {source.source_id!r} is a directory, not a file."
-        warnings = (message,) if not required else ()
-        errors = () if not required else (message,)
-        return _loaded_source_payload(
-            source_kind=source_kind,
-            source_format=source_format,
-            path=path,
-            required=required,
-            load_status="error",
-            rows=(),
-            observed_columns=(),
-            warnings=warnings,
-            errors=errors,
-            message=message,
-            provenance=provenance,
-        )
-    file_hash = _file_sha256(source_path)
-    if file_hash:
-        provenance["sha256"] = file_hash
     try:
-        if source_format == "tsv":
-            rows, observed_columns = _read_delimited_rows(source_path, delimiter="\t")
-        elif source_format == "csv":
-            rows, observed_columns = _read_delimited_rows(source_path, delimiter=",")
+        payload = read_input_bytes(source_path)
+        provenance["sha256"] = hashlib.sha256(payload).hexdigest()
+        if source_format == "json":
+            if row_key is not None:
+                provenance["row_key"] = row_key
+            rows, observed_columns = _read_json_rows(payload, row_key=row_key)
+            key_types: dict[str, str | None] = dict.fromkeys(key_columns)
+            for row in rows:
+                for column in key_types:
+                    if column in row:
+                        row[column] = _observed_label(row[column], column, key_types)
+                for column in factor_types or ():
+                    if column in row and column not in key_types:
+                        row[column] = _observed_label(row[column], column, factor_types, factor=True)
         else:
-            rows, observed_columns = _read_json_rows(source_path, row_key=row_key)
-    except (OSError, UnicodeDecodeError, csv.Error, json.JSONDecodeError, TypeError, ValueError) as exc:
-        message = f"Could not load source {source.source_id!r}: {exc}"
+            if row_key is not None:
+                raise ValueError("row_key requires a JSON object source.")
+            observed_columns, rows = _rows_from_bytes(
+                payload, path=source_path, delimiter="\t" if source_format == "tsv" else ","
+            )
+        _check_inventory_names(observed_columns)
+    except (OSError, ValueError, RecursionError) as exc:
+        load_status = "error"
+        if isinstance(exc, FileNotFoundError):
+            source_kind = SOURCE_KIND_MISSING
+            load_status = "missing"
+            message = f"Source path for {source.source_id!r} does not exist."
+        elif isinstance(exc, IsADirectoryError):
+            message = f"Source path for {source.source_id!r} is a directory, not a file."
+        else:
+            message = f"Could not load source {source.source_id!r}: {exc}"
         warnings = (message,) if not required else ()
         errors = () if not required else (message,)
         return _loaded_source_payload(
@@ -14113,7 +14366,7 @@ def _load_file_qc_source(
             source_format=source_format,
             path=path,
             required=required,
-            load_status="error",
+            load_status=load_status,
             rows=(),
             observed_columns=(),
             warnings=warnings,
@@ -14172,20 +14425,26 @@ def _loaded_source_payload(
     }
 
 
-def _read_delimited_rows(path: Path, *, delimiter: str) -> tuple[tuple[Mapping[str, Any], ...], tuple[str, ...]]:
-    rows: list[Mapping[str, Any]] = []
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter=delimiter)
-        header_columns = tuple(str(column) for column in (reader.fieldnames or ()) if column is not None and str(column))
-        for raw_row in reader:
-            rows.append({str(key): value for key, value in raw_row.items() if key is not None})
-    return tuple(rows), _observed_columns_from_rows(rows, initial_columns=header_columns)
+def _association_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = _unique_object(pairs)
+    if any(not key.strip() for key in result):
+        raise ValueError("JSON keys must be nonblank.")
+    return result
 
 
-def _read_json_rows(path: Path, *, row_key: str | None) -> tuple[tuple[Mapping[str, Any], ...], tuple[str, ...]]:
-    with path.open("r", encoding="utf-8") as handle:
-        payload = json.load(handle)
+def _read_json_rows(data: bytes, *, row_key: str | None) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
+    with localcontext() as context:
+        context.traps[InvalidOperation] = True
+        try:
+            payload = json.loads(
+                data.decode("utf-8"), object_pairs_hook=_association_json_object,
+                parse_float=Decimal, parse_constant=finite_float,
+            )
+        except InvalidOperation as exc:
+            raise ValueError("JSON number outside the supported decimal range.") from exc
     if isinstance(payload, list):
+        if row_key is not None:
+            raise ValueError("row_key requires a JSON object source.")
         row_values = payload
     elif isinstance(payload, Mapping):
         if not row_key:
@@ -14197,23 +14456,13 @@ def _read_json_rows(path: Path, *, row_key: str | None) -> tuple[tuple[Mapping[s
         raise ValueError("JSON sources must be a list of row objects or an object containing row_key rows.")
     if not isinstance(row_values, list):
         raise ValueError("JSON row source must be a list of row objects.")
-    rows: list[Mapping[str, Any]] = []
+    columns: dict[str, None] = {}
     for row_index, row in enumerate(row_values, start=1):
-        if not isinstance(row, Mapping):
+        if not isinstance(row, dict):
             raise ValueError(f"JSON row {row_index} is not an object.")
-        rows.append(row)
-    return tuple(rows), _observed_columns_from_rows(rows)
-
-
-def _file_sha256(path: Path) -> str | None:
-    digest = hashlib.sha256()
-    try:
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-    except OSError:
-        return None
-    return digest.hexdigest()
+        for name in row:
+            columns.setdefault(name)
+    return row_values, tuple(columns)
 
 
 def _source_format(source: TabularSourceSpec, inventory_spec: TabularSourceInventorySpec | None) -> str | None:
@@ -14532,26 +14781,44 @@ def _missingness_rows_for_source(
     workflow: TabularAssociationWorkflowSpec,
     source: TabularSourceSpec,
     loaded_source: Mapping[str, Any],
+    *,
+    measurements: set[str] | None = None,
 ) -> tuple[TabularMissingnessRow, ...]:
     source_rows = tuple(loaded_source["rows"])
     total_count = len(source_rows)
     rows: list[TabularMissingnessRow] = []
-    for column in source.schema.columns:
+    keys = _unique_texts((source.schema.subject_id_column, *workflow.duplicate_subject_policy.key_columns))
+    columns = {column.column_name: column for column in source.schema.columns}
+    if total_count:
+        for name in keys:
+            if name not in columns:
+                columns[name] = ColumnSpec(column_name=name)
+    for column in columns.values():
+        if measurements is not None and column.column_name not in measurements and column.column_name not in keys:
+            continue
         missing_count = sum(1 for row in source_rows if _is_missing_value(row.get(column.column_name)))
         nonmissing_count = total_count - missing_count
-        status, code, message = _missingness_status(
-            column=column,
-            missing_count=missing_count,
-            total_count=total_count,
-            policy=workflow.missing_data_policy,
-        )
+        key = column.column_name in keys
+        if key and missing_count:
+            status, code = "error", "missing_observation_key"
+            message = f"Source {source.source_id!r} has {missing_count} rows missing key column {column.column_name!r}."
+        elif measurements is not None and missing_count and workflow.missing_data_policy.strategy == "error":
+            status, code = "error", "missing_data_policy_error"
+            message = f"Measurement {column.column_name!r} has {missing_count} missing values."
+        else:
+            status, code, message = _missingness_status(
+                column=column,
+                missing_count=missing_count,
+                total_count=total_count,
+                policy=workflow.missing_data_policy,
+            )
         rows.append(
             TabularMissingnessRow(
                 workflow_id=workflow.workflow_id,
                 source_id=source.source_id,
                 column_name=column.column_name,
                 role=column.role,
-                required=column.required,
+                required=key or column.required,
                 missing_count=missing_count,
                 nonmissing_count=nonmissing_count,
                 total_count=total_count,
@@ -14568,6 +14835,8 @@ def _duplicate_rows_for_source(
     workflow: TabularAssociationWorkflowSpec,
     source: TabularSourceSpec,
     loaded_source: Mapping[str, Any],
+    *,
+    active_only: bool = False,
 ) -> tuple[TabularDuplicateRow, ...]:
     source_rows = tuple(loaded_source["rows"])
     observed_set = set(loaded_source["observed_columns"])
@@ -14583,6 +14852,8 @@ def _duplicate_rows_for_source(
                 key_columns=subject_key_columns,
             )
         )
+    if active_only:
+        return tuple(rows)
     session_key_columns = tuple(
         column for column in (source.schema.subject_id_column, source.schema.session_column, source.schema.timepoint_column) if column
     )
@@ -14624,33 +14895,42 @@ def _duplicate_rows_for_key(
     key_type: str,
     key_columns: Sequence[str],
 ) -> tuple[TabularDuplicateRow, ...]:
-    row_numbers_by_key: dict[str, list[int]] = {}
+    row_numbers_by_key: dict[tuple[str, ...], list[int]] = {}
     for row_number, row in enumerate(source_rows, start=1):
         values = tuple(row.get(column) for column in key_columns)
         if any(_is_missing_value(value) for value in values):
             continue
-        key = _key_value_repr(values)
-        row_numbers_by_key.setdefault(key, []).append(row_number)
+        row_numbers_by_key.setdefault(values, []).append(row_number)
     rows: list[TabularDuplicateRow] = []
     for key, row_numbers in row_numbers_by_key.items():
         if len(row_numbers) <= 1:
             continue
-        status = "error" if workflow.duplicate_subject_policy.strategy == "error" else "warning"
-        if workflow.duplicate_subject_policy.strategy == "allow":
-            status = "ok"
+        strategy = workflow.duplicate_subject_policy.strategy
+        if key_type != "subject":
+            status = "warning"
+            message = f"Repeated {key_type} labels in source {source.source_id!r}."
+        elif strategy == "allow":
+            status = "warning"
+            message = "Repeated observation keys allowed. Each observation receives equal weight."
+        else:
+            status = "error"
+            message = (
+                f"Duplicate observation keys in source {source.source_id!r} under strategy {strategy!r}. "
+                "Resolve duplicates before analysis or declare a unique observation key."
+            )
         rows.append(
             TabularDuplicateRow(
                 workflow_id=workflow.workflow_id,
                 source_id=source.source_id,
                 key_type=key_type,
                 key_columns=key_columns,
-                duplicate_key=key,
+                duplicate_key=_key_value_repr(key),
                 duplicate_count=len(row_numbers),
                 row_numbers=tuple(row_numbers),
                 policy_strategy=workflow.duplicate_subject_policy.strategy,
                 status=status,
                 code=f"duplicate_{key_type}_key",
-                message=f"Duplicate {key_type} key observed in source {source.source_id!r}.",
+                message=message,
             )
         )
     return tuple(rows)
@@ -14660,10 +14940,14 @@ def _nonfinite_rows_for_source(
     workflow: TabularAssociationWorkflowSpec,
     source: TabularSourceSpec,
     loaded_source: Mapping[str, Any],
+    *,
+    relevant: set[str] | None = None,
 ) -> tuple[TabularNonFiniteRow, ...]:
     source_rows = tuple(loaded_source["rows"])
     rows: list[TabularNonFiniteRow] = []
     for column in source.schema.columns:
+        if relevant is not None and column.column_name not in relevant:
+            continue
         tokens: list[str] = []
         count = 0
         for row in source_rows:
@@ -14706,12 +14990,20 @@ def _categorical_qc_rows_for_source(
     workflow: TabularAssociationWorkflowSpec,
     source: TabularSourceSpec,
     loaded_source: Mapping[str, Any],
+    *,
+    relevant: set[str] | None = None,
 ) -> tuple[TabularCategoricalQcRow, ...]:
     source_rows = tuple(loaded_source["rows"])
     policy = source.schema.categorical_validation
     rows: list[TabularCategoricalQcRow] = []
     allowed_by_column = policy.allowed_values
-    for column in source.schema.columns:
+    columns = {column.column_name: column for column in source.schema.columns}
+    for name in workflow.duplicate_subject_policy.key_columns:
+        if name in allowed_by_column and name not in columns:
+            columns[name] = ColumnSpec(column_name=name)
+    for column in columns.values():
+        if relevant is not None and (column.column_name not in relevant or not allowed_by_column.get(column.column_name)):
+            continue
         if not _is_categorical_declared(column) and column.column_name not in allowed_by_column:
             continue
         allowed_values = tuple(allowed_by_column.get(column.column_name, ()))
@@ -14758,12 +15050,16 @@ def _numeric_qc_rows_for_source(
     workflow: TabularAssociationWorkflowSpec,
     source: TabularSourceSpec,
     loaded_source: Mapping[str, Any],
+    *,
+    measurements: set[str] | None = None,
 ) -> tuple[TabularNumericQcRow, ...]:
     source_rows = tuple(loaded_source["rows"])
     policy = source.schema.numeric_validation
     rows: list[TabularNumericQcRow] = []
     for column in source.schema.columns:
-        if not _is_numeric_declared(column):
+        if measurements is None and not _is_numeric_declared(column):
+            continue
+        if measurements is not None and column.column_name not in measurements:
             continue
         min_value = _column_policy_number(column, "min_value", policy.min_value)
         max_value = _column_policy_number(column, "max_value", policy.max_value)
@@ -14847,27 +15143,6 @@ def _missingness_status(
     return "warning", "missing_values_policy_deferred", f"Column {column.column_name!r} has missing values."
 
 
-def _observed_columns_from_rows(
-    rows: Sequence[Mapping[str, Any]],
-    *,
-    initial_columns: Sequence[str] = (),
-) -> tuple[str, ...]:
-    columns: list[str] = []
-    seen: set[str] = set()
-    for column in initial_columns:
-        text = str(column)
-        if text and text not in seen:
-            columns.append(text)
-            seen.add(text)
-    for row in rows:
-        for key in row.keys():
-            text = str(key)
-            if text and text not in seen:
-                columns.append(text)
-                seen.add(text)
-    return tuple(columns)
-
-
 def _is_missing_value(value: Any) -> bool:
     return value is None or (isinstance(value, str) and value.strip() == "")
 
@@ -14890,11 +15165,19 @@ def _nonfinite_token(value: Any) -> str | None:
     return None
 
 
-def _key_value_repr(values: Sequence[Any]) -> str:
-    return "|".join(_safe_value_repr(value) for value in values)
+def _key_value_repr(values: Sequence[str]) -> str:
+    if len(values) == 1:
+        label = values[0]
+        if label == label.strip() and label.isprintable() and not label.startswith('"'):
+            return label
+        return json.dumps(label)
+    return json.dumps(values, separators=(",", ":"))
 
 
 def _safe_value_repr(value: Any) -> str:
+    # Categorical labels preserve spelling even when nonfinite QC flags a token.
+    if isinstance(value, str):
+        return value
     token = _nonfinite_token(value)
     if token is not None:
         return token
@@ -14952,9 +15235,14 @@ def _column_policy_number(
         return None
     if isinstance(value, bool):
         return default
-    if isinstance(value, (float, int)) and math.isfinite(value):
+    if isinstance(value, int) or (isinstance(value, float) and math.isfinite(value)):
         return value
     return default
+
+
+def _qc_decimal(value: Decimal | str | int | float) -> Decimal:
+    # Compare floats by their shortest decimal spelling, including policy bounds.
+    return Decimal(str(float(value))) if isinstance(value, float) else Decimal(value)
 
 
 def _numeric_counts(
@@ -14976,12 +15264,14 @@ def _numeric_counts(
         "above_max_count": 0,
         "noninteger_count": 0,
     }
+    lower = _qc_decimal(min_value) if min_value is not None else None
+    upper = _qc_decimal(max_value) if max_value is not None else None
     for row in rows:
         value = row.get(column_name)
         if _is_missing_value(value):
             counts["missing_count"] += 1
             continue
-        number_status, number = _finite_float(value)
+        number_status, _ = _finite_float(value)
         if number_status == "bool":
             counts["bool_count"] += 1
             counts["invalid_numeric_count"] += 1
@@ -14994,11 +15284,15 @@ def _numeric_counts(
             counts["invalid_numeric_count"] += 1
             continue
         counts["valid_numeric_count"] += 1
-        if min_value is not None and number is not None and number < min_value:
+        if lower is None and upper is None and not integer_only:
+            continue
+        # Binary64 can round away fractions or cross an exact policy boundary.
+        exact = _qc_decimal(value)
+        if lower is not None and exact < lower:
             counts["below_min_count"] += 1
-        if max_value is not None and number is not None and number > max_value:
+        if upper is not None and exact > upper:
             counts["above_max_count"] += 1
-        if integer_only and number is not None and not float(number).is_integer():
+        if integer_only and exact != exact.to_integral_value():
             counts["noninteger_count"] += 1
     return counts
 
@@ -15008,14 +15302,27 @@ def _finite_float(value: Any) -> tuple[str, float | None]:
         return "bool", None
     if _nonfinite_token(value) is not None:
         return "nonfinite", None
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return "nonfinite", None
+        number = float(value)
+        if not math.isfinite(number) or (number == 0 and not value.is_zero()):
+            return "nonfinite", None
+        return "valid", number
     if isinstance(value, (float, int)):
-        return ("valid", float(value)) if math.isfinite(float(value)) else ("nonfinite", None)
+        try:
+            return "valid", float(value)
+        except OverflowError:
+            return "nonfinite", None
     if isinstance(value, str):
         try:
-            number = float(value.strip())
+            return "valid", finite_float(value)
         except ValueError:
-            return "invalid", None
-        return ("valid", number) if math.isfinite(number) else ("nonfinite", None)
+            try:
+                float(value)
+            except ValueError:
+                return "invalid", None
+            return "nonfinite", None
     return "invalid", None
 
 
@@ -15100,31 +15407,49 @@ def _qc_provenance_rows_for_error(workflow_id: str) -> tuple[TabularAssociationQ
     )
 
 
+def _declared_reference(mapping: Mapping[str, Any], *keys: str, outer: Mapping[str, Any] | None = None) -> str | None:
+    names = {
+        _declared_name(source[key], key)
+        for source in (mapping, outer) if source is not None
+        for key in keys if source.get(key) is not None
+    }
+    if len(names) > 1:
+        raise ValueError(f"Conflicting declarations for {', '.join(keys)}.")
+    return next(iter(names), None)
+
+
+def _identifier_columns(mapping: Mapping[str, Any], outer: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    return {
+        "subject_id_column": _declared_reference(mapping, "subject_id_column", "subject_column", outer=outer),
+        "session_column": _declared_reference(mapping, "session_column", "session_id_column", outer=outer),
+        "timepoint_column": _declared_reference(mapping, "timepoint_column", "time_column", outer=outer),
+    }
+
+
 def _source_from_mapping(value: Mapping[str, Any]) -> TabularSourceSpec:
     mapping = _as_mapping(value, field_name="source")
     schema_doc = _as_mapping(mapping.get("schema", {}), field_name="schema")
-    merged_schema = dict(schema_doc)
-    for key in ("subject_id_column", "subject_column", "session_column", "timepoint_column", "columns"):
-        if key in mapping and key not in merged_schema:
-            merged_schema[key] = mapping[key]
+    metadata = dict(_as_metadata(mapping.get("metadata", {})))
+    row_key = _declared_row_key(mapping, metadata)
+    if row_key:
+        metadata["row_key"] = row_key
     return TabularSourceSpec(
-        source_id=_first_present(mapping, "source_id", "id", default=""),
-        format=_first_present(mapping, "format", "source_format"),
-        path=_first_present(mapping, "path", "source_path"),
+        source_id=_source_setting(mapping, "source_id", "id", "source") or "",
+        format=_source_setting(mapping, "format", "source_format"),
+        path=_source_setting(mapping, "path", "source_path"),
         root_ref=_first_present(mapping, "root_ref", "source_root_ref"),
         backend=_first_present(mapping, "backend", default=BACKEND_RECORDS),
-        schema=_schema_from_mapping(merged_schema),
-        metadata=_as_metadata(mapping.get("metadata", {})),
+        schema=_schema_from_mapping(schema_doc, outer=mapping),
+        metadata=metadata,
     )
 
 
-def _schema_from_mapping(value: Mapping[str, Any]) -> TabularSchemaSpec:
+def _schema_from_mapping(value: Mapping[str, Any], *, outer: Mapping[str, Any] | None = None) -> TabularSchemaSpec:
     mapping = _as_mapping(value, field_name="schema")
+    columns = mapping.get("columns", (outer or {}).get("columns", ()))
     return TabularSchemaSpec(
-        subject_id_column=_first_present(mapping, "subject_id_column", "subject_column", default=""),
-        session_column=_first_present(mapping, "session_column", "session_id_column"),
-        timepoint_column=_first_present(mapping, "timepoint_column", "time_column"),
-        columns=tuple(_coerce_column_spec(item) for item in _column_items(mapping.get("columns", ()))),
+        **_identifier_columns(mapping, outer),
+        columns=tuple(_coerce_column_spec(item) for item in _column_items(columns)),
         categorical_validation=_policy_from_mapping(mapping.get("categorical_validation"), CategoricalValidationPolicy),
         numeric_validation=_policy_from_mapping(mapping.get("numeric_validation"), NumericValidationPolicy),
         metadata=_as_metadata(mapping.get("metadata", {})),
@@ -15144,20 +15469,20 @@ def _coerce_column_spec(value: Mapping[str, Any] | ColumnSpec | str) -> ColumnSp
         return ColumnSpec(column_name=value)
     mapping = _as_mapping(value, field_name="column")
     return ColumnSpec(
-        column_name=_first_present(mapping, "column_name", "name", "column", default=""),
+        column_name=_declared_reference(mapping, "column_name", "name", "column") or "",
         value_type=_first_present(mapping, "value_type", "type", "data_type", default="unspecified"),
         role=_first_present(mapping, "role"),
-        required=bool(_first_present(mapping, "required", default=True)),
+        required=mapping.get("required", True),
         metadata=_as_metadata(mapping.get("metadata", {})),
     )
 
 
 def _variable_from_mapping(value: Mapping[str, Any], spec_type: type[AssociationVariableSpec]) -> AssociationVariableSpec:
     mapping = _as_mapping(value, field_name="variable")
-    column_name = _first_present(mapping, "column_name", "column", default="")
+    column_name = _declared_reference(mapping, "column_name", "column") or ""
     return spec_type(
-        variable_id=_first_present(mapping, "variable_id", "id", default=column_name),
-        source_id=_first_present(mapping, "source_id", "source", default=""),
+        variable_id=_declared_reference(mapping, "variable_id", "id") or column_name,
+        source_id=_declared_reference(mapping, "source_id", "source") or "",
         column_name=column_name,
         label=_first_present(mapping, "label", "name"),
         metadata=_as_metadata(mapping.get("metadata", {})),
@@ -15174,49 +15499,35 @@ def _repeated_measures_from_mapping(value: Mapping[str, Any]) -> RepeatedMeasure
             metadata[metadata_key] = _json_safe(mapping[metadata_key])
     return RepeatedMeasuresSpec(
         source_id=_first_present(mapping, "source_id", "source", default=""),
-        subject_id_column=_first_present(mapping, "subject_id_column", "subject_column", default=""),
-        session_column=_first_present(mapping, "session_column", "session_id_column"),
-        timepoint_column=_first_present(mapping, "timepoint_column", "time_column"),
-        unit_columns=_sequence_from_mapping(mapping, "unit_columns", "repeated_unit_columns", "identifier_columns"),
+        **_identifier_columns(mapping),
+        unit_columns=_first_present(mapping, "unit_columns", "repeated_unit_columns", "identifier_columns", default=()),
         metadata=metadata,
     )
+
+
+def _declared_ids(mapping: Mapping[str, Any], *keys: str) -> tuple[str, ...]:
+    return _aliases(mapping, *keys, parse=lambda value: _policy_names(value, keys[0]), default=())
 
 
 def _method_from_mapping(value: Mapping[str, Any]) -> AssociationMethodSpec:
     mapping = _as_mapping(value, field_name="method")
     if _truthy_forbidden_execution(mapping):
         raise ValueError("Association method declarations must remain planned-only and non-executable.")
-    method_name = _first_present(mapping, "method_name", "method", default=_first_present(mapping, "correlation", default=""))
-    normalized = _normalized_choice(method_name, field_name="association method", supported=SUPPORTED_ASSOCIATION_METHODS)
-    metadata = dict(_as_metadata(mapping.get("metadata", {})))
-    for deferred_key in (
-        "partial",
-        "adjusted",
-        "adjustment",
-        "adjustment_ids",
-        "stratification",
-        "stratify",
-        "strata",
-        "stratification_ids",
-        "repeated",
-        "repeated_measures",
-        "repeated_measures_ids",
-        "mixed",
-        "mixed_model",
-        "random_effects",
-        *_REPEATED_MEASURES_METADATA_KEYS,
-    ):
-        if deferred_key in mapping and deferred_key not in metadata:
-            metadata[deferred_key] = _json_safe(mapping[deferred_key])
+    normalized = _aliases(
+        mapping, "method_name", "method", "correlation",
+        parse=lambda name: _normalized_choice(name, field_name="association method", supported=SUPPORTED_ASSOCIATION_METHODS),
+        default="",
+    )
+    metadata = _method_metadata(mapping, normalized)
     kwargs = {
-        "method_id": _first_present(mapping, "method_id", "id", default=""),
+        "method_id": _declared_reference(mapping, "method_id", "id") or "",
         "method_name": normalized,
-        "outcome_ids": _sequence_from_mapping(mapping, "outcome_ids", "outcomes", "outcome_id"),
-        "predictor_ids": _sequence_from_mapping(mapping, "predictor_ids", "predictors", "predictor_id"),
-        "covariate_ids": _sequence_from_mapping(mapping, "covariate_ids", "covariates", "covariate_id"),
-        "grouping_ids": _sequence_from_mapping(mapping, "grouping_ids", "groupings", "grouping_id"),
-        "family_id": _first_present(mapping, "family_id", "family"),
-        "output_id": _first_present(mapping, "output_id", "output"),
+        "outcome_ids": _declared_ids(mapping, "outcome_ids", "outcomes", "outcome_id"),
+        "predictor_ids": _declared_ids(mapping, "predictor_ids", "predictors", "predictor_id"),
+        "covariate_ids": _declared_ids(mapping, *_COVARIATE_KEYS),
+        "grouping_ids": _declared_ids(mapping, *_GROUPING_ROLE_KEYS),
+        "family_id": _declared_reference(mapping, "family_id", "family"),
+        "output_id": _declared_reference(mapping, "output_id", "output"),
         "metadata": metadata,
     }
     if normalized in {METHOD_PEARSON, METHOD_SPEARMAN}:
@@ -15234,8 +15545,8 @@ def _method_from_mapping(value: Mapping[str, Any]) -> AssociationMethodSpec:
 def _family_from_mapping(value: Mapping[str, Any]) -> AssociationFamilySpec:
     mapping = _as_mapping(value, field_name="family")
     return AssociationFamilySpec(
-        family_id=_first_present(mapping, "family_id", "id", default=""),
-        method_ids=_sequence_from_mapping(mapping, "method_ids", "methods", "method_id"),
+        family_id=_declared_reference(mapping, "family_id", "id") or "",
+        method_ids=_declared_ids(mapping, "method_ids", "methods", "method_id"),
         description=_first_present(mapping, "description"),
         metadata=_as_metadata(mapping.get("metadata", {})),
     )
@@ -15245,9 +15556,15 @@ def _multiple_testing_from_mapping(value: Mapping[str, Any]) -> MultipleTestingS
     mapping = _as_mapping(value, field_name="multiple_testing")
     if _truthy_forbidden_execution(mapping):
         raise ValueError("Multiple-testing declarations must remain planned-only.")
+    method = _aliases(
+        mapping, "method", "correction",
+        parse=lambda name: _normalized_choice(name, field_name="multiple-testing method", supported=SUPPORTED_MULTIPLE_TESTING_METHODS),
+        compare=_multiplicity_correction_method,
+        default="benjamini_hochberg",
+    )
     return MultipleTestingSpec(
-        family_id=_first_present(mapping, "family_id", "id", default=""),
-        method=_first_present(mapping, "method", "correction", default="benjamini_hochberg"),
+        family_id=_declared_reference(mapping, "family_id", "id") or "",
+        method=method,
         metadata=_as_metadata(mapping.get("metadata", {})),
     )
 
@@ -15306,6 +15623,8 @@ def _column_items(value: Any) -> tuple[Mapping[str, Any] | ColumnSpec | str, ...
         items: list[Mapping[str, Any]] = []
         for key, item in value.items():
             item_mapping = dict(_as_mapping(item, field_name="column"))
+            if item_mapping.get("column_name", key) != key:
+                raise ValueError(f"Column key {key!r} conflicts with column_name.")
             item_mapping.setdefault("column_name", key)
             items.append(item_mapping)
         return tuple(items)
@@ -15364,11 +15683,15 @@ def _mapping_or_sequence_items(value: Any, id_field: str) -> tuple[Mapping[str, 
     if value is None:
         return ()
     if isinstance(value, Mapping):
+        if id_field == "source_id":
+            return _source_declarations(value)
         if any(key in value for key in (id_field, "id", "column_name", "method", "method_name")):
             return (_as_mapping(value, field_name=id_field),)
         items: list[Mapping[str, Any]] = []
         for key, item in value.items():
             item_mapping = dict(_as_mapping(item, field_name=id_field))
+            if id_field in {"variable_id", "method_id", "family_id"} and item_mapping.get(id_field, key) != key:
+                raise ValueError(f"Declaration key {key!r} conflicts with {id_field}.")
             item_mapping.setdefault(id_field, key)
             items.append(item_mapping)
         return tuple(items)
@@ -15431,7 +15754,7 @@ def _normalized_choice(value: Any, *, field_name: str, supported: frozenset[str]
 
 
 def _finite_number(value: float | int, *, field_name: str) -> float | int:
-    if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value):
+    if not isinstance(value, (float, int)) or _finite_float(value)[0] != "valid":
         raise ValueError(f"{field_name} must be a finite numeric value.")
     return value
 
@@ -15477,6 +15800,8 @@ def _json_safe_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _json_safe(value: Any) -> Any:
+    if value is None or type(value) in (str, int, bool) or (type(value) is float and math.isfinite(value)):
+        return value
     if is_dataclass(value):
         return _json_safe_dataclass(value)
     if isinstance(value, Mapping):

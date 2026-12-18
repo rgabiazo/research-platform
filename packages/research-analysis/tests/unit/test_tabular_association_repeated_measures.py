@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import ast
+from decimal import Decimal
 import json
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 import research_platform.analysis.tabular_associations as tabular_associations
 from research_platform.analysis.tabular_associations import (
@@ -203,7 +206,8 @@ def test_design_qc_reports_duplicate_missing_singleton_imbalanced_and_missing_co
     assert "missing_repeated_keys" in codes
     assert "singleton_participants" in codes
     assert "insufficient_repeated_observations" in codes
-    assert "imbalanced_repeated_design" in codes
+    assert "repeated_design_not_assessable" in codes
+    assert "imbalanced_repeated_design" not in codes
     assert "missing_required_predictor_column" in codes
     assert "missing_required_cluster_column" in codes
     summary = payload["design_summary_rows"][0]
@@ -216,6 +220,23 @@ def test_design_qc_reports_duplicate_missing_singleton_imbalanced_and_missing_co
     json.dumps(payload, sort_keys=True, allow_nan=False)
 
 
+def test_unrelated_supplied_qc_prevents_design_summaries():
+    result = run_tabular_association_repeated_measures_design_qc(
+        _workflow_doc(), source_rows_by_id={"source-alpha": _balanced_rows()},
+        qc_result={"status": "ok", "workflow_id": "different"},
+    )
+    assert not result.valid and result.errors and not result.design_summary_rows
+
+
+def test_malformed_source_prevents_design_summaries(tmp_path: Path) -> None:
+    path = tmp_path / "source.tsv"
+    path.write_bytes(b"participant-id\ttimepoint-alpha\np1\ta\np2\n")
+    payload = run_tabular_association_repeated_measures_design_qc(_workflow_doc(path=str(path))).to_dict()
+    assert payload["source_load_rows"][0]["load_status"] == "error"
+    assert "repeated_measures_source_not_loaded" in _codes(payload)
+    assert not payload["design_summary_rows"] and not payload["factor_summary_rows"]
+
+
 def test_zero_row_sources_emit_safe_qc_rows_and_write_nothing() -> None:
     payload = run_tabular_association_repeated_measures_design_qc(
         _workflow_doc(),
@@ -224,12 +245,199 @@ def test_zero_row_sources_emit_safe_qc_rows_and_write_nothing() -> None:
 
     assert payload["source_load_rows"][0]["load_status"] == "empty"
     assert payload["design_summary_rows"][0]["row_count"] == 0
+    assert payload["design_summary_rows"][0]["balanced_design"] is False
+    assert "repeated_design_not_assessable" in _codes(payload)
     assert "empty_source_rows" in _codes(payload)
     assert payload["will_write"] is False
     assert payload["output_written"] is False
     assert payload["no_output_written"] is True
     assert payload["output_paths_written"] == []
     json.dumps(payload, sort_keys=True, allow_nan=False)
+
+
+def _design(doc, rows):
+    result = run_tabular_association_repeated_measures_design_qc(doc, source_rows_by_id={"source-alpha": rows})
+    payload = result.to_dict()
+    json.dumps(payload, allow_nan=False)
+    return payload
+
+
+@pytest.mark.parametrize("method", ["mixed_model", "repeated_measures"])
+def test_complete_keys_and_clusters_keep_component_boundaries(method):
+    doc = _workflow_doc(method_name=method)
+    doc["repeated_measures"]["metadata"]["cluster_columns"] = ["cluster-alpha", "group-alpha"]
+    rows = _balanced_rows()
+    for row, name, visit in zip(rows, ["i|m", "i|m", "i", "i"], ["1", "m|1", "1", "m|1"]):
+        row["participant-id"], row["timepoint-alpha"] = name, visit
+        row["cluster-alpha"], row["group-alpha"] = ("a|b", "c") if name == "i" else ("a", "b|c")
+    summary = _design(doc, rows)["design_summary_rows"][0]
+    assert summary["cluster_count"] == 2
+    assert summary["duplicate_repeated_unit_count"] == 0
+    assert summary["balanced_design"]
+    rows[0]["cluster-alpha"] = None
+    result = _design(doc, rows)
+    warning = next(row for row in result["qc_rows"] if row["code"] == "missing_cluster_keys")
+    assert warning["metadata"]["missing_count"] == 1
+    assert result["valid"] and result["design_summary_rows"][0]["cluster_count"] == 2
+
+
+@pytest.mark.parametrize("method", ["mixed_model", "repeated_measures"])
+@pytest.mark.parametrize("second,balanced,code", [
+    (["Y", "X", "X"], True, None),
+    (["Y", "Y", "X"], False, "imbalanced_repeated_design"),
+    (["Y", None, "X"], False, "repeated_design_not_assessable"),
+    ([None, None, None], False, "repeated_design_not_assessable"),
+])
+def test_design_balance_uses_observed_factor_margins(method, second, balanced, code):
+    doc = _workflow_doc(method_name=method)
+    rows = []
+    for name, factors in (("a", ["X", "X", "Y"]), ("b", second)):
+        for visit, factor in enumerate(factors):
+            row = _balanced_rows()[0]
+            row["participant-id"], row["timepoint-alpha"], row["factor-alpha"] = name, visit, factor
+            rows.append(row)
+    for ordered in (rows, rows[::-1]):
+        payload = _design(doc, ordered)
+        summary = payload["design_summary_rows"][0]
+        assert payload["valid"] and summary["balanced_design"] is balanced
+        if code:
+            assert code in _codes(payload)
+            assert summary["imbalance_indicator"]
+
+
+@pytest.mark.parametrize("method", ["mixed_model", "repeated_measures"])
+def test_numeric_participant_and_visit_aliases_share_factor_counts(method):
+    doc = _workflow_doc(method_name=method)
+    rows = _balanced_rows()
+    for row, person, visit in zip(rows, [1, 1.0, 2, Decimal("2.00")], [1, 2, 1.0, Decimal("2.00")]):
+        row["participant-id"], row["timepoint-alpha"] = person, visit
+        row["cluster-alpha"] = -0.0 if person == 1 else 0
+        row["factor-alpha"] = True
+    payload = _design(doc, rows)
+    summary = payload["design_summary_rows"][0]
+    assert summary["balanced_design"] and summary["participant_count"] == 2
+    assert summary["cluster_count"] == 1
+    levels = {r["factor_column"]: r["participants_by_level"] for r in payload["factor_summary_rows"]}
+    assert levels == {"timepoint-alpha": {"1": 2, "2": 2}, "factor-alpha": {"true": 2}}
+    rows[1]["timepoint-alpha"] = 1.0
+    duplicate = _design(doc, rows)["design_summary_rows"][0]
+    assert duplicate["duplicate_repeated_unit_count"] == 1 and not duplicate["balanced_design"]
+
+
+@pytest.mark.parametrize("method", ["mixed_model", "repeated_measures"])
+@pytest.mark.parametrize("levels,labels", [
+    ([1, 2, 2.0, 1.0], {"1", "2"}),
+    ([0, Decimal("1E+800"), Decimal("10E+799"), -0.0], {"0", "1E+800"}),
+    ([True, False, False, True], {"true", "false"}),
+    (["01", "1", "1", "01"], {"01", "1"}),
+])
+def test_factor_levels_share_exact_counts_across_participants(method, levels, labels):
+    rows = _balanced_rows()
+    for row, level in zip(rows, levels):
+        row["factor-alpha"] = level
+    for ordered in (rows, rows[::-1]):
+        payload = _design(_workflow_doc(method_name=method), ordered)
+        assert payload["valid"] and payload["design_summary_rows"][0]["balanced_design"]
+        factor = next(r for r in payload["factor_summary_rows"] if r["factor_column"] == "factor-alpha")
+        assert factor["observations_by_level"] == factor["participants_by_level"] == dict.fromkeys(labels, 2)
+
+
+@pytest.mark.parametrize("method", ["mixed_model", "repeated_measures"])
+@pytest.mark.parametrize("levels", [
+    [True, False, "true", "false"], [0, 1, False, True], [1, 2, "1", "2"],
+    [Decimal("1.0"), 2, "1.0", "2"], [[1]] * 4, [{"level": 1}] * 4,
+    [float("inf")] * 4, [Decimal("NaN")] * 4,
+])
+def test_unusable_within_factor_prevents_balance_but_retains_other_counts(method, levels):
+    rows = _balanced_rows()
+    for row, level in zip(rows, levels):
+        row["factor-alpha"] = level
+    payload = _design(_workflow_doc(method_name=method), rows)
+    summary = payload["design_summary_rows"][0]
+    assert not summary["balanced_design"] and summary["imbalance_indicator"] == "not_assessable"
+    assert {"invalid_repeated_factor", "repeated_design_not_assessable"} <= _codes(payload)
+    assert any("factor-alpha" in message for message in payload["errors"])
+    assert [r["factor_column"] for r in payload["factor_summary_rows"]] == ["timepoint-alpha"]
+
+
+@pytest.mark.parametrize("invalid", [True, False])
+def test_factor_types_and_close_decimal_levels_in_json_design(tmp_path, invalid):
+    path = tmp_path / "observations.json"
+    doc = _workflow_doc(path=str(path))
+    doc["sources"][0]["format"] = "json"
+    precise = "1." + "0" * 50 + "1"
+    levels = ["1", precise, precise, '"1"' if invalid else "1.0"]
+    rows = _balanced_rows()
+    for row in rows:
+        row["factor-alpha"] = "LEVEL"
+    data = json.dumps(rows)
+    for level in levels:
+        data = data.replace('"LEVEL"', level, 1)
+    path.write_text(data)
+    payload = run_tabular_association_repeated_measures_design_qc(doc).to_dict()
+    assert payload["design_summary_rows"][0]["balanced_design"] is not invalid
+    if invalid:
+        assert "invalid_repeated_factor" in _codes(payload)
+    else:
+        factor = next(r for r in payload["factor_summary_rows"] if r["factor_column"] == "factor-alpha")
+        assert factor["participants_by_level"] == {"1": 2, precise: 2}
+    json.dumps(payload, allow_nan=False)
+
+
+def test_invalid_factor_only_affects_methods_that_declare_it():
+    doc = _workflow_doc()
+    del doc["repeated_measures"]["metadata"]["repeated_factor_columns"]
+    method = doc["methods"][0]
+    doc["methods"].append(dict(method, method_id="other", method="mixed_model", metadata={}))
+    method["metadata"]["repeated_factor_columns"] = ["factor-alpha"]
+    rows = _balanced_rows()
+    rows[0]["factor-alpha"] = float("inf")
+    payload = _design(doc, rows)
+    summaries = {row["method_id"]: row for row in payload["design_summary_rows"]}
+    assert summaries["method-alpha"]["imbalance_indicator"] == "not_assessable"
+    assert summaries["other"]["balanced_design"]
+    assert summaries["other"]["status"] == "ok"
+    records = tabular_associations.coerce_tabular_association_records(rows)
+    assert records.to_dict()["records"][0]["factor-alpha"] == "inf"
+    qc = tabular_associations.run_tabular_association_qc(doc, source_rows_by_id={"source-alpha": rows})
+    assert qc.source_load_rows[0]["load_status"] == "loaded"
+    assert next(r for r in qc.nonfinite_rows if r["column_name"] == "factor-alpha")["nonfinite_count"] == 1
+
+
+def test_factor_summary_preserves_whitespace_in_timepoint_keys():
+    rows = _balanced_rows()
+    for row, visit in zip(rows, ["A", " A", " A", "A"]):
+        row["timepoint-alpha"] = visit
+    payload = _design(_workflow_doc(), rows)
+    summary = payload["design_summary_rows"][0]
+    visits = payload["factor_summary_rows"][0]
+    assert summary["balanced_design"] and summary["duplicate_repeated_unit_count"] == 0
+    assert visits["levels"] == ["A", " A"]
+    assert visits["participants_by_level"] == {"A": 2, " A": 2}
+
+
+def test_declared_trial_missing_even_when_factor_margins_match():
+    doc = _workflow_doc()
+    repeated = doc["repeated_measures"]
+    repeated["identifier_columns"] = [*repeated.pop("unit_columns"), "trial"]
+    doc["sources"][0]["schema"]["columns"].append({"column_name": "trial"})
+    rows = _balanced_rows()
+    for row in rows[1:]:
+        row["trial"] = 1
+    result = _design(doc, rows)
+    assert {"missing_repeated_keys", "repeated_design_not_assessable"} <= _codes(result)
+    assert not result["design_summary_rows"][0]["balanced_design"]
+
+
+@pytest.mark.parametrize("column", ["participant-id", "timepoint-alpha", "cluster-alpha"])
+@pytest.mark.parametrize("bad", [False, {}, [], float("inf"), Decimal("NaN"), 1])
+def test_malformed_or_mixed_identifiers_prevent_grouping(column, bad):
+    rows = _balanced_rows()
+    rows[0][column] = bad
+    result = _design(_workflow_doc(), rows)
+    assert not result["valid"]
+    assert not result["design_summary_rows"]
+    assert any(column in message for message in result["errors"])
 
 
 def test_no_repeated_or_mixed_model_methods_declared_emits_qc_warning() -> None:

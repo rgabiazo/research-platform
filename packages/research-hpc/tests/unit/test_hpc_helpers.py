@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,7 +15,7 @@ CORE_PACKAGE_ROOT = WORKSPACE_ROOT / "packages" / "research-core"
 sys.path.insert(0, str(HPC_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(CORE_PACKAGE_ROOT / "src"))
 
-from research_platform.hpc.remote import build_pull_plan, build_stage_plan, build_submit_plan, resolve_remote_run_root
+from research_platform.hpc.remote import build_pull_plan, build_stage_plan, build_submit_plan, execute_stage_plan, resolve_remote_run_root
 from research_platform.hpc.manifest import write_run_manifest, write_status
 from research_platform.hpc.slurm import (
     build_slurm_command_script,
@@ -22,6 +24,7 @@ from research_platform.hpc.slurm import (
     normalize_jobspec,
     normalize_slurm_batch_script,
     render_slurm_script,
+    verify_slurm_time,
     write_slurm_script,
 )
 from research_platform.hpc.sync import build_rsync_pull_command, build_rsync_push_command
@@ -29,6 +32,77 @@ from research_platform.core.config import write_yaml
 
 
 class HpcHelperTests(unittest.TestCase):
+    def test_stage_stops_on_conflicting_scope_or_label(self):
+        plan = {"prepare_commands": [["prepare"]], "push_commands": [
+            {"command": ["push"], "scope": "shared", "label": "code"}, {"command": ["last"]},
+        ]}
+        for key in ("scope", "label"):
+            replies = [
+                {"command": ["prepare"], "scope": "", "label": "", "returncode": 0},
+                {"command": ["push"], key: "other", "returncode": 0},
+                {"command": ["last"], "returncode": 0},
+            ]
+            with self.subTest(key=key), patch("research_platform.hpc.remote._run_command", side_effect=replies) as child:
+                self.assertFalse(execute_stage_plan(plan)["ok"])
+                self.assertEqual(child.call_count, 2)
+
+    def test_stage_checks_every_command_before_preparing(self):
+        for plan in (None, [], {}, {"prepare_commands": None}, {"prepare_commands": ["prepare"]},
+                     {"push_commands": [1]}, {"push_commands": [{}]},
+                     *({"prepare_commands": [["prepare"]], "push_commands": [{"command": command}]}
+                       for command in (None, [], "push", [" "], ["push", 1], ["push", "bad\0value"]))):
+            with self.subTest(plan=plan), patch("subprocess.run") as child:
+                self.assertFalse(execute_stage_plan(plan)["ok"])
+                child.assert_not_called()
+
+    def test_stage_uses_reviewed_commands_throughout_transfer(self):
+        plan = {"prepare_commands": [["prepare"]], "push_commands": [{"command": ["push"]}, {"command": ["last"]}]}
+
+        def run(argv, **kwargs):
+            if argv == ["prepare"]:
+                plan["push_commands"][0]["command"][0] = "different"
+                plan["push_commands"][1]["command"] = ["changed"]
+            return subprocess.CompletedProcess(argv, 0)
+
+        with patch("subprocess.run", side_effect=run) as child:
+            self.assertTrue(execute_stage_plan(plan)["ok"])
+        self.assertEqual([call.args[0] for call in child.call_args_list], [["prepare"], ["push"], ["last"]])
+
+    def test_stage_rejects_missing_or_changed_child_arguments_before_next_step(self):
+        plan = {"prepare_commands": [["prepare"]], "push_commands": [{"command": ["push"]}, {"command": ["last"]}]}
+        for step in ("prepare", "push"):
+            for fault in ("changed", "absent", "mutated", "copied", "malformed"):
+                def run(argv, **kwargs):
+                    reply = subprocess.CompletedProcess(argv.copy() if fault == "copied" else argv, 0)
+                    if argv[0] == step:
+                        if fault in ("mutated", "copied"):
+                            argv.append("unexpected")
+                        elif fault == "absent":
+                            del reply.args
+                        else:
+                            reply.args = ["other"] if fault == "changed" else [object()]
+                    return reply
+
+                with self.subTest(step=step, fault=fault), patch("subprocess.run", side_effect=run) as child:
+                    result = execute_stage_plan(plan)
+                    json.dumps(result)
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(child.call_count, 1 if step == "prepare" else 2)
+
+    def test_stage_stops_on_invalid_or_nonzero_child_exit(self):
+
+        plan = {"prepare_commands": [["prepare"]], "push_commands": [{"command": ["push"]}, {"command": ["last"]}]}
+        for index in (0, 1):
+            for code in (False, 0.0, "0", None, 256, -1, 7, 255):
+                replies = [{"command": ["prepare"], "returncode": 0}] * index + [{"returncode": code}]
+                with self.subTest(index=index, code=code), patch(
+                    "research_platform.hpc.remote._run_command", side_effect=replies
+                ) as child:
+                    result = execute_stage_plan(plan)
+                    self.assertIs(result["ok"], False)
+                    self.assertEqual(result["returncode"], code if code in (7, 255) else 1)
+                    self.assertEqual(child.call_count, index + 1)
+
     def test_hpc_source_is_compatible_with_supported_python_grammar(self) -> None:
         for source_path in sorted((HPC_PACKAGE_ROOT / "src").rglob("*.py")):
             source = source_path.read_text(encoding="utf-8")
@@ -127,6 +201,37 @@ class HpcHelperTests(unittest.TestCase):
         self.assertEqual(jobspec["cpus"], 3)
         self.assertEqual(jobspec["mem"], "12G")
         self.assertEqual(jobspec["time"], "00:45:00")
+
+    def test_verify_slurm_time_checks_active_directives_only(self):
+        valid = "#SBATCH\t--time=00:30 \t\r\n"
+        verify_slurm_time(
+            "#!/bin/bash\r\n  #SBATCH -t0\r\n\t\r\n#SBATCH --time-min=1\r\n"
+            + valid + "start\n#SBATCH --time=0\n", "00:30",
+        )
+        for extra in ("#SBATCH -t 0", "#SBATCH --nodes=2 '--time=0'", '#SLURM "-t0"', "#SBATCH --time 0"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "--time"):
+                verify_slurm_time(valid + extra, "00:30")
+
+    def test_verify_slurm_time_distinguishes_grouped_flags_from_values(self):
+        for directive in ("#SBATCH", "#SLURM"):
+            header = f"#SBATCH --time=00:30\n{directive} "
+            verify_slurm_time(header + "-Jtest -Aproject -p test --ntasks-per-node=2", "00:30")
+            for options in ("-vt0", "-vt 0", "-vvt 30", "-QWt10"):
+                with self.subTest(directive=directive, options=options), self.assertRaisesRegex(ValueError, "--time"):
+                    verify_slurm_time(header + options, "00:30")
+
+    def test_render_slurm_script_inserts_the_literal_command_once(self):
+        template = Path(self.enterContext(tempfile.TemporaryDirectory())) / "sbatch.job.sh"
+        command = "cd /work\necho 'foo{{ optional_directives }}/analysis.ipynb'"
+        template.write_bytes("\ufeff#!/bin/sh\r\nmodule load python\r\n \t{{ command }} \r\n".encode())
+        rendered = render_slurm_script(template_path=template, jobspec={"command": command})
+        self.assertIn(f"module load python\n \t{command} \n", rendered)
+        command = "echo run"
+        for value in ("", "true", "{{ commands }}", "# {{ command }}", "{{ command }}\n{{ command }}",
+                      "{{ command }} && true", "{{ command }}\n" + command):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "template"):
+                template.write_text(value)
+                render_slurm_script(template_path=template, jobspec={"command": command})
 
     def test_render_slurm_script_can_omit_memory_directive_for_site_policy(self) -> None:
         jobspec = build_slurm_jobspec(
@@ -312,7 +417,7 @@ class HpcHelperTests(unittest.TestCase):
             status={},
         )
 
-        self.assertEqual(plan["submit_command"], ["ssh", "example-hpc", "cd remote/run && sbatch submit.sbatch"])
+        self.assertEqual(plan["submit_command"], ["ssh", "example-hpc", "cd remote/run && mkdir .submission-attempt && sbatch --parsable submit.sbatch"])
 
     def test_build_stage_plan_prefers_manifest_ssh_host_over_env_profile_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

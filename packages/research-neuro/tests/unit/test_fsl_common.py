@@ -53,6 +53,60 @@ class FslCommonTests(unittest.TestCase):
         self.assertEqual(apptainer.container.pull_mode, "if_missing")
         self.assertTrue(apptainer.container.image_name.endswith(".sif"))
 
+    def test_runtime_profile_mode_and_mapping_are_explicit(self):
+        for mode, config in (("local", []), ("local", {"local": None}), ("slurm", {"slurm": []}), ("slrum", {})):
+            with self.subTest(mode=mode, config=config), self.assertRaisesRegex(ValueError, "profile|mode"):
+                resolve_fsl_runtime_backend(config, mode=mode)
+        native = resolve_fsl_runtime_backend({"local": {"environment": {"ITEM": "x,y"}}}, mode="plan")
+        self.assertEqual(native.environment, {"ITEM": "x,y"})
+
+    def test_container_environment_checked_in_resolver_and_both_command_forms(self):
+        from research_platform.neuro.fsl.common import build_fsl_container_exec_command
+
+        container = FslContainerSpec(enabled=True, backend="apptainer", image="/images/fsl.sif", pull_mode="never")
+        profile = {"execution_backend": "apptainer", "container": {"enabled": True, "image": container.image}}
+        kwargs = {"backend": "apptainer", "bind_roots": [], "command": ["feat", "example.fsf"]}
+        for env in ([], {"A": "1", " A": "2"}, {"K,OTHER": "1"}, {"K": []}, {"K": None},
+                    {"K": " "}, {"K": "x\0"}, {"K": "x,FSLOUTPUTTYPE=NIFTI"}):
+            with self.subTest(env=env, entry="profile"), self.assertRaisesRegex(ValueError, "environment"):
+                resolve_fsl_runtime_backend({"local": profile | {"environment": env}}, mode="local")
+            with self.subTest(env=env, entry="argv"), self.assertRaisesRegex(ValueError, "environment"):
+                build_fsl_container_exec_command(**kwargs, image_reference=container.image, env=env)
+            with self.subTest(env=env, entry="shell"), self.assertRaisesRegex(ValueError, "environment"):
+                build_fsl_container_prepare_and_exec_shell(**kwargs, container=container, env=env)
+        with self.assertRaisesRegex(ValueError, "environment"):
+            resolve_fsl_runtime_backend({"local": profile | {"environment": None}}, mode="local")
+        with (
+            mock.patch("research_platform.neuro.fsl.common._current_process_env", return_value="user,OTHER=x"),
+            self.assertRaisesRegex(ValueError, "environment"),
+        ):
+            build_fsl_container_exec_command(**kwargs, image_reference=container.image, env=None)
+        argv = build_fsl_container_exec_command(**kwargs, image_reference=container.image, env=None)
+        self.assertIn("FSL_FEAT_WATCH=0", argv[argv.index("--env") + 1])
+        shell = build_fsl_container_prepare_and_exec_shell(**kwargs, container=container, env={"K": "a b=c"})
+        self.assertIn("K=a b=c", shell)
+
+    def test_native_profile_switch_cannot_enable_a_container(self):
+        for backend in ({}, {"execution_backend": "native"}):
+            for value in (True, "false", None, 0, 1, []):
+                block = backend | {"container": {"enabled": value}}
+                with self.subTest(backend=backend, value=value), self.assertRaisesRegex(ValueError, "enabled"):
+                    resolve_fsl_runtime_backend({"local": block}, mode="local")
+            block = backend | {"container": {"enabled": False}}
+            self.assertIsNone(resolve_fsl_runtime_backend({"local": block}, mode="local").container)
+
+    def test_container_enabled_requires_boolean_true(self):
+        for backend in ("apptainer", "singularity"):
+            for empty in ("", " ", None):
+                block = {"enabled": True, "backend": empty, "image": "demo.sif"}
+                profile = {"execution_backend": backend, "container": block}
+                with self.subTest(backend=backend, empty=empty), self.assertRaisesRegex(ValueError, "container.backend"):
+                    resolve_fsl_runtime_backend({"local": profile}, mode="local")
+            for enabled in ("false", "true", "off", 1, 1.0, [True], {"value": True}):
+                profile = {"execution_backend": backend, "container": {"enabled": enabled, "image": "demo.sif"}}
+                with self.subTest(backend=backend, enabled=enabled), self.assertRaisesRegex(ValueError, "enabled"):
+                    resolve_fsl_runtime_backend({"local": profile}, mode="local")
+
     def test_resolve_fsl_runtime_backend_rejects_invalid_container_configuration(self) -> None:
         with self.assertRaisesRegex(ValueError, "requires container.enabled=true"):
             resolve_fsl_runtime_backend(
@@ -161,10 +215,10 @@ class FslCommonTests(unittest.TestCase):
             )
             headless_env = build_fsl_headless_env({"FSLOUTPUTTYPE": "NIFTI_GZ"})
 
-        self.assertIn('mkdir -p "$IMAGE_ROOT"', shell)
-        self.assertIn('while ! mkdir "$LOCK_DIR" 2>/dev/null; do', shell)
+        self.assertIn("mktemp -d", shell)
+        self.assertNotIn("LOCK_DIR", shell)
         self.assertIn('apptainer pull "$TMP_IMAGE" "$IMAGE_SOURCE"', shell)
-        self.assertIn('mv "$TMP_IMAGE" "$RUNTIME_IMAGE"', shell)
+        self.assertLess(shell.index("os.link("), shell.index("exec apptainer"))
         self.assertIn("exec apptainer exec --cleanenv", shell)
         self.assertIn("--bind /remote/workspace:/remote/workspace", shell)
         self.assertIn("--bind /remote/study:/remote/study", shell)
@@ -175,6 +229,18 @@ class FslCommonTests(unittest.TestCase):
         self.assertEqual(headless_env["BROWSER"], "false")
         self.assertEqual(headless_env["FSL_FEAT_WATCH"], "0")
         self.assertEqual(headless_env["USER"], "demo-user")
+
+    def test_staging_uses_one_direct_filename_and_preserves_the_cache_root(self):
+        for backend in ("apptainer", "singularity"):
+            for name in ("../a", "/a", "a/b", "\nimage", "$IMAGE", ".", ".."):
+                container = FslContainerSpec(True, backend, "docker://demo", "if_missing", name, "/images")
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    build_fsl_container_prepare_shell(backend=backend, container=container)
+            container = FslContainerSpec(True, backend, "docker://demo", "if_missing", "image 1", "/")
+            self.assertEqual(resolve_fsl_container_runtime_image(container)["runtime_image"], "/image 1.sif")
+            shell = build_fsl_container_prepare_shell(backend=backend, container=container)
+            self.assertIn("os.link(", shell)
+            self.assertNotIn(".lock.d", shell)
 
     def test_build_fsl_container_prepare_shell_exports_apptainer_temp_and_cache(self) -> None:
         shell = build_fsl_container_prepare_shell(
@@ -191,7 +257,8 @@ class FslCommonTests(unittest.TestCase):
 
         self.assertIn('export APPTAINER_CACHEDIR="${APPTAINER_CACHEDIR:-${SCRATCH}/apptainer-cache}"', shell)
         self.assertIn('export APPTAINER_TMPDIR="${APPTAINER_TMPDIR:-${SLURM_TMPDIR:-$SCRATCH/apptainer-tmp}}"', shell)
-        self.assertIn('rm -rf "${RUNTIME_IMAGE}.lock.d"', shell)
+        self.assertIn("os.link(", shell)
+        self.assertNotIn("rm -rf", shell)
         self.assertIn('apptainer pull "$TMP_IMAGE" "$IMAGE_SOURCE"', shell)
 
     def test_infer_nvols_and_tr_reads_gzipped_nifti_header_without_fsl_or_nibabel(self) -> None:
@@ -199,17 +266,7 @@ class FslCommonTests(unittest.TestCase):
             nifti_path = Path(tmp_dir) / "demo_bold.nii.gz"
             _write_fake_nifti1_header(nifti_path, nvols=173, tr=1.0)
 
-            real_import = __import__
-
-            def _fake_import(name: str, *args: object, **kwargs: object) -> object:
-                if name == "nibabel":
-                    raise ImportError("synthetic missing nibabel")
-                return real_import(name, *args, **kwargs)
-
-            with (
-                mock.patch("research_platform.neuro.fsl.common.shutil.which", return_value=None),
-                mock.patch("builtins.__import__", side_effect=_fake_import),
-            ):
+            with mock.patch.dict(sys.modules, {"nibabel": None}), mock.patch("shutil.which", return_value=None):
                 nvols, tr = infer_nvols_and_tr(nifti_path)
 
         self.assertEqual(nvols, 173)
@@ -220,17 +277,7 @@ class FslCommonTests(unittest.TestCase):
             nifti_path = Path(tmp_dir) / "demo_bold.nii.gz"
             _write_fake_nifti1_header(nifti_path, nvols=200, tr=0.0)
 
-            real_import = __import__
-
-            def _fake_import(name: str, *args: object, **kwargs: object) -> object:
-                if name == "nibabel":
-                    raise ImportError("synthetic missing nibabel")
-                return real_import(name, *args, **kwargs)
-
-            with (
-                mock.patch("research_platform.neuro.fsl.common.shutil.which", return_value=None),
-                mock.patch("builtins.__import__", side_effect=_fake_import),
-            ):
+            with mock.patch.dict(sys.modules, {"nibabel": None}), mock.patch("shutil.which", return_value=None):
                 nvols, tr = infer_nvols_and_tr(nifti_path, override_tr=1.0)
 
         self.assertEqual(nvols, 200)
@@ -263,17 +310,7 @@ class FslCommonTests(unittest.TestCase):
             metadata_path.parent.mkdir(parents=True, exist_ok=True)
             metadata_path.write_text('{"RepetitionTime": 1.5}', encoding="utf-8")
 
-            real_import = __import__
-
-            def _fake_import(name: str, *args: object, **kwargs: object) -> object:
-                if name == "nibabel":
-                    raise ImportError("synthetic missing nibabel")
-                return real_import(name, *args, **kwargs)
-
-            with (
-                mock.patch("research_platform.neuro.fsl.common.shutil.which", return_value=None),
-                mock.patch("builtins.__import__", side_effect=_fake_import),
-            ):
+            with mock.patch.dict(sys.modules, {"nibabel": None}), mock.patch("shutil.which", return_value=None):
                 nvols, tr = infer_nvols_and_tr(
                     nifti_path,
                     metadata_search_roots=[root],
@@ -285,8 +322,11 @@ class FslCommonTests(unittest.TestCase):
 
 def _write_fake_nifti1_header(path: Path, *, nvols: int, tr: float) -> None:
     header = bytearray(348)
+    header[123] = 8  # seconds
+    header[344:348] = b"n+1\0"
     struct.pack_into("<I", header, 0, 348)
     struct.pack_into("<8h", header, 40, 4, 64, 64, 36, nvols, 1, 1, 1)
+    struct.pack_into("<2h", header, 70, 16, 32)  # float32
     struct.pack_into("<8f", header, 76, 0.0, 2.0, 2.0, 2.0, tr, 0.0, 0.0, 0.0)
     with gzip.open(path, "wb") as handle:
         handle.write(header)

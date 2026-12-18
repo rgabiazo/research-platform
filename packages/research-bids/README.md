@@ -114,7 +114,11 @@ and does not import `research-neuro`. `research-neuro` depends on BIDS-owned
 entities, portable paths, and naming contracts, not the other way round.
 The default `polars` event backend is part of the minimal environment and does
 not require the pandas extra. The optional `pandas` extra exists only for
-pandas-compatible numeric serialization and established golden bytes.
+the pandas event writer and its established encoding/recognition output.
+The writer preserves the decimal precision supplied in `duration` and
+`response_time`, using `n/a` for missing or invalid values. High-precision input
+may produce different TSV bytes from the legacy pandas numeric conversion,
+which could round those values.
 
 The public evidence includes deterministic toy-memory goldens, generic cue
 fixtures, traversal and anchor tests, publish and stimuli-collision tests, and

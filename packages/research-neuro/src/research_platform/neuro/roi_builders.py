@@ -3,22 +3,25 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from research_platform.neuro.nifti import (
+    _finite_number,
+    _image_values,
+    _validate_image_grid,
+    _validate_real_image,
     create_sphere_mask,
     load_nifti_image,
     spatial_shape,
-    validate_compatible_geometry,
 )
 from research_platform.neuro.roi_masks import (
     VoxelCountQc,
+    _mask_digest,
     apply_coverage_masks,
     check_min_voxel_count,
     mask_sidecar_metadata,
-    validate_binary_mask,
     write_roi_nifti_mask,
     write_roi_sidecar,
 )
@@ -35,6 +38,7 @@ class RoiBuildResult:
     qc: VoxelCountQc
     provenance: Mapping[str, Any]
     peak: PeakSelection | None = None
+    _mask_digest: bytes = field(default=b"", repr=False, compare=False)
 
 
 def build_coordinate_sphere_roi(
@@ -54,7 +58,8 @@ def build_coordinate_sphere_roi(
 ) -> RoiBuildResult:
     """Build a coordinate-sphere ROI mask from a reference image."""
 
-    mask = create_sphere_mask(spatial_shape(reference_image), reference_image.affine, center_xyz_mm, radius_mm)
+    _validate_real_image(reference_image, label="reference_image")
+    mask = create_sphere_mask(spatial_shape(reference_image), reference_image, center_xyz_mm, radius_mm)
     payload = {
         "roi_label": roi_label,
         "roi_family": "coordinate_sphere",
@@ -95,11 +100,10 @@ def copy_manual_mask_roi(
     """Validate and copy a manual mask while writing its sidecar provenance."""
 
     source_image = load_nifti_image(source_mask_path)
-    if reference_image is not None:
-        validate_compatible_geometry(reference_image, source_image)
-    else:
+    if reference_image is None:
         reference_image = source_image
-    mask = validate_binary_mask(source_image.get_fdata(), allow_empty=True, label="source_mask")
+    _validate_image_grid(reference_image, source_image)
+    mask = _image_values(source_image, label="source_mask")
     payload: dict[str, Any] = {
         "roi_label": roi_label,
         "roi_family": "manual_mask",
@@ -151,7 +155,7 @@ def build_functional_threshold_map_roi(
         search_radius_mm=search_radius_mm,
         allow_below_threshold_fallback=allow_below_threshold_fallback,
     )
-    mask = create_sphere_mask(spatial_shape(stat_image), stat_image.affine, peak.coordinate_xyz_mm, sphere_radius_mm)
+    mask = create_sphere_mask(spatial_shape(stat_image), stat_image, peak.coordinate_xyz_mm, sphere_radius_mm)
     payload: dict[str, Any] = {
         "roi_label": roi_label,
         "roi_family": "functional_threshold_map",
@@ -176,14 +180,7 @@ def build_functional_threshold_map_roi(
         fail_on_qc=fail_on_qc,
         provenance=_merge_provenance(payload, provenance),
     )
-    return RoiBuildResult(
-        mask_path=result.mask_path,
-        sidecar_path=result.sidecar_path,
-        voxel_count=result.voxel_count,
-        qc=result.qc,
-        provenance=result.provenance,
-        peak=peak,
-    )
+    return replace(result, peak=peak)
 
 
 def build_loso_group_map_roi(
@@ -199,6 +196,7 @@ def build_loso_group_map_roi(
     desc: str | None = None,
     allow_below_threshold_fallback: bool = False,
     exploratory_z_threshold: float | None = None,
+    search_mask_image: Any | None = None,
     coverage_masks: Mapping[str, Any] | None = None,
     min_voxels_warn: int | None = None,
     min_voxels_fail: int | None = None,
@@ -210,11 +208,12 @@ def build_loso_group_map_roi(
     peak = select_peak_from_map(
         zstat_image,
         threshold=z_threshold,
+        search_mask_image=search_mask_image,
         seed_xyz_mm=seed_xyz_mm,
         search_radius_mm=search_radius_mm,
         allow_below_threshold_fallback=allow_below_threshold_fallback,
     )
-    mask = create_sphere_mask(spatial_shape(zstat_image), zstat_image.affine, peak.coordinate_xyz_mm, sphere_radius_mm)
+    mask = create_sphere_mask(spatial_shape(zstat_image), zstat_image, peak.coordinate_xyz_mm, sphere_radius_mm)
     payload: dict[str, Any] = {
         "roi_label": roi_label,
         "roi_family": "loso_group_map",
@@ -226,7 +225,7 @@ def build_loso_group_map_roi(
         "z_threshold": float(z_threshold),
     }
     if exploratory_z_threshold is not None:
-        payload["exploratory_z_threshold"] = float(exploratory_z_threshold)
+        payload["exploratory_z_threshold"] = _finite_number(exploratory_z_threshold, "exploratory_z_threshold")
     payload.update(peak.provenance_fields())
     payload["loso_peak_coordinate"] = payload["selected_peak_coordinate"]
     payload["selected_peak_z"] = payload["selected_peak_stat"]
@@ -242,14 +241,7 @@ def build_loso_group_map_roi(
         fail_on_qc=fail_on_qc,
         provenance=_merge_provenance(payload, provenance),
     )
-    return RoiBuildResult(
-        mask_path=result.mask_path,
-        sidecar_path=result.sidecar_path,
-        voxel_count=result.voxel_count,
-        qc=result.qc,
-        provenance=result.provenance,
-        peak=peak,
-    )
+    return replace(result, peak=peak)
 
 
 def _write_mask_with_sidecar(
@@ -264,7 +256,9 @@ def _write_mask_with_sidecar(
     fail_on_qc: bool,
     provenance: Mapping[str, Any],
 ) -> RoiBuildResult:
-    coverage = apply_coverage_masks(mask, coverage_masks=coverage_masks)
+    if not isinstance(fail_on_qc, bool):
+        raise ValueError("fail_on_qc must be a boolean.")
+    coverage = apply_coverage_masks(mask, coverage_masks=coverage_masks, reference_image=reference_image)
     qc = check_min_voxel_count(
         coverage.mask,
         min_voxels_warn=min_voxels_warn,
@@ -273,8 +267,9 @@ def _write_mask_with_sidecar(
     if fail_on_qc and not qc.passed:
         raise ValueError("; ".join(qc.warnings) or "ROI mask failed voxel-count QC.")
 
-    mask_path = write_roi_nifti_mask(coverage.mask, reference_image, output_mask_path)
+    digest = _mask_digest(coverage.mask)
     metadata = mask_sidecar_metadata(reference_image, coverage.mask)
+    mask_path = write_roi_nifti_mask(coverage.mask, reference_image, output_mask_path)
     payload = {
         key: value
         for key, value in {
@@ -299,6 +294,7 @@ def _write_mask_with_sidecar(
         voxel_count=qc.voxel_count,
         qc=qc,
         provenance=payload,
+        _mask_digest=digest,
     )
 
 

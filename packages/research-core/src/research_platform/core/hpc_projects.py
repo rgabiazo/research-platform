@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from . import bids_batches
 from .config import (
+    analysis_default_stage,
     apply_hpc_target_defaults,
     build_data_root_spec,
     default_project_name,
@@ -20,6 +23,7 @@ from .config import (
     project_has_structured_config,
     project_slice,
     resolve_analysis_external_input_root_declarations,
+    resolve_analysis_setup,
     resolve_bids_dataset_root,
     resolve_bids_input_derivative_root,
     resolve_bids_remote_dataset_root,
@@ -33,7 +37,13 @@ from .config import (
     workspace_root,
 )
 from .paths import dataset_path, pipeline_path, to_workspace_relative, workspace_paths
-from .tool_adapters import load_bids_analysis_tool_adapter, load_bids_tool_adapter
+from .tool_adapters import (
+    input_root_specs,
+    load_bids_tool_adapter,
+    mapped_input_path,
+    remote_input_path,
+    remote_input_roots,
+)
 
 
 def build_workspace_hpc_context(project_name: str | None = None) -> dict[str, Any]:
@@ -56,7 +66,49 @@ def build_workspace_hpc_context(project_name: str | None = None) -> dict[str, An
     }
 
 
-def build_project_hpc_context(project_name: str) -> dict[str, Any]:
+def _batch_workflow(bundle: dict[str, Any], requested: str, batch: str | None) -> str | None:
+    """Resolve a BIDS workflow by declaration, without inferring it from file contents."""
+    if batch is not None:
+        bids_batches.validate_name(batch)
+    preprocessing = bundle.get("preprocessing", {}).get("preprocessing", {})
+    analysis = bundle.get("analysis", {}).get("analysis", {})
+    defaults = {}
+    if preprocessing:
+        batch_name = preprocessing.get("default_batch")
+        if batch_name is not None and (not isinstance(batch_name, str) or not batch_name.strip()):
+            raise ValueError("Set preprocessing.default_batch to a batch name in config/preprocessing.yaml.")
+        defaults["preprocess"] = bids_batches.validate_name(batch_name) if batch_name is not None else None
+        if requested == "preprocess" and batch in (None, defaults["preprocess"]):
+            return "preprocess"
+    if analysis:
+        name = analysis_default_stage(analysis)
+        stages = analysis.get("stages")
+        stage = stages.get(name) if isinstance(stages, dict) else None
+        batch_name = stage.get("default_batch") if isinstance(stage, dict) else None
+        if not isinstance(batch_name, str) or not batch_name.strip():
+            raise ValueError(f"Define analysis.stages.{name}.default_batch in config/analysis.yaml.")
+        defaults["analysis"] = bids_batches.validate_name(batch_name)
+
+    matches = [name for name, default in defaults.items() if batch and batch == default]
+    if requested != "auto":
+        if requested not in defaults:
+            raise ValueError(f"This project does not define workflow {requested!r}.")
+        if matches and requested not in matches:
+            raise ValueError(f"Batch {batch!r} belongs to workflow {matches[0]!r}. Check --workflow.")
+        return requested
+    if len(defaults) <= 1:
+        return next(iter(defaults), None)
+    if len(matches) == 1:
+        return matches[0]
+    if batch is None and defaults["preprocess"] and defaults["preprocess"] != defaults["analysis"]:
+        return "preprocess"
+    raise ValueError("Ambiguous BIDS batch. Choose --workflow preprocess or --workflow analysis.")
+
+
+def build_project_hpc_context(
+    project_name: str, *, workflow: str | None = None, batch_name: str | None = None
+) -> dict[str, Any]:
+    """Use workflow="auto" for batch operations. Unscoped calls retain all project roots."""
     hpc_target = apply_hpc_target_defaults(project_name=project_name)
     record = load_project_record(project_name)
     hpc_target = record.get("hpc_target") or hpc_target
@@ -92,7 +144,18 @@ def build_project_hpc_context(project_name: str) -> dict[str, Any]:
 
     if project_has_structured_config(project_root):
         bundle = load_project_bundle(project_name, workspace_root)
+        for key in ("preprocessing", "analysis"):
+            document = bundle.get(key, {})
+            if not isinstance(document, dict) or not isinstance(document.get(key, {}), dict):
+                raise ValueError(f"config/{key}.yaml must define a {key} mapping.")
         slice_name = project_slice(bundle)
+        if (workflow is not None or batch_name is not None) and slice_name == "bids":
+            selected = _batch_workflow(bundle, workflow or "auto", batch_name)
+            context["bids_workflow"] = selected
+            if selected == "preprocess":
+                bundle = bundle | {"analysis": {}, "analysis_models": {}}
+            elif selected == "analysis":
+                bundle = bundle | {"preprocessing": {}}
         compute_config = bundle["compute"].get("compute", {})
         context.update(
             {
@@ -105,7 +168,6 @@ def build_project_hpc_context(project_name: str) -> dict[str, Any]:
                 "analysis_models": bundle.get("analysis_models", {}).get("models", {}),
                 "models": bundle.get("models", {}).get("models", {}),
                 "hpc_target": bundle.get("hpc_target") or hpc_target,
-                "validation_errors": validate_project_bundle(bundle, root=workspace_root),
             }
         )
         if slice_name == "bids":
@@ -129,35 +191,20 @@ def build_project_hpc_context(project_name: str) -> dict[str, Any]:
                 try:
                     tool_adapter = load_bids_tool_adapter(context["preprocessing"])
                 except ValueError as exc:
+                    if workflow == "preprocess" or batch_name:
+                        raise
                     validation_errors.append(str(exc))
                 else:
                     requires_input_derivative = tool_adapter.requires_input_derivative()
             elif context["analysis"]:
                 requires_input_derivative = True
-                analysis_defaults = context["analysis"].get("defaults", {})
-                analysis_stage_name = str(analysis_defaults.get("stage", "")).strip()
-                analysis_stage = context["analysis"].get("stages", {}).get(analysis_stage_name, {})
-                analysis_model_ref = str(
-                    analysis_stage.get("model_ref") or analysis_defaults.get("model_ref") or ""
-                ).strip()
-                context["analysis_inputs"] = context["analysis"].get("inputs", {})
-                context["analysis_stage_name"] = analysis_stage_name
-                context["analysis_stage"] = analysis_stage if isinstance(analysis_stage, dict) else {}
-                context["analysis_model_ref"] = analysis_model_ref
-                context["analysis_model"] = (
-                    context.get("analysis_models", {}).get(analysis_model_ref, {})
-                    if analysis_model_ref
-                    else {}
-                )
-                defaults = context["analysis"].get("defaults", {})
-                tools = context["analysis"].get("tools", {})
-                default_tool_name = str(defaults.get("tool", "")).strip()
-                tool_entry = tools.get(default_tool_name)
-                if isinstance(tool_entry, dict):
-                    try:
-                        tool_adapter = load_bids_analysis_tool_adapter(tool_entry)
-                    except ValueError as exc:
-                        validation_errors.append(str(exc))
+                try:
+                    context.update(resolve_analysis_setup(context["analysis"], context["analysis_models"]))
+                    tool_adapter = context["tool_adapter"]
+                except ValueError as exc:
+                    if context.get("bids_workflow") == "analysis":
+                        raise
+                    validation_errors.append(str(exc))
             if context["analysis"]:
                 requires_input_derivative = True
             if requires_input_derivative:
@@ -225,6 +272,15 @@ def build_project_hpc_context(project_name: str) -> dict[str, Any]:
 
             context.update(tabular_context)
 
+        # Check the selected adapter before project validation invokes its hooks.
+        context["validation_errors"] = [
+            *validate_project_bundle(bundle, root=workspace_root, check_analysis_selection=False),
+            *context["validation_errors"],
+        ]
+
+    if workflow not in (None, "auto") and context.get("slice") != "bids":
+        raise ValueError("--workflow is available only for BIDS projects.")
+
     declared_data_roots, declaration_errors = resolve_project_hpc_data_root_declarations(
         project_config,
         workspace_root=workspace_root,
@@ -259,6 +315,10 @@ def build_project_hpc_context(project_name: str) -> dict[str, Any]:
         adapter_data_roots,
         conflict_label="Adapter data roots",
     )
+    if workflow and context.get("tool_adapter") is not None:
+        root_errors = [*declaration_errors, *merge_errors, *analysis_external_root_errors, *adapter_merge_errors]
+        if root_errors:
+            raise ValueError("Invalid data root mapping: " + " ".join(root_errors))
     context["data_roots"] = merged_data_roots
     context["analysis_adapter_data_roots"] = adapter_data_roots
     context["validation_errors"] = _dedupe_validation_errors(
@@ -285,6 +345,83 @@ def build_project_hpc_context(project_name: str) -> dict[str, Any]:
         remote_workspace_root=remote_workspace_root,
     )
     return context
+
+
+def adapter_input_paths(
+    context: dict[str, Any], rows: list[dict[str, str]], *, sources: list[tuple[Path, str]] | None
+) -> list[list[str]]:
+    """Only an explicit batch hook can supply the local sources for selected sync."""
+    adapter = context["tool_adapter"]
+    kwargs: dict[str, Any] = {
+        "derivative_root": str(context["input_derivative_root"]),
+        "remote_derivative_root": str(context["remote_input_derivative_root"]),
+    }
+    if not callable(getattr(type(adapter), "expected_remote_input_pairs", None)):
+        if sources is not None:
+            raise ValueError(
+                "--selected-only requires an adapter that supplies exact local and remote input pairs. "
+                "Use hpc verify data to check destinations only."
+            )
+        if context.get("analysis"):
+            kwargs["context"] = context
+        return [adapter.expected_remote_input_files(**kwargs, row=row) for row in rows]
+
+    groups = adapter.expected_remote_input_pairs(**kwargs, rows=rows, context=context)
+    if not isinstance(groups, list) or len(groups) != len(rows):
+        raise ValueError("The adapter must return one ordered input group for each selected batch row.")
+    for group in groups:
+        if not isinstance(group, list) or any(
+            not isinstance(pair, tuple) or len(pair) != 2 or not isinstance(pair[0], Path)
+            or not isinstance(pair[1], str) for pair in group
+        ):
+            raise ValueError("Each adapter input group must list exact (local Path, remote path string) pairs.")
+        if sources is not None:
+            sources.extend(group)
+    return [[remote for _, remote in group] for group in groups]
+
+
+def selected_source_identity(path: Path) -> tuple[int, ...]:
+    try:
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and path == path.resolve(strict=True):
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    except (OSError, RuntimeError):
+        pass
+    raise ValueError(f"Selected source changed or is not a regular file: {path}")
+
+
+def selected_sync_entries(
+    context: dict[str, Any], pairs: list[tuple[Path, str]], auxiliary_paths: list[str],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    entries: list[dict[str, Any]] = []
+    omissions = [f"{path} (auxiliary)" for path in auxiliary_paths]
+    local_root = Path(context["input_derivative_root"]).resolve()
+    remote_root = remote_input_path(context["remote_input_derivative_root"])
+    roots = remote_input_roots(context)
+    disabled = {
+        Path(spec["path"]).resolve() for spec in input_root_specs(context)
+        if spec.get("sync_enabled", True) is not True
+    }
+    for source, destination in dict.fromkeys(pairs):
+        remote = remote_input_path(destination)
+        if not source.is_relative_to(local_root):
+            omissions.append(f"{remote} (outside selected input root)")
+        elif any(source.is_relative_to(root) for root in disabled):
+            omissions.append(f"{remote} (sync disabled)")
+        elif (
+            remote != remote_root.joinpath(*source.relative_to(local_root).parts)
+            or remote != mapped_input_path(source, roots)
+        ):
+            omissions.append(f"{remote} (separate destination)")
+        elif source.is_dir():
+            omissions.append(f"{remote} (directory)")
+        else:
+            entries.append({
+                "label": "selected-input", "kind": "file", "source": str(source),
+                "source_identity": selected_source_identity(source),
+                "destination": str(remote), "exclude_files": [], "sync_scope": "data",
+            })
+    return entries, omissions
 
 
 def default_notebook_launch_path(context: dict[str, Any]) -> Path:

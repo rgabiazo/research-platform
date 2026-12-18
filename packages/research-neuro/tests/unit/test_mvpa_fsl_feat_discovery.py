@@ -190,6 +190,25 @@ class FslFeatMvpaDiscoveryTests(unittest.TestCase):
         self.assertEqual(checks[0].status, "error")
         self.assertIn("ambiguous", checks[0].message)
 
+    def test_alias_and_layout_ambiguities_never_choose_an_estimate(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            feat = _feat_dir(root)
+            titles = "set fmri(evtitle1) Faces\nset fmri(evtitle2) Places\n"
+            _touch_stats(feat, "pe1.nii.gz", "pe2.nii.gz", "pe4.nii.gz", "sigmasquareds.nii.gz")
+            for layout, aliases in (("", ["Faces", "Places"]), ("set fmri(convolve1) 7", ["Places"])):
+                _write_design(feat, titles + layout)
+                for policy in ("fail", "warn", "skip"):
+                    with self.subTest(layout=layout, policy=policy):
+                        plan = _plan(_base_config(conditions=[{"id": "a", "aliases": aliases}],
+                                                  missing={"default": policy}), root)
+                        self.assertEqual(plan.status, "error")
+                        self.assertIsNone(plan.condition_pe_rows[0].pe_number)
+            for mode, expected in ((3, 2), (4, 4)):
+                _write_design(feat, titles + f"set fmri(convolve1) {mode}\nset fmri(basisfnum1) 3")
+                plan = _plan(_base_config(conditions=[{"id": "a", "aliases": ["Places"]}]), root)
+                self.assertEqual(plan.condition_pe_rows[0].pe_number, expected)
+
     def test_alias_mapping_works(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
@@ -204,6 +223,17 @@ class FslFeatMvpaDiscoveryTests(unittest.TestCase):
         self.assertEqual(row.status, "ok")
         self.assertEqual(row.pe_number, 1)
         self.assertEqual(row.matched_alias, "Faces")
+
+    def test_same_alias_can_repeat_on_one_condition(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            _write_design(_feat_dir(root), 'set fmri(evtitle1) "Faces"\n')
+            _touch_stats(_feat_dir(root), "pe1.nii.gz", "sigmasquareds.nii.gz")
+            doc = _base_config(conditions=[{"id": "face", "aliases": ["Faces", "Faces", "FACES"]}],
+                               source_overrides={"case_sensitive": False})
+            plan = _plan(doc, root)
+            self.assertEqual(plan.status, "ok", plan.errors)
+            self.assertEqual(plan.condition_pe_rows[0].pe_number, 1)
 
     def test_configured_event_file_counts_are_carried_to_condition_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

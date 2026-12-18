@@ -13,10 +13,7 @@ from typing import Any
 from .bootstrap import build_bootstrap_execution_plan, execute_bootstrap_plan
 from .manifest import read_status, read_run_manifest
 from .remote import (
-    build_cancel_plan,
     build_pull_plan,
-    build_stage_plan,
-    build_submit_plan,
     execute_pull_plan,
     execute_stage_plan,
     execute_submit_plan,
@@ -31,8 +28,20 @@ from .ssh_profiles import (
     resolve_ssh_profile_config_path,
     upsert_ssh_profile_document,
 )
+from . import jobs, staging
 from .transfers import build_rsync_pull_command, build_rsync_push_command, run_rsync_command
 from ._yaml import dump_yaml, load_yaml, parse_yaml
+
+
+class _StageOption(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            raise argparse.ArgumentError(self, "supply this option only once")
+        if self.nargs == 0:
+            values = True
+        elif not values or values.strip() != values:
+            raise argparse.ArgumentError(self, "supply a nonempty value without outer whitespace")
+        setattr(namespace, self.dest, values)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -40,25 +49,27 @@ def main(argv: list[str] | None = None) -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     for name in ("stage", "pull", "cancel", "submit"):
-        command = subparsers.add_parser(name)
-        command.add_argument("--run-root", required=True)
-        if name in {"stage", "pull"}:
+        separate = name in {"stage", "submit"}
+        command = subparsers.add_parser(name, allow_abbrev=name == "pull")
+        command.add_argument("--run-root", required=True, action="store" if name == "pull" else _StageOption)
+        if separate:
+            if name == "stage":
+                command.add_argument("--workspace-root", required=True, action=_StageOption)
+            _add_optional_profile_args(command, action=_StageOption)
+            command.add_argument("--execute", nargs=0, action=_StageOption, help="Authorize this remote operation.")
+        elif name == "pull":
             command.add_argument("--workspace-root", required=True)
-            command.add_argument("--execute", action="store_true")
-            if name == "pull":
-                command.add_argument("--subpath", default=None)
-                command.add_argument("--destination", default=None)
+            command.add_argument("--execute", action="store_true", help="Transfer and publish to a fresh local destination.")
+            command.add_argument("--subpath", default=None, help="Relative directory under the remote run root.")
+            command.add_argument("--destination", default=None, help="Unused local directory for the result.")
             _add_optional_profile_args(command)
-        elif name == "submit":
-            _add_optional_profile_args(command)
-            command.add_argument("--execute", action="store_true", help="Explicitly submit the rendered SLURM command.")
 
     bootstrap = subparsers.add_parser("bootstrap")
     bootstrap.add_argument("--run-root", required=True)
     bootstrap.add_argument("--execute", action="store_true")
 
-    status = subparsers.add_parser("status")
-    status.add_argument("--run-root", required=True)
+    status = subparsers.add_parser("status", allow_abbrev=False)
+    status.add_argument("--run-root", required=True, action=_StageOption)
 
     ssh = subparsers.add_parser("ssh", help="Named SSH profile helpers.")
     ssh_subparsers = ssh.add_subparsers(dest="ssh_command", required=True)
@@ -140,34 +151,32 @@ def _add_profile_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", default=None, help="SSH profile config path.")
 
 
-def _add_optional_profile_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--profile", default=None, help="Named SSH profile.")
-    parser.add_argument("--role", choices=("login", "robot"), default=None, help="Named role within a profile family.")
-    parser.add_argument("--config", default=None, help="SSH profile config path.")
+def _add_optional_profile_args(parser: argparse.ArgumentParser, *, action="store") -> None:
+    parser.add_argument("--profile", default=None, action=action, help="Named SSH profile.")
+    parser.add_argument("--role", choices=("login", "robot"), default=None, action=action, help="Named role within a profile family.")
+    parser.add_argument("--config", default=None, action=action, help="SSH profile config path.")
 
 
 def _handle_run_manifest_command(args: argparse.Namespace) -> dict[str, Any]:
+    if args.command in {"status", "cancel"}:
+        return jobs.job_report(Path(args.run_root), cancel=args.command == "cancel")
+    if args.command in {"stage", "submit"}:
+        options = dict(profile_name=args.profile, role=args.role, config_path=args.config)
+        try:
+            if args.command == "stage":
+                return staging.stage(
+                    Path(args.run_root), Path(args.workspace_root), options=options,
+                    execute=bool(args.execute), transfer=execute_stage_plan,
+                )
+            return staging.submit(Path(args.run_root), options=options, execute=bool(args.execute), dispatch=execute_submit_plan)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            return {"error": str(exc), "returncode": 1}
     workspace_root = Path(getattr(args, "workspace_root", ".")).resolve()
     run_root = Path(args.run_root).resolve()
     manifest = read_run_manifest(run_root)
     run_status = read_status(run_root)
 
     try:
-        if args.command == "stage":
-            report = build_stage_plan(
-                workspace_root=workspace_root,
-                run_root=run_root,
-                manifest=manifest,
-                status=run_status,
-                exclude_file=workspace_root / "ops" / "sync" / "rsync" / "exclude.txt",
-                profile_name=getattr(args, "profile", None),
-                role=getattr(args, "role", None),
-                config_path=getattr(args, "config", None),
-            )["report"]
-            if args.execute:
-                report["execution"] = execute_stage_plan(report)
-                report["returncode"] = report["execution"]["returncode"]
-            return report
         if args.command == "pull":
             report = build_pull_plan(
                 workspace_root=workspace_root,
@@ -184,22 +193,7 @@ def _handle_run_manifest_command(args: argparse.Namespace) -> dict[str, Any]:
             if args.execute:
                 report["execution"] = execute_pull_plan(report)
                 report["returncode"] = report["execution"]["returncode"]
-            return report
-        if args.command == "cancel":
-            return build_cancel_plan(manifest=manifest, status=run_status)["report"]
-        if args.command == "submit":
-            report = build_submit_plan(
-                manifest=manifest,
-                status=run_status,
-                profile_name=getattr(args, "profile", None),
-                role=getattr(args, "role", None),
-                config_path=getattr(args, "config", None),
-                workspace_root=workspace_root,
-            )
-            report["executed"] = bool(getattr(args, "execute", False))
-            if getattr(args, "execute", False):
-                report["execution"] = execute_submit_plan(report)
-                report["returncode"] = report["execution"]["returncode"]
+                report["local_files_written"] = report["execution"]["local_files_written"]
             return report
         if args.command == "bootstrap":
             report = build_bootstrap_execution_plan(
@@ -212,12 +206,7 @@ def _handle_run_manifest_command(args: argparse.Namespace) -> dict[str, Any]:
                 report["execution"] = execute_bootstrap_plan(report)
                 report["returncode"] = report["execution"]["returncode"]
             return report
-        return {
-            "run_id": manifest["run_id"],
-            "state": run_status.get("state"),
-            "last_updated": run_status.get("last_updated"),
-            "mode": manifest["execution"]["mode"],
-        }
+        raise ValueError("Unsupported run operation.")
     except ValueError as exc:
         return {"error": str(exc), "returncode": 1}
 

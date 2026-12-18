@@ -10,11 +10,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
+from itertools import pairwise
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TextIO
+from unicodedata import normalize
 import os
 import shutil
 import tempfile
+
+from ._roi_path_safety import configured_path_is_unsafe
 
 
 ExistingOutputPolicy = Literal["fail", "replace"]
@@ -23,6 +28,98 @@ OutputKind = Literal["file", "directory"]
 
 class RoiRuntimeOutputError(RuntimeError):
     """Raised when a ROI runtime output set is unsafe or cannot be committed."""
+
+
+def _path_key(path: Path) -> Path:
+    # pathlib preserves the POSIX // anchor even where it aliases /.
+    if path.anchor == "//":
+        path = Path("/", *path.parts[1:])
+    return Path(normalize("NFC", str(path).casefold()))
+
+
+class _CsvDigest:
+    def __init__(self, output: TextIO | None = None) -> None:
+        self.digest = sha256()
+        self.output = output
+
+    def write(self, text: str) -> int:
+        self.digest.update(text.encode("utf-8"))
+        return self.output.write(text) if self.output is not None else len(text)
+
+
+def _delimiter(path: Path) -> str:
+    return "\t" if path.suffix.lower() == ".tsv" else ","
+
+
+def _qc_summary_table_path(values_path: Path) -> Path:
+    for suffix in (".tsv", ".csv"):
+        ending = f"_values{suffix}"
+        if values_path.name.endswith(ending):
+            return values_path.with_name(f"{values_path.name[: -len(ending)]}_qc{suffix}")
+    if values_path.stem.endswith("_values"):
+        return values_path.with_name(f"{values_path.stem[:-7]}_qc{values_path.suffix}")
+    return values_path.with_name(f"{values_path.stem}_qc{values_path.suffix}")
+
+
+def _input_locations(source: Path) -> set[Path]:
+    """Allow one link only when the declared and final paths cover the entire route."""
+    resolved = source.resolve()
+    if source == resolved:
+        return {source}
+    for part in (*reversed(source.parents), source):
+        if not part.is_symlink():
+            continue
+        target = part.readlink() / source.relative_to(part)
+        via = part.parent / target
+        # Leading ../ is safe. Backtracking after a directory can depend on
+        # an intermediate entry that neither endpoint records.
+        if any(a != ".." and b == ".." for a, b in pairwise(target.parts)) or any(
+            path.is_symlink() for path in (via, *via.parents)
+        ):
+            raise RoiRuntimeOutputError(
+                "Ambiguous link chain in an ROI input. Use its actual path or one direct link."
+            )
+        break
+    return {source, resolved}
+
+
+def validate_output_paths(
+    sources: Iterable[Path], destinations: Iterable[Path], *, publication: bool = False,
+) -> None:
+    def refuse(path: Path, reason: str) -> None:
+        location = "" if publication else f" {path}"
+        raise RoiRuntimeOutputError(f"Unsafe ROI destination{location}: {reason}. Choose a separate output path.")
+
+    outputs = {}
+    for path in destinations:
+        if ".." in path.parts:
+            refuse(path, "parent traversal")
+        key = _path_key(path)
+        if key in outputs:
+            refuse(path, "duplicate destinations after case and Unicode normalization")
+        outputs[key] = path
+        _reject_symlink_ancestors(path, show_path=not publication)
+        if path.is_symlink() or (path.is_file() and path.stat().st_nlink != 1):
+            refuse(path, "symbolic link or extra hard links")
+
+    inputs = set()
+    for source in sources:
+        for location in _input_locations(source):
+            key = _path_key(location)
+            inputs.add(key)
+            for candidate in (key, *key.parents):
+                if candidate in outputs:
+                    refuse(outputs[candidate], "overlaps an input")
+    for key, path in outputs.items():
+        if any(parent in outputs or parent in inputs for parent in key.parents):
+            refuse(path, "nested within another output or an input")
+
+
+def _named_root_relative_path(value: object, *, label: str) -> Path:
+    text = str(value).strip()
+    if not text or configured_path_is_unsafe(text):
+        raise ValueError(f"{label} must be a relative path that remains beneath its configured root.")
+    return Path(text)
 
 
 @dataclass(frozen=True)
@@ -101,6 +198,11 @@ class RoiRuntimeOutputTransaction:
     @property
     def outputs(self) -> tuple[RoiRuntimeOutput, ...]:
         return self._outputs
+
+    @property
+    def committed_kinds(self) -> dict[Path, OutputKind]:
+        committed = set(self._promoted) if self._committed else set()
+        return {entry.destination: entry.kind for entry in self._outputs if entry.destination in committed}
 
     @property
     def temporary_roots(self) -> tuple[Path, ...]:
@@ -372,11 +474,18 @@ def _preflight_destination(output: RoiRuntimeOutput, *, existing_output: Existin
         )
 
 
-def _reject_symlink_ancestors(destination: Path) -> None:
+def _validate_staged_file(path: Path) -> None:
+    _reject_symlink_ancestors(path)
+    if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+        raise RoiRuntimeOutputError(f"Expected a single regular file without links at {path}.")
+
+
+def _reject_symlink_ancestors(destination: Path, *, show_path: bool = True) -> None:
     current = destination.parent
     while current != current.parent:
         if current.is_symlink():
-            raise RoiRuntimeOutputError(f"ROI runtime destination parent is a symbolic link: {current}.")
+            location = f": {current}" if show_path else ""
+            raise RoiRuntimeOutputError(f"ROI runtime destination parent is a symbolic link{location}.")
         current = current.parent
 
 

@@ -13,12 +13,55 @@ from research_platform.neuro.fmripost_aroma.selection import (
     build_flat_bids_filter,
     discover_batch_rows,
     discover_derivative_runs,
+    expected_remote_input_files,
     group_flat_filter_compatible_runs,
     group_runtime_plan_runs,
 )
 
 
 class FmripostAromaSelectionTests(unittest.TestCase):
+    def test_missing_local_mirror_leaves_verification_rows_unresolved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = expected_remote_input_files(
+                Path(tmp) / "absent", row={"subject_id": "sub-A"}, remote_derivative_root="/remote",
+            )
+        self.assertEqual(paths, [])
+
+    def test_selected_ambiguous_or_unsupported_derivative_is_never_reduced_to_one_run(self):
+        suffix = "_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"
+        base = "sub-A_task-test_run-01"
+        for bad in (
+            *(base + "_" + token + suffix for token in (
+                "echo-1", "rec-x", "part-phase", "chunk-1", "ce-x", "task-test", "custom-extra", "run-02"
+            )),
+            base + suffix[:-3], base + suffix.replace("res-2", "res-02"),
+            "other/" + base + suffix, "anat/" + base + suffix, "sub-B/" + base + suffix,
+            "other/sub-A_task-Test_run-01" + suffix, "sub-A_task-test_run-1" + suffix,
+            "sub-A_task-test_acq-fast_run-01" + suffix,
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / (base + suffix)).touch()
+                (root / bad).parent.mkdir(exist_ok=True)
+                (root / bad).touch()
+                row = {"subject_id": "A", "task_id": "test", "run_id": "01"}
+                for method in (
+                    lambda: discover_batch_rows(root, selectors=row),
+                    lambda: discover_derivative_runs(root, **row),
+                    lambda: expected_remote_input_files(root, row=row, remote_derivative_root="/remote"),
+                ):
+                    with self.subTest(bad=bad), self.assertRaises(ValueError):
+                        method()
+
+    def test_disjoint_derivatives_share_a_batch_row_and_ignore_other_tasks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for token in ("task-A_dir-AP", "task-A_dir-PA", "task-B_echo-2"):
+                (root / f"sub-X_{token}_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz").touch()
+            rows = discover_batch_rows(root, selectors={"task_id": "A"})
+            self.assertEqual(rows, [{"subject_id": "sub-X", "task_id": "task-A"}])
+            self.assertEqual(len(discover_derivative_runs(root, **rows[0])), 2)
+
     def test_discover_derivative_runs_is_task_label_agnostic(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             derivative_root = Path(tmp_dir) / "derivatives"
@@ -61,6 +104,20 @@ class FmripostAromaSelectionTests(unittest.TestCase):
         self.assertEqual(filter_payload["run"], ["01", "02"])
         self.assertNotIn("bold", filter_payload)
         self.assertNotIn("bold_raw", filter_payload)
+
+    def test_flat_filter_narrows_before_collecting_companion_fields(self):
+        runs = [
+            DerivativeRun("A", "x", "go", "01", "fast", "AP", "first"),
+            DerivativeRun("A", "y", "stop", "02", "slow", "PA", "second"),
+        ]
+        expected = {"run": ["01"], "session": ["x"], "task": ["go"], "acquisition": ["fast"], "direction": ["AP"]}
+        for selector in (dict(run_id="run-01"), dict(task_id="go"), dict(session_id="ses-x")):
+            with self.subTest(selector=selector):
+                self.assertEqual(build_flat_bids_filter(runs, **selector), expected)
+        for selector in (dict(run_id="99"), dict(task_id="other"), dict(session_id="z"), dict(task_id="go", run_id="02")):
+            with self.subTest(selector=selector), self.assertRaises(ValueError):
+                build_flat_bids_filter(runs, **selector)
+        self.assertEqual(build_flat_bids_filter([], task_id="go"), {"task": ["go"]})
 
     def test_build_flat_filter_prefers_explicit_run_selector_over_discovered_runs(self) -> None:
         filter_payload = build_flat_bids_filter(

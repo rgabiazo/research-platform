@@ -38,6 +38,14 @@ The direct `research-hpc` dependency supports CLI composition. It does not make
 the complete remote lifecycle supported. `research-core` also depends on
 `research-utils` for text helpers and YAML writing.
 
+## Configuration files
+
+Core reads an indented YAML subset and JSON-style documents. Define each
+key once per mapping, even when repeating the same value. Separate list
+items can reuse a key. Floating-point numbers must be finite and nonzero
+values must remain nonzero after conversion. Use decimal notation in
+indented YAML, where exponent notation is read as text.
+
 ## Source-checkout use
 
 Follow the repository [quickstart](../../docs/onboarding/quickstart.md) to build
@@ -52,6 +60,20 @@ rp config validate --project project-pilot-tabular
 ```
 
 ## Tested local tabular transaction
+
+Preprocessing and training plans require `research-analysis` and `research-ml`.
+Core hashes the same table bytes that Analysis checks for valid rows, finite
+predictors and a feasible binary split. Training plans also check the model
+settings and record the chosen `models.default.positive_label`. The exact
+labels `0` and `1` default to positive class `1`. Other pairs require an
+explicit text label. Evaluation uses the class mapping in the saved model.
+
+Set `preprocessing.objective` and `preprocessing.unit_column` in
+`config/preprocessing.yaml` before planning. The pilot uses `new_groups`
+with `level_id`. For `independent_rows` each ID must occur once. Evaluation
+uses the original training settings, including the seed and test fraction,
+and verifies row-weighted accuracy and fixed-prediction uncertainty against
+the reviewed inputs.
 
 The checked-in synthetic tabular workflow is the primary runnable `rp` example:
 
@@ -89,10 +111,142 @@ this exact output set beneath the run:
 - `outputs/features.tsv`;
 - `outputs/transaction-manifest.json`.
 
-Existing, completed, failed, changed, or malformed run identities are preserved,
-not overwritten or resumed. Generated run material remains noncanonical under
-`artifacts/`; canonical publication requires a separate workflow-specific
-policy.
+After the atomic rename, Core verifies the final directory and files again
+before recording `succeeded` and `transaction_manifest_sha256` in `status.yaml`.
+The local CLI reports the absolute final paths by logical name in `outputs`.
+Local execution requires an unchanged plan with no existing execution claim
+or scheduler attempt. Core creates its own claim and checks that it remains
+empty and belongs to the run. It rechecks the control files before launch and
+promotion, then checks both the current and staged status before replacement.
+It compares file identities, sizes and modification and change times across
+the final status sync to detect changes to verified inputs and outputs.
+These checks assume a cooperative workspace. They cannot prevent concurrent
+writes or changes after the checks finish.
+
+Local evaluation requires a successful local training transaction for the
+same project and batch. Keep the original input table and the exact bytes
+of the training batch manifest. The training status
+records the SHA-256 digest of `outputs/transaction-manifest.json`, the receipt
+for the published outputs. Preserve older runs missing this digest or runs
+with conflicting records, including any claim or scheduler attempt. Check
+for active work before training again under a new run ID.
+
+The manifest records byte sizes and TSV row counts as integers. Each local
+verification reads and hashes the files again. Within one command, Core can
+reuse only the column names and row count of a successfully parsed TSV with
+the same SHA-256 digest, byte length and parser limits. It checks the expected
+header each time and reparses JSON files on every check.
+
+JSON files and JSON arrays or objects in TSV cells reject duplicate keys,
+non-finite numbers and nonzero numbers that round to zero. Plain TSV text
+such as a numeric-looking identifier remains text.
+
+Fresh BIDS and tabular plans require a filesystem that supports hard links
+and directory sync. An existing `.<run-id>.job` beside the run directory
+reserves that ID for a prior submission attempt. New plans create scripts
+and the manifest exclusively, then write the initial status last. Wait for
+the command to succeed. A visible `status.yaml` can precede directory sync
+and final checks.
+If a local command reports uncertain completion, preserve the status,
+outputs and any temporary files it lists, even if `succeeded` is visible.
+If publication stops partway through, preserve the directory and any
+execution claim. Check local processes and scheduler jobs before using a
+fresh run ID. Never delete a claim to force a retry. Run material under
+`artifacts/` stays noncanonical. Canonical publication requires a separate
+workflow-specific policy.
+
+## Runtime plan commands
+
+Load generated BIDS plans with `load_runtime_plan`. Each workflow step
+needs a `unit_id`. Several steps may share a unit. Each unit repeats its
+steps in order with the exact arguments, environment and metadata. Its
+positive integer `step_count` must equal the number of steps in the unit.
+Units may appear in a different order from the first occurrence of their
+steps. Marker paths must match the tool and unit under
+`<output_root>/runtime-plan-markers/`. Core checks the whole plan before
+unit selection. These checks establish internal consistency only. Review
+the plan against the intended manifest and inputs before use.
+
+Managed BIDS pipeline scripts also require a registered adapter, the
+run manifest, the batch it names and an empty `outputs/` at first use
+except for required DeepPrep BOLD-only Recon inputs.
+Run SLURM plans in the projected workspace with the staged `submit.sbatch`.
+For a remote run outside the workspace, supply its exact `--plan-path`
+to `--plan-only`. Dry runs permit only `--plan-only`.
+
+The first invocation creates `runtime-review.json` beside the manifest.
+Even on a dry run, `--plan-only` can write that review, the plan, command
+preview and tool files such as designs or filters. It launches no workflow
+commands and writes no success marker.
+
+Subsequent invocations check the manifest, batch digest, plan, executable
+preview and selected unit controls. Planning and aggregation check all units.
+
+### Local BIDS completion
+
+For `rp run local` with `--execute`, wait for the CLI to finish. A successful
+run requires Snakemake to exit zero for the reviewed command and Core to
+verify the aggregate, unit receipts and minimum products through the final
+status update. These checks use simulated processes in the test suite.
+Inspect tool logs, reports and the scientific results separately.
+
+Keep the generated `status.yaml` with the local run. The runner binds the
+active state at first review, either `running` during local execution or
+`planned` for direct use of a non-dry local plan. Direct scripts do not
+publish CLI success. A missing or failed status, scheduler attempt, job ID
+or conflicting execution claim blocks local work. A `succeeded` run can
+only verify evidence or recover a missing aggregate. If interrupted or
+unsure about status persistence, preserve the run, check processes and
+logs, and use a fresh run ID after reconciliation.
+
+Use the generated work directory and paths together. Both workflow targets
+recheck the aggregate even when its file exists. Avoid rerunning Snakemake
+directly against prior work. It can remove earlier declared outputs before
+the runner can check them. If configuration parsing changes a path (for
+example at a space followed by `#`), choose an unambiguous location and
+plan a fresh run.
+
+### Managed BIDS receipts
+
+The runner creates an exclusive `*.attempt.json` before preparation and
+before each unit. It records success in the corresponding JSON marker,
+including when preparation requires no command. Independent units can
+run concurrently after preparation. Repeating a successful request
+rechecks its receipts without launching the commands again. For a partial
+run, the full runner verifies existing work before launching any units
+that have never started.
+If only the aggregate receipt is missing, `--aggregate-only` can create
+it without launching a tool. It requires matching preparation and unit
+receipts and unchanged products for the whole plan.
+
+Keep the review, attempts, markers and products together. An attempt
+without a matching success receipt may have failed or been interrupted.
+Check the processes, scheduler and logs before proceeding.
+Preserve the run and use a fresh run ID after reconciliation. Never delete
+an attempt to force a retry. Older reviews and count-only markers also
+require a fresh run ID.
+
+Each child must exit successfully and create its declared products at
+previously unused paths. The runner checks nonempty single-link regular
+files and records device, inode, size, modification time and change time.
+It also checks concrete image files. For registry references or paths
+with shell variables it can verify only the configured command and
+process result. Check the actual image separately.
+
+Use a trusted POSIX filesystem with stable directories and consistent
+metadata across workers. The runner checks marker contents. A timestamp
+change alone can still affect workflow scheduling. Changes to product
+timestamps or different file identities across nodes can cause refusal.
+Coarse timestamps can hide changes. The checks do not authenticate files,
+hash entire volumes, or establish scientific correctness. Check logs,
+reports and results independently.
+
+Core checks the full sequence of commands and explicit environment overrides
+for each call to `execute_runtime_plan_steps` before starting a process.
+Each command inherits the process environment at launch. Execution stops
+on launch failure, missing or mismatched process arguments, or any status
+other than integer zero. A success message in the log cannot override a
+later failure. Check the expected products and reports separately.
 
 ## Evidence
 
@@ -102,7 +256,9 @@ The bounded contracts are exercised by:
 - [`test_tabular_output_transaction.py`](tests/unit/test_tabular_output_transaction.py);
 - [`test_tabular_transaction_review_regressions.py`](tests/unit/test_tabular_transaction_review_regressions.py);
 - [`test_cli.py`](tests/unit/test_cli.py);
-- [`test_runtime_plan.py`](tests/unit/test_runtime_plan.py).
+- [`test_runtime_plan.py`](tests/unit/test_runtime_plan.py),
+  [`test_runtime_plan_identity.py`](tests/unit/test_runtime_plan_identity.py) and
+  [`test_runtime_runner.py`](tests/unit/test_runtime_runner.py).
 
 ## Limitations
 

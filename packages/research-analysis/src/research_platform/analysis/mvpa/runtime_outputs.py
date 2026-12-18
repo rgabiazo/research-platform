@@ -48,6 +48,9 @@ _PATTERN_PREPARED_ROW_COLUMNS = (
     "noise_usable",
     "noise_feature_count",
     "noise_voxel_index_hash",
+    "noise_status",
+    "feature_space_id",
+    "roi_definition_id",
 )
 _PATTERN_ROW_COLUMNS = _PATTERN_GROUP_OUTPUT_COLUMNS + _PATTERN_PREPARED_ROW_COLUMNS
 _PATTERN_QC_COLUMNS = (
@@ -571,6 +574,8 @@ def _flatten_prepared_pattern_rows(groups: Sequence[Any]) -> tuple[dict[str, Any
             )
             flattened_row = dict(group_values)
             for column in _PATTERN_PREPARED_ROW_COLUMNS:
+                if column in ("feature_space_id", "roi_definition_id") and row.get(column) is None:
+                    continue  # Older rows may carry these labels only in the group key.
                 flattened_row[column] = row.get(column)
             for column in sorted(row):
                 if column not in flattened_row and column != "group_key":

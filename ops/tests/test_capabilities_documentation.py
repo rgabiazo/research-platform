@@ -44,6 +44,7 @@ EXPECTED_SURFACES_BY_STATUS = {
             "project/project-pilot-tabular",
             "Tabular preview, inspection, and keyed merge",
             "Tabular split and preprocessing",
+            "Tabular cross-validation",
             "Tabular classification and evaluation",
             "Continuous-target regression",
             "BIDS traversal, anchor discovery, and deterministic toy event construction",
@@ -76,6 +77,7 @@ EXPECTED_SURFACES_BY_STATUS = {
             "DeepPrep",
             "fMRIPost-AROMA",
             "First-level FSL FEAT",
+            "Native ROI percent signal change",
             "Advanced and externally backed ROI workflows",
             "Advanced and external MVPA inputs and execution",
             "MVPA RDM, figure, table, derivative, and publication exports",
@@ -193,7 +195,7 @@ class CapabilityDocumentationContractTests(unittest.TestCase):
     def test_matrix_rows_use_allowed_statuses_and_valid_local_guides(self) -> None:
         rows = _matrix_rows()
 
-        self.assertEqual(len(rows), 37)
+        self.assertEqual(len(rows), 39)
         surfaces = [_surface_key(row["Surface"]) for row in rows]
         self.assertEqual(len(surfaces), len(set(surfaces)), "Capability surfaces must be unique")
         for row in rows:
@@ -218,6 +220,12 @@ class CapabilityDocumentationContractTests(unittest.TestCase):
                 continue
             self.assertTrue(path_text, target)
             self.assertTrue((CAPABILITIES.parent / path_text).resolve().is_file(), target)
+
+    def test_tabular_cross_validation_documents_package_scope(self) -> None:
+        row = next(row for row in _matrix_rows() if row["Surface"] == "Tabular cross-validation")
+        self.assertIn("Analysis package", row["Public example or configuration"])
+        self.assertIn("test_cross_validation.py", row["Verification evidence"])
+        self.assertIn("Prespecified settings only", row["Known alpha limitation"])
 
     def test_every_top_level_pipeline_has_exactly_one_row(self) -> None:
         surfaces = [_surface_key(row["Surface"]) for row in _matrix_rows()]

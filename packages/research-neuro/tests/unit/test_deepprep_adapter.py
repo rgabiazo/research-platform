@@ -44,6 +44,18 @@ class DeepPrepAdapterTests(unittest.TestCase):
         self.assertEqual(container["image"], "${RP_DEEPPREP_CONTAINER_IMAGE:-docker://pbfslab/deepprep:25.1.0}")
         self.assertEqual(container["image_name"], "${RP_DEEPPREP_CONTAINER_IMAGE_NAME:-deepprep_25.1.0.sif}")
 
+    def test_scope_preflight_preserves_metadata_and_rejects_unsupported_narrowing(self):
+        validate = DeepPrepAdapter().validate_batch_scope
+        row = {"subject_id": "001", "note": "keep"}
+        tool = {"options": {"bold_task_type": "study"}}
+        self.assertIn("all eligible", validate(rows=[row], selectors={"task_id": "task-study"}, tool=tool))
+        for field in ("acquisition", "direction", "echo_id", "session_id", "run_id"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                validate(rows=[row | {field: "01"}], selectors={}, tool=tool)
+        for task in ("other", "01", "True"):
+            with self.subTest(task=task), self.assertRaises(ValueError):
+                validate(rows=[row | {"task_id": task}], selectors={}, tool=tool)
+
     def test_validate_project_accepts_raw_bids_without_input_derivative(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir)

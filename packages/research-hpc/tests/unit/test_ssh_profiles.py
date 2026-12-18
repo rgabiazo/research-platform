@@ -10,7 +10,7 @@ from unittest.mock import patch
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PACKAGE_ROOT / "src"))
 
-from research_platform.hpc._yaml import expand_env_placeholders
+from research_platform.hpc._yaml import expand_env_placeholders, parse_yaml
 from research_platform.hpc.ssh import build_ssh_command, render_ssh_shell
 from research_platform.hpc.ssh_profiles import (
     build_ssh_config_template,
@@ -25,6 +25,51 @@ from research_platform.hpc.ssh_profiles import (
 
 
 class SshProfileTests(unittest.TestCase):
+    def test_load_profile_preserves_endpoint_types_after_role_overrides(self):
+        config = Path(self.enterContext(tempfile.TemporaryDirectory())) / "profiles.yaml"
+        base = "defaults:\n  host: site\n  port: 2222\nprofiles:\n  lab:\n    roles:\n      login:\n"
+        for field, value in (("host", "true"), ("host", "123"), ("user", "false"),
+                             ("ssh_config_host", "true"), ("port", "true"), ("port", "22.9"),
+                             ("port", "'+22'"), ("port", "'2_2'"), ("port", "'٢٢'"),
+                             ("port", "0"), ("port", "'65536'")):
+            config.write_text(base + f"        {field}: {value}\n")
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, field):
+                load_ssh_profile(config, "lab")
+        config.write_text(base + "        user: 'true'\n        host: '123'\n        port: ' 0022 '\n")
+        profile = load_ssh_profile(config, "lab")
+        self.assertEqual((profile.target(), profile.port), ("true@123", 22))
+        config.write_text(base + "        user: null\n        ssh_config_host: null\n")
+        profile = load_ssh_profile(config, "lab")
+        self.assertEqual((profile.target(), profile.port), ("site", 2222))
+
+    def test_yaml_rejects_duplicate_keys_only_within_one_mapping(self) -> None:
+        for document, line in (
+            ("profiles:\nprofiles: {}", 2),
+            ("profiles:\n  site:\n    host: one\n    host: one", 4),
+            ("defaults:\n  port: 22\n  port: 2222", 3),
+            ("status:\n  job_id: 123\n  job_id: 456", 3),
+            ("entries:\n  -\n    name: one\n    name: two", 4),
+        ):
+            with self.subTest(document=document):
+                with self.assertRaises(ValueError) as error:
+                    parse_yaml(document)
+                self.assertEqual(
+                    str(error.exception), f"Duplicate key at YAML line {line}. Define each key only once per mapping.",
+                )
+        self.assertEqual(parse_yaml("one:\n  host: a\ntwo:\n  host: b"), {"one": {"host": "a"}, "two": {"host": "b"}})
+
+    def test_yaml_requires_unquoted_mapping_keys_but_accepts_quoted_values(self) -> None:
+        for document, line in (
+            ('"profiles": {}', 1),
+            ("profiles:\n  'site': {}", 2),
+            ('profiles:\n  site:\n    host: one\n    "host": two', 4),
+            ("profiles:\n  site:\n    'user': a\n    user: b", 3),
+            ('host: one\n"h\\u006fst": two', 2),
+        ):
+            with self.subTest(document=document), self.assertRaisesRegex(ValueError, f"YAML line {line}.*unquoted"):
+                parse_yaml(document)
+        self.assertEqual(parse_yaml("host: 'cluster.example'\nuser: \"a\""), {"host": "cluster.example", "user": "a"})
+
     def test_load_profile_keeps_flat_profile_compatibility(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             config_path = Path(tmp_dir) / "ssh.yaml"

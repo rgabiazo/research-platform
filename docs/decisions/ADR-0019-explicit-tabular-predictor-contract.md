@@ -25,7 +25,7 @@ source of truth that is preserved through planning and execution.
    preprocessing configuration.
 3. Public planning and execution fail closed when the predictor list is
    missing, malformed, empty, duplicated, unknown, nonnumeric, equal to the
-   target, or reserved for generated workflow data. Validation occurs before a
+   target or declared unit column, or reserved for generated workflow data. Validation occurs before a
    run tree or scientific output is created.
 4. Predictor order is part of the scientific contract. The same order is
    passed to preprocessing and training. Preparation and model records retain
@@ -35,9 +35,10 @@ source of truth that is preserved through planning and execution.
 5. Split creation does not select predictors. Preparation application consumes
    the fitted preparation plan, and evaluation consumes the trained model and
    source-run predictor contract.
-6. The low-level analysis CLI retains numeric inference only when an explicit
-   list is omitted, preserving backward compatibility for direct callers. An
-   explicit list is validated strictly.
+6. The Analysis CLI requires explicit predictors for preparation fitting
+   and training on raw inputs. Prepared training can use the matching plan's
+   ordered predictors. The standalone Python helper
+   `infer_numeric_feature_columns` supports exploratory discovery.
 7. The public `rp` interface does not add a predictor-selector flag. Scientific
    predictor selection remains reviewable YAML rather than an invocation-time
    override.
@@ -50,5 +51,5 @@ source of truth that is preserved through planning and execution.
   audited from run artifacts.
 - Contributors must review `config/models.yaml` when the feature-table schema
   or scientific model changes.
-- Direct low-level callers that rely on omitted-list inference remain
-  supported, but that mode is not the public bring-your-own-data contract.
+- Review discovery results before supplying predictors to a fit. Split
+  creation records the independent unit column and the prediction objective.

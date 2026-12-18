@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
@@ -35,11 +36,35 @@ class DumpYamlTests(unittest.TestCase):
             "none: null\nyes: true\nno: false\nint: 3\nfloat: 1.5\n",
         )
 
+    def test_finite_floats_keep_their_type_and_exact_value_in_both_readers(self) -> None:
+        values = [
+            0.0, -0.0, 1.0, 0.00001, -1e-15, 1e20, 1.2345678901234567e30,
+            sys.float_info.max, -sys.float_info.min, 5e-324,
+        ]
+        text = dump_yaml({"values": values})
+        for reader in (core_config, hpc_yaml):
+            with self.subTest(reader=reader.__name__):
+                loaded = reader.parse_yaml(text)["values"]
+                self.assertTrue(all(type(value) is float for value in loaded))
+                self.assertEqual([value.hex() for value in loaded], [value.hex() for value in values])
+
+    def test_exponent_text_and_nonfinite_values_keep_their_existing_spelling(self) -> None:
+        self.assertEqual(
+            dump_yaml(["1e-05", "0.00001", float("inf"), float("-inf"), float("nan")]),
+            '- 1e-05\n- "0.00001"\n- inf\n- -inf\n- nan\n',
+        )
+
     def test_empty_containers(self) -> None:
         self.assertEqual(dump_yaml({}), "{}\n")
         self.assertEqual(dump_yaml([]), "[]\n")
         self.assertEqual(dump_yaml({"m": {}, "l": []}), "m: {}\nl: []\n")
         self.assertEqual(dump_yaml([{}, []]), "- {}\n- []\n")
+
+    def test_empty_mapping_and_brace_text_stay_distinct(self) -> None:
+        document = {"name": "{}", "settings": {}, "items": ["{}", {}]}
+        for reader in (core_config, hpc_yaml):
+            with self.subTest(reader=reader.__name__):
+                self.assertEqual(reader.parse_yaml(dump_yaml(document)), document)
 
 
 class WriteYamlTests(unittest.TestCase):

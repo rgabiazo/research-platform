@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import csv
+import hashlib
 import io
 import json
 import os
@@ -22,7 +24,7 @@ sys.path.insert(0, str(HPC_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(NEURO_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(ANALYSIS_PACKAGE_ROOT / "src"))
 
-from research_platform.core.cli import _build_parser, main
+from research_platform.core.cli import _build_parser, _load_analysis_mvpa_document_with_digest, main
 from research_platform.core.config import load_yaml, write_yaml
 
 
@@ -797,8 +799,8 @@ class MvpaCliTests(unittest.TestCase):
                     "normalization_method": "identity",
                     "n": 1,
                     "mean_distance": 0.25,
-                    "std_distance": 0.0,
-                    "sem_distance": 0.0,
+                    "std_distance": None,
+                    "sem_distance": None,
                     "min_distance": 0.25,
                     "max_distance": 0.25,
                 }
@@ -842,6 +844,43 @@ class MvpaCliTests(unittest.TestCase):
             )
 
         return plan_mvpa_runtime_transaction, execute_transaction, runtime_output_specs
+
+    def test_mvpa_rejects_ambiguous_documents_before_show_validate_or_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=True):
+            root = Path(directory)
+            project = root / "project" / "sample"
+            write_yaml(root / "WORKSPACE.yaml", {})
+            write_yaml(project / "project.yaml", {"name": "sample"})
+            path = project / "config" / "analysis" / "mvpa" / "memory_mvpa.yaml"
+            document = self._mvpa_document()
+            write_yaml(path, document)
+            yaml_text = path.read_text(encoding="utf-8")
+            json_text = json.dumps(document)
+            for text, reason in (
+                (yaml_text.replace("engine:", "engine: hidden-value\n    engine:"), "Duplicate"),
+                (json_text.replace('"id": "faces"', r'"id": "hidden-value", "\u0069d": "faces"'), "Duplicate"),
+                (json_text.replace('"unit": "run"', '"unit": "run", "hidden-value": 1e-500'), "number"),
+            ):
+                path.write_text(text, encoding="utf-8")
+                for command in ("show", "validate", "plan"):
+                    with self.subTest(command=command, reason=reason), redirect_stdout(io.StringIO()) as output:
+                        message = self._run_cli_exit(
+                            ["analysis", "mvpa", command, "memory_mvpa", "--project", "sample"],
+                            workspace_root=root,
+                        )
+                        self.assertIn(reason, json.loads(message)["error"])
+                        self.assertNotIn("hidden-value", message)
+                        self.assertNotIn(directory, message)
+                        self.assertEqual(output.getvalue(), "")
+
+    def test_mvpa_digest_uses_exact_bytes_without_environment_expansion(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"LABEL": "changed"}, clear=True):
+            path = Path(directory) / "example.yaml"
+            for raw in (b"mvpa_set:\r\n  name: ${LABEL}\r\n", b'{"mvpa_set":{"name":"${LABEL}"}}\n'):
+                path.write_bytes(raw)
+                document, digest = _load_analysis_mvpa_document_with_digest(path, config_label="MVPA set")
+                self.assertEqual(document["mvpa_set"]["name"], "${LABEL}")
+                self.assertEqual(digest, hashlib.sha256(raw).hexdigest())
 
     def test_mvpa_lifecycle_commands_list_show_validate_doctor_and_plan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -1242,8 +1281,11 @@ class MvpaCliTests(unittest.TestCase):
             "contrast_id",
             "crossnobis",
             "feature_count",
+            "cv_unit",
             "cv_unit_count",
             "observation_count",
+            "condition_id_a",
+            "condition_id_b",
         ])
         self.assertEqual(payload["row_counts"]["table_a"], 2)
         self.assertFalse(any("reports/baseline_crossnobis" in path for path in after))
@@ -1919,6 +1961,9 @@ class MvpaCliTests(unittest.TestCase):
             runtime_files = sorted(path.relative_to(runtime_root).as_posix() for path in runtime_root.rglob("*") if path.is_file())
             after_files = set(self._workspace_file_snapshot(workspace_root))
             added_files = sorted(after_files - before_files)
+            summary_qc_path = runtime_root / "analysis/prepared-summaries/qc.tsv"
+            with summary_qc_path.open(encoding="utf-8", newline="") as stream:
+                summary_qc = list(csv.DictReader(stream, delimiter="\t"))
 
         payload = json.loads(output)
         self.assertEqual(code, 0)
@@ -1968,7 +2013,8 @@ class MvpaCliTests(unittest.TestCase):
         self.assertEqual(payload["distances"]["distance_row_count"], 1)
         self.assertEqual(payload["distances"]["usable_distance_rows"], 1)
         self.assertEqual(payload["summaries"]["summary_row_count"], 1)
-        self.assertEqual(payload["summaries"]["qc_row_count"], 0)
+        self.assertEqual(payload["summaries"]["qc_row_count"], 1)
+        self.assertEqual([(row["status"], row["code"]) for row in summary_qc], [("ok", "distance")])
         self.assertEqual(payload["manifest"]["status"], "succeeded")
         self.assertEqual(payload["manifest"]["representation_kind"], "prepared_features")
         self.assertEqual(payload["manifest"]["errors"], [])
@@ -2891,8 +2937,8 @@ class MvpaCliTests(unittest.TestCase):
                             "normalization_method": "identity",
                             "n": 1,
                             "mean_distance": 1.0,
-                            "std_distance": 0.0,
-                            "sem_distance": 0.0,
+                            "std_distance": None,
+                            "sem_distance": None,
                             "min_distance": 1.0,
                             "max_distance": 1.0,
                         }}],

@@ -6,12 +6,14 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 from typing import Any
 import json
+import math
 import os
 import re
 
 from research_platform.utils.text import optional_text as _optional_text
 from research_platform.utils.yaml_writer import dump_yaml, write_yaml
 
+from . import bids_batches
 from .paths import dataset_path, pipeline_path, project_path, resolve_path, workspace_paths
 from .tool_adapters import (
     load_bids_analysis_tool_adapter,
@@ -80,6 +82,10 @@ _HPC_TARGET_SLURM_DIRECTIVE_FIELDS = (
 )
 _PLACEHOLDER_PATTERN = re.compile(r"(<[^>\s]+>|\$\{[A-Za-z_][A-Za-z0-9_]*[^}]*\})")
 _TABULAR_RESERVED_FEATURE_COLUMNS = frozenset({"split_set"})
+
+
+class ConfigurationParseError(ValueError):
+    """A configuration error that can be reported without exposing source text."""
 
 
 class WorkspaceRootNotFoundError(FileNotFoundError):
@@ -423,7 +429,7 @@ def apply_hpc_target_defaults_to_compute_document(
     if target_default is None or not isinstance(compute_document, dict):
         return compute_document
     compute_config = compute_document.get("compute")
-    if compute_config is not None and not isinstance(compute_config, dict):
+    if not _can_merge_compute_runtime_defaults(compute_config):
         return compute_document
 
     merged_document = dict(compute_document)
@@ -466,10 +472,37 @@ def load_yaml(path: str | Path, *, resolve_env: bool = True) -> Any:
     return parse_yaml(file_path.read_text(encoding="utf-8"), resolve_env=resolve_env)
 
 
+def _unique_json_mapping(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    mapping = {}
+    for index, (key, value) in enumerate(pairs, start=1):
+        if key in mapping:
+            raise ConfigurationParseError(
+                f"Duplicate key at entry {index} of a JSON object. Define each key only once per object."
+            )
+        mapping[key] = value
+    return mapping
+
+
+def _configuration_float(token: str) -> float:
+    number = float(token)
+    if not math.isfinite(number):
+        raise ConfigurationParseError("Configuration number is outside the finite floating-point range.")
+    if number == 0.0:
+        mantissa = token.lower().partition("e")[0]
+        if any(char.isdecimal() and int(char) != 0 for char in mantissa):
+            raise ConfigurationParseError("Configuration number is too small to represent without rounding to zero.")
+    return number
+
+
 def parse_yaml(text: str, *, resolve_env: bool = True) -> Any:
     stripped = text.strip()
     if stripped.startswith(("{", "[")):
-        value = json.loads(stripped)
+        value = json.loads(
+            stripped,
+            object_pairs_hook=_unique_json_mapping,
+            parse_float=_configuration_float,
+            parse_constant=_configuration_float,
+        )
         return _resolve_env_in_data(value) if resolve_env else value
     lines = text.splitlines()
     value, index = _parse_block(lines, 0, 0, resolve_env=resolve_env)
@@ -576,6 +609,11 @@ def _load_named_config_dir(path: str | Path, *, child_key: str) -> dict[str, Any
     loaded: dict[str, Any] = {}
     for file_path in sorted(directory.glob("*.yaml")):
         document = load_yaml(file_path)
+        if child_key == "model":
+            # Keep every file until analysis validates its name, even when another file claims it.
+            model = document.get("model") if isinstance(document, dict) else None
+            loaded[file_path.stem] = model if isinstance(model, dict) else {}
+            continue
         if not isinstance(document, dict):
             raise ValueError(f"{file_path} must contain a mapping.")
         payload = document.get(child_key, document)
@@ -965,6 +1003,23 @@ def resolve_project_hpc_data_root_declarations(
     return resolved, errors
 
 
+def _check_analysis_root_fields(analysis: dict[str, Any]) -> None:
+    for section in ("external_input_roots", "inputs"):
+        entries = analysis.get(section)
+        if not isinstance(entries, dict):
+            continue
+        for name, entry in entries.items():
+            if section == "external_input_roots":
+                _analysis_name(name, "external_input_roots root name")
+            if not isinstance(entry, dict):
+                continue
+            remote = entry.get("remote_root")
+            if remote is not None and (not isinstance(remote, str) or remote != remote.strip()):
+                raise ConfigurationParseError(
+                    f"analysis.{section}.{name}.remote_root must be a string without outer whitespace or null."
+                )
+
+
 def resolve_analysis_external_input_root_declarations(
     analysis_config: dict[str, Any],
     *,
@@ -972,6 +1027,10 @@ def resolve_analysis_external_input_root_declarations(
     project_root: str | Path,
     require_remote_root: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
+    try:
+        _check_analysis_root_fields(analysis_config)
+    except ConfigurationParseError as exc:
+        return [], [str(exc)]
     external_roots = analysis_config.get("external_input_roots")
     if external_roots is None:
         return [], []
@@ -981,17 +1040,13 @@ def resolve_analysis_external_input_root_declarations(
     resolved: list[dict[str, Any]] = []
     errors: list[str] = []
     for name, declaration in external_roots.items():
-        normalized_name = _optional_text(name)
         label = f"config/analysis.yaml analysis.external_input_roots.{name}"
-        if normalized_name is None:
-            errors.append(f"{label} must use a non-empty root name.")
-            continue
         if not isinstance(declaration, dict):
             errors.append(f"{label} must contain a mapping.")
             continue
 
-        local_root_value = _optional_text(declaration.get("local_root"))
-        if local_root_value is None:
+        local_root_value = declaration.get("local_root")
+        if not isinstance(local_root_value, str) or not local_root_value or local_root_value != local_root_value.strip():
             errors.append(f"{label} must define local_root.")
             continue
 
@@ -1017,16 +1072,223 @@ def resolve_analysis_external_input_root_declarations(
 
         resolved.append(
             build_data_root_spec(
-                _optional_text(declaration.get("label")) or _analysis_root_label(normalized_name),
+                _optional_text(declaration.get("label")) or _analysis_root_label(name),
                 local_root,
                 remote_root=remote_root,
                 sync_enabled=sync_enabled,
                 preserve_nested_sync_target=remote_root is not None,
-                name=normalized_name,
+                name=name,
                 source="analysis.external_input_roots",
             )
         )
     return resolved, errors
+
+
+def analysis_inline_root_declarations(inputs: dict[str, Any], workspace_root: Path) -> list[dict[str, Any]]:
+    """Include inline destinations in the same conflict checks as named roots."""
+    return [
+        build_data_root_spec(name, workspace_root / config["root"], remote_root=config["remote_root"])
+        for name, config in inputs.items()
+        if isinstance(config, dict) and isinstance(config.get("root"), str)
+        and config["root"] and config.get("remote_root")
+    ]
+
+
+def analysis_inputs_with_root_refs(analysis: dict[str, Any]) -> dict[str, Any]:
+    """Make legacy same-name input bindings explicit before editing or validating them."""
+    inputs = dict(analysis["inputs"])
+    roots = analysis.get("external_input_roots")
+    if isinstance(roots, dict):
+        for name, config in inputs.items():
+            if name in roots and isinstance(config, dict) and "root" not in config and "root_ref" not in config:
+                inputs[name] = {**config, "root_ref": name}
+    return inputs
+
+
+def validate_analysis_stage(adapter: Any, analysis: dict[str, Any], stage: dict[str, Any]) -> None:
+    """Check the active inputs with the adapter before authoring or planning."""
+    validate = getattr(adapter, "validate_analysis_stage", None)
+    if not callable(validate):
+        return
+    _check_analysis_root_fields(analysis)
+    inputs = analysis_inputs_with_root_refs(analysis)
+    roots = analysis.get("external_input_roots", {})
+    for name, config in inputs.items():
+        if not isinstance(config, dict) or "root_ref" not in config:
+            continue
+        ref = config["root_ref"]
+        if not isinstance(ref, str) or not ref or ref != ref.strip() or not isinstance(roots, dict):
+            raise ValueError(f"Check analysis.inputs.{name}.root_ref and analysis.external_input_roots.")
+        declaration = roots.get(ref)
+        if not isinstance(declaration, dict) or not declaration.get("local_root"):
+            raise ValueError(f"Define analysis.external_input_roots.{ref}.local_root for analysis.inputs.{name}.root_ref.")
+        if "root" in config or "remote_root" in config:
+            raise ValueError(f"Use only analysis.inputs.{name}.root_ref. Remove inline root and remote_root.")
+        # Check absolute input patterns against the selected local root, without modifying the saved reference.
+        inputs[name] = {**config, "root": declaration["local_root"]}
+        del inputs[name]["root_ref"]
+    validate(stage=stage, inputs=inputs)
+
+
+def _analysis_name(value: object, field: str) -> str:
+    if not isinstance(value, str) or not value or value != value.strip() or not value.isprintable():
+        raise ConfigurationParseError(
+            f"Set analysis.{field} in config/analysis.yaml to a nonempty name without outer whitespace."
+        )
+    return value
+
+
+def analysis_default_stage(analysis: dict[str, Any]) -> str:
+    defaults = analysis.get("defaults")
+    if not isinstance(defaults, dict):
+        raise ConfigurationParseError("Set analysis.defaults in config/analysis.yaml.")
+    return _analysis_name(defaults.get("stage"), "defaults.stage")
+
+
+def _analysis_defaults(analysis: dict[str, Any]) -> tuple[str, str, str]:
+    stage = analysis_default_stage(analysis)
+    defaults = analysis["defaults"]
+    tool = _analysis_name(defaults.get("tool"), "defaults.tool")
+    model = _analysis_name(defaults.get("model_ref"), "defaults.model_ref")
+    return stage, tool, model
+
+
+def _validate_bids_runtime_profile(
+    compute: dict[str, Any], name: object, adapter: Any, *, explicit: bool = True,
+) -> None:
+    if not isinstance(name, str) or not name or name != name.strip() or not name.isprintable():
+        raise ConfigurationParseError("Set runtime_profile to a nonempty name without outer whitespace.")
+    profiles = compute.get("tool_profiles", {})
+    if not isinstance(profiles, dict):
+        raise ConfigurationParseError("Set compute.tool_profiles to a mapping in config/compute.yaml.")
+    profile = profiles.get(name, None if explicit and "tool_profiles" in compute else {})
+    if not isinstance(profile, dict):
+        raise ConfigurationParseError(f"Define compute.tool_profiles.{name} as a mapping in config/compute.yaml.")
+    if adapter is None:
+        return  # Only the selected tool needs its mode settings validated.
+    validate = getattr(adapter, "validate_runtime_profile", None)
+    for mode in ("local", "slurm"):
+        if mode not in profile:
+            continue
+        block = profile[mode]
+        label = f"compute.tool_profiles.{name}.{mode}"
+        if not isinstance(block, dict):
+            raise ConfigurationParseError(f"Set {label} to a mapping.")
+        environment = block.get("environment", {})
+        if not isinstance(environment, dict):
+            raise ConfigurationParseError(f"Set {label}.environment to a mapping.")
+        if any(not isinstance(key, str) or not _ENVIRONMENT_NAME_PATTERN.fullmatch(key) for key in environment):
+            raise ConfigurationParseError(f"Use distinct variable names without whitespace in {label}.environment.")
+        if mode == "slurm":
+            for key in ("modules", "pre_activate_commands", "prepare_directories"):
+                values = block.get(key, [])
+                if isinstance(values, str) and key != "prepare_directories":
+                    values = [values]
+                if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
+                    raise ConfigurationParseError(f"Set {label}.{key} to a list of nonempty strings.")
+        if callable(validate):
+            try:
+                validate(block, mode=mode)
+            except ValueError as exc:
+                raise ConfigurationParseError(f"Check {label}. {exc}") from exc
+
+
+def _analysis_profile(tool: str, entry: dict[str, Any], compute: dict[str, Any], adapter: Any = None) -> str:
+    name = _analysis_name(entry.get("runtime_profile"), f"tools.{tool}.runtime_profile")
+    _validate_bids_runtime_profile(compute, name, adapter)
+    return name
+
+
+def _analysis_adapter(tool: str, entry: dict[str, Any]) -> Any:
+    try:
+        return load_bids_analysis_tool_adapter(entry, tool_name=tool)
+    except (ImportError, TypeError, ValueError) as exc:
+        raise ConfigurationParseError(f"Check analysis.tools.{tool}.adapter. {exc}") from exc
+
+
+def resolve_analysis_tool(
+    analysis: dict[str, Any], requested_tool: str | None = None,
+) -> tuple[str, dict[str, Any], Any]:
+    """Resolve only the chosen tool so model authoring can override an invalid default."""
+    if requested_tool is None:
+        defaults = analysis.get("defaults")
+        requested_tool = defaults.get("tool") if isinstance(defaults, dict) else None
+    if requested_tool is None:
+        raise ConfigurationParseError("Provide --tool or configure analysis.defaults.tool.")
+    tool = _analysis_name(requested_tool, "defaults.tool")
+    tools = analysis.get("tools")
+    entry = tools.get(tool) if isinstance(tools, dict) else None
+    if not isinstance(entry, dict):
+        raise ConfigurationParseError(f"Unknown analysis tool {tool!r}. Check analysis.tools in config/analysis.yaml.")
+    return tool, entry, _analysis_adapter(tool, entry)
+
+
+def _selected_analysis_model(models: dict[str, Any], model: str, adapter: Any) -> dict[str, Any]:
+    for stem, payload in models.items():
+        name = payload.get("name") if isinstance(payload, dict) else None
+        if not isinstance(name, str) or not name or name != name.strip() or name != stem:
+            raise ConfigurationParseError(
+                f"config/analysis/models/{stem}.yaml must define model.name matching {stem!r} exactly."
+            )
+    if model not in models:
+        raise ConfigurationParseError(f"Unknown analysis model_ref {model!r}. Check config/analysis/models.")
+    validate_model = getattr(adapter, "validate_model_document", None)
+    if callable(validate_model):
+        errors = validate_model(model_name=model, document={"model": models[model]})
+        if errors:
+            raise ConfigurationParseError(f"Invalid analysis model {model!r}: " + " ".join(errors))
+    return models[model]
+
+
+def resolve_analysis_setup(
+    analysis: dict[str, Any], models: dict[str, Any], *, compute: dict[str, Any] | None = None,
+    stage_name: str | None = None, model_ref: str | None = None,
+) -> dict[str, Any]:
+    """Resolve the selected adapter and model. Input verification needs no compute profile."""
+    stage, tool, model = _analysis_defaults(analysis)
+    tools = analysis.get("tools")
+    if not isinstance(tools, dict) or not isinstance(tools.get(tool), dict):
+        raise ConfigurationParseError("Select an existing analysis.defaults.tool from analysis.tools.")
+    if not isinstance(models.get(model), dict):
+        raise ConfigurationParseError("Select an existing analysis.defaults.model_ref in config/analysis.yaml.")
+    if stage_name is not None:
+        stage = _analysis_name(stage_name, "defaults.stage")
+    if stage != "first_level":
+        raise ConfigurationParseError("Select analysis stage first_level for BIDS analysis.")
+    stages = analysis.get("stages")
+    settings = stages.get(stage) if isinstance(stages, dict) else None
+    if not isinstance(settings, dict):
+        raise ConfigurationParseError(f"Define analysis.stages.{stage} as a mapping in config/analysis.yaml.")
+    if not isinstance(settings.get("validation", {}), dict):
+        raise ConfigurationParseError(f"Define analysis.stages.{stage}.validation as a mapping in config/analysis.yaml.")
+    if settings.get("tool") is not None:
+        tool = _analysis_name(settings["tool"], f"stages.{stage}.tool")
+    if model_ref is None:
+        model_ref = settings.get("model_ref")
+    if model_ref is not None:
+        model = _analysis_name(model_ref, f"stages.{stage}.model_ref")
+    inputs = analysis.get("inputs")
+    if not isinstance(inputs, dict) or not inputs:
+        raise ConfigurationParseError("Define analysis.inputs in config/analysis.yaml.")
+    for key, config in inputs.items():
+        if not isinstance(config, dict):
+            raise ConfigurationParseError(f"Define analysis.inputs.{key} as a mapping in config/analysis.yaml.")
+    tool, entry, adapter = resolve_analysis_tool(analysis, tool)
+    try:
+        validate_analysis_stage(adapter, analysis, settings)
+    except ValueError as exc:
+        raise ConfigurationParseError(f"Invalid analysis.stages.{stage} in config/analysis.yaml. {exc}") from exc
+    return {
+        "analysis_inputs": inputs,
+        "analysis_stage_name": stage,
+        "analysis_stage": settings,
+        "analysis_tool_name": tool,
+        "analysis_tool": entry,
+        "analysis_model_ref": model,
+        "analysis_model": _selected_analysis_model(models, model, adapter),
+        "tool_adapter": adapter,
+        "runtime_profile_name": _analysis_profile(tool, entry, compute, adapter) if compute is not None else None,
+    }
 
 
 def validate_project_bundle(
@@ -1034,6 +1296,7 @@ def validate_project_bundle(
     *,
     root: str | Path | None = None,
     require_default_batch: bool = True,
+    check_analysis_selection: bool = True,
 ) -> list[str]:
     resolved_root = _resolve_workspace_root(root)
     workspace = bundle["workspace"]
@@ -1089,10 +1352,13 @@ def validate_project_bundle(
         if preprocessing and preprocessing.get("tool_adapter") is not None:
             try:
                 preprocessing_adapter = load_bids_tool_adapter(preprocessing)
+                bids_requires_input_derivative = preprocessing_adapter.requires_input_derivative()
+                _validate_bids_runtime_profile(
+                    compute, preprocessing.get("runtime_profile", preprocessing.get("tool")),
+                    preprocessing_adapter, explicit="runtime_profile" in preprocessing,
+                )
             except ValueError as exc:
                 errors.append(str(exc))
-            else:
-                bids_requires_input_derivative = preprocessing_adapter.requires_input_derivative()
         if analysis:
             bids_requires_input_derivative = True
         if bids_requires_input_derivative:
@@ -1134,7 +1400,10 @@ def validate_project_bundle(
                             )
                         )
         if analysis:
-            analysis_defaults = _expect_mapping(analysis.get("defaults"), "config/analysis.yaml analysis.defaults", errors)
+            try:
+                stage_name, tool_name, model_ref = _analysis_defaults(analysis)
+            except ConfigurationParseError as exc:
+                return [*errors, str(exc)]
             analysis_tools = _expect_mapping(analysis.get("tools"), "config/analysis.yaml analysis.tools", errors)
             analysis_inputs = _expect_mapping(analysis.get("inputs"), "config/analysis.yaml analysis.inputs", errors)
             analysis_stages = _expect_mapping(analysis.get("stages"), "config/analysis.yaml analysis.stages", errors)
@@ -1150,34 +1419,30 @@ def validate_project_bundle(
                 for root_spec in analysis_external_roots
                 if _optional_text(root_spec.get("name")) is not None
             }
-            tool_profiles = compute.get("tool_profiles")
-            if tool_profiles is not None and not isinstance(tool_profiles, dict):
-                errors.append("config/compute.yaml compute.tool_profiles must contain a mapping when declared.")
-            stage_name = _optional_text(analysis_defaults.get("stage"))
-            tool_name = _optional_text(analysis_defaults.get("tool"))
-            model_ref = _optional_text(analysis_defaults.get("model_ref"))
+            analysis_external_roots.extend(analysis_inline_root_declarations(analysis_inputs, resolved_root))
+            # Operational callers resolve the effective selection with their own CLI overrides.
+            if check_analysis_selection:
+                try:
+                    selected = resolve_analysis_setup(analysis, analysis_models, compute=compute)
+                    bids_batches.analysis_selection({}, selected["analysis_stage"], dataset)
+                except (ConfigurationParseError, bids_batches.BatchError) as exc:
+                    errors.append(str(exc))
             if analysis.get("pipeline") is None:
                 errors.append("config/analysis.yaml must define analysis.pipeline.")
             if analysis.get("local_profile") is None:
                 errors.append("config/analysis.yaml must define analysis.local_profile.")
             if analysis.get("slurm_profile") is None:
                 errors.append("config/analysis.yaml must define analysis.slurm_profile.")
-            if stage_name is None:
-                errors.append("config/analysis.yaml must define analysis.defaults.stage.")
-            if tool_name is None:
-                errors.append("config/analysis.yaml must define analysis.defaults.tool.")
-            if model_ref is None:
-                errors.append("config/analysis.yaml must define analysis.defaults.model_ref.")
             if not analysis_models:
                 errors.append("config/analysis/models must define at least one reusable model spec.")
-            if model_ref is not None and model_ref not in analysis_models:
+            if not isinstance(analysis_models.get(model_ref), dict):
                 errors.append(f"analysis.defaults.model_ref {model_ref!r} was not found under config/analysis/models/*.yaml.")
-            stage_config = analysis_stages.get(stage_name) if stage_name is not None else None
-            if stage_name is not None and not isinstance(stage_config, dict):
+            stage_config = analysis_stages.get(stage_name)
+            if not isinstance(stage_config, dict):
                 errors.append(f"config/analysis.yaml analysis.stages.{stage_name} must contain a mapping.")
                 stage_config = None
-            tool_entry = analysis_tools.get(tool_name) if tool_name is not None else None
-            if tool_name is not None and not isinstance(tool_entry, dict):
+            tool_entry = analysis_tools.get(tool_name)
+            if not isinstance(tool_entry, dict):
                 errors.append(f"config/analysis.yaml analysis.tools.{tool_name} must contain a mapping.")
                 tool_entry = None
             bold_config = analysis_inputs.get("bold")
@@ -1204,7 +1469,7 @@ def validate_project_bundle(
                         errors.append(
                             f"config/analysis.yaml analysis.inputs.evs.root_ref {ev_root_ref!r} was not found under analysis.external_input_roots."
                         )
-                elif _optional_text(evs_config.get("root")) is None:
+                elif _optional_text(evs_config.get("root")) is None and "evs" not in analysis_external_root_names:
                     errors.append("config/analysis.yaml analysis.inputs.evs must define either root_ref or root.")
                 try:
                     ev_patterns = _normalize_string_list(
@@ -1231,13 +1496,10 @@ def validate_project_bundle(
             if tool_entry is not None:
                 if tool_entry.get("adapter") is None:
                     errors.append(f"config/analysis.yaml analysis.tools.{tool_name}.adapter must be defined.")
-                runtime_profile_name = _optional_text(tool_entry.get("runtime_profile"))
-                if runtime_profile_name is None:
-                    errors.append(f"config/analysis.yaml analysis.tools.{tool_name}.runtime_profile must be defined.")
-                elif isinstance(tool_profiles, dict) and runtime_profile_name not in tool_profiles:
-                    errors.append(
-                        f"config/compute.yaml compute.tool_profiles must define {runtime_profile_name!r} for analysis.tools.{tool_name}."
-                    )
+                try:
+                    _analysis_profile(tool_name, tool_entry, compute)
+                except ConfigurationParseError as exc:
+                    errors.append(str(exc))
             if require_default_batch and isinstance(stage_config, dict) and stage_config.get("default_batch"):
                 analysis_batch_path = project_root_path / "manifests" / "batches" / f"{stage_config['default_batch']}.tsv"
                 required_paths["analysis default batch manifest"] = analysis_batch_path
@@ -1253,7 +1515,7 @@ def validate_project_bundle(
                 if analysis_pipeline_defaults_path.exists():
                     pipeline_defaults = load_yaml(analysis_pipeline_defaults_path)
                     try:
-                        adapter = load_bids_analysis_tool_adapter(tool_entry)
+                        adapter = _analysis_adapter(tool_name, tool_entry)
                     except ValueError as exc:
                         errors.append(str(exc))
                     else:
@@ -1265,6 +1527,13 @@ def validate_project_bundle(
                             )
                         )
     elif slice_name == "tabular":
+        allowed_preprocessing = {
+            "slice", "default_batch", "local_profile", "slurm_profile", "publish_back",
+            "split_seed", "test_fraction", "objective", "unit_column",
+        }
+        unused = [str(key) for key in preprocessing if key not in allowed_preprocessing]
+        if unused:
+            errors.append(f"Remove unsupported tabular settings {', '.join(unused)} from config/preprocessing.yaml.")
         canonical_dataset = dataset.get("canonical_dataset")
         canonical_features_root = dataset.get("canonical_features_root")
         if canonical_dataset is None:
@@ -1273,7 +1542,14 @@ def validate_project_bundle(
             errors.append("config/dataset.yaml must define dataset.canonical_features_root for the tabular slice.")
         default_model = _expect_mapping(models.get("default"), "config/models.yaml models.default", errors)
         if default_model.get("kind") != "logistic_regression":
-            errors.append("This slice supports only models.default.kind=logistic_regression.")
+            errors.append("Tabular training requires models.default.kind=logistic_regression.")
+        allowed = ("kind", "feature_columns", "learning_rate", "iterations", "positive_label")
+        unused = [str(key) for key in default_model if key not in allowed]
+        if unused:
+            errors.append(
+                f"Remove unsupported settings {', '.join(unused)} from config/models.yaml models.default. "
+                f"Tabular training accepts only {', '.join(allowed)}."
+            )
         try:
             validate_tabular_feature_columns(default_model.get("feature_columns"))
         except ValueError as exc:
@@ -1298,17 +1574,12 @@ def validate_project_bundle(
                 remote_root=resolve_bids_remote_dataset_root(bundle),
             )
         )
-        if bids_requires_input_derivative:
-            merge_derivative_root = required_paths.get("input derivative root")
-            if merge_derivative_root is None and dataset.get("input_derivative") is not None:
-                merge_derivative_root = resolve_bids_input_derivative_root(bundle, root=resolved_root)
+        if "input derivative root" in required_paths:
             merge_validation_roots.append(
                 build_data_root_spec(
                     "input-derivative-root",
-                    merge_derivative_root,
-                    remote_root=resolve_bids_remote_input_derivative_root(bundle)
-                    if dataset.get("input_derivative") is not None
-                    else None,
+                    required_paths["input derivative root"],
+                    remote_root=resolve_bids_remote_input_derivative_root(bundle),
                 )
             )
     elif slice_name == "tabular":
@@ -1497,6 +1768,10 @@ def _parse_mapping(lines: list[str], index: int, indent: int, *, resolve_env: bo
 
         key, raw_value = stripped.split(":", 1)
         key = key.strip()
+        if key in mapping:
+            raise ConfigurationParseError(
+                f"Duplicate key at YAML line {index + 1}. Define each key only once per mapping."
+            )
         raw_value = raw_value.strip()
         index += 1
         if raw_value:
@@ -1566,7 +1841,7 @@ def _parse_scalar(value: str, *, resolve_env: bool) -> Any:
     if re.fullmatch(r"-?\d+", value):
         return int(value)
     if re.fullmatch(r"-?\d+\.\d+", value):
-        return float(value)
+        return _configuration_float(value)
 
     return _resolve_env(value) if resolve_env else value
 
@@ -1587,6 +1862,19 @@ def _resolve_env_in_data(value: Any) -> Any:
         return [_resolve_env_in_data(item) for item in value]
     if isinstance(value, dict):
         return {str(key): _resolve_env_in_data(item) for key, item in value.items()}
+    return value
+
+
+def resolve_model_templates(value: Any) -> Any:
+    """Check placeholder syntax in authored models before using the normal environment resolver."""
+    if isinstance(value, dict):
+        return {key: resolve_model_templates(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [resolve_model_templates(item) for item in value]
+    if isinstance(value, str) and "${" in value:
+        if "${" in _ENV_PATTERN.sub("", value) or any("${" in (m[3] or "") for m in _ENV_PATTERN.finditer(value)):
+            raise ConfigurationParseError("Invalid model placeholder. Use ${NAME} or ${NAME:-default}.")
+        return _resolve_env(value)
     return value
 
 
@@ -1780,10 +2068,9 @@ def _normalize_raw_string_mapping(value: Any, *, label: str) -> dict[str, str]:
         raise ValueError(f"WORKSPACE.yaml {label} must contain a mapping of strings when declared.")
 
     normalized: dict[str, str] = {}
-    for raw_name, raw_value in value.items():
-        name = str(raw_name).strip()
-        if not _ENVIRONMENT_NAME_PATTERN.fullmatch(name):
-            raise ValueError(f"WORKSPACE.yaml {label} contains an invalid environment variable name: {raw_name}")
+    for name, raw_value in value.items():
+        if not isinstance(name, str) or not _ENVIRONMENT_NAME_PATTERN.fullmatch(name):
+            raise ValueError(f"WORKSPACE.yaml {label} contains an invalid environment variable name: {name!r}")
         if not isinstance(raw_value, str):
             raise ValueError(f"WORKSPACE.yaml {label}.{name} must contain a non-empty string.")
         normalized_value = raw_value.strip()

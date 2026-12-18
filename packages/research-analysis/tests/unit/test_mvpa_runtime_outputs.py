@@ -58,6 +58,9 @@ _PATTERN_ROW_HEADER = [
     "noise_usable",
     "noise_feature_count",
     "noise_voxel_index_hash",
+    "noise_status",
+    "feature_space_id",
+    "roi_definition_id",
 ]
 _PATTERN_QC_HEADER = [
     "level",
@@ -155,6 +158,9 @@ def _pattern_result() -> MvpaPatternRowPreparationResult:
         noise_usable=True,
         noise_feature_count=2,
         noise_voxel_index_hash="hash-a",
+        noise_status="ok",
+        feature_space_id="aligned-space",
+        roi_definition_id="mask-a",
     )
     group = PreparedMvpaPatternGroup(
         group_id="g1",
@@ -316,6 +322,9 @@ def test_prepared_pattern_outputs_write_rows_qc_and_deterministic_columns(tmp_pa
     assert rows[0]["feature_values"] == "[1.0,2.5]"
     assert rows[0]["noise_values"] == "[0.25,0.5]"
     assert rows[0]["noise_usable"] == "true"
+    assert rows[0]["noise_status"] == "ok"
+    assert rows[0]["feature_space_id"] == "aligned-space"
+    assert rows[0]["roi_definition_id"] == "mask-a"
 
     qc_rows = _read_tsv(output_root / qc_path)
     assert len(qc_rows) == 1
@@ -353,6 +362,35 @@ def test_prepared_distance_outputs_write_distances_qc_and_compact_context(tmp_pa
     assert len(qc_rows) == 1
     assert qc_rows[0]["code"] == "synthetic_distance_warning"
     assert qc_rows[0]["context"] == '{"phase":"3B.4","thresholds":[1,2]}'
+
+
+def test_diagonal_pool_ids_are_written_once_per_group(tmp_path: Path) -> None:
+    rows = [
+        dict(
+            pattern_id=f"{condition}-{unit}", condition_id=condition, run_id=unit, feature_values=[1],
+            voxel_index_hash="h", noise_voxel_index_hash="h", noise_usable=True, noise_values=[1],
+            event_count=0 if condition == "excluded" else 2,
+        )
+        for unit in ("u", "v") for condition in ("a", "b", "c", "excluded")
+    ]
+    prepared = mvpa.prepare_mvpa_pattern_row_groups(rows)
+    result = mvpa.compute_mvpa_distances_from_prepared_groups(
+        prepared.groups, noise_normalization_method="diagonal", threshold_sweeps=[{"min_events": 1}],
+    )
+    write_prepared_mvpa_distance_outputs(
+        result, output_root=tmp_path, distances_path="rows.tsv", qc_path="qc.tsv", provenance_path="info.json",
+    )
+    provenance = json.loads((tmp_path / "info.json").read_text(encoding="utf-8"))["input_provenance"]
+    assert provenance["noise_pool_pattern_ids_by_group"] == {
+        prepared.groups[0].group_id: ["a-u", "b-u", "c-u", "a-v", "b-v", "c-v"],
+    }
+    distances = _read_tsv(tmp_path / "rows.tsv")
+    assert len(distances) == 3
+    for row in distances:
+        context = json.loads(row["context"])
+        assert "noise_pool_pattern_ids" not in context
+        assert context["noise_pool_observation_count"] == 6
+        assert len(context["pattern_ids"]) == 4
 
 
 def test_distance_provenance_json_uses_relative_paths_and_input_provenance(tmp_path: Path) -> None:
@@ -442,15 +480,17 @@ def test_prepared_summary_outputs_write_summaries_qc_and_provenance(tmp_path: Pa
     assert provenance["input_provenance"]["output_written"] is False
 
 
-def test_runtime_outputs_preserve_grouping_columns_and_condition_pair_ids(tmp_path: Path) -> None:
+@pytest.mark.parametrize("space", [None, "legacy-space"])
+def test_runtime_outputs_preserve_grouping_columns_and_condition_pair_ids(tmp_path: Path, space: str | None) -> None:
     output_root = tmp_path / "cache"
     group_key = {"participant_id": "participant-a", "task_id": "task-alpha"}
+    pattern_key = {**group_key, "feature_space_id": space} if space else group_key
     pattern_result = {
         "groups": [
             {
                 "group_id": "group-alpha",
-                "group_key": group_key,
-                "group_by": ["participant_id", "task_id"],
+                "group_key": pattern_key,
+                "group_by": list(pattern_key),
                 "cv_unit": "run",
                 "cv_labels": ["run-a"],
                 "condition_ids": ["condition-a"],
@@ -511,8 +551,8 @@ def test_runtime_outputs_preserve_grouping_columns_and_condition_pair_ids(tmp_pa
                 "normalization_method": "identity",
                 "n": 1,
                 "mean_distance": 1.0,
-                "std_distance": 0.0,
-                "sem_distance": 0.0,
+                "std_distance": None,
+                "sem_distance": None,
                 "min_distance": 1.0,
                 "max_distance": 1.0,
             }
@@ -552,6 +592,9 @@ def test_runtime_outputs_preserve_grouping_columns_and_condition_pair_ids(tmp_pa
     assert pattern_rows[0]["task_id"] == "task-alpha"
     assert pattern_rows[0]["mean_centering_applied"] == "true"
     assert pattern_rows[0]["event_count"] == "2"
+    assert pattern_rows[0]["noise_status"] == ""
+    assert pattern_rows[0]["feature_space_id"] == (space or "")
+    assert pattern_rows[0]["roi_definition_id"] == ""
 
     assert _header(output_root / "distances/rows.tsv") == [*_DISTANCE_HEADER, "participant_id", "task_id"]
     distance_rows = _read_tsv(output_root / "distances/rows.tsv")
@@ -569,6 +612,7 @@ def test_runtime_outputs_preserve_grouping_columns_and_condition_pair_ids(tmp_pa
     assert summary_rows[0]["participant_id"] == "participant-a"
     assert summary_rows[0]["task_id"] == "task-alpha"
     assert summary_rows[0]["condition_pair_id"] == "pair-alpha"
+    assert summary_rows[0]["std_distance"] == summary_rows[0]["sem_distance"] == ""
 
 
 def test_dry_run_preview_creates_no_files_or_directories(tmp_path: Path) -> None:
@@ -764,8 +808,8 @@ def test_prepared_summary_outputs_use_deterministic_headers_and_exported_api(tmp
                 "normalization_method": "identity",
                 "n": 1,
                 "mean_distance": 2.0,
-                "std_distance": 0.0,
-                "sem_distance": 0.0,
+                "std_distance": None,
+                "sem_distance": None,
                 "min_distance": 2.0,
                 "max_distance": 2.0,
                 "zeta_extra": "last",

@@ -11,6 +11,7 @@ import pytest
 import research_platform.analysis.mvpa.prepared_summary as prepared_summary
 from research_platform.analysis.mvpa import (
     DEFAULT_PREPARED_MVPA_DISTANCE_SUMMARY_GROUP_BY,
+    PreparedMvpaDistanceQcRow,
     PreparedMvpaDistanceResult,
     PreparedMvpaDistanceRow,
     prepared_mvpa_distance_summary_rows,
@@ -21,7 +22,7 @@ from research_platform.analysis.mvpa import (
 def _row(**overrides: object) -> dict[str, object]:
     row: dict[str, object] = {
         "group_id": "g1",
-        "group_key": {"subject_id": "sub-01", "group_id": "shadowed"},
+        "group_key": {"subject_id": "sub-01"},
         "condition_id_a": "face",
         "condition_id_b": "house",
         "distance": 1.0,
@@ -103,8 +104,8 @@ def test_grouped_summaries_from_synthetic_prepared_distance_row_mappings() -> No
             "normalization_method": "identity",
             "n": 1,
             "mean_distance": 4.0,
-            "std_distance": 0.0,
-            "sem_distance": 0.0,
+            "std_distance": None,
+            "sem_distance": None,
             "min_distance": 4.0,
             "max_distance": 4.0,
         },
@@ -322,12 +323,113 @@ def test_summary_from_prepared_mvpa_distance_result_to_dict_mapping() -> None:
         {
             "n": 1,
             "mean_distance": 7.5,
-            "std_distance": 0.0,
-            "sem_distance": 0.0,
+            "std_distance": None,
+            "sem_distance": None,
             "min_distance": 7.5,
             "max_distance": 7.5,
         },
     )
+
+
+def test_reused_mapping_consumed_before_advancing_to_next_row() -> None:
+    def stream():
+        row = _row()
+        for i in range(8):
+            row.update(distance=i, metric=f"method-{i}")
+            yield row
+
+    result = summarize_prepared_mvpa_distances({"distances": stream()}, group_by=())
+    summary, = result.summary_rows
+    assert summary["n"] == 8
+    assert summary["mean_distance"] == 3.5
+    assert _provenance(result)["input_row_count"] == 8
+    assert result.qc_rows[0].context == {"distinct_value_count": 8}
+
+
+def test_conflicting_group_fields_fail_with_row_provenance_and_agreement_is_allowed() -> None:
+    rows = [_row(subject_id="sub-01"), _row(subject_id="sub-02"), _row(group_key={"group_id": "shadowed"})]
+    result = summarize_prepared_mvpa_distances(rows)
+    assert result.summary_rows[0]["n"] == 1
+    assert [qc.source_row_index for qc in result.qc_rows] == [1, 2]
+    assert [qc.field_name for qc in result.qc_rows] == ["subject_id", "group_id"]
+    assert _provenance(result)["invalid_distance_row_count"] == 2
+    with pytest.raises(ValueError):
+        prepared_mvpa_distance_summary_rows(rows)
+
+
+@pytest.mark.parametrize("label", [math.nan, math.inf, [], {}])
+def test_invalid_group_label_produces_serializable_failed_qc(label) -> None:
+    result = summarize_prepared_mvpa_distances(_row(group_key={"id": label}), group_by=("id",))
+    assert result.errors
+    json.dumps(result.to_dict(), allow_nan=False)
+
+
+@pytest.mark.parametrize("flags", [
+    {"errors": ("upstream failed",)},
+    {"executed": False},
+    {"qc_rows": (PreparedMvpaDistanceQcRow("group", "failed", "bad_fit", "Fit failed."),)},
+])
+def test_failed_or_unexecuted_source_never_passes_strict_summary(flags) -> None:
+    fields = dict(distances=(_distance(), _distance()), qc_rows=(), provenance=(), warnings=(), errors=())
+    source = PreparedMvpaDistanceResult(**(fields | flags))
+    for value in (source, source.to_dict()):
+        result = summarize_prepared_mvpa_distances(value)
+        assert result.errors and _failed_codes(result)
+        if not source.executed:
+            assert not result.summary_rows and not result.executed
+        with pytest.raises(ValueError):
+            prepared_mvpa_distance_summary_rows(value)
+
+
+def test_successful_upstream_qc_keeps_status_without_adding_warnings() -> None:
+    qc = PreparedMvpaDistanceQcRow("group", "ok", "distance", "ok", usable=True)
+    source = PreparedMvpaDistanceResult((_distance(),), (qc,), (), (), ())
+    for value in (source, source.to_dict()):
+        result = summarize_prepared_mvpa_distances(value)
+        assert not result.errors and not result.warnings
+        assert result.qc_rows[0].status == "ok"
+        assert prepared_mvpa_distance_summary_rows(value)[0]["n"] == 1
+
+
+@pytest.mark.parametrize("status, usable", [("ok", False), ("unknown", True)])
+def test_unknown_or_contradictory_source_qc_is_rejected(status, usable) -> None:
+    for details in ({"usable": usable}, {"context": {"usable": usable}}):
+        source = {"distances": _row(), "qc_rows": [{"status": status, **details}]}
+        with pytest.raises(ValueError, match="invalid_source_qc"):
+            prepared_mvpa_distance_summary_rows(source)
+
+
+def test_upstream_exclusions_and_warnings_keep_identity_without_duplicate_messages() -> None:
+    qc = PreparedMvpaDistanceQcRow(
+        "row", "excluded", "unusable", "Excluded.", source_row_index=12, pattern_id="p1",
+        usable=False, context={"pattern_id": "p2", "usable": True},
+    )
+    source = PreparedMvpaDistanceResult((_distance(),), (qc,), (), ("Excluded.", "Check."), ())
+    result = summarize_prepared_mvpa_distances(source)
+    assert result.errors == ()
+    assert result.warnings == ("Excluded.", "Check.")
+    assert result.qc_rows[0].source == qc.source
+    assert result.qc_rows[0].source_row_index == 12
+    assert result.qc_rows[0].status == "excluded"
+    assert result.qc_rows[0].context["pattern_id"] == "p1"
+    assert result.qc_rows[0].context["usable"] is False
+    assert prepared_mvpa_distance_summary_rows(source)[0]["n"] == 1
+
+
+def test_default_group_fields_must_be_present_but_optional_fields_may_be_none() -> None:
+    for name in DEFAULT_PREPARED_MVPA_DISTANCE_SUMMARY_GROUP_BY:
+        assert summarize_prepared_mvpa_distances(_row(**{name: None})).errors
+    rows = prepared_mvpa_distance_summary_rows(_distance(), group_by=("condition_pair_id",))
+    assert rows[0]["condition_pair_id"] is None
+
+
+def test_invalid_source_qc_is_serializable_and_blocks_strict_summary() -> None:
+    source = {"distances": _row(), "qc_rows": [{"status": "warning", "source_row_index": math.inf}]}
+    result = summarize_prepared_mvpa_distances(source)
+    assert _failed_codes(result) == {"invalid_source_qc"}
+    json.dumps(result.to_dict(), allow_nan=False)
+    with pytest.raises(ValueError):
+        prepared_mvpa_distance_summary_rows(source)
 
 
 def test_result_to_dict_is_json_safe_with_strict_nan_policy() -> None:

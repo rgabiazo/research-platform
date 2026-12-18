@@ -140,6 +140,21 @@ class RoiConfigValidationTests(unittest.TestCase):
         self.assertTrue(any(".family must be one of" in error for error in errors))
         self.assertTrue(any(".backend must be one of" in error for error in errors))
 
+    def test_physical_settings_must_be_finite(self) -> None:
+        for key, value in (("radius_mm", "nan"), ("coordinate", [0, False, 1]), ("z_threshold", float("inf"))):
+            with self.subTest(key=key):
+                document = _valid_roi_set()
+                document["roi_set"]["rois"][1][key] = value
+                self.assertTrue(any(key in error for error in validate_roi_set_document(document)))
+
+    def test_conflicting_physical_settings_and_fractional_counts_are_rejected(self) -> None:
+        for update in ({"threshold": 8}, {"sphere_radius_mm": 2, "radius_mm": 3},
+                       {"min_voxels_fail": True}, {"min_voxels_fail": 7.9}):
+            with self.subTest(update=update):
+                document = _valid_roi_set()
+                document["roi_set"]["rois"][3].update(update)
+                self.assertTrue(validate_roi_set_document(document))
+
     def test_radius_threshold_and_min_voxel_rules_are_rejected(self) -> None:
         document = _valid_roi_set()
         roi = document["roi_set"]["rois"][3]  # type: ignore[index]
@@ -175,6 +190,24 @@ class RoiConfigValidationTests(unittest.TestCase):
         errors = validate_roi_set_document(document)
 
         self.assertFalse([error for error in errors if "personal absolute path" in error])
+
+    def test_publication_requires_unambiguous_settings(self):
+        document = _valid_extraction_set()
+        settings = document["extraction_set"]
+        for options in (
+            {"enabled": "ye"}, {"enabled": []}, {"enabled": None}, {"layout": "other"},
+            {"root": {}}, {"root": {"path": "a", "subpath": "b"}},
+            {"root": "a", "output_root": "b"}, {"root": {"root_ref": []}},
+        ):
+            settings["publication"] = {"enabled": True, **options}
+            with self.subTest(options=options):
+                self.assertTrue(validate_extraction_set_document(document))
+        for options in (
+            {"enabled": "off", "layout": "other"},
+            {"enabled": "yes", "root": {"path": "a", "subpath": "a"}},
+        ):
+            settings["publication"] = options
+            self.assertEqual(validate_extraction_set_document(document), [])
 
     def test_publication_existing_output_defaults_when_omitted(self) -> None:
         roi_document = _valid_roi_set()
@@ -900,6 +933,18 @@ class RoiConfigValidationTests(unittest.TestCase):
         self.assertEqual(target["roi_labels"], ["DlpfcSeed"])
         self.assertEqual(validate_roi_set_scaffold(roi_document), [])
         self.assertEqual(validate_extraction_set_scaffold(extraction_document), [])
+
+    def test_featquery_scaffold_preserves_only_canonical_cope_indices(self):
+        def build(index):
+            return build_extraction_set_document(
+                "example", roi_set="loso", template="fsl_featquery",
+                overrides={"contrasts": [f"Cued:{index}"]},
+            )
+
+        for index in ("8_0", "+8", "08", "８"):
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, "--contrast"):
+                build(index)
+        self.assertEqual(build(" 8 ")["extraction_set"]["targets"][0]["contrasts"][0]["cope"], 8)
 
     def test_scaffold_extraction_metric_overrides_replace_defaults(self) -> None:
         document = build_extraction_set_document(

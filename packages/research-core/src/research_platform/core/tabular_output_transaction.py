@@ -320,9 +320,28 @@ def create_owned_staging(run_root: str | Path) -> OwnedStaging:
         raise
 
 
+class _TsvParseMemo:
+    """Successful TSV parses for one invocation, keyed by content and parser limits."""
+
+    def __init__(self) -> None:
+        self._facts: dict[tuple[str, int, int, int, int], tuple[tuple[str, ...], int]] = {}
+
+    def parse(self, data: bytes) -> tuple[str, tuple[str, ...], int]:
+        digest = sha256(data).hexdigest()
+        key = (
+            digest, len(data), csv.field_size_limit(), sys.get_int_max_str_digits(), sys.getrecursionlimit(),
+        )
+        if key not in self._facts:
+            self._facts[key] = _validate_tsv_bytes(data)
+        columns, row_count = self._facts[key]
+        return digest, columns, row_count
+
+
 def validate_staged_outputs(
     staging: OwnedStaging,
     outputs: Sequence[OutputSpec],
+    *,
+    _tsv_memo: _TsvParseMemo | None = None,
 ) -> tuple[OutputRecord, ...]:
     """Validate and hash the exact pre-manifest scientific inventory."""
 
@@ -336,6 +355,16 @@ def validate_staged_outputs(
             "Tabular staging inventory does not match the planned scientific output set."
         )
 
+    return _validate_output_records(staging, specs, _tsv_memo)
+
+
+def _validate_output_records(
+    staging: OwnedStaging,
+    specs: tuple[OutputSpec, ...],
+    tsv_memo: _TsvParseMemo | None,
+) -> tuple[OutputRecord, ...]:
+    if tsv_memo is None:
+        tsv_memo = _TsvParseMemo()
     records: list[OutputRecord] = []
     for spec in specs:
         data = read_owned_regular_file(
@@ -344,11 +373,12 @@ def validate_staged_outputs(
             expected_root_identity=staging.filesystem_identity,
         )
         if spec.content_type == "json":
+            digest = sha256(data).hexdigest()
             _validate_json_bytes(data)
             row_count: int | None = None
             columns: tuple[str, ...] = ()
         elif spec.content_type == "tsv":
-            columns, row_count = _validate_tsv_bytes(data)
+            digest, columns, row_count = tsv_memo.parse(data)
             if spec.expected_columns and columns != spec.expected_columns:
                 raise TabularOutputTransactionError(
                     f"Tabular output {spec.logical_name!r} has an unexpected TSV header."
@@ -363,12 +393,26 @@ def validate_staged_outputs(
                 relative_path=spec.relative_path,
                 content_type=spec.content_type,
                 byte_size=len(data),
-                sha256=sha256(data).hexdigest(),
+                sha256=digest,
                 row_count=row_count,
                 columns=columns,
             )
         )
     return tuple(records)
+
+
+def _require_integer_counts(outputs: object) -> None:
+    """Python equality alone accepts True and 1.0 in place of 1."""
+
+    if not isinstance(outputs, list) or any(
+        not isinstance(record, Mapping)
+        or type(record.get("byte_size")) is not int
+        or (record.get("content_type") == "tsv" and type(record.get("row_count")) is not int)
+        for record in outputs
+    ):
+        raise TabularOutputTransactionError(
+            "Transaction manifest byte sizes and TSV row counts must be integers."
+        )
 
 
 def build_transaction_manifest(
@@ -419,10 +463,10 @@ def build_transaction_manifest(
         _validate_relative_path(record.relative_path)
         if record.content_type not in _CONTENT_TYPES:
             raise TabularOutputTransactionError("Transaction output content type is invalid.")
-        if record.byte_size < 0 or not _is_sha256(record.sha256):
+        if type(record.byte_size) is not int or record.byte_size < 0 or not _is_sha256(record.sha256):
             raise TabularOutputTransactionError("Transaction output integrity record is invalid.")
         if record.content_type == "tsv" and (
-            record.row_count is None
+            type(record.row_count) is not int
             or record.row_count < 0
             or not record.columns
             or len(set(record.columns)) != len(record.columns)
@@ -453,14 +497,20 @@ def seal_staged_transaction(
     plan_identity_schema: str,
     plan_identity_sha256: str,
     expected_records: Sequence[OutputRecord] | None = None,
+    _tsv_memo: _TsvParseMemo | None = None,
 ) -> dict[str, Any]:
     """Validate outputs, write their manifest, revalidate, and flush the tree."""
 
-    records = validate_staged_outputs(staging, outputs)
-    if expected_records is not None and records != tuple(expected_records):
-        raise TabularOutputTransactionError(
-            "Staged tabular output bytes changed after cross-contract validation."
-        )
+    if _tsv_memo is None:
+        _tsv_memo = _TsvParseMemo()
+    records = validate_staged_outputs(staging, outputs, _tsv_memo=_tsv_memo)
+    if expected_records is not None:
+        expected = tuple(expected_records)
+        if records != expected:
+            raise TabularOutputTransactionError(
+                "Staged tabular output bytes changed after cross-contract validation."
+            )
+        _require_integer_counts([record.to_dict() for record in expected])
     manifest = build_transaction_manifest(
         run_id=run_id,
         workflow_action=workflow_action,
@@ -474,9 +524,9 @@ def seal_staged_transaction(
         + "\n"
     ).encode("utf-8")
     _write_new_regular_file(staging, TRANSACTION_MANIFEST_NAME, manifest_bytes)
-    validate_sealed_transaction(staging, outputs=outputs, expected_manifest=manifest)
+    validate_sealed_transaction(staging, outputs=outputs, expected_manifest=manifest, _tsv_memo=_tsv_memo)
     fsync_staging_tree(staging)
-    validate_sealed_transaction(staging, outputs=outputs, expected_manifest=manifest)
+    validate_sealed_transaction(staging, outputs=outputs, expected_manifest=manifest, _tsv_memo=_tsv_memo)
     return manifest
 
 
@@ -485,6 +535,7 @@ def validate_sealed_transaction(
     *,
     outputs: Sequence[OutputSpec],
     expected_manifest: Mapping[str, Any] | None = None,
+    _tsv_memo: _TsvParseMemo | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Validate an exact sealed tree and return its manifest and byte digest."""
 
@@ -508,11 +559,14 @@ def validate_sealed_transaction(
         raise TabularOutputTransactionError(
             "Tabular transaction manifest must contain a JSON object."
         )
-    if expected_manifest is not None and raw_manifest != dict(expected_manifest):
-        raise TabularOutputTransactionError(
-            "Tabular transaction manifest changed after it was written."
-        )
-    records = validate_staged_outputs_without_manifest(staging, specs)
+    _require_integer_counts(raw_manifest.get("outputs"))
+    if expected_manifest is not None:
+        _require_integer_counts(expected_manifest.get("outputs"))
+        if raw_manifest != dict(expected_manifest):
+            raise TabularOutputTransactionError(
+                "Tabular transaction manifest changed after it was written."
+            )
+    records = validate_staged_outputs_without_manifest(staging, specs, _tsv_memo=_tsv_memo)
     if raw_manifest.get("outputs") != [record.to_dict() for record in records]:
         raise TabularOutputTransactionError(
             "Tabular transaction manifest does not match the exact output bytes."
@@ -528,6 +582,7 @@ def validate_committed_transaction(
     expected_workflow_action: str,
     expected_workflow_target: str,
     expected_plan_identity: Mapping[str, Any],
+    _tsv_memo: _TsvParseMemo | None = None,
 ) -> tuple[dict[str, Any], str, tuple[OutputRecord, ...]]:
     """Strictly verify one committed successful output transaction.
 
@@ -570,7 +625,8 @@ def validate_committed_transaction(
         expected_workflow_target=expected_workflow_target,
         expected_plan_identity=expected_plan_identity,
     )
-    records = validate_staged_outputs_without_manifest(owned_view, specs)
+    _require_integer_counts(raw_manifest["outputs"])
+    records = validate_staged_outputs_without_manifest(owned_view, specs, _tsv_memo=_tsv_memo)
     if raw_manifest.get("outputs") != [record.to_dict() for record in records]:
         raise TabularOutputTransactionError(
             "Committed transaction manifest does not match the exact current output bytes."
@@ -581,6 +637,8 @@ def validate_committed_transaction(
 def validate_staged_outputs_without_manifest(
     staging: OwnedStaging,
     outputs: Sequence[OutputSpec],
+    *,
+    _tsv_memo: _TsvParseMemo | None = None,
 ) -> tuple[OutputRecord, ...]:
     """Validate outputs in a sealed tree while ignoring only its fixed manifest."""
 
@@ -592,35 +650,7 @@ def validate_staged_outputs_without_manifest(
     manifest_identity = os.lstat(manifest_path)
     if not stat.S_ISREG(manifest_identity.st_mode) or stat.S_ISLNK(manifest_identity.st_mode):
         raise TabularOutputTransactionError("The sealed transaction manifest is not a regular file.")
-    records: list[OutputRecord] = []
-    for spec in specs:
-        data = read_owned_regular_file(
-            staging.path,
-            spec.relative_path,
-            expected_root_identity=staging.filesystem_identity,
-        )
-        if spec.content_type == "json":
-            _validate_json_bytes(data)
-            row_count = None
-            columns: tuple[str, ...] = ()
-        else:
-            columns, row_count = _validate_tsv_bytes(data)
-            if spec.expected_columns and columns != spec.expected_columns:
-                raise TabularOutputTransactionError(
-                    f"Tabular output {spec.logical_name!r} has an unexpected TSV header."
-                )
-        records.append(
-            OutputRecord(
-                logical_name=spec.logical_name,
-                relative_path=spec.relative_path,
-                content_type=spec.content_type,
-                byte_size=len(data),
-                sha256=sha256(data).hexdigest(),
-                row_count=row_count,
-                columns=columns,
-            )
-        )
-    return tuple(records)
+    return _validate_output_records(staging, specs, _tsv_memo)
 
 
 def read_owned_regular_file(
@@ -763,7 +793,7 @@ def promote_staging_no_replace(staging: OwnedStaging, final_root: str | Path) ->
         )
     try:
         _fsync_directory(final.parent)
-    except OSError as exc:
+    except (OSError, KeyboardInterrupt) as exc:
         raise TabularOutputTransactionError(
             "Tabular outputs were promoted but parent-directory durability is uncertain.",
             recovery_path=final,
@@ -1046,23 +1076,41 @@ def _write_new_regular_file(staging: OwnedStaging, relative_path: str, data: byt
         os.close(descriptor)
 
 
+def _parse_json(text: str) -> Any:
+    # Wait for a complete JSON value before rejecting underflow. A TSV cell
+    # such as "[1e-900 units]" is plain text.
+    underflow = False
+
+    def parse_float(token: str) -> float:
+        nonlocal underflow
+        value = float(token)
+        if value == 0 and any(c in "123456789" for c in token.lower().partition("e")[0]):
+            underflow = True
+        return value
+
+    payload = json.loads(
+        text,
+        parse_float=parse_float,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_unique_json_object,
+    )
+    if underflow:
+        raise ValueError("Nonzero JSON number rounded to zero.")
+    _validate_finite_json(payload)
+    return payload
+
+
 def _validate_json_bytes(data: bytes) -> Any:
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise TabularOutputTransactionError("Tabular JSON output must be UTF-8.") from exc
     try:
-        payload = json.loads(
-            text,
-            parse_constant=_reject_json_constant,
-            object_pairs_hook=_unique_json_object,
-        )
-    except (json.JSONDecodeError, ValueError) as exc:
+        return _parse_json(text)
+    except (ValueError, RecursionError) as exc:
         raise TabularOutputTransactionError(
             "Tabular JSON output must contain strict finite JSON."
         ) from exc
-    _validate_finite_json(payload)
-    return payload
 
 
 def _validate_tsv_bytes(data: bytes) -> tuple[tuple[str, ...], int]:
@@ -1070,6 +1118,13 @@ def _validate_tsv_bytes(data: bytes) -> tuple[tuple[str, ...], int]:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise TabularOutputTransactionError("Tabular TSV output must be UTF-8.") from exc
+    try:
+        return _parse_tsv(text)
+    except csv.Error as exc:
+        raise TabularOutputTransactionError(f"Invalid tabular TSV output. {exc}") from exc
+
+
+def _parse_tsv(text: str) -> tuple[tuple[str, ...], int]:
     reader = csv.reader(io.StringIO(text, newline=""), delimiter="\t", strict=True)
     try:
         header = next(reader)
@@ -1110,18 +1165,13 @@ def _validate_finite_text(value: str) -> None:
         raise TabularOutputTransactionError("Tabular TSV output contains a non-finite value.")
     if stripped.startswith(("[", "{")):
         try:
-            parsed = json.loads(
-                stripped,
-                parse_constant=_reject_json_constant,
-                object_pairs_hook=_unique_json_object,
-            )
+            _parse_json(stripped)
         except json.JSONDecodeError:
             return
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise TabularOutputTransactionError(
                 "Tabular TSV output contains invalid embedded JSON."
             ) from exc
-        _validate_finite_json(parsed)
 
 
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -1139,8 +1189,7 @@ def _reject_json_constant(value: str) -> None:
 
 def _validate_finite_json(value: Any) -> None:
     if isinstance(value, Mapping):
-        for key, item in value.items():
-            _validate_finite_json(str(key))
+        for item in value.values():
             _validate_finite_json(item)
     elif isinstance(value, list):
         for item in value:

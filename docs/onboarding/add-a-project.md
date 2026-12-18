@@ -33,6 +33,11 @@ name comes from the selected one-row batch. An explicit workspace dataset
 mapping takes precedence. See the
 [bring-your-own-data guide](../byod.md) for a complete copyable scaffold.
 
+Before planning tabular prediction, set `preprocessing.objective` and
+`preprocessing.unit_column` in `config/preprocessing.yaml`. Choose
+`independent_rows` for unique independent rows or `new_groups` to keep
+repeated observations together. Exclude that column from predictors.
+
 For ROI or MVPA input, prefer one environment-backed named root in
 `config/analysis.yaml`:
 

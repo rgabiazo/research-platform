@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import importlib
 import json
 import math
+from pathlib import Path
 import sys
 from typing import Any
 
@@ -311,6 +312,103 @@ def test_unsupported_sources_and_positional_rows_report_adapter_errors() -> None
     assert "unsupported row" in positional["errors"][0]
     json.dumps(unsupported, sort_keys=True, allow_nan=False)
     json.dumps(positional, sort_keys=True, allow_nan=False)
+
+
+@pytest.mark.parametrize("factory", [list, FakeToDicts, FakeIterRowsNamed])
+@pytest.mark.parametrize(
+    "bad_rows",
+    [[{1: "a", "1": "b"}], [{1: "a"}, {"1": "b"}], [{" ": 2}], [{"data": {1: "a", "1": "b"}}]],
+)
+def test_ambiguous_record_names_discard_all_rows(factory, bad_rows) -> None:
+    source = factory([*_clean_rows(), *bad_rows])
+    result = coerce_tabular_association_records(source)
+    assert not result.valid and result.errors and not result.records and not result.observed_columns
+    payload = run_tabular_association_correlations(
+        _workflow_doc(), source_rows_by_id={"source-alpha": source}
+    ).to_dict()
+    assert payload["source_load_rows"][0]["load_status"] == "error"
+    assert payload["result_rows"][0]["statistic_value"] is None
+
+
+@pytest.mark.parametrize("columns", [("x", "x"), (" ",), (1, "1"), (1,), "x", (" 1 ",)])
+def test_metadata_names_must_be_unambiguous_with_record_names(columns) -> None:
+    source = FakeToDicts([{"1": 2}])
+    source.columns = columns
+    result = coerce_tabular_association_records(source)
+    assert not result.valid and result.errors and not result.records
+
+
+def test_empty_metadata_reserves_index_name() -> None:
+    source = FakeToDicts([])
+    result = coerce_tabular_association_records(
+        source, include_input_row_index=True, input_row_index_field="participant-id"
+    )
+    assert not result.valid and result.qc_rows[0]["code"] == "row_source_input_row_index_collision"
+
+
+def test_broken_metadata_and_row_iterators_return_errors() -> None:
+    def broken():
+        yield "x"
+        raise ValueError("interrupted")
+
+    class BrokenColumns:
+        rows = _clean_rows()
+
+        @property
+        def columns(self):
+            raise RuntimeError("interrupted")
+
+    class BrokenProperty:
+        rows = _clean_rows()
+
+        @property
+        def columns(self):
+            raise AttributeError("interrupted")
+
+    class BrokenRows:
+        def rows(self):
+            yield {"x": 2}
+            raise RuntimeError("interrupted")
+
+    source = FakeToDicts(_clean_rows())
+    source.columns = broken()
+    for bad_source in (source, BrokenColumns(), BrokenProperty(), BrokenRows()):
+        result = coerce_tabular_association_records(bad_source)
+        assert not result.valid and "interrupted" in result.errors[0] and not result.records
+
+
+def test_unambiguous_nontext_labels_and_unknown_values_are_copied_as_text() -> None:
+    source = FakeToDicts([{1: {"path": (Path("value"),)}}])
+    source.columns = (1,)
+    result = coerce_tabular_association_records(source)
+    assert result.valid and result.records == ({"1": {"path": ["value"]}},)
+    assert result.observed_columns == ("1",)
+
+
+@pytest.mark.parametrize("attribute", ["to_dicts", "to_records", "iter_rows", "rows"])
+def test_advertised_protocol_failure_prevents_fallback(attribute) -> None:
+    def broken(self):
+        raise AttributeError("broken record source")
+
+    source = type("Source", (), {attribute: property(broken), "records": _clean_rows()})()
+    result = coerce_tabular_association_records(source)
+    assert not result.valid and not result.records and "broken record source" in result.errors[0]
+
+
+def test_iter_rows_retries_only_when_named_is_unsupported() -> None:
+    class PlainRows:
+        def iter_rows(self):
+            return [{"x": 1}]
+
+    class BrokenRows:
+        def iter_rows(self, named=False):
+            if named:
+                raise TypeError("broken named records")
+            return [{"unrelated": 0}]
+
+    assert coerce_tabular_association_records(PlainRows()).records == ({"x": 1},)
+    result = coerce_tabular_association_records(BrokenRows())
+    assert not result.valid and "broken named records" in result.errors[0]
 
 
 def test_input_row_index_is_optional_deterministic_and_collision_safe() -> None:

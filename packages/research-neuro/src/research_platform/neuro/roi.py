@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 import hashlib
+import math
 import re
 
 from research_platform.neuro._roi_path_safety import (
@@ -47,12 +48,14 @@ ROI_BACKENDS = frozenset(
     }
 )
 
+_EXTRACTION_BACKENDS = ROI_BACKENDS | {"native_psc"}
 ROI_FALLBACK_STATUSES = frozenset({"thresholded", "below_threshold_fallback", "not_applicable"})
 MASK_INTERSECTION_POLICIES = frozenset({"none", "intersection", "union", "exclude", "custom"})
 ROI_CLEANUP_AFTER_ROI_BUILD_VALUES = frozenset({"none", "cache_only", "roi_runtime"})
 ROI_CLEANUP_AFTER_EXTRACTION_VALUES = frozenset({"none", "roi_runtime"})
 EXTRACTION_CLEANUP_AFTER_EXTRACTION_VALUES = frozenset({"none", "extraction_runtime"})
 ROI_MASK_SOURCE_VALUES = frozenset({"roi_set_runtime", "roi_set_publication"})
+LOSO_FLAME1_BIDSLIKE_LAYOUT = "loso_flame1_bidslike"
 ROI_PUBLICATION_EXISTING_OUTPUT_VALUES = frozenset({"fail", "replace"})
 ROI_RUNTIME_EXISTING_OUTPUT_VALUES = frozenset({"fail", "replace"})
 
@@ -257,6 +260,8 @@ def validate_roi_set_document(
             errors.append(f"{label}.family must be one of: {', '.join(sorted(ROI_FAMILIES))}.")
         _validate_backend_value(roi.get("backend"), f"{label}.backend", errors)
         _validate_label_fields(roi, label, errors)
+        if family in {"coordinate_sphere", "functional_threshold_map", "loso_group_map"}:
+            _validate_physical_settings(roi, label, errors)
         _validate_common_numeric_rules(roi, label, errors)
 
     for duplicate in _duplicates(labels):
@@ -324,19 +329,22 @@ def validate_extraction_set_document(
     )
     if _optional_text(extraction_set.get("roi_set") or extraction_set.get("roi_set_ref")) is None and not has_explicit_masks:
         errors.append("extraction_set.roi_set or extraction_set.roi_set_ref must reference a ROI set name unless targets define explicit roi_masks.")
-    _validate_backend_value(extraction_set.get("backend"), "extraction_set.backend", errors)
+    _validate_backend_value(extraction_set.get("backend"), "extraction_set.backend", errors, _EXTRACTION_BACKENDS)
     _validate_label_fields(extraction_set, "extraction_set", errors)
 
     provenance = extraction_set.get("provenance")
     if provenance is not None and not isinstance(provenance, Mapping):
         errors.append("extraction_set.provenance must contain a mapping when declared.")
 
+    from ._roi_native_psc import validate_targets
+
     targets = _extraction_targets(extraction_set, errors=errors)
+    validate_targets(extraction_set, targets, errors)
     for index, target in enumerate(targets):
         label = f"extraction_set.targets[{index}]"
         if _optional_text(target.get("name")) is None:
             errors.append(f"{label}.name must be defined.")
-        _validate_backend_value(target.get("backend"), f"{label}.backend", errors)
+        _validate_backend_value(target.get("backend"), f"{label}.backend", errors, _EXTRACTION_BACKENDS)
         _validate_label_fields(target, label, errors)
         _validate_common_numeric_rules(target, label, errors)
         _validate_roi_mask_source(target, label, errors)
@@ -586,12 +594,14 @@ def _extraction_targets(extraction_set: Mapping[str, Any], *, errors: list[str] 
     return targets
 
 
-def _validate_backend_value(value: Any, label: str, errors: list[str]) -> None:
+def _validate_backend_value(
+    value: Any, label: str, errors: list[str], allowed: frozenset[str] = ROI_BACKENDS,
+) -> None:
     backend = _optional_text(value)
     if backend is None:
         return
-    if backend not in ROI_BACKENDS:
-        errors.append(f"{label} must be one of: {', '.join(sorted(ROI_BACKENDS))}.")
+    if backend not in allowed:
+        errors.append(f"{label} must be one of: {', '.join(sorted(allowed))}.")
 
 
 def _validate_roi_runtime_cleanup(payload: Mapping[str, Any], label: str, errors: list[str]) -> None:
@@ -632,6 +642,35 @@ def _validate_extraction_runtime_cleanup(payload: Mapping[str, Any], label: str,
     )
 
 
+def _publication_enabled(options: Mapping[str, Any]) -> bool:
+    value = str(options.get("enabled", False)).strip().lower()
+    if value in {"false", "no", "off", "0"}:
+        return False
+    if value not in {"true", "yes", "on", "1"}:
+        raise ValueError("publication.enabled must be a boolean value.")
+    if str(options.get("layout", LOSO_FLAME1_BIDSLIKE_LAYOUT)).strip() != LOSO_FLAME1_BIDSLIKE_LAYOUT:
+        raise ValueError(f"publication.layout must be {LOSO_FLAME1_BIDSLIKE_LAYOUT} when enabled.")
+    return True
+
+
+def _publication_root_key(value: Any) -> tuple[str | None, Path]:
+    if isinstance(value, (str, Path)) and str(value).strip():
+        return None, Path(value)
+    if not isinstance(value, Mapping) or not value or set(value) - {"root_ref", "path", "subpath"}:
+        raise ValueError("publication.root must be a nonempty path or a root_ref/path mapping.")
+    paths = set()
+    for key in ("path", "subpath"):
+        if key not in value:
+            continue
+        raw = value[key]
+        if not isinstance(raw, (str, Path)) or not str(raw).strip() or configured_path_is_unsafe(str(raw)):
+            raise ValueError("publication.root.path must be relative and remain beneath its configured root.")
+        paths.add(Path(str(raw).strip()))
+    if len(paths) > 1:
+        raise ValueError("publication.root has conflicting path and subpath values.")
+    return _optional_text(value.get("root_ref")), next(iter(paths), Path("."))
+
+
 def _validate_publication(payload: Mapping[str, Any], label: str, errors: list[str]) -> None:
     if "publication" not in payload:
         return
@@ -646,13 +685,13 @@ def _validate_publication(payload: Mapping[str, Any], label: str, errors: list[s
             ROI_PUBLICATION_EXISTING_OUTPUT_VALUES,
             errors,
         )
-    root = publication.get("root") or publication.get("output_root")
-    if isinstance(root, Mapping):
-        subpath = root.get("path") or root.get("subpath")
-        if subpath is not None and configured_path_is_unsafe(str(subpath)):
-            errors.append(
-                f"{label}.publication.root.path must be relative and remain beneath its configured root."
-            )
+    try:
+        _publication_enabled(publication)
+        roots = {_publication_root_key(publication[key]) for key in ("root", "output_root") if key in publication}
+        if len(roots) > 1:
+            raise ValueError("publication.root and output_root conflict. Supply one destination.")
+    except ValueError as exc:
+        errors.append(f"{label}.{exc}")
 
 
 def _validate_runtime_output_paths(
@@ -947,6 +986,29 @@ def _validate_bids_label_value(value: str, label: str, errors: list[str]) -> Non
         errors.append(f"{label} must contain only letters and numbers for BIDS-like label/desc use.")
 
 
+def _validate_physical_settings(roi: Mapping[str, Any], label: str, errors: list[str]) -> None:
+    for key in ("coordinate", "center_xyz_mm", "seed_coordinate"):
+        if key in roi:
+            _validate_coordinate(roi[key], f"{label}.{key}", errors)
+    for key in ("threshold", "z_threshold", "exploratory_z_threshold"):
+        if key in roi and _optional_number(roi[key]) is None:
+            errors.append(f"{label}.{key} must be a finite number.")
+    if roi["family"] == "coordinate_sphere":
+        aliases = (("radius_mm", "radius"), ("coordinate", "center_xyz_mm"))
+    elif roi["family"] == "functional_threshold_map":
+        aliases = (("sphere_radius_mm", "radius_mm"), ("z_threshold", "threshold"))
+    else:
+        aliases = (("sphere_radius_mm", "radius_mm"), ("seed_coordinate", "coordinate"))
+    for primary, other in aliases:
+        if primary not in roi or other not in roi:
+            continue
+        first, second = roi[primary], roi[other]
+        if primary not in {"coordinate", "seed_coordinate"}:
+            first, second = _optional_number(first), _optional_number(second)
+        if first != second:
+            errors.append(f"{label}.{primary} conflicts with {other}.")
+
+
 def _validate_common_numeric_rules(payload: Any, label: str, errors: list[str]) -> None:
     if isinstance(payload, Mapping):
         for key, value in payload.items():
@@ -962,6 +1024,9 @@ def _validate_common_numeric_rules(payload: Any, label: str, errors: list[str]) 
 
         min_fail = _optional_int(payload.get("min_voxels_fail"))
         min_warn = _optional_int(payload.get("min_voxels_warn"))
+        for key, count in (("min_voxels_fail", min_fail), ("min_voxels_warn", min_warn)):
+            if payload.get(key) is not None and count is None:
+                errors.append(f"{label}.{key} must be an integer.")
         if min_fail is not None and min_fail < 0:
             errors.append(f"{label}.min_voxels_fail must be greater than or equal to zero.")
         if min_warn is not None and min_warn < 0:
@@ -1102,8 +1167,9 @@ def _optional_number(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -1111,8 +1177,9 @@ def _optional_int(value: Any) -> int | None:
     if value is None or isinstance(value, bool):
         return None
     try:
-        return int(value)
-    except (TypeError, ValueError):
+        number = int(value)
+        return number if isinstance(value, str) or value == number else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

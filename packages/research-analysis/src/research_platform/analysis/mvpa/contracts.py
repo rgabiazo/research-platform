@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 import math
-from typing import Any, Mapping, Sequence
+from numbers import Integral, Real
+from typing import Any, Iterable, Mapping, Sequence, TypeVar
 
 
 METRIC_CROSSNOBIS = "crossnobis"
@@ -31,7 +33,7 @@ class PatternObservation:
         object.__setattr__(self, "pattern_id", _non_empty_label(self.pattern_id, field_name="pattern_id"))
         object.__setattr__(self, "condition_id", _non_empty_label(self.condition_id, field_name="condition_id"))
         object.__setattr__(self, "cv_unit", _non_empty_label(self.cv_unit, field_name="cv_unit"))
-        object.__setattr__(self, "features", _finite_float_tuple(self.features, field_name="features"))
+        object.__setattr__(self, "features", _float_tuple(self.features, field_name="features"))
         object.__setattr__(self, "context", dict(self.context))
 
 
@@ -41,18 +43,19 @@ class PatternDataset:
     feature_names: Sequence[str]
 
     def __post_init__(self) -> None:
-        observations = tuple(self.observations)
-        feature_names = tuple(_non_empty_label(name, field_name="feature_names") for name in self.feature_names)
+        observations = _ordered_tuple(self.observations, field_name="observations")
+        feature_names = _unique_labels(self.feature_names, field_name="feature_names")
         if not observations:
             raise ValueError("PatternDataset requires at least one observation.")
-        if not feature_names:
-            raise ValueError("PatternDataset requires at least one feature name.")
-        duplicate_names = _duplicates(feature_names)
-        if duplicate_names:
-            raise ValueError(f"Feature names must be unique: {', '.join(duplicate_names)}.")
 
         expected_width = len(feature_names)
+        pattern_ids: set[str] = set()
         for observation in observations:
+            if not isinstance(observation, PatternObservation):
+                raise ValueError("observations must contain PatternObservation values.")
+            if observation.pattern_id in pattern_ids:
+                raise ValueError(f"pattern_id must be unique within a dataset: {observation.pattern_id!r}.")
+            pattern_ids.add(observation.pattern_id)
             if len(observation.features) != expected_width:
                 raise ValueError(
                     "Observation feature width must match feature_names "
@@ -69,8 +72,9 @@ class CrossValidationSpec:
     require_balanced_units: bool = True
 
     def __post_init__(self) -> None:
-        if self.minimum_units < 1:
-            raise ValueError("minimum_units must be at least 1.")
+        object.__setattr__(self, "minimum_units", _count(self.minimum_units, field_name="minimum_units", minimum=1))
+        if not isinstance(self.require_balanced_units, bool):
+            raise ValueError("require_balanced_units must be a boolean.")
 
 
 @dataclass(frozen=True)
@@ -94,15 +98,14 @@ class DistanceRequest:
     engine_name: str = "adapter"
 
     def __post_init__(self) -> None:
+        if not isinstance(self.cross_validation, CrossValidationSpec):
+            raise ValueError("cross_validation must be a CrossValidationSpec.")
+        if not isinstance(self.noise_normalization, NoiseNormalization):
+            raise ValueError("noise_normalization must be a NoiseNormalization.")
         object.__setattr__(self, "metric", _non_empty_label(self.metric, field_name="metric"))
         object.__setattr__(self, "engine_name", _non_empty_label(self.engine_name, field_name="engine_name"))
         if self.condition_order is not None:
-            condition_order = tuple(
-                _non_empty_label(condition_id, field_name="condition_order") for condition_id in self.condition_order
-            )
-            duplicate_conditions = _duplicates(condition_order)
-            if duplicate_conditions:
-                raise ValueError(f"condition_order must be unique: {', '.join(duplicate_conditions)}.")
+            condition_order = _unique_labels(self.condition_order, field_name="condition_order")
             object.__setattr__(self, "condition_order", condition_order)
 
 
@@ -124,7 +127,7 @@ class DistanceEstimate:
         object.__setattr__(
             self, "condition_id_b", _non_empty_label(self.condition_id_b, field_name="condition_id_b")
         )
-        object.__setattr__(self, "distance", _finite_float(self.distance, field_name="distance"))
+        object.__setattr__(self, "distance", _finite_distance(self.distance, allow_text=True))
         object.__setattr__(self, "metric", _non_empty_label(self.metric, field_name="metric"))
         object.__setattr__(self, "engine_name", _non_empty_label(self.engine_name, field_name="engine_name"))
         object.__setattr__(
@@ -132,51 +135,90 @@ class DistanceEstimate:
             "normalization_method",
             _non_empty_label(self.normalization_method, field_name="normalization_method"),
         )
-        if self.cv_unit_count is not None and self.cv_unit_count < 0:
-            raise ValueError("cv_unit_count must be non-negative when provided.")
+        if self.cv_unit_count is not None:
+            object.__setattr__(self, "cv_unit_count", _count(self.cv_unit_count, field_name="cv_unit_count"))
         object.__setattr__(self, "context", dict(self.context))
 
 
 def _non_empty_label(value: object, *, field_name: str) -> str:
-    label = str(value).strip()
-    if not label:
-        raise ValueError(f"{field_name} must be a non-empty value.")
-    return label
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(f"{field_name} must be non-empty text without leading or trailing whitespace.")
+    return value
 
 
-def _finite_float(value: object, *, field_name: str) -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"{field_name} must be a finite numeric value.")
+_T = TypeVar("_T")
+
+
+def _ordered_tuple(values: Iterable[_T], *, field_name: str) -> tuple[_T, ...]:
+    message = f"{field_name} must be an ordered sequence."
+    if isinstance(values, (str, bytes, bytearray, Mapping, set, frozenset)):
+        raise ValueError(message)
+    try:
+        return tuple(values)
+    except TypeError as exc:
+        raise ValueError(message) from exc
+
+
+def _unique_labels(values: Sequence[str], *, field_name: str, allow_empty: bool = False) -> tuple[str, ...]:
+    labels = _ordered_tuple(values, field_name=field_name)
+    if not labels and not allow_empty:
+        raise ValueError(f"{field_name} must contain at least one label.")
+    seen: set[str] = set()
+    for label in labels:
+        _non_empty_label(label, field_name=field_name)
+        if label in seen:
+            raise ValueError(f"{field_name} must be unique: {label!r}.")
+        seen.add(label)
+    return labels
+
+
+def _is_temporal(value: object) -> bool:
+    # NumPy durations can satisfy Integral and convert to numbers in some units.
+    return getattr(getattr(value, "dtype", None), "kind", None) in ("m", "M")
+
+
+def _count(value: object, *, field_name: str, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral) or _is_temporal(value) or value < minimum:
+        raise ValueError(f"{field_name} must be an integer of at least {minimum}.")
+    return int(value)
+
+
+def _finite_distance(value: object, *, allow_text: bool = False) -> float:
+    return _real_number(
+        value,
+        message="distance must be a finite real number. Check or rescale the distances.",
+        allow_text=allow_text,
+    )
+
+
+def _real_number(value: object, *, message: str, allow_text: bool = True, allow_nonfinite: bool = False) -> float:
+    """Reject lossy conversion to zero or infinity, even for maskable manual inputs."""
+    if type(value) is float and (allow_nonfinite or math.isfinite(value)):
+        return value
+    text = allow_text and isinstance(value, str)
+    if not text and (isinstance(value, bool) or not isinstance(value, (Real, Decimal)) or _is_temporal(value)):
+        raise ValueError(message)
     try:
         numeric = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{field_name} must be a finite numeric value.") from exc
+        if text and (numeric == 0 or math.isinf(numeric)):
+            value = Decimal(value)
+    except (TypeError, ValueError, OverflowError, InvalidOperation) as exc:
+        raise ValueError(message) from exc
+    if numeric == 0 and value != 0:
+        raise ValueError(message)
     if not math.isfinite(numeric):
-        raise ValueError(f"{field_name} must be a finite numeric value.")
+        if not allow_nonfinite or (math.isinf(numeric) and value != numeric):
+            raise ValueError(message)
     return numeric
 
 
-def _finite_float_tuple(values: Sequence[float], *, field_name: str) -> tuple[float, ...]:
-    if isinstance(values, (str, bytes)):
-        raise ValueError(f"{field_name} must contain finite numeric values.")
-    try:
-        raw_values = tuple(values)
-    except TypeError as exc:
-        raise ValueError(f"{field_name} must contain finite numeric values.") from exc
-    features = tuple(_finite_float(value, field_name=field_name) for value in raw_values)
-    if not features:
+def _float_tuple(values: Sequence[float], *, field_name: str, allow_nonfinite: bool = False) -> tuple[float, ...]:
+    raw_values = _ordered_tuple(values, field_name=field_name)
+    if not raw_values:
         raise ValueError(f"{field_name} must contain at least one value.")
-    return features
-
-
-def _duplicates(values: Sequence[str]) -> list[str]:
-    seen: set[str] = set()
-    duplicates: list[str] = []
-    for value in values:
-        if value in seen and value not in duplicates:
-            duplicates.append(value)
-        seen.add(value)
-    return duplicates
+    kind = "real" if allow_nonfinite else "finite real"
+    message = f"{field_name} must contain {kind} numbers in range for float conversion."
+    return tuple(_real_number(value, message=message, allow_nonfinite=allow_nonfinite) for value in raw_values)
 
 
 __all__ = [

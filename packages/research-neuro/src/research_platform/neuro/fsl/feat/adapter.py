@@ -8,15 +8,24 @@ from typing import Any, Mapping
 from research_platform.utils.text import optional_text as _optional_text
 
 from .authoring import (
+    configure_first_level_inputs,
     init_model_document,
     interactive_init_model_document,
     rename_model_document,
+    run_patterns,
     summarize_model_document,
     validate_model_document,
 )
-from .runtime import build_runtime_plan
-from .selection import discover_batch_rows, expected_remote_input_files
-from ..common import resolve_reference_path
+from .runtime import build_runtime_plan, verify_runtime_inputs
+from .settings import design_settings, empty_ev_policy, update_design_settings
+from .selection import (
+    discover_batch_rows,
+    expected_remote_input_files,
+    expected_remote_input_pairs,
+    portable_analysis_inputs,
+    validate_input_patterns,
+)
+from ..common import resolve_fsl_runtime_settings, resolve_reference_path
 
 _AUTO_TEMPLATE = "auto"
 _GENERIC_TEMPLATE = "generic"
@@ -33,6 +42,27 @@ _SUPPORTED_SCAFFOLD_TEMPLATES = frozenset(
 
 
 class FeatAnalysisAdapter:
+    verify_runtime_inputs = staticmethod(verify_runtime_inputs)
+    configure_first_level_inputs = staticmethod(configure_first_level_inputs)
+
+    @staticmethod
+    def validate_runtime_profile(profile: Mapping[str, Any], *, mode: str) -> None:
+        _, environment = resolve_fsl_runtime_settings(profile, mode=mode)
+        output = environment.get("FSLOUTPUTTYPE", "NIFTI_GZ")
+        if "${" not in output and output not in ("NIFTI", "NIFTI_GZ"):
+            raise ValueError("Set FSLOUTPUTTYPE to NIFTI or NIFTI_GZ.")
+
+    def validate_analysis_stage(self, *, stage: Mapping[str, Any], inputs: Mapping[str, Any]) -> None:
+        design_settings(stage.get("settings", {}))
+        validation = stage.get("validation", {})
+        empty_ev_policy(validation)
+        validate_input_patterns(inputs, validation)
+
+    def configure_first_level_settings(
+        self, *, settings: dict[str, Any], changes: dict[str, Any]
+    ) -> dict[str, Any]:
+        return update_design_settings(settings, changes)
+
     def tool_name(self) -> str:
         return "feat"
 
@@ -86,6 +116,9 @@ class FeatAnalysisAdapter:
         context: dict[str, Any],
     ) -> list[dict[str, str]]:
         return discover_batch_rows(derivative_root, selectors=selectors, context=context)
+
+    portable_analysis_inputs = staticmethod(portable_analysis_inputs)
+    expected_remote_input_pairs = staticmethod(expected_remote_input_pairs)
 
     def expected_remote_input_files(
         self,
@@ -173,12 +206,14 @@ class FeatAnalysisAdapter:
         workspace_root: str,
         plan_path: str,
         command_script_path: str,
+        managed: bool = False,
     ) -> dict[str, Any]:
         return build_runtime_plan(
             manifest=manifest,
             workspace_root=workspace_root,
             plan_path=plan_path,
             command_script_path=command_script_path,
+            managed=managed,
         )
 
     def build_publish_back_scaffold(
@@ -211,6 +246,21 @@ class FeatAnalysisAdapter:
             events_root=events_root,
             confounds_root=confounds_root,
         )
+        specialized = selected_template != _GENERIC_TEMPLATE
+        if specialized:
+            if not events_root:
+                raise ValueError(f"--events-root is required for --template {selected_template}.")
+            confounds_root = confounds_root or events_root
+            if confounds_root == events_root and remote_confounds_root is None:
+                remote_confounds_root = remote_events_root
+        if remote_events_root is not None and not events_root:
+            raise ValueError("Supply --events-root with --remote-events-root.")
+        bold_suffix = {
+            _GENERIC_TEMPLATE: "space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz",
+            _FMRIPOST_AROMA_TEMPLATE: "space-MNI152NLin6Asym_res-2_desc-nonaggrDenoised_bold.nii.gz",
+            _DEEPPREP_T1W_TEMPLATE: "space-T1w_desc-preproc_bold.nii.gz",
+        }[selected_template]
+        confounds_suffix = "desc-confounds_noGSR.txt" if specialized else "desc-confounds_timeseries.tsv"
         defaults: dict[str, Any] = {
             "project_name": project_name,
             "pipeline": "analysis-bids",
@@ -285,29 +335,20 @@ class FeatAnalysisAdapter:
             "inputs": {
                 "bold": {
                     "derivative_name": _infer_input_derivative(derivative_root),
-                    "patterns": [
-                        "{derivative_root}/{subject_dir}/{session_dir}/func/{bids_base}_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz",
-                        "{derivative_root}/{subject_dir}/func/{bids_base}_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz",
-                    ],
+                    "patterns": run_patterns("{derivative_root}", bold_suffix),
                 },
                 "confounds": {
                     "required": False,
-                    "patterns": [
-                        "{derivative_root}/{subject_dir}/{session_dir}/func/{bids_base}_desc-confounds_timeseries.tsv",
-                        "{derivative_root}/{subject_dir}/func/{bids_base}_desc-confounds_timeseries.tsv",
-                    ],
+                    "patterns": run_patterns("{derivative_root}", confounds_suffix),
                 },
                 "evs": {
                     "root": f"datasets/{project_name}/derivatives/events",
-                    "patterns": [
-                        "{ev_root}/{subject_dir}/{session_dir}/func/{bids_base}_desc-{ev_name}_events.txt",
-                        "{ev_root}/{subject_dir}/func/{bids_base}_desc-{ev_name}_events.txt",
-                    ],
+                    "patterns": run_patterns("{ev_root}", "desc-{ev_name}_events.txt"),
                 },
             },
             "stage": {
                 "validation": {
-                    "require_confounds": False,
+                    "require_confounds": confounds_root is not None,
                     "allow_missing_evs": False,
                     "empty_ev_policy": "as_zero",
                 },
@@ -318,9 +359,9 @@ class FeatAnalysisAdapter:
                 "settings": {
                     "tr": None,
                     "hpf": 100.0,
-                    "smooth_mm": 5.0,
+                    "smooth_mm": 0.0 if selected_template == _DEEPPREP_T1W_TEMPLATE else 5.0,
                     "delete_vols": 0,
-                    "norm": 0,
+                    "norm": 1 if selected_template == _FMRIPOST_AROMA_TEMPLATE else 0,
                     "prewhiten": 1,
                     "slice_timing": 0,
                     "bet": 0,
@@ -341,22 +382,11 @@ class FeatAnalysisAdapter:
         }
         defaults["template"] = selected_template
         defaults["template_reason"] = template_reason
-        if selected_template == _FMRIPOST_AROMA_TEMPLATE:
-            _apply_fmripost_aroma_first_level_template(
-                defaults,
-                events_root=events_root,
-                confounds_root=confounds_root,
-                remote_events_root=remote_events_root,
-                remote_confounds_root=remote_confounds_root,
-            )
-        if selected_template == _DEEPPREP_T1W_TEMPLATE:
-            _apply_deepprep_t1w_first_level_template(
-                defaults,
-                events_root=events_root,
-                confounds_root=confounds_root,
-                remote_events_root=remote_events_root,
-                remote_confounds_root=remote_confounds_root,
-            )
+        configure_first_level_inputs(
+            defaults, events_root=events_root, confounds_root=confounds_root,
+            remote_events_root=remote_events_root, remote_confounds_root=remote_confounds_root,
+        )
+        self.validate_analysis_stage(stage=defaults["stage"], inputs=defaults["inputs"])
         return defaults
 
     def init_model_document(
@@ -433,137 +463,6 @@ def _resolve_scaffold_template(
         )
 
     return _GENERIC_TEMPLATE, "selected automatically from generic FEAT defaults"
-
-
-def _apply_fmripost_aroma_first_level_template(
-    defaults: dict[str, Any],
-    *,
-    events_root: str | None,
-    confounds_root: str | None,
-    remote_events_root: str | None,
-    remote_confounds_root: str | None,
-) -> None:
-    resolved_events_root = _optional_text(events_root)
-    resolved_confounds_root = _optional_text(confounds_root) or resolved_events_root
-    if resolved_events_root is None:
-        raise ValueError("--events-root is required for --template fmripost-aroma-first-level.")
-    if resolved_confounds_root is None:
-        raise ValueError("--confounds-root is required for --template fmripost-aroma-first-level.")
-
-    resolved_remote_events_root = _optional_text(remote_events_root)
-    resolved_remote_confounds_root = _optional_text(remote_confounds_root) or resolved_remote_events_root
-
-    defaults["external_input_roots"] = {
-        "evs": {
-            "local_root": resolved_events_root,
-            "remote_root": resolved_remote_events_root or "",
-            "sync_enabled": True,
-        },
-        "feat_confounds": {
-            "local_root": resolved_confounds_root,
-            "remote_root": resolved_remote_confounds_root or "",
-            "sync_enabled": True,
-        },
-    }
-    defaults["inputs"] = {
-        "bold": {
-            "derivative_name": defaults["input_derivative"],
-            "patterns": [
-                "{derivative_root}/{subject_dir}/{session_dir}/func/{bids_base}_space-MNI152NLin6Asym_res-2_desc-nonaggrDenoised_bold.nii.gz",
-                "{derivative_root}/{subject_dir}/func/{bids_base}_space-MNI152NLin6Asym_res-2_desc-nonaggrDenoised_bold.nii.gz",
-                "{derivative_root}/{subject_dir}/{session_dir}/func/{bids_base}_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz",
-                "{derivative_root}/{subject_dir}/func/{bids_base}_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz",
-            ],
-        },
-        "confounds": {
-            "required": True,
-            "root_ref": "feat_confounds",
-            "patterns": [
-                "{input_root}/{subject_dir}/{session_dir}/func/{bids_base}_desc-confounds_noGSR.txt",
-                "{input_root}/{subject_dir}/func/{bids_base}_desc-confounds_noGSR.txt",
-            ],
-        },
-        "evs": {
-            "required": True,
-            "root_ref": "evs",
-            "patterns": [
-                "{input_root}/{subject_dir}/{session_dir}/func/{bids_base}_desc-{ev_name}_events.txt",
-                "{input_root}/{subject_dir}/func/{bids_base}_desc-{ev_name}_events.txt",
-            ],
-        },
-    }
-    defaults["stage"]["validation"]["require_confounds"] = True
-    defaults["stage"]["validation"]["allow_missing_evs"] = False
-    defaults["stage"]["validation"]["empty_ev_policy"] = "as_zero"
-    defaults["stage"]["settings"]["norm"] = 1
-
-
-def _apply_deepprep_t1w_first_level_template(
-    defaults: dict[str, Any],
-    *,
-    events_root: str | None,
-    confounds_root: str | None,
-    remote_events_root: str | None,
-    remote_confounds_root: str | None,
-) -> None:
-    resolved_events_root = _optional_text(events_root)
-    resolved_confounds_root = _optional_text(confounds_root) or resolved_events_root
-    if resolved_events_root is None:
-        raise ValueError("--events-root is required for --template deepprep-t1w-first-level.")
-    if resolved_confounds_root is None:
-        raise ValueError("--confounds-root is required for --template deepprep-t1w-first-level.")
-
-    resolved_remote_events_root = _optional_text(remote_events_root)
-    resolved_remote_confounds_root = _optional_text(remote_confounds_root) or resolved_remote_events_root
-
-    defaults["external_input_roots"] = {
-        "evs": {
-            "local_root": resolved_events_root,
-            "remote_root": resolved_remote_events_root or "",
-            "sync_enabled": True,
-        },
-        "feat_confounds": {
-            "local_root": resolved_confounds_root,
-            "remote_root": resolved_remote_confounds_root or "",
-            "sync_enabled": True,
-        },
-    }
-    defaults["inputs"] = {
-        "bold": {
-            "derivative_name": defaults["input_derivative"],
-            "patterns": [
-                "{derivative_root}/{subject_dir}/{session_dir}/func/{bids_base}_space-T1w_desc-preproc_bold.nii.gz",
-                "{derivative_root}/{subject_dir}/func/{bids_base}_space-T1w_desc-preproc_bold.nii.gz",
-            ],
-        },
-        "confounds": {
-            "required": True,
-            "root_ref": "feat_confounds",
-            "patterns": [
-                "{input_root}/{subject_dir}/{session_dir}/func/{bids_base}_desc-confounds_noGSR.txt",
-                "{input_root}/{subject_dir}/func/{bids_base}_desc-confounds_noGSR.txt",
-            ],
-        },
-        "evs": {
-            "required": True,
-            "root_ref": "evs",
-            "patterns": [
-                "{input_root}/{subject_dir}/{session_dir}/func/{bids_base}_desc-{ev_name}_events.txt",
-                "{input_root}/{subject_dir}/func/{bids_base}_desc-{ev_name}_events.txt",
-            ],
-        },
-    }
-    defaults["stage"]["validation"]["require_confounds"] = True
-    defaults["stage"]["validation"]["allow_missing_evs"] = False
-    defaults["stage"]["validation"]["empty_ev_policy"] = "as_zero"
-    defaults["stage"]["settings"]["hpf"] = 100.0
-    defaults["stage"]["settings"]["smooth_mm"] = 0.0
-    defaults["stage"]["settings"]["delete_vols"] = 0
-    defaults["stage"]["settings"]["norm"] = 0
-    defaults["stage"]["settings"]["prewhiten"] = 1
-    defaults["stage"]["settings"]["slice_timing"] = 0
-    defaults["stage"]["settings"]["bet"] = 0
-    defaults["stage"]["settings"]["mc"] = 0
 
 
 def _looks_like_fmripost_aroma_root(value: str) -> bool:

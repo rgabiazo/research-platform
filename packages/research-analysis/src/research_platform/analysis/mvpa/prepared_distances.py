@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, fields, is_dataclass
+from collections import Counter, OrderedDict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, fields, is_dataclass, replace
+from itertools import combinations
 import math
-import re
 from typing import Any
 
+from ._distance import _PreparedMean
 from .contracts import (
     CrossValidationSpec,
     DistanceEstimate,
@@ -17,6 +18,10 @@ from .contracts import (
     NoiseNormalization,
     PatternDataset,
     PatternObservation,
+    _count,
+    _finite_distance,
+    _ordered_tuple,
+    _real_number,
 )
 from .native_reference import NativeReferenceDistanceEngine
 from .manual_crossnobis import (
@@ -25,16 +30,23 @@ from .manual_crossnobis import (
     ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1,
     ManualCrossnobisRun,
     NOISE_NONPOSITIVE_POLICY_DROP_FEATURES,
-    NOISE_NONPOSITIVE_POLICY_DROP_PATTERN,
-    NOISE_NONPOSITIVE_POLICY_FILTER_NONPOSITIVE_FEATURES,
     NOISE_NONPOSITIVE_POLICY_STRICT,
-    SUPPORTED_NOISE_NONPOSITIVE_POLICIES,
-    compute_manual_diagonal_crossnobis_v1,
+    _compute_manual_diagonal,
+    _normalize_noise_nonpositive_policy,
+    _validated_warn_dropped_feature_fraction,
 )
 from .row_preparation import (
     MvpaPatternRowPreparationQcRow,
     PreparedMvpaPatternGroup,
     PreparedMvpaPatternRow,
+    _ThresholdSweep,
+    _aliased_label,
+    _clean_label,
+    _event_threshold_qc_rows,
+    _first_seen,
+    _group_consistency_qc,
+    _prepared_label,
+    _validated_threshold_sweeps,
 )
 
 
@@ -80,7 +92,7 @@ class PreparedMvpaDistanceRow:
             "condition_id_b",
             _non_empty_label(self.condition_id_b, field_name="condition_id_b"),
         )
-        object.__setattr__(self, "distance", _finite_float(self.distance, field_name="distance"))
+        object.__setattr__(self, "distance", _finite_distance(self.distance, allow_text=True))
         object.__setattr__(self, "metric", _non_empty_label(self.metric, field_name="metric"))
         object.__setattr__(self, "engine_name", _non_empty_label(self.engine_name, field_name="engine_name"))
         object.__setattr__(
@@ -185,13 +197,6 @@ class _ConditionPairSelection:
         return frozenset((self.left, self.right))
 
 
-@dataclass(frozen=True)
-class _ThresholdSweep:
-    id: str
-    min_events: int | None = None
-    min_observations: int | None = None
-
-
 def compute_mvpa_distances_from_prepared_groups(
     groups: Iterable[PreparedMvpaPatternGroup],
     *,
@@ -200,7 +205,7 @@ def compute_mvpa_distances_from_prepared_groups(
     noise_normalization_method: str = NOISE_NORMALIZATION_IDENTITY,
     noise_aggregation: str = "mean",
     minimum_cv_units: int = 2,
-    require_balanced_condition_cv: bool = True,
+    require_balanced_condition_cv: bool | None = None,
     condition_pairs: Sequence[Any] | None = None,
     threshold_sweeps: Sequence[Mapping[str, Any]] | None = None,
     preparation_qc_rows: Iterable[MvpaPatternRowPreparationQcRow] | None = None,
@@ -211,31 +216,62 @@ def compute_mvpa_distances_from_prepared_groups(
     """Compute MVPA distances from prepared groups.
 
     Crossnobis distances use the default ``native_reference`` engine, or the
-    optional ``rsatoolbox`` adapter when explicitly requested. Identity
-    normalization remains the default; diagonal normalization uses the
-    prepared-row ``noise_values`` aggregation.
+    optional ``rsatoolbox`` adapter when explicitly requested. Native and
+    rsatoolbox default to balanced conditions. Manual diagonal matches each
+    pair separately by default. Event thresholds apply before pooling.
     """
 
     engine_name = _validated_engine_name(engine_name)
     metric = _validated_metric(metric)
     noise_normalization_method = _validated_noise_normalization_method(noise_normalization_method)
     noise_aggregation = _validated_noise_aggregation(noise_aggregation)
-    minimum_cv_units = _validated_minimum_cv_units(minimum_cv_units)
+    minimum_cv_units = _count(minimum_cv_units, field_name="minimum_cv_units", minimum=2)
+    if require_balanced_condition_cv is None:
+        require_balanced_condition_cv = engine_name != ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1
+    if not isinstance(require_balanced_condition_cv, bool):
+        raise ValueError("require_balanced_condition_cv must be a boolean when provided.")
+    if engine_name == _RSATOOLBOX_ENGINE_NAME and not require_balanced_condition_cv:
+        raise ValueError("rsatoolbox requires balanced CV units.")
     selected_pairs = _validated_condition_pairs(condition_pairs)
     thresholds = _validated_threshold_sweeps(threshold_sweeps)
-    resolved_noise_policy = _validated_noise_nonpositive_policy(noise_nonpositive_policy)
-    resolved_min_retained_features = _validated_min_retained_features(min_retained_features)
+    resolved_noise_policy = _normalize_noise_nonpositive_policy(noise_nonpositive_policy)
+    resolved_min_retained_features = _count(min_retained_features, field_name="min_retained_features", minimum=1)
+    if engine_name == ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1:
+        resolved_min_retained_features = _manual_min_valid_voxels(
+            resolved_noise_policy, min_retained_features=resolved_min_retained_features,
+        )
     resolved_warn_dropped_fraction = _validated_warn_dropped_feature_fraction(warn_dropped_feature_fraction)
     group_rows = tuple(groups)
 
     qc_rows = list(_propagated_preparation_qc_rows(preparation_qc_rows or ()))
     distances: list[PreparedMvpaDistanceRow] = []
+    noise_pool_ids: dict[str, tuple[str, ...]] = {}
     diagonal_noise_groups_attempted = 0
     diagonal_noise_groups_succeeded = 0
     diagonal_noise_groups_failed = 0
 
-    for group in sorted(group_rows, key=_group_sort_key):
-        diagonal_variances: tuple[float, ...] | None = None
+    valid_groups, identity_qc = _validated_groups(
+        group_rows, engine_name=engine_name, normalization_method=noise_normalization_method,
+    )
+    min_events = _minimum_events(thresholds)
+    conflicts = _prior_event_conflicts(valid_groups, qc_rows, min_events)
+    blocked = {row.group_id for row in conflicts}
+    qc_rows.extend(conflicts)
+    qc_rows.extend(identity_qc)
+    for group in sorted(valid_groups, key=_group_sort_key):
+        if group.group_id in blocked:
+            continue
+        if min_events is not None:
+            group, exclusions = _filter_events(group, thresholds)
+            qc_rows.extend(exclusions)
+            if not group.rows:
+                qc_rows.append(_qc_row(
+                    level="group", status="failed", code="empty_prepared_group",
+                    message=f"Group {group.group_id} has no rows meeting event thresholds.",
+                    group_id=group.group_id, group_key=group.group_key, cv_unit=group.cv_unit,
+                ))
+                continue
+        diagonal_variances: _PreparedMean | None = None
         if (
             noise_normalization_method == NOISE_NORMALIZATION_DIAGONAL
             and engine_name != ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1
@@ -253,6 +289,7 @@ def compute_mvpa_distances_from_prepared_groups(
                 qc_rows.extend(diagonal_qc_rows)
                 continue
             diagonal_noise_groups_succeeded += 1
+            noise_pool_ids[group.group_id] = tuple(row.pattern_id for row in group.rows)
 
         group_distances, group_qc_rows = _compute_group_distances(
             group,
@@ -286,6 +323,7 @@ def compute_mvpa_distances_from_prepared_groups(
         condition_pair_count=len(selected_pairs) if selected_pairs is not None else None,
         threshold_sweep_count=len(thresholds),
         threshold_failure_count=sum(1 for row in qc_rows if row.code == "threshold_failure"),
+        noise_pool_ids=noise_pool_ids,
         diagonal_noise_groups_attempted=diagonal_noise_groups_attempted,
         diagonal_noise_groups_succeeded=diagonal_noise_groups_succeeded,
         diagonal_noise_groups_failed=diagonal_noise_groups_failed,
@@ -304,11 +342,199 @@ def compute_mvpa_distances_from_prepared_groups(
     )
 
 
+def _validated_groups(
+    groups: Sequence[PreparedMvpaPatternGroup],
+    *,
+    engine_name: str,
+    normalization_method: str,
+) -> tuple[list[PreparedMvpaPatternGroup], list[PreparedMvpaDistanceQcRow]]:
+    """Check all IDs and keys first so neither side of a collision contributes."""
+    if any(not isinstance(group, PreparedMvpaPatternGroup) for group in groups):
+        raise ValueError("groups must contain PreparedMvpaPatternGroup values.")
+    ids = [_clean_label(group.group_id) for group in groups]
+    keys = [
+        frozenset(group.group_key.items())
+        if all(_clean_label(k) and _clean_label(v) for k, v in group.group_key.items())
+        else None
+        for group in groups
+    ]
+    id_counts = Counter(ids)
+    key_counts = Counter(keys)
+    valid: list[PreparedMvpaPatternGroup] = []
+    qc_rows: list[PreparedMvpaDistanceQcRow] = []
+    for index, (group, group_id, key) in enumerate(zip(groups, ids, keys)):
+        if group_id is None or key is None or _clean_label(group.cv_unit) is None:
+            qc_rows.append(_qc_row(
+                level="group", status="failed", code="invalid_prepared_group",
+                message=f"Group at position {index} requires nonblank unpadded text for group_id, group_key and cv_unit.",
+                group_id=group_id,
+            ))
+            continue
+        if id_counts[group_id] > 1 or key_counts[key] > 1:
+            field_name = "group_id" if id_counts[group_id] > 1 else "group_key"
+            qc_rows.append(_qc_row(
+                level="group", status="failed", code=f"duplicate_{field_name}",
+                message=f"Group {group_id} requires a unique {field_name}.",
+                group_id=group_id, group_key=group.group_key, cv_unit=group.cv_unit,
+            ))
+            continue
+
+        failures = _group_consistency_qc(group)
+        for failure in failures:
+            code = failure.code
+            if code == "feature_width_mismatch":
+                code = "prepared_feature_width_mismatch"
+            if code == "voxel_index_hash_mismatch" and normalization_method == NOISE_NORMALIZATION_DIAGONAL:
+                code = "diagonal_noise_voxel_hash_mismatch"
+                if engine_name == ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1:
+                    code = "manual_diagonal_noise_voxel_hash_mismatch"
+            qc_rows.append(_qc_row(
+                level="group", status="failed", code=code, message=failure.message,
+                group_id=group_id, group_key=group.group_key, cv_unit=group.cv_unit,
+            ))
+        if failures:
+            continue
+        try:
+            for row in group.rows:
+                message = f"Group {group_id} pattern {row.pattern_id!r} requires finite real feature values."
+                for value in row.feature_values:
+                    _real_number(value, message=message)
+        except ValueError as exc:
+            qc_rows.append(_qc_row(
+                level="group", status="failed", code="invalid_feature_values", message=str(exc),
+                group_id=group_id, group_key=group.group_key, cv_unit=group.cv_unit,
+            ))
+            continue
+        valid.append(group)
+    return valid, qc_rows
+
+
+def _prior_event_conflicts(
+    groups: Sequence[PreparedMvpaPatternGroup],
+    prior_qc: Sequence[PreparedMvpaDistanceQcRow],
+    min_events: int | None,
+) -> tuple[PreparedMvpaDistanceQcRow, ...]:
+    """Prior exclusions cannot restore observations for a different analysis."""
+    exclusions = [
+        row for row in prior_qc
+        if row.code == "threshold_failure" and row.context.get("threshold_type") == "min_events"
+    ]
+    if not exclusions:
+        return ()
+    by_key = {frozenset(group.group_key.items()): group for group in groups}
+    by_id = {group.group_id: group for group in groups}
+    patterns = {group.group_id: {row.pattern_id for row in group.rows} for group in groups}
+    sources = {group.group_id: {row.source_row_index for row in group.rows} for group in groups}
+    failures = {}
+    for exclusion in exclusions:
+        key = frozenset(exclusion.group_key.items())
+        group = by_key.get(key) or by_id.get(exclusion.group_id)
+        observed = exclusion.context.get("observed_value")
+        code = "conflicting_event_exclusion"
+        if group is None:
+            code = "empty_prepared_group"
+            reason = "no prepared group remains after event exclusions"
+        elif group.group_key != exclusion.group_key:
+            reason = "the prior event exclusion has a different group key"
+        elif exclusion.pattern_id in patterns[group.group_id] or exclusion.source_row_index in sources[group.group_id]:
+            reason = "an excluded pattern or source row is still present"
+        elif observed is not None and (isinstance(observed, bool) or not isinstance(observed, int) or observed < 0):
+            reason = "the prior exclusion reports an invalid event count"
+        elif min_events is not None and observed is not None and observed >= min_events:
+            reason = "the requested minimum would admit a previously excluded row"
+        else:
+            continue
+        group_id = group.group_id if group else exclusion.group_id
+        failures[key] = _qc_row(
+            level="group", status="failed", code=code,
+            message=f"Group {group_id}: {reason}. Prepare the original rows again with the intended thresholds.",
+            group_id=group_id, group_key=exclusion.group_key, cv_unit=exclusion.cv_unit,
+            pattern_id=exclusion.pattern_id, source_row_index=exclusion.source_row_index,
+        )
+    return tuple(failures.values())
+
+
+def _filter_events(
+    group: PreparedMvpaPatternGroup, sweeps: Sequence[_ThresholdSweep],
+) -> tuple[PreparedMvpaPatternGroup, tuple[PreparedMvpaDistanceQcRow, ...]]:
+    eligible = []
+    exclusions = []
+    for row in group.rows:
+        failures = _event_threshold_qc_rows(
+            row.group_key, threshold_sweeps=sweeps, observed_event_count=row.event_count, group_id=group.group_id,
+            source_row_index=row.source_row_index, group_key=row.group_key, pattern_id=row.pattern_id,
+            condition_id=row.condition_id, cv_unit=row.cv_unit, cv_label=row.cv_label,
+        )
+        if failures:
+            exclusions.extend(failures)
+        else:
+            eligible.append(row)
+    if not exclusions:
+        return group, ()
+    observed = {row.condition_id for row in eligible}
+    filtered = replace(
+        group, rows=eligible, cv_labels=_first_seen(row.cv_label for row in eligible),
+        condition_ids=tuple(label for label in group.condition_ids if label in observed),
+    )
+    return filtered, _propagated_preparation_qc_rows(exclusions, source="prepared_distances")
+
+
+@dataclass(frozen=True)
+class _PairSupport:
+    pair: _ConditionPairSelection
+    rows: tuple[PreparedMvpaPatternRow, ...]
+    excluded: tuple[PreparedMvpaPatternRow, ...]
+
+    @property
+    def counts(self) -> dict[str, int]:
+        left_count = sum(1 for row in self.rows if row.condition_id == self.pair.left)
+        return {self.pair.left: left_count, self.pair.right: len(self.rows) - left_count}
+
+    @property
+    def cv_labels(self) -> tuple[str, ...]:
+        return _first_seen(row.cv_label for row in self.rows)
+
+    def context(self) -> dict[str, Any]:
+        return {
+            "cv_labels": self.cv_labels,
+            "pattern_ids": tuple(row.pattern_id for row in self.rows),
+            "observation_count": len(self.rows),
+            "observation_counts": self.counts,
+            "excluded_cv_labels": _first_seen(row.cv_label for row in self.excluded),
+            "excluded_pattern_ids": tuple(row.pattern_id for row in self.excluded),
+        }
+
+
+def _rows_by_pair(
+    rows: Sequence[PreparedMvpaPatternRow], pairs: Sequence[_ConditionPairSelection],
+) -> Iterator[tuple[_ConditionPairSelection, tuple[PreparedMvpaPatternRow, ...]]]:
+    positions: dict[str, list[int]] = {}
+    for index, row in enumerate(rows):
+        positions.setdefault(row.condition_id, []).append(index)
+    for pair in pairs:
+        # Merge the two ordered position lists to retain first-seen CV order.
+        indexes = sorted(positions[pair.left] + positions[pair.right])
+        yield pair, tuple(rows[index] for index in indexes)
+
+
+def _pair_support(
+    rows: Sequence[PreparedMvpaPatternRow], pair: _ConditionPairSelection,
+) -> _PairSupport:
+    left = {row.cv_label for row in rows if row.condition_id == pair.left}
+    right = {row.cv_label for row in rows if row.condition_id == pair.right}
+    valid_runs = left & right
+    return _PairSupport(
+        pair,
+        tuple(row for row in rows if row.cv_label in valid_runs),
+        tuple(row for row in rows if row.cv_label not in valid_runs),
+    )
+
+
 def _compute_group_distances(
     group: PreparedMvpaPatternGroup,
     *,
     engine_name: str,
-    diagonal_variances: Sequence[float] | None,
+    diagonal_variances: _PreparedMean | None,
     metric: str,
     noise_normalization_method: str,
     minimum_cv_units: int,
@@ -319,68 +545,83 @@ def _compute_group_distances(
     min_retained_features: int,
     warn_dropped_feature_fraction: float,
 ) -> tuple[tuple[PreparedMvpaDistanceRow, ...], tuple[PreparedMvpaDistanceQcRow, ...]]:
-    rows = tuple(group.rows)
-    try:
-        group_condition_order = _group_condition_order(group, rows)
-    except ValueError as exc:
-        return (), (
-            _qc_row(
-                level="group",
-                status="failed",
-                code="invalid_condition_order",
-                message=f"Group {group.group_id} has invalid condition_ids: {exc}",
-                group_id=group.group_id,
-                group_key=group.group_key,
-                cv_unit=group.cv_unit,
-            ),
+    selected_condition_order, pairs, pair_qc = _selected_pairs(group, selected_pairs)
+    if pair_qc:
+        return (), pair_qc
+    if not pairs:
+        return (), (_qc_row(
+            level="group", status="failed", code="too_few_conditions",
+            message=f"Group {group.group_id} requires at least two selected conditions.",
+            group_id=group.group_id, group_key=group.group_key, cv_unit=group.cv_unit,
+        ),)
+    selected_labels = set(selected_condition_order)
+    selected_rows = tuple(row for row in group.rows if row.condition_id in selected_labels)
+    if require_balanced_condition_cv:
+        validation = _balanced_cv_qc(
+            group, rows=selected_rows, condition_order=selected_condition_order, minimum_cv_units=minimum_cv_units,
         )
-    selected_condition_order, allowed_pair_keys, condition_pair_ids, pair_qc_rows = _selected_condition_order(
-        group,
-        condition_order=group_condition_order,
-        selected_pairs=selected_pairs,
-    )
-    if pair_qc_rows:
-        return (), pair_qc_rows
+        if validation:
+            return (), validation
 
-    if engine_name == ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1:
-        return _compute_manual_diagonal_group_distances(
+    manual = engine_name == ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1
+    supports: dict[frozenset[str], _PairSupport] = {}
+    qc_rows: list[PreparedMvpaDistanceQcRow] = []
+    for pair, pair_rows in _rows_by_pair(selected_rows, pairs):
+        support = _pair_support(pair_rows, pair)
+        if manual:
+            for label in _first_seen(row.cv_label for row in support.excluded):
+                qc_rows.append(_qc_row(
+                    level="cv_unit", status="warning", code="manual_pair_missing_condition_in_run",
+                    message=(
+                        f"Group {group.group_id} CV unit {label!r} does not have both "
+                        f"{pair.left!r} and {pair.right!r} and cannot contribute to this pair."
+                    ),
+                    group_id=group.group_id, group_key=group.group_key, cv_unit=group.cv_unit, cv_label=label,
+                    condition_id_a=pair.left, condition_id_b=pair.right, condition_pair_id=pair.id,
+                ))
+        elif support.excluded:
+            qc_rows.append(_qc_row(
+                level="group", status="warning", code="unmatched_cv_units",
+                message=(
+                    f"Group {group.group_id} condition pair {pair.left}/{pair.right} excluded "
+                    f"{len(support.excluded)} rows in CV units missing a condition."
+                ),
+                group_id=group.group_id, group_key=group.group_key, cv_unit=group.cv_unit,
+                condition_id_a=pair.left, condition_id_b=pair.right, condition_pair_id=pair.id,
+                context=support.context(),
+            ))
+        failures = _observation_threshold_qc(group, support, threshold_sweeps)
+        if failures:
+            qc_rows.extend(failures)
+        elif len(support.cv_labels) < minimum_cv_units:
+            qc_rows.append(_qc_row(
+                level="group", status="failed", code="insufficient_valid_runs" if manual else "insufficient_cv_units",
+                message=(
+                    f"Group {group.group_id} condition pair {pair.left}/{pair.right} requires "
+                    f"{minimum_cv_units} matched CV units, found {len(support.cv_labels)}."
+                ),
+                group_id=group.group_id, group_key=group.group_key, cv_unit=group.cv_unit,
+                condition_id_a=pair.left, condition_id_b=pair.right, condition_pair_id=pair.id,
+                context=support.context(),
+            ))
+        else:
+            supports[pair.key] = support
+    if not supports:
+        return (), tuple(qc_rows)
+
+    if manual:
+        distances, manual_qc = _compute_manual_diagonal_group_distances(
             group,
-            rows=rows,
-            selected_condition_order=selected_condition_order,
-            allowed_pair_keys=allowed_pair_keys,
-            condition_pair_ids=condition_pair_ids,
+            rows=selected_rows,
+            supports=tuple(supports.values()),
             metric=metric,
             noise_normalization_method=noise_normalization_method,
-            minimum_cv_units=minimum_cv_units,
             threshold_sweeps=threshold_sweeps,
             noise_nonpositive_policy=noise_nonpositive_policy,
             min_retained_features=min_retained_features,
             warn_dropped_feature_fraction=warn_dropped_feature_fraction,
         )
-
-    threshold_qc_rows: tuple[PreparedMvpaDistanceQcRow, ...] = ()
-    if threshold_sweeps:
-        allowed_pair_keys, condition_pair_ids, threshold_qc_rows = _threshold_filtered_pairs(
-            group,
-            rows=rows,
-            condition_order=selected_condition_order,
-            allowed_pair_keys=allowed_pair_keys,
-            condition_pair_ids=condition_pair_ids,
-            threshold_sweeps=threshold_sweeps,
-        )
-        if allowed_pair_keys is not None and not allowed_pair_keys:
-            return (), threshold_qc_rows
-
-    selected_rows = tuple(row for row in rows if row.condition_id in set(selected_condition_order))
-    validation_qc_rows = _group_validation_qc_rows(
-        group,
-        rows=selected_rows,
-        condition_order=selected_condition_order,
-        minimum_cv_units=minimum_cv_units,
-        require_balanced_condition_cv=require_balanced_condition_cv,
-    )
-    if validation_qc_rows:
-        return (), (*threshold_qc_rows, *validation_qc_rows)
+        return distances, (*qc_rows, *manual_qc)
 
     try:
         dataset = _pattern_dataset_from_prepared_rows(group, selected_rows)
@@ -398,9 +639,17 @@ def _compute_group_distances(
             engine_name=engine_name,
             diagonal_variances=diagonal_variances,
         )
-        estimates = engine.compute_distances(dataset, request)
+        allowed = frozenset(supports)
+        if engine_name == NativeReferenceDistanceEngine.name:
+            estimates = engine._compute_distances(dataset, request, pair_keys=allowed)
+        else:
+            estimates = engine.compute_distances(dataset, request)
+        by_pair = {frozenset((estimate.condition_id_a, estimate.condition_id_b)): estimate for estimate in estimates}
+        if not allowed.issubset(by_pair):
+            raise ValueError("The distance engine omitted a requested condition pair.")
     except (ImportError, RuntimeError, ValueError) as exc:
         return (), (
+            *qc_rows,
             _distance_failure_qc_row(
                 group,
                 engine_name=engine_name,
@@ -410,20 +659,11 @@ def _compute_group_distances(
             ),
         )
 
-    filtered_estimates = _filtered_estimates(estimates, allowed_pair_keys=allowed_pair_keys)
-    ordered_estimates = _ordered_estimates(filtered_estimates, condition_order=selected_condition_order)
-    return (
-        tuple(
-            _distance_row_from_estimate(
-                estimate,
-                group=group,
-                condition_order=selected_condition_order,
-                condition_pair_ids=condition_pair_ids,
-            )
-            for estimate in ordered_estimates
-        ),
-        threshold_qc_rows,
+    distances = tuple(
+        _distance_row_from_estimate(by_pair[key], group=group, support=support)
+        for key, support in supports.items()
     )
+    return distances, tuple(qc_rows)
 
 
 def _pattern_dataset_from_prepared_rows(
@@ -453,12 +693,9 @@ def _compute_manual_diagonal_group_distances(
     group: PreparedMvpaPatternGroup,
     *,
     rows: Sequence[PreparedMvpaPatternRow],
-    selected_condition_order: Sequence[str],
-    allowed_pair_keys: frozenset[frozenset[str]] | None,
-    condition_pair_ids: Mapping[frozenset[str], str | None],
+    supports: Sequence[_PairSupport],
     metric: str,
     noise_normalization_method: str,
-    minimum_cv_units: int,
     threshold_sweeps: Sequence[_ThresholdSweep],
     noise_nonpositive_policy: str,
     min_retained_features: int,
@@ -480,52 +717,68 @@ def _compute_manual_diagonal_group_distances(
             ),
         )
 
-    candidate_pair_keys = allowed_pair_keys or _all_pair_keys(selected_condition_order)
     distance_rows: list[PreparedMvpaDistanceRow] = []
-    qc_rows: list[PreparedMvpaDistanceQcRow] = []
-    min_events = _manual_min_events(threshold_sweeps)
+    cells, qc_rows = _manual_cells(group, rows, supports, metric=metric, policy=noise_nonpositive_policy)
+    min_events = _minimum_events(threshold_sweeps)
 
-    for pair_key in sorted(candidate_pair_keys, key=lambda key: _pair_sort_key(key, selected_condition_order)):
-        left, right = _ordered_pair_values(pair_key, selected_condition_order)
-        manual_runs, run_qc_rows = _manual_runs_from_prepared_rows(
-            group,
-            rows=rows,
-            condition_id_a=left,
-            condition_id_b=right,
-            noise_nonpositive_policy=noise_nonpositive_policy,
-        )
-        qc_rows.extend(run_qc_rows)
-        result = compute_manual_diagonal_crossnobis_v1(
-            manual_runs,
-            min_events=min_events,
-            min_valid_voxels=_manual_min_valid_voxels(
-                noise_nonpositive_policy,
-                min_retained_features=min_retained_features,
-            ),
-            noise_nonpositive_policy=noise_nonpositive_policy,
-            warn_dropped_feature_fraction=warn_dropped_feature_fraction,
-        )
-        if result.n_valid_runs < minimum_cv_units and result.status == "ok":
-            result_status = "insufficient_valid_runs"
-        else:
-            result_status = result.status
-        if result_status != "ok" or result.crossnobis is None:
-            pair_id = condition_pair_ids.get(pair_key)
+    for support in supports:
+        pair = support.pair
+        left, right = pair.left, pair.right
+        labels = support.cv_labels
+        if any((label, condition) not in cells for label in labels for condition in (left, right)):
+            # A failed cell invalidates this pair, even when other runs could meet the minimum.
+            continue
+        try:
+            manual_runs = [
+                ManualCrossnobisRun(
+                    run_id=label,
+                    condition_a=cells[label, left].mean,
+                    condition_b=cells[label, right].mean,
+                    sigma_squared=cells[label, left].variances,
+                    event_count_a=cells[label, left].min_events,
+                    event_count_b=cells[label, right].min_events,
+                )
+                for label in labels
+            ]
+            result = _compute_manual_diagonal(
+                manual_runs,
+                min_events=min_events,
+                min_valid_voxels=min_retained_features,
+                noise_nonpositive_policy=noise_nonpositive_policy,
+                warn_dropped_feature_fraction=warn_dropped_feature_fraction,
+            )
+        except (ValueError, OverflowError) as exc:
             qc_rows.append(
                 _qc_row(
                     level="group",
                     status="failed",
-                    code=result_status,
+                    code="distance_computation_failed",
+                    message=f"Group {group.group_id} condition pair {left}/{right} failed: {exc}",
+                    group_id=group.group_id,
+                    group_key=group.group_key,
+                    condition_id_a=left,
+                    condition_id_b=right,
+                    condition_pair_id=pair.id,
+                    cv_unit=group.cv_unit,
+                )
+            )
+            continue
+        if result.status != "ok" or result.crossnobis is None:
+            qc_rows.append(
+                _qc_row(
+                    level="group",
+                    status="failed",
+                    code=result.status,
                     message=(
                         f"Group {group.group_id} condition pair {left}/{right} failed "
                         f"{ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1}: "
-                        f"{'; '.join(result.errors) if result.errors else result_status}."
+                        f"{'; '.join(result.errors) if result.errors else result.status}."
                     ),
                     group_id=group.group_id,
                     group_key=group.group_key,
                     condition_id_a=left,
                     condition_id_b=right,
-                    condition_pair_id=pair_id,
+                    condition_pair_id=pair.id,
                     cv_unit=group.cv_unit,
                     context=result.to_dict(),
                 )
@@ -542,7 +795,7 @@ def _compute_manual_diagonal_group_distances(
                     group_key=group.group_key,
                     condition_id_a=left,
                     condition_id_b=right,
-                    condition_pair_id=condition_pair_ids.get(pair_key),
+                    condition_pair_id=pair.id,
                     cv_unit=group.cv_unit,
                     context=result.to_dict(),
                 )
@@ -554,16 +807,17 @@ def _compute_manual_diagonal_group_distances(
                 group_key=group.group_key,
                 condition_id_a=left,
                 condition_id_b=right,
-                condition_pair_id=condition_pair_ids.get(pair_key),
+                condition_pair_id=pair.id,
                 distance=result.crossnobis,
                 metric=metric,
                 engine_name=ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1,
                 normalization_method=noise_normalization_method,
                 cv_unit_count=result.n_valid_runs,
                 feature_count=result.n_voxels_used,
-                observation_count=2 * result.n_valid_runs,
+                observation_count=len(support.rows),
                 context={
                     "estimator": ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1,
+                    "cv_unit": group.cv_unit,
                     "feature_count": result.n_voxels_used,
                     "n_voxels_raw": result.n_voxels_raw,
                     "n_voxels_used": result.n_voxels_used,
@@ -582,7 +836,7 @@ def _compute_manual_diagonal_group_distances(
                     "invalid_runs": list(result.invalid_runs),
                     "sigma_pooling_source_runs": list(result.sigma_pooling_source_runs),
                     "run_pair_details": [row.to_dict() for row in result.run_pair_details],
-                    "observation_count": 2 * result.n_valid_runs,
+                    **support.context(),
                 },
             )
         )
@@ -590,233 +844,67 @@ def _compute_manual_diagonal_group_distances(
     return tuple(distance_rows), tuple(qc_rows)
 
 
-def _manual_runs_from_prepared_rows(
-    group: PreparedMvpaPatternGroup,
-    *,
-    rows: Sequence[PreparedMvpaPatternRow],
-    condition_id_a: str,
-    condition_id_b: str,
-    noise_nonpositive_policy: str,
-) -> tuple[tuple[ManualCrossnobisRun, ...], tuple[PreparedMvpaDistanceQcRow, ...]]:
-    rows_by_cv_condition: OrderedDict[tuple[str, str], list[PreparedMvpaPatternRow]] = OrderedDict()
-    for row in rows:
-        if row.condition_id in {condition_id_a, condition_id_b}:
-            rows_by_cv_condition.setdefault((row.cv_label, row.condition_id), []).append(row)
+@dataclass(frozen=True)
+class _ManualCell:
+    mean: _PreparedMean
+    min_events: int | None
+    variances: tuple[float, ...]
 
-    cv_labels = _first_seen(row.cv_label for row in rows if row.condition_id in {condition_id_a, condition_id_b})
-    manual_runs: list[ManualCrossnobisRun] = []
+
+def _manual_cells(
+    group: PreparedMvpaPatternGroup,
+    rows: Sequence[PreparedMvpaPatternRow],
+    supports: Sequence[_PairSupport],
+    *,
+    metric: str,
+    policy: str,
+) -> tuple[dict[tuple[str, str], _ManualCell], list[PreparedMvpaDistanceQcRow]]:
+    """Validate each contributing row once, including across disjoint pairs."""
+    contributing = {row.pattern_id for support in supports for row in support.rows}
+    by_cell: dict[tuple[str, str], list[PreparedMvpaPatternRow]] = {}
+    variances: dict[str, tuple[float, ...]] = {}
+    invalid_cells: set[tuple[str, str]] = set()
+    conflicts: set[str] = set()
     qc_rows: list[PreparedMvpaDistanceQcRow] = []
-    for cv_label in cv_labels:
-        rows_a = tuple(rows_by_cv_condition.get((cv_label, condition_id_a), ()))
-        rows_b = tuple(rows_by_cv_condition.get((cv_label, condition_id_b), ()))
-        if not rows_a or not rows_b:
-            qc_rows.append(
-                _qc_row(
-                    level="cv_unit",
-                    status="warning",
-                    code="manual_pair_missing_condition_in_run",
-                    message=(
-                        f"Group {group.group_id} CV unit {cv_label!r} does not have both "
-                        f"{condition_id_a!r} and {condition_id_b!r}; it is not a valid manual run."
-                    ),
-                    group_id=group.group_id,
-                    group_key=group.group_key,
-                    condition_id_a=condition_id_a,
-                    condition_id_b=condition_id_b,
-                    cv_unit=group.cv_unit,
-                    cv_label=cv_label,
-                )
-            )
-            continue
-
-        noise_values, noise_qc_row = _manual_run_noise_values(
-            group,
-            cv_label=cv_label,
-            rows=(*rows_a, *rows_b),
-            condition_id_a=condition_id_a,
-            condition_id_b=condition_id_b,
-            noise_nonpositive_policy=noise_nonpositive_policy,
-        )
-        if noise_qc_row is not None:
-            qc_rows.append(noise_qc_row)
-            continue
-
-        manual_runs.append(
-            ManualCrossnobisRun(
-                run_id=cv_label,
-                condition_a=_mean_prepared_vectors(tuple(row.feature_values for row in rows_a)),
-                condition_b=_mean_prepared_vectors(tuple(row.feature_values for row in rows_b)),
-                sigma_squared=noise_values,
-                event_count_a=_minimum_present_event_count(rows_a),
-                event_count_b=_minimum_present_event_count(rows_b),
-            )
-        )
-    return tuple(manual_runs), tuple(qc_rows)
-
-
-def _manual_run_noise_values(
-    group: PreparedMvpaPatternGroup,
-    *,
-    cv_label: str,
-    rows: Sequence[PreparedMvpaPatternRow],
-    condition_id_a: str,
-    condition_id_b: str,
-    noise_nonpositive_policy: str,
-) -> tuple[tuple[float, ...], PreparedMvpaDistanceQcRow | None]:
-    if noise_nonpositive_policy == NOISE_NONPOSITIVE_POLICY_DROP_FEATURES:
-        usable_noise_rows = tuple(row for row in rows if row.noise_values)
-    else:
-        usable_noise_rows = tuple(row for row in rows if row.noise_usable is True and row.noise_values)
-    if not usable_noise_rows:
-        return (), _qc_row(
-            level="cv_unit",
-            status="failed",
-            code="manual_diagonal_noise_missing",
-            message=(
-                f"Group {group.group_id} CV unit {cv_label!r} has no usable diagonal noise values "
-                f"for pair {condition_id_a}/{condition_id_b}."
-            ),
-            group_id=group.group_id,
-            group_key=group.group_key,
-            condition_id_a=condition_id_a,
-            condition_id_b=condition_id_b,
-            cv_unit=group.cv_unit,
-            cv_label=cv_label,
-        )
-
-    hash_qc_row = _manual_run_noise_hash_qc_row(
-        group,
-        cv_label=cv_label,
-        rows=usable_noise_rows,
-        condition_id_a=condition_id_a,
-        condition_id_b=condition_id_b,
-    )
-    if hash_qc_row is not None:
-        return (), hash_qc_row
-
-    first = tuple(usable_noise_rows[0].noise_values)
-    if len(first) != group.feature_count:
-        return (), _qc_row(
-            level="cv_unit",
-            status="failed",
-            code="manual_diagonal_noise_feature_count_mismatch",
-            message=(
-                f"Group {group.group_id} CV unit {cv_label!r} noise feature count does not "
-                f"match group.feature_count={group.feature_count}."
-            ),
-            group_id=group.group_id,
-            group_key=group.group_key,
-            condition_id_a=condition_id_a,
-            condition_id_b=condition_id_b,
-            cv_unit=group.cv_unit,
-            cv_label=cv_label,
-        )
-    if noise_nonpositive_policy == NOISE_NONPOSITIVE_POLICY_STRICT:
-        for feature_index, value in enumerate(first):
-            try:
-                numeric_value = float(value)
-            except (TypeError, ValueError):
-                numeric_value = math.nan
-            if not math.isfinite(numeric_value):
-                return (), _qc_row(
-                    level="cv_unit",
-                    status="failed",
-                    code="manual_diagonal_noise_nonfinite_value",
-                    message=(
-                        f"Group {group.group_id} CV unit {cv_label!r} has non-finite "
-                        f"diagonal noise at feature {feature_index} for pair {condition_id_a}/{condition_id_b}."
-                    ),
-                    group_id=group.group_id,
-                    group_key=group.group_key,
-                    condition_id_a=condition_id_a,
-                    condition_id_b=condition_id_b,
-                    cv_unit=group.cv_unit,
-                    cv_label=cv_label,
-                    context={"feature_index": feature_index, "noise_nonpositive_policy": noise_nonpositive_policy},
-                )
-            if numeric_value <= 0.0:
-                return (), _qc_row(
-                    level="cv_unit",
-                    status="failed",
-                    code="manual_diagonal_noise_nonpositive_value",
-                    message=(
-                        f"Group {group.group_id} CV unit {cv_label!r} has zero or negative "
-                        f"diagonal noise at feature {feature_index} for pair {condition_id_a}/{condition_id_b}."
-                    ),
-                    group_id=group.group_id,
-                    group_key=group.group_key,
-                    condition_id_a=condition_id_a,
-                    condition_id_b=condition_id_b,
-                    cv_unit=group.cv_unit,
-                    cv_label=cv_label,
-                    context={"feature_index": feature_index, "noise_nonpositive_policy": noise_nonpositive_policy},
-                )
-    for row in usable_noise_rows[1:]:
-        if tuple(row.noise_values) != first:
-            return (), _qc_row(
-                level="cv_unit",
-                status="failed",
-                code="manual_diagonal_noise_mismatch_within_run",
-                message=(
-                    f"Group {group.group_id} CV unit {cv_label!r} has inconsistent diagonal "
-                    "noise values across condition rows."
-                ),
-                group_id=group.group_id,
-                group_key=group.group_key,
-                condition_id_a=condition_id_a,
-                condition_id_b=condition_id_b,
-                cv_unit=group.cv_unit,
-                cv_label=cv_label,
-            )
-    return first, None
-
-
-def _manual_run_noise_hash_qc_row(
-    group: PreparedMvpaPatternGroup,
-    *,
-    cv_label: str,
-    rows: Sequence[PreparedMvpaPatternRow],
-    condition_id_a: str,
-    condition_id_b: str,
-) -> PreparedMvpaDistanceQcRow | None:
-    group_voxel_hash = _optional_present_label(group.voxel_index_hash)
+    context = {
+        "metric": metric,
+        "engine_name": ENGINE_MANUAL_DIAGONAL_CROSSNOBIS_V1,
+        "normalization_method": NOISE_NORMALIZATION_DIAGONAL,
+        "noise_nonpositive_policy": policy,
+    }
     for row in rows:
-        row_voxel_hash = _optional_present_label(row.voxel_index_hash)
-        noise_voxel_hash = _optional_present_label(row.noise_voxel_index_hash)
-        if (
-            group_voxel_hash is None
-            or row_voxel_hash is None
-            or noise_voxel_hash is None
-            or row_voxel_hash != group_voxel_hash
-            or noise_voxel_hash != group_voxel_hash
-        ):
-            return _qc_row(
-                level="cv_unit",
-                status="failed",
-                code="manual_diagonal_noise_voxel_hash_mismatch",
-                message=(
-                    f"Group {group.group_id} CV unit {cv_label!r} does not have aligned "
-                    "row, noise, and group voxel_index_hash values for manual diagonal noise."
-                ),
-                group_id=group.group_id,
-                group_key=group.group_key,
-                pattern_id=row.pattern_id,
-                condition_id=row.condition_id,
-                condition_id_a=condition_id_a,
-                condition_id_b=condition_id_b,
-                cv_unit=group.cv_unit,
-                cv_label=cv_label,
-                context={
-                    "source_row_index": row.source_row_index,
-                    "group_voxel_index_hash": group_voxel_hash,
-                    "row_voxel_index_hash": row_voxel_hash,
-                    "noise_voxel_index_hash": noise_voxel_hash,
-                },
-            )
-    return None
+        if row.pattern_id not in contributing:
+            continue
+        label = row.cv_label
+        key = (label, row.condition_id)
+        values, issues = _validated_diagonal_noise_values(group, row, context=context, manual_policy=policy)
+        if issues:
+            qc_rows.extend(issues)
+            invalid_cells.add(key)
+            continue
+        by_cell.setdefault(key, []).append(row)
+        if variances.setdefault(label, values) != values and label not in conflicts:
+            conflicts.add(label)
+            qc_rows.append(_qc_row(
+                level="cv_unit", status="failed", code="manual_diagonal_noise_mismatch_within_run",
+                message=f"Group {group.group_id} CV unit {label!r} requires one common variance vector.",
+                group_id=group.group_id, group_key=group.group_key, cv_unit=group.cv_unit, cv_label=label,
+                pattern_id=row.pattern_id, source_row_index=row.source_row_index, context=context,
+            ))
+
+    cells = {
+        key: _ManualCell(
+            _PreparedMean([row.feature_values for row in repeats]),
+            _minimum_present_event_count(repeats),
+            variances[key[0]],
+        )
+        for key, repeats in by_cell.items()
+        if key not in invalid_cells and key[0] not in conflicts
+    }
+    return cells, qc_rows
 
 
-def _manual_min_events(threshold_sweeps: Sequence[_ThresholdSweep]) -> int | None:
+def _minimum_events(threshold_sweeps: Sequence[_ThresholdSweep]) -> int | None:
     values = tuple(sweep.min_events for sweep in threshold_sweeps if sweep.min_events is not None)
     return max(values) if values else None
 
@@ -833,33 +921,17 @@ def _diagonal_variances_from_prepared_group(
     engine_name: str,
     normalization_method: str,
     noise_aggregation: str,
-) -> tuple[tuple[float, ...] | None, tuple[PreparedMvpaDistanceQcRow, ...]]:
+) -> tuple[_PreparedMean | None, tuple[PreparedMvpaDistanceQcRow, ...]]:
     rows = tuple(group.rows)
-    base_context = _diagonal_noise_context(
-        metric=metric,
-        engine_name=engine_name,
-        normalization_method=normalization_method,
-        noise_aggregation=noise_aggregation,
-    )
-    if not rows:
-        return None, (
-            _qc_row(
-                level="group",
-                status="failed",
-                code="diagonal_noise_missing",
-                message=(
-                    f"Group {group.group_id} has no prepared rows from which to aggregate "
-                    "diagonal noise variances."
-                ),
-                group_id=group.group_id,
-                group_key=group.group_key,
-                cv_unit=group.cv_unit,
-                context=base_context,
-            ),
-        )
-
-    noise_available = tuple(_row_has_diagonal_noise_metadata(row) for row in rows)
-    if not any(noise_available):
+    base_context = {
+        "phase": "3B.4",
+        "metric": metric,
+        "engine_name": engine_name,
+        "normalization_method": normalization_method,
+        "noise_aggregation": noise_aggregation,
+    }
+    available = sum(_row_has_diagonal_noise_metadata(row) for row in rows)
+    if not available:
         return None, (
             _qc_row(
                 level="group",
@@ -874,7 +946,7 @@ def _diagonal_variances_from_prepared_group(
         )
 
     qc_rows: list[PreparedMvpaDistanceQcRow] = []
-    if not all(noise_available):
+    if available < len(rows):
         qc_rows.append(
             _qc_row(
                 level="group",
@@ -882,7 +954,7 @@ def _diagonal_variances_from_prepared_group(
                 code="diagonal_noise_partial_availability",
                 message=(
                     f"Group {group.group_id} has diagonal noise metadata for only "
-                    f"{sum(1 for available in noise_available if available)} of {len(rows)} prepared rows."
+                    f"{available} of {len(rows)} prepared rows."
                 ),
                 group_id=group.group_id,
                 group_key=group.group_key,
@@ -892,233 +964,106 @@ def _diagonal_variances_from_prepared_group(
         )
 
     row_variances: list[tuple[float, ...]] = []
-    for row, available in zip(rows, noise_available):
-        row_context = _diagonal_noise_context(
-            metric=metric,
-            engine_name=engine_name,
-            normalization_method=normalization_method,
-            noise_aggregation=noise_aggregation,
-            expected_feature_count=group.feature_count,
-        )
-        if not available:
-            qc_rows.append(
-                _diagonal_noise_row_qc(
-                    group,
-                    row,
-                    code="diagonal_noise_missing",
-                    message=(
-                        f"Prepared row {row.source_row_index} in group {group.group_id} "
-                        "has no diagonal noise metadata."
-                    ),
-                    context=row_context,
-                )
-            )
-            continue
-
-        values, row_qc_rows = _validated_diagonal_noise_values(
-            group,
-            row,
-            metric=metric,
-            engine_name=engine_name,
-            normalization_method=normalization_method,
-            noise_aggregation=noise_aggregation,
-        )
-        qc_rows.extend(row_qc_rows)
-        if not row_qc_rows:
+    for row in rows:
+        values, issues = _validated_diagonal_noise_values(group, row, context=base_context)
+        qc_rows.extend(issues)
+        if not issues:
             row_variances.append(values)
 
     if qc_rows:
         return None, tuple(qc_rows)
 
-    return _mean_diagonal_variances(row_variances, feature_count=group.feature_count), ()
+    return _PreparedMean(row_variances), ()
 
 
 def _validated_diagonal_noise_values(
     group: PreparedMvpaPatternGroup,
     row: PreparedMvpaPatternRow,
     *,
-    metric: str,
-    engine_name: str,
-    normalization_method: str,
-    noise_aggregation: str,
+    context: Mapping[str, Any],
+    manual_policy: str | None = None,
 ) -> tuple[tuple[float, ...], tuple[PreparedMvpaDistanceQcRow, ...]]:
-    qc_rows: list[PreparedMvpaDistanceQcRow] = []
-    base_context = _diagonal_noise_context(
-        metric=metric,
-        engine_name=engine_name,
-        normalization_method=normalization_method,
-        noise_aggregation=noise_aggregation,
-        expected_feature_count=group.feature_count,
-        noise_feature_count=row.noise_feature_count,
-        noise_value_count=len(row.noise_values),
-    )
+    issues: list[PreparedMvpaDistanceQcRow] = []
+    prefix = "manual_diagonal_noise_" if manual_policy is not None else "diagonal_noise_"
+    try:
+        count = _count(row.noise_feature_count, field_name="noise_feature_count")
+    except ValueError:
+        count = None
 
-    if row.noise_usable is not True:
-        qc_rows.append(
-            _diagonal_noise_row_qc(
-                group,
-                row,
-                code="diagonal_noise_unusable",
-                message=(
-                    f"Prepared row {row.source_row_index} in group {group.group_id} "
-                    "does not have noise_usable=True."
-                ),
-                context=base_context,
-            )
-        )
+    def fail(code: str, reason: str, **details: Any) -> None:
+        issues.append(_qc_row(
+            level="row", status="failed", code=prefix + code,
+            source_row_index=row.source_row_index, group_id=group.group_id, group_key=group.group_key,
+            pattern_id=row.pattern_id, condition_id=row.condition_id, cv_unit=row.cv_unit, cv_label=row.cv_label,
+            usable=True,
+            message=f"Prepared row {row.source_row_index} in group {group.group_id} {reason}.",
+            context={
+                **context,
+                "expected_feature_count": group.feature_count,
+                "noise_feature_count": count,
+                "noise_value_count": len(row.noise_values),
+                **details,
+            },
+        ))
 
+    if not _row_has_diagonal_noise_metadata(row):
+        fail("missing", "has no diagonal noise metadata")
+        return (), tuple(issues)
     if not row.noise_values:
-        qc_rows.append(
-            _diagonal_noise_row_qc(
-                group,
-                row,
-                code="diagonal_noise_values_missing",
-                message=(
-                    f"Prepared row {row.source_row_index} in group {group.group_id} "
-                    "has no noise_values for diagonal normalization."
-                ),
-                context=base_context,
-            )
+        fail("values_missing", "has no diagonal noise values")
+    if count != group.feature_count or len(row.noise_values) != group.feature_count:
+        fail(
+            "feature_count_mismatch",
+            f"requires {group.feature_count} variances and a matching integer noise_feature_count",
         )
-    elif len(row.noise_values) != group.feature_count:
-        qc_rows.append(
-            _diagonal_noise_row_qc(
-                group,
-                row,
-                code="diagonal_noise_feature_count_mismatch",
-                message=(
-                    f"Prepared row {row.source_row_index} in group {group.group_id} has "
-                    f"{len(row.noise_values)} noise_values but group.feature_count is {group.feature_count}."
-                ),
-                context=base_context,
-            )
-        )
-
-    if row.noise_feature_count != group.feature_count:
-        qc_rows.append(
-            _diagonal_noise_row_qc(
-                group,
-                row,
-                code="diagonal_noise_feature_count_mismatch",
-                message=(
-                    f"Prepared row {row.source_row_index} in group {group.group_id} declares "
-                    f"noise_feature_count={row.noise_feature_count!r}, expected {group.feature_count}."
-                ),
-                context=base_context,
-            )
-        )
-
-    group_voxel_hash = _optional_present_label(group.voxel_index_hash)
-    row_voxel_hash = _optional_present_label(row.voxel_index_hash)
-    noise_voxel_hash = _optional_present_label(row.noise_voxel_index_hash)
-    if (
-        group_voxel_hash is None
-        or row_voxel_hash is None
-        or noise_voxel_hash is None
-        or row_voxel_hash != group_voxel_hash
-        or noise_voxel_hash != group_voxel_hash
-    ):
-        qc_rows.append(
-            _diagonal_noise_row_qc(
-                group,
-                row,
-                code="diagonal_noise_voxel_hash_mismatch",
-                message=(
-                    f"Prepared row {row.source_row_index} in group {group.group_id} does not have "
-                    "aligned row, noise, and group voxel_index_hash values."
-                ),
-                context=base_context,
-            )
+    noise_hash = _clean_label(row.noise_voxel_index_hash)
+    if noise_hash is None or noise_hash != row.voxel_index_hash or noise_hash != group.voxel_index_hash:
+        fail(
+            "voxel_hash_mismatch", "requires matching pattern, noise and group voxel hashes",
+            group_voxel_index_hash=group.voxel_index_hash, row_voxel_index_hash=row.voxel_index_hash,
+            noise_voxel_index_hash=noise_hash,
         )
 
     values: list[float] = []
-    for feature_index, raw_value in enumerate(row.noise_values):
-        numeric_value, value_qc_row = _validated_diagonal_noise_value(
-            raw_value,
-            group=group,
-            row=row,
-            feature_index=feature_index,
-            metric=metric,
-            engine_name=engine_name,
-            normalization_method=normalization_method,
-            noise_aggregation=noise_aggregation,
-        )
-        if value_qc_row is not None:
-            qc_rows.append(value_qc_row)
+    dropping = manual_policy == NOISE_NONPOSITIVE_POLICY_DROP_FEATURES
+    invalid_count = nonpositive_count = 0
+    first_invalid = first_nonpositive = None
+    for index, raw in enumerate(row.noise_values):
+        try:
+            value = _real_number(raw, message="Expected finite real variance.")
+        except ValueError:
+            if first_invalid is None:
+                first_invalid = index
+            invalid_count += 1
             continue
-        values.append(numeric_value)
+        if value <= 0:
+            if first_nonpositive is None:
+                first_nonpositive = index
+            nonpositive_count += 1
+        values.append(value)
 
-    return tuple(values), tuple(qc_rows)
+    if invalid_count:
+        fail(
+            "nonfinite_value",
+            f"requires finite real variances (affected features: {invalid_count}, first index: {first_invalid})",
+            feature_index=first_invalid, affected_feature_count=invalid_count,
+        )
+    if nonpositive_count and not dropping:
+        fail(
+            "nonpositive_value",
+            f"requires positive variances (affected features: {nonpositive_count}, first index: {first_nonpositive})",
+            feature_index=first_nonpositive, affected_feature_count=nonpositive_count,
+        )
 
-
-def _validated_diagonal_noise_value(
-    value: object,
-    *,
-    group: PreparedMvpaPatternGroup,
-    row: PreparedMvpaPatternRow,
-    feature_index: int,
-    metric: str,
-    engine_name: str,
-    normalization_method: str,
-    noise_aggregation: str,
-) -> tuple[float, PreparedMvpaDistanceQcRow | None]:
-    context = _diagonal_noise_context(
-        metric=metric,
-        engine_name=engine_name,
-        normalization_method=normalization_method,
-        noise_aggregation=noise_aggregation,
-        expected_feature_count=group.feature_count,
-        noise_feature_count=row.noise_feature_count,
-        noise_value_count=len(row.noise_values),
-        feature_index=feature_index,
-    )
-    if isinstance(value, bool):
-        return 0.0, _diagonal_noise_row_qc(
-            group,
-            row,
-            code="diagonal_noise_nonfinite_value",
-            message=(
-                f"Prepared row {row.source_row_index} in group {group.group_id} has a non-numeric "
-                f"diagonal noise value at feature index {feature_index}."
-            ),
-            context=context,
-        )
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        return 0.0, _diagonal_noise_row_qc(
-            group,
-            row,
-            code="diagonal_noise_nonfinite_value",
-            message=(
-                f"Prepared row {row.source_row_index} in group {group.group_id} has a non-numeric "
-                f"diagonal noise value at feature index {feature_index}."
-            ),
-            context=context,
-        )
-    if not math.isfinite(numeric):
-        return 0.0, _diagonal_noise_row_qc(
-            group,
-            row,
-            code="diagonal_noise_nonfinite_value",
-            message=(
-                f"Prepared row {row.source_row_index} in group {group.group_id} has a non-finite "
-                f"diagonal noise value at feature index {feature_index}."
-            ),
-            context=context,
-        )
-    if numeric <= 0.0:
-        return 0.0, _diagonal_noise_row_qc(
-            group,
-            row,
-            code="diagonal_noise_nonpositive_value",
-            message=(
-                f"Prepared row {row.source_row_index} in group {group.group_id} has a non-positive "
-                f"diagonal noise value at feature index {feature_index}."
-            ),
-            context=context,
-        )
-    return numeric, None
+    status = _clean_label(row.noise_status) or ""
+    if dropping and nonpositive_count:
+        if row.noise_usable is not False or status != "nonpositive_noise_values":
+            fail("unusable", "requires noise_usable=False and noise_status=nonpositive_noise_values for feature dropping")
+    elif row.noise_usable is not True or (
+        row.noise_status is not None and status.lower() not in ("ok", "warning", "usable")
+    ):
+        fail("unusable", "requires noise_usable=True and, when provided, noise_status of ok, warning or usable")
+    return tuple(values), tuple(issues)
 
 
 def _row_has_diagonal_noise_metadata(row: PreparedMvpaPatternRow) -> bool:
@@ -1127,405 +1072,119 @@ def _row_has_diagonal_noise_metadata(row: PreparedMvpaPatternRow) -> bool:
         or bool(row.noise_values)
         or row.noise_feature_count is not None
         or row.noise_voxel_index_hash is not None
+        or row.noise_status is not None
     )
-
-
-def _mean_diagonal_variances(
-    row_variances: Sequence[Sequence[float]],
-    *,
-    feature_count: int,
-) -> tuple[float, ...]:
-    if not row_variances:
-        raise ValueError("At least one prepared row is required to aggregate diagonal noise variances.")
-    sums = [0.0] * feature_count
-    for values in row_variances:
-        for index, value in enumerate(values):
-            sums[index] += value
-    return tuple(value / len(row_variances) for value in sums)
-
-
-def _mean_prepared_vectors(vectors: Sequence[Sequence[float]]) -> tuple[float, ...]:
-    if not vectors:
-        raise ValueError("At least one prepared vector is required.")
-    feature_count = len(vectors[0])
-    sums = [0.0] * feature_count
-    for vector in vectors:
-        for index, value in enumerate(vector):
-            sums[index] += value
-    return tuple(value / len(vectors) for value in sums)
-
-
-def _diagonal_noise_row_qc(
-    group: PreparedMvpaPatternGroup,
-    row: PreparedMvpaPatternRow,
-    *,
-    code: str,
-    message: str,
-    context: Mapping[str, Any],
-) -> PreparedMvpaDistanceQcRow:
-    return _qc_row(
-        level="row",
-        status="failed",
-        code=code,
-        message=message,
-        source_row_index=row.source_row_index,
-        group_id=group.group_id,
-        group_key=group.group_key,
-        pattern_id=row.pattern_id,
-        condition_id=row.condition_id,
-        cv_unit=row.cv_unit,
-        cv_label=row.cv_label,
-        usable=True,
-        context=context,
-    )
-
-
-def _diagonal_noise_context(
-    *,
-    metric: str,
-    engine_name: str,
-    normalization_method: str,
-    noise_aggregation: str,
-    **extra: Any,
-) -> dict[str, Any]:
-    context: dict[str, Any] = {
-        "phase": "3B.4",
-        "metric": metric,
-        "engine_name": engine_name,
-        "normalization_method": normalization_method,
-        "noise_aggregation": noise_aggregation,
-    }
-    context.update(extra)
-    return context
 
 
 def _distance_row_from_estimate(
     estimate: DistanceEstimate,
     *,
     group: PreparedMvpaPatternGroup,
-    condition_order: Sequence[str],
-    condition_pair_ids: Mapping[frozenset[str], str | None],
+    support: _PairSupport,
 ) -> PreparedMvpaDistanceRow:
-    order_index = {condition_id: index for index, condition_id in enumerate(condition_order)}
-    condition_id_a = estimate.condition_id_a
-    condition_id_b = estimate.condition_id_b
-    if order_index[condition_id_a] > order_index[condition_id_b]:
-        condition_id_a, condition_id_b = condition_id_b, condition_id_a
-
+    context = {**estimate.context, "cv_unit": group.cv_unit, **support.context()}
+    if estimate.normalization_method == NOISE_NORMALIZATION_DIAGONAL:
+        context["noise_pool_observation_count"] = len(group.rows)
     return PreparedMvpaDistanceRow(
         group_id=group.group_id,
         group_key=group.group_key,
-        condition_id_a=condition_id_a,
-        condition_id_b=condition_id_b,
-        condition_pair_id=condition_pair_ids.get(frozenset((condition_id_a, condition_id_b))),
+        condition_id_a=support.pair.left,
+        condition_id_b=support.pair.right,
+        condition_pair_id=support.pair.id,
         distance=estimate.distance,
         metric=estimate.metric,
         engine_name=estimate.engine_name,
         normalization_method=estimate.normalization_method,
-        cv_unit_count=estimate.cv_unit_count,
-        feature_count=_optional_int_context(estimate.context.get("feature_count")),
-        observation_count=_optional_int_context(estimate.context.get("observation_count")),
-        context=estimate.context,
+        cv_unit_count=len(support.cv_labels),
+        feature_count=group.feature_count,
+        observation_count=len(support.rows),
+        context=context,
     )
 
 
-def _group_validation_qc_rows(
+def _balanced_cv_qc(
     group: PreparedMvpaPatternGroup,
     *,
     rows: Sequence[PreparedMvpaPatternRow],
     condition_order: Sequence[str],
     minimum_cv_units: int,
-    require_balanced_condition_cv: bool,
 ) -> tuple[PreparedMvpaDistanceQcRow, ...]:
-    qc_rows: list[PreparedMvpaDistanceQcRow] = []
-    if not rows:
-        qc_rows.append(
-            _qc_row(
-                level="group",
-                status="failed",
-                code="empty_prepared_group",
-                message=f"Group {group.group_id} has no prepared rows for distance computation.",
-                group_id=group.group_id,
-                group_key=group.group_key,
-                cv_unit=group.cv_unit,
-            )
-        )
-        return tuple(qc_rows)
-
-    if len(condition_order) < 2:
-        qc_rows.append(
-            _qc_row(
-                level="group",
-                status="failed",
-                code="too_few_conditions",
-                message=f"Group {group.group_id} requires at least two selected conditions.",
-                group_id=group.group_id,
-                group_key=group.group_key,
-                cv_unit=group.cv_unit,
-            )
-        )
-
-    observed_conditions = set(row.condition_id for row in rows)
-    missing_conditions = tuple(
-        condition_id for condition_id in condition_order if condition_id not in observed_conditions
-    )
-    if missing_conditions:
-        qc_rows.append(
-            _qc_row(
-                level="group",
-                status="failed",
-                code="missing_selected_condition",
-                message=(
-                    f"Group {group.group_id} is missing prepared rows for selected conditions: "
-                    f"{_joined(missing_conditions)}."
-                ),
-                group_id=group.group_id,
-                group_key=group.group_key,
-                cv_unit=group.cv_unit,
-            )
-        )
-
-    cv_labels = _first_seen(row.cv_label for row in rows)
-    if len(cv_labels) < minimum_cv_units:
-        qc_rows.append(
-            _qc_row(
-                level="group",
-                status="failed",
-                code="insufficient_cv_units",
-                message=(
-                    f"Group {group.group_id} requires at least {minimum_cv_units} CV units; "
-                    f"found {len(cv_labels)}."
-                ),
-                group_id=group.group_id,
-                group_key=group.group_key,
-                cv_unit=group.cv_unit,
-                context={"cv_unit_count": len(cv_labels), "minimum_cv_units": minimum_cv_units},
-            )
-        )
-
-    if require_balanced_condition_cv:
-        conditions_by_cv: dict[str, set[str]] = {cv_label: set() for cv_label in cv_labels}
-        for row in rows:
-            conditions_by_cv[row.cv_label].add(row.condition_id)
-        for cv_label in cv_labels:
-            missing = tuple(
-                condition_id
-                for condition_id in condition_order
-                if condition_id not in conditions_by_cv[cv_label]
-            )
-            if missing:
-                qc_rows.append(
-                    _qc_row(
-                        level="group",
-                        status="failed",
-                        code="unbalanced_condition_cv_presence",
-                        message=(
-                            f"Group {group.group_id} CV unit {cv_label!r} is missing selected conditions: "
-                            f"{_joined(missing)}."
-                        ),
-                        group_id=group.group_id,
-                        group_key=group.group_key,
-                        cv_unit=group.cv_unit,
-                        cv_label=cv_label,
-                    )
-                )
-
-    width_mismatches = tuple(row.pattern_id for row in rows if len(row.feature_values) != group.feature_count)
-    if width_mismatches:
-        qc_rows.append(
-            _qc_row(
-                level="group",
-                status="failed",
-                code="prepared_feature_width_mismatch",
-                message=(
-                    f"Group {group.group_id} has prepared rows whose feature width does not match "
-                    f"group.feature_count: {_joined(width_mismatches)}."
-                ),
-                group_id=group.group_id,
-                group_key=group.group_key,
-                cv_unit=group.cv_unit,
-            )
-        )
-
-    return tuple(qc_rows)
-
-
-def _selected_condition_order(
-    group: PreparedMvpaPatternGroup,
-    *,
-    condition_order: Sequence[str],
-    selected_pairs: tuple[_ConditionPairSelection, ...] | None,
-) -> tuple[
-    tuple[str, ...],
-    frozenset[frozenset[str]] | None,
-    Mapping[frozenset[str], str | None],
-    tuple[PreparedMvpaDistanceQcRow, ...],
-]:
-    if selected_pairs is None:
-        return tuple(condition_order), None, {}, ()
-
-    known_conditions = set(condition_order)
-    requested_conditions = set(condition_id for pair in selected_pairs for condition_id in (pair.left, pair.right))
-    unknown_conditions = tuple(
-        condition_id for condition_id in sorted(requested_conditions) if condition_id not in known_conditions
-    )
-    if unknown_conditions:
-        return (
-            (),
-            None,
-            {},
-            (
-                _qc_row(
-                    level="group",
-                    status="failed",
-                    code="unknown_condition_pair",
-                    message=(
-                        f"Group {group.group_id} condition_pairs reference unknown conditions: "
-                        f"{_joined(unknown_conditions)}."
-                    ),
-                    group_id=group.group_id,
-                    group_key=group.group_key,
-                    cv_unit=group.cv_unit,
-                ),
-            ),
-        )
-
-    selected_condition_order = tuple(
-        condition_id for condition_id in condition_order if condition_id in requested_conditions
-    )
-    condition_pair_ids = {pair.key: pair.id for pair in selected_pairs}
-    allowed_pair_keys = frozenset(condition_pair_ids)
-    return selected_condition_order, allowed_pair_keys, condition_pair_ids, ()
-
-
-def _filtered_estimates(
-    estimates: Sequence[DistanceEstimate],
-    *,
-    allowed_pair_keys: frozenset[frozenset[str]] | None,
-) -> tuple[DistanceEstimate, ...]:
-    if allowed_pair_keys is None:
-        return tuple(estimates)
-    return tuple(
-        estimate
-        for estimate in estimates
-        if frozenset((estimate.condition_id_a, estimate.condition_id_b)) in allowed_pair_keys
-    )
-
-
-def _threshold_filtered_pairs(
-    group: PreparedMvpaPatternGroup,
-    *,
-    rows: Sequence[PreparedMvpaPatternRow],
-    condition_order: Sequence[str],
-    allowed_pair_keys: frozenset[frozenset[str]] | None,
-    condition_pair_ids: Mapping[frozenset[str], str | None],
-    threshold_sweeps: Sequence[_ThresholdSweep],
-) -> tuple[frozenset[frozenset[str]] | None, Mapping[frozenset[str], str | None], tuple[PreparedMvpaDistanceQcRow, ...]]:
-    candidate_pair_keys = allowed_pair_keys or _all_pair_keys(condition_order)
-    counts_by_condition: dict[str, int] = {condition_id: 0 for condition_id in condition_order}
+    conditions_by_cv: dict[str, set[str]] = {}
     for row in rows:
-        if row.condition_id in counts_by_condition:
-            counts_by_condition[row.condition_id] += 1
-
-    failed_pair_keys: set[frozenset[str]] = set()
-    qc_rows: list[PreparedMvpaDistanceQcRow] = []
-    for sweep in threshold_sweeps:
-        if sweep.min_observations is None:
-            continue
-        for pair_key in sorted(candidate_pair_keys, key=lambda key: _pair_sort_key(key, condition_order)):
-            left, right = _ordered_pair_values(pair_key, condition_order)
-            observed = min(counts_by_condition.get(left, 0), counts_by_condition.get(right, 0))
-            if observed >= sweep.min_observations:
-                continue
-            failed_pair_keys.add(pair_key)
-            pair_id = condition_pair_ids.get(pair_key)
-            qc_rows.append(
-                _qc_row(
-                    level="threshold",
-                    status="failed",
-                    code="threshold_failure",
-                    message=(
-                        f"Group {group.group_id} condition pair {left}/{right} failed threshold "
-                        f"{sweep.id!r} for min_observations: observed {observed}, "
-                        f"required {sweep.min_observations}."
-                    ),
-                    group_id=group.group_id,
-                    group_key=group.group_key,
-                    condition_id_a=left,
-                    condition_id_b=right,
-                    condition_pair_id=pair_id,
-                    cv_unit=group.cv_unit,
-                    context={
-                        "threshold_id": sweep.id,
-                        "threshold_type": "min_observations",
-                        "required_value": sweep.min_observations,
-                        "observed_value": observed,
-                        "failure_reason": "observed_observations_below_required_minimum",
-                        "condition_pair_id": pair_id,
-                    },
-                )
-            )
-
-    if not failed_pair_keys:
-        return allowed_pair_keys, condition_pair_ids, tuple(qc_rows)
-
-    remaining_pair_keys = frozenset(pair_key for pair_key in candidate_pair_keys if pair_key not in failed_pair_keys)
-    remaining_ids = {pair_key: condition_pair_ids.get(pair_key) for pair_key in remaining_pair_keys}
-    return remaining_pair_keys, remaining_ids, tuple(qc_rows)
-
-
-def _all_pair_keys(condition_order: Sequence[str]) -> frozenset[frozenset[str]]:
-    return frozenset(
-        frozenset((left, right))
-        for left_index, left in enumerate(condition_order)
-        for right in condition_order[left_index + 1 :]
-    )
-
-
-def _pair_sort_key(pair_key: frozenset[str], condition_order: Sequence[str]) -> tuple[int, int]:
-    order_index = {condition_id: index for index, condition_id in enumerate(condition_order)}
-    values = sorted(order_index[condition_id] for condition_id in pair_key)
-    return values[0], values[1]
-
-
-def _ordered_pair_values(pair_key: frozenset[str], condition_order: Sequence[str]) -> tuple[str, str]:
-    order_index = {condition_id: index for index, condition_id in enumerate(condition_order)}
-    left, right = sorted(tuple(pair_key), key=lambda condition_id: order_index[condition_id])
-    return left, right
-
-
-def _ordered_estimates(
-    estimates: Sequence[DistanceEstimate],
-    *,
-    condition_order: Sequence[str],
-) -> tuple[DistanceEstimate, ...]:
-    order_index = {condition_id: index for index, condition_id in enumerate(condition_order)}
-    return tuple(
-        sorted(
-            estimates,
-            key=lambda estimate: (
-                min(order_index[estimate.condition_id_a], order_index[estimate.condition_id_b]),
-                max(order_index[estimate.condition_id_a], order_index[estimate.condition_id_b]),
+        conditions_by_cv.setdefault(row.cv_label, set()).add(row.condition_id)
+    failures = []
+    if len(conditions_by_cv) < minimum_cv_units:
+        failures.append(_qc_row(
+            level="group", status="failed", code="insufficient_cv_units",
+            message=(
+                f"Group {group.group_id} requires at least {minimum_cv_units} CV units, "
+                f"found {len(conditions_by_cv)}."
             ),
-        )
-    )
+            group_id=group.group_id, group_key=group.group_key, cv_unit=group.cv_unit,
+            context={"cv_unit_count": len(conditions_by_cv), "minimum_cv_units": minimum_cv_units},
+        ))
+    for cv_label, present in conditions_by_cv.items():
+        missing = tuple(condition for condition in condition_order if condition not in present)
+        if missing:
+            failures.append(_qc_row(
+                level="group", status="failed", code="unbalanced_condition_cv_presence",
+                message=f"Group {group.group_id} CV unit {cv_label!r} is missing selected conditions: {_joined(missing)}.",
+                group_id=group.group_id, group_key=group.group_key, cv_unit=group.cv_unit, cv_label=cv_label,
+            ))
+    return tuple(failures)
 
 
-def _group_condition_order(
+def _selected_pairs(
+    group: PreparedMvpaPatternGroup, selected: Sequence[_ConditionPairSelection] | None,
+) -> tuple[tuple[str, ...], tuple[_ConditionPairSelection, ...], tuple[PreparedMvpaDistanceQcRow, ...]]:
+    order = tuple(group.condition_ids)
+    ids = {pair.key: pair.id for pair in selected or ()}
+    if selected:
+        requested = {label for pair in selected for label in (pair.left, pair.right)}
+        unknown = sorted(requested.difference(order))
+        if unknown:
+            return (), (), (_qc_row(
+                level="group", status="failed", code="unknown_condition_pair",
+                message=f"Group {group.group_id} condition_pairs reference unknown conditions: {_joined(unknown)}.",
+                group_id=group.group_id, group_key=group.group_key, cv_unit=group.cv_unit,
+            ),)
+        order = tuple(label for label in order if label in requested)
+    pairs = []
+    for left, right in combinations(order, 2):
+        key = frozenset((left, right))
+        if not selected or key in ids:
+            pairs.append(_ConditionPairSelection(ids.get(key), left, right))
+    return order, tuple(pairs), ()
+
+
+def _observation_threshold_qc(
     group: PreparedMvpaPatternGroup,
-    rows: Sequence[PreparedMvpaPatternRow],
-) -> tuple[str, ...]:
-    raw_order = tuple(group.condition_ids) or _first_seen(row.condition_id for row in rows)
-    condition_order = _validated_condition_order(raw_order, label=f"group {group.group_id} condition_ids")
-    known_conditions = set(condition_order)
-    missing_observed = tuple(
-        condition_id
-        for condition_id in _first_seen(row.condition_id for row in rows)
-        if condition_id not in known_conditions
-    )
-    if missing_observed:
-        raise ValueError(f"condition_ids is missing observed conditions: {_joined(missing_observed)}.")
-    return condition_order
+    support: _PairSupport,
+    sweeps: Sequence[_ThresholdSweep],
+) -> tuple[PreparedMvpaDistanceQcRow, ...]:
+    pair = support.pair
+    observed = min(support.counts.values())
+    failures = []
+    for sweep in sweeps:
+        if sweep.min_observations is None or observed >= sweep.min_observations:
+            continue
+        failures.append(_qc_row(
+            level="threshold", status="failed", code="threshold_failure",
+            message=(
+                f"Group {group.group_id} condition pair {pair.left}/{pair.right} failed threshold "
+                f"{sweep.id!r} for min_observations: observed {observed}, required {sweep.min_observations}."
+            ),
+            group_id=group.group_id, group_key=group.group_key, cv_unit=group.cv_unit,
+            condition_id_a=pair.left, condition_id_b=pair.right, condition_pair_id=pair.id,
+            context={
+                "threshold_id": sweep.id, "threshold_type": "min_observations",
+                "required_value": sweep.min_observations, "observed_value": observed,
+                "failure_reason": "observed_observations_below_required_minimum",
+                "condition_pair_id": pair.id,
+                **support.context(),
+            },
+        ))
+    return tuple(failures)
 
 
 def _validated_condition_pairs(
@@ -1533,86 +1192,35 @@ def _validated_condition_pairs(
 ) -> tuple[_ConditionPairSelection, ...] | None:
     if condition_pairs is None:
         return None
-    if isinstance(condition_pairs, (str, bytes)):
-        raise ValueError("condition_pairs must be a sequence of two-condition sequences, not a string.")
-
     pairs: list[_ConditionPairSelection] = []
     seen: set[frozenset[str]] = set()
-    duplicate_pairs: list[str] = []
-    for index, raw_pair in enumerate(condition_pairs, start=1):
-        pair_id: str | None = None
-        if isinstance(raw_pair, Mapping):
-            pair_id = _optional_present_label(raw_pair.get("id") or raw_pair.get("name"))
-            raw_values = (
-                raw_pair.get("left", raw_pair.get("condition_id_a", raw_pair.get("condition_a"))),
-                raw_pair.get("right", raw_pair.get("condition_id_b", raw_pair.get("condition_b"))),
-            )
-        elif isinstance(raw_pair, (str, bytes)):
-            raise ValueError(f"condition_pairs item {index} must contain exactly two condition ids.")
+    ids: set[str] = set()
+    for index, row in enumerate(_ordered_tuple(condition_pairs, field_name="condition_pairs"), start=1):
+        label = f"condition_pairs item {index}"
+        pair_id = None
+        if isinstance(row, Mapping):
+            pair_id = _aliased_label(row, ("id", "name"), field_name=f"{label} id")
+            left = _aliased_label(row, ("left", "condition_id_a", "condition_a"), field_name=f"{label} left")
+            right = _aliased_label(row, ("right", "condition_id_b", "condition_b"), field_name=f"{label} right")
         else:
-            try:
-                raw_values = tuple(raw_pair)
-            except TypeError as exc:
-                raise ValueError(f"condition_pairs item {index} must contain exactly two condition ids.") from exc
-            if len(raw_values) != 2:
-                raise ValueError(f"condition_pairs item {index} must contain exactly two condition ids.")
-        if raw_values[0] is None or raw_values[1] is None:
-            raise ValueError(f"condition_pairs item {index} must contain exactly two condition ids.")
-        condition_id_a = _non_empty_label(raw_values[0], field_name="condition_pairs")
-        condition_id_b = _non_empty_label(raw_values[1], field_name="condition_pairs")
-        if condition_id_a == condition_id_b:
-            raise ValueError("condition_pairs must contain two distinct condition ids per pair.")
-        pair_key = frozenset((condition_id_a, condition_id_b))
-        if pair_key in seen:
-            duplicate_pairs.append(f"{condition_id_a}/{condition_id_b}")
-        seen.add(pair_key)
-        pairs.append(_ConditionPairSelection(pair_id, condition_id_a, condition_id_b))
-    if duplicate_pairs:
-        raise ValueError(f"condition_pairs must be unique as unordered pairs: {_joined(duplicate_pairs)}.")
+            values = _ordered_tuple(row, field_name=label)
+            if len(values) != 2:
+                raise ValueError(f"{label} must contain exactly two condition IDs.")
+            left, right = (_prepared_label(value, field_name=label) for value in values)
+        if left is None or right is None or left == right:
+            raise ValueError(f"{label} must contain two distinct condition IDs.")
+        if pair_id is not None:
+            if pair_id in ids:
+                raise ValueError(f"Duplicate condition pair ID {pair_id!r}.")
+            ids.add(pair_id)
+        pair = _ConditionPairSelection(pair_id, left, right)
+        if pair.key in seen:
+            raise ValueError(f"condition_pairs must be unique as unordered pairs: {left}/{right}.")
+        seen.add(pair.key)
+        pairs.append(pair)
     if not pairs:
         raise ValueError("condition_pairs must contain at least one pair when provided.")
     return tuple(pairs)
-
-
-def _validated_threshold_sweeps(value: Sequence[Mapping[str, Any]] | None) -> tuple[_ThresholdSweep, ...]:
-    if value is None:
-        return ()
-    if isinstance(value, (str, bytes, Mapping)):
-        raise ValueError("threshold_sweeps must be a sequence of mappings.")
-    sweeps: list[_ThresholdSweep] = []
-    for index, raw_sweep in enumerate(value, start=1):
-        if not isinstance(raw_sweep, Mapping):
-            raise ValueError(f"threshold_sweeps item {index} must be a mapping.")
-        threshold_id = _optional_present_label(raw_sweep.get("id") or raw_sweep.get("name")) or f"threshold-{index}"
-        min_events = _optional_int_context(raw_sweep.get("min_events", raw_sweep.get("min_events_per_condition")))
-        min_observations = _optional_int_context(
-            raw_sweep.get("min_observations", raw_sweep.get("min_observations_per_condition"))
-        )
-        if min_events is None and min_observations is None:
-            raise ValueError(f"threshold_sweeps item {index} must define min_events or min_observations.")
-        if min_events is not None and min_events < 0:
-            raise ValueError(f"threshold_sweeps item {index} min_events must be non-negative.")
-        if min_observations is not None and min_observations < 0:
-            raise ValueError(f"threshold_sweeps item {index} min_observations must be non-negative.")
-        sweeps.append(_ThresholdSweep(threshold_id, min_events=min_events, min_observations=min_observations))
-    return tuple(sweeps)
-
-
-def _validated_condition_order(values: Sequence[str], *, label: str) -> tuple[str, ...]:
-    if isinstance(values, (str, bytes)):
-        raise ValueError(f"{label} must be a sequence of condition ids, not a string.")
-    resolved: list[str] = []
-    seen: set[str] = set()
-    duplicates: list[str] = []
-    for value in values:
-        condition_id = _non_empty_label(value, field_name=label)
-        if condition_id in seen and condition_id not in duplicates:
-            duplicates.append(condition_id)
-        seen.add(condition_id)
-        resolved.append(condition_id)
-    if duplicates:
-        raise ValueError(f"{label} must be unique: {_joined(duplicates)}.")
-    return tuple(resolved)
 
 
 def _validated_engine_name(engine_name: str) -> str:
@@ -1653,14 +1261,15 @@ def _validated_noise_aggregation(noise_aggregation: str) -> str:
 def _distance_engine(
     *,
     engine_name: str,
-    diagonal_variances: Sequence[float] | None,
+    diagonal_variances: _PreparedMean | None,
 ) -> Any:
     if engine_name == NativeReferenceDistanceEngine.name:
         return NativeReferenceDistanceEngine(diagonal_variances=diagonal_variances)
     if engine_name == _RSATOOLBOX_ENGINE_NAME:
         from .rsatoolbox_adapter import RsatoolboxDistanceEngine
 
-        return RsatoolboxDistanceEngine(diagonal_variances=diagonal_variances)
+        variances = None if diagonal_variances is None else tuple(map(float, diagonal_variances))
+        return RsatoolboxDistanceEngine(diagonal_variances=variances)
     raise ValueError(f"Unsupported prepared-distance engine_name {engine_name!r}.")
 
 
@@ -1718,81 +1327,29 @@ def _optional_dependency_from_message(message: str) -> str | None:
     return None
 
 
-def _validated_minimum_cv_units(minimum_cv_units: int) -> int:
-    if isinstance(minimum_cv_units, bool):
-        raise ValueError("minimum_cv_units must be an integer of at least 2.")
-    try:
-        resolved = int(minimum_cv_units)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("minimum_cv_units must be an integer of at least 2.") from exc
-    if resolved != minimum_cv_units:
-        raise ValueError("minimum_cv_units must be an integer of at least 2.")
-    if resolved < 2:
-        raise ValueError("minimum_cv_units must be at least 2 for crossnobis distances.")
-    return resolved
-
-
-def _validated_noise_nonpositive_policy(policy: str) -> str:
-    normalized = str(policy).strip().lower()
-    if normalized in {"", NOISE_NONPOSITIVE_POLICY_STRICT, "fail", NOISE_NONPOSITIVE_POLICY_DROP_PATTERN}:
-        return NOISE_NONPOSITIVE_POLICY_STRICT
-    if normalized in {
-        NOISE_NONPOSITIVE_POLICY_DROP_FEATURES,
-        NOISE_NONPOSITIVE_POLICY_FILTER_NONPOSITIVE_FEATURES,
-    }:
-        return NOISE_NONPOSITIVE_POLICY_DROP_FEATURES
-    raise ValueError(
-        "noise_nonpositive_policy must be one of: "
-        f"{', '.join(sorted(SUPPORTED_NOISE_NONPOSITIVE_POLICIES))}."
-    )
-
-
-def _validated_min_retained_features(value: int) -> int:
-    if isinstance(value, bool):
-        raise ValueError("min_retained_features must be an integer of at least 1.")
-    try:
-        resolved = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("min_retained_features must be an integer of at least 1.") from exc
-    if resolved != value:
-        raise ValueError("min_retained_features must be an integer of at least 1.")
-    if resolved < 1:
-        raise ValueError("min_retained_features must be at least 1.")
-    return resolved
-
-
-def _validated_warn_dropped_feature_fraction(value: float) -> float:
-    if isinstance(value, bool):
-        raise ValueError("warn_dropped_feature_fraction must be between 0 and 1.")
-    try:
-        resolved = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("warn_dropped_feature_fraction must be between 0 and 1.") from exc
-    if not math.isfinite(resolved) or resolved < 0.0 or resolved > 1.0:
-        raise ValueError("warn_dropped_feature_fraction must be between 0 and 1.")
-    return resolved
-
-
 def _manual_min_valid_voxels(noise_nonpositive_policy: str, *, min_retained_features: int) -> int:
     if noise_nonpositive_policy == NOISE_NONPOSITIVE_POLICY_DROP_FEATURES:
-        return min_retained_features
-    return 1
+        return max(2, min_retained_features)
+    return 2
 
 
 def _propagated_preparation_qc_rows(
     preparation_qc_rows: Iterable[MvpaPatternRowPreparationQcRow],
+    *,
+    source: str = "row_preparation",
 ) -> tuple[PreparedMvpaDistanceQcRow, ...]:
     rows: list[PreparedMvpaDistanceQcRow] = []
     for qc_row in preparation_qc_rows:
         context = dict(qc_row.context)
-        context.setdefault("phase", "3B.1")
+        if source == "row_preparation":
+            context.setdefault("phase", "3B.1")
         rows.append(
             PreparedMvpaDistanceQcRow(
                 level=qc_row.level,
                 status=_propagated_preparation_qc_status(qc_row),
                 code=qc_row.code,
                 message=qc_row.message,
-                source="row_preparation",
+                source=source,
                 source_row_index=qc_row.source_row_index,
                 group_id=qc_row.group_id,
                 group_key=qc_row.group_key,
@@ -1827,6 +1384,7 @@ def _provenance_rows(
     condition_pair_count: int | None,
     threshold_sweep_count: int,
     threshold_failure_count: int,
+    noise_pool_ids: Mapping[str, tuple[str, ...]],
     diagonal_noise_groups_attempted: int,
     diagonal_noise_groups_succeeded: int,
     diagonal_noise_groups_failed: int,
@@ -1853,6 +1411,7 @@ def _provenance_rows(
         PreparedMvpaDistanceProvenanceRow("condition_pair_count", condition_pair_count),
         PreparedMvpaDistanceProvenanceRow("threshold_sweep_count", threshold_sweep_count),
         PreparedMvpaDistanceProvenanceRow("threshold_failure_count", threshold_failure_count),
+        PreparedMvpaDistanceProvenanceRow("noise_pool_pattern_ids_by_group", noise_pool_ids),
         PreparedMvpaDistanceProvenanceRow("diagonal_noise_groups_attempted", diagonal_noise_groups_attempted),
         PreparedMvpaDistanceProvenanceRow("diagonal_noise_groups_succeeded", diagonal_noise_groups_succeeded),
         PreparedMvpaDistanceProvenanceRow("diagonal_noise_groups_failed", diagonal_noise_groups_failed),
@@ -1926,18 +1485,7 @@ def _feature_names(feature_count: int) -> tuple[str, ...]:
 
 
 def _group_sort_key(group: PreparedMvpaPatternGroup) -> tuple[tuple[tuple[str, str], ...], str]:
-    group_key = dict(group.group_key)
-    return (
-        tuple((str(column), str(group_key.get(column, ""))) for column in group.group_by),
-        str(group.group_id),
-    )
-
-
-def _first_seen(values: Iterable[object]) -> tuple[str, ...]:
-    ordered: OrderedDict[str, None] = OrderedDict()
-    for value in values:
-        ordered[str(value)] = None
-    return tuple(ordered)
+    return tuple((column, group.group_key[column]) for column in group.group_by), group.group_id
 
 
 def _joined(values: Iterable[object]) -> str:
@@ -1951,20 +1499,6 @@ def _unique(values: Sequence[str]) -> tuple[str, ...]:
     return tuple(ordered)
 
 
-def _optional_int_context(value: object) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
-        return int(value)
-    if isinstance(value, str):
-        text = value.strip()
-        if re.fullmatch(r"-?\d+", text):
-            return int(text)
-    return None
-
-
 def _validate_optional_non_negative(value: int | None, *, field_name: str) -> None:
     if value is not None and value < 0:
         raise ValueError(f"{field_name} must be non-negative when provided.")
@@ -1975,25 +1509,6 @@ def _non_empty_label(value: object, *, field_name: str) -> str:
     if not label:
         raise ValueError(f"{field_name} must be a non-empty value.")
     return label
-
-
-def _optional_present_label(value: object) -> str | None:
-    if value is None:
-        return None
-    label = str(value).strip()
-    return label or None
-
-
-def _finite_float(value: object, *, field_name: str) -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"{field_name} must be a finite numeric value.")
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{field_name} must be a finite numeric value.") from exc
-    if not math.isfinite(numeric):
-        raise ValueError(f"{field_name} must be a finite numeric value.")
-    return numeric
 
 
 def _json_safe_dataclass(instance: object) -> dict[str, Any]:

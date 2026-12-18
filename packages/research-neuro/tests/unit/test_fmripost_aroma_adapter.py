@@ -124,6 +124,34 @@ class FmripostAromaAdapterTests(unittest.TestCase):
             ["preprocessing.tool_options.runtime_grouping must be one of: compatible, row."],
         )
 
+    def test_remote_projection_rejects_redirected_input(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            derivative = root / "derivative"
+            derivative.mkdir()
+            link = derivative / "sub-002_task-study_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"
+            for target in (root / "foreign", derivative / "unrelated"):
+                target.touch()
+                link.symlink_to(target)
+                with self.subTest(target=target), self.assertRaisesRegex(ValueError, "symlink"):
+                    FmripostAromaAdapter().expected_remote_input_files(
+                        derivative_root=str(derivative), remote_derivative_root="/remote", row={"subject_id": "002"}
+                    )
+                link.unlink()
+
+    def test_remote_projection_keeps_derivative_root_under_nested_sync_override(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir).resolve()
+            subject = root / "sub-002"
+            subject.mkdir()
+            image = subject / "sub-002_task-memory_run-01_space-MNI152NLin6Asym_res-2_desc-preproc_bold.nii.gz"
+            image.touch()
+            pairs = FmripostAromaAdapter().expected_remote_input_pairs(
+                derivative_root=root, remote_derivative_root="/derivative", rows=[{"subject_id": "sub-002"}],
+                context={"data_roots": [{"path": subject, "remote_root": "/alternate"}]},
+            )
+            self.assertEqual(pairs, [[(image, f"/derivative/sub-002/{image.name}")]])
+
     def test_expected_remote_input_files_reuses_discovered_strict_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             derivative_root = Path(tmp_dir) / "derivatives"

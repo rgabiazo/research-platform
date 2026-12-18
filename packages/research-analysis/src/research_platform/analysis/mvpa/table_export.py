@@ -2,17 +2,36 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-import csv
-import json
-import math
-import os
 from pathlib import Path
-import tempfile
 from typing import Any
 
 from research_platform.utils.text import optional_text as _optional_text
 
-from ._path_safety import configured_path_is_unsafe, published_value_contains_local_path_reference
+from ._export_files import publish_outputs, write_manifest, write_tsv
+from ._participants import (
+    COUNTS,
+    ENDPOINTS,
+    ENTITIES,
+    METHODS,
+    SOURCE_COLUMNS,
+    check_condition_pairs,
+    check_entities,
+    configured_entities,
+    count,
+    entity_value,
+    finite_number,
+    participant_id,
+    read_table,
+    validate_selection,
+)
+from ._path_safety import (
+    export_path,
+    export_roots,
+    published_value_contains_local_path_reference,
+    safe_stem,
+    validate_path_settings,
+    validate_targets,
+)
 
 
 TABLE_A_BASE_COLUMNS = (
@@ -23,6 +42,7 @@ TABLE_A_BASE_COLUMNS = (
     "contrast_id",
     "crossnobis",
     "feature_count",
+    "cv_unit",
     "cv_unit_count",
     "observation_count",
 )
@@ -35,12 +55,18 @@ AUDIT_COLUMNS = (
     "subject_id",
     "session_id",
     "task_id",
+    "run_id",
     "mvpa_set",
     "family_id",
     "metric",
     "engine_name",
     "normalization_method",
+    "cv_unit",
     "source_distances_relpath",
+    *ENDPOINTS,
+    *SOURCE_COLUMNS,
+    "crossnobis",
+    *COUNTS,
 )
 REQUIRED_DISTANCE_COLUMNS = frozenset(
     {
@@ -67,6 +93,9 @@ def validate_mvpa_table_export_document(document: Mapping[str, Any] | Any) -> li
         return ["MVPA table export config must contain a mapping."]
     payload = _payload(document)
     errors: list[str] = []
+    validate_selection(payload, "mvpa_table_export", errors, filters_allowed=False, entities_allowed=True)
+    if payload.get("enabled") is False:
+        errors.append("This export is disabled. Skip this command or enable the export.")
     table_set = _optional_text(payload.get("name") or payload.get("id") or payload.get("table_set"))
     if table_set is None:
         errors.append("mvpa_table_export.name must be defined.")
@@ -82,6 +111,10 @@ def validate_mvpa_table_export_document(document: Mapping[str, Any] | Any) -> li
             if not isinstance(source, Mapping):
                 errors.append(f"mvpa_table_export.sources[{index}] must be a mapping.")
                 continue
+            validate_selection(source, f"sources[{index}]", errors, filters_allowed=False, entities_allowed=True)
+            if source.get("enabled") is False:
+                errors.append(f"Remove disabled sources[{index}] or enable it and update expected counts.")
+            validate_path_settings(source, f"sources[{index}]", errors, source=True)
             mvpa_set = _optional_text(source.get("mvpa_set"))
             if mvpa_set is None:
                 errors.append(f"mvpa_table_export.sources[{index}].mvpa_set must be defined.")
@@ -98,7 +131,7 @@ def validate_mvpa_table_export_document(document: Mapping[str, Any] | Any) -> li
             if mvpa_set is not None:
                 seen.add(mvpa_set)
             expected_rows = source.get("expected_rows")
-            if expected_rows is not None and _positive_or_zero_int(expected_rows) is None:
+            if expected_rows is not None and count(expected_rows) is None:
                 errors.append(f"mvpa_table_export.sources[{index}].expected_rows must be a non-negative integer.")
 
     expected = payload.get("expected", {})
@@ -107,16 +140,14 @@ def validate_mvpa_table_export_document(document: Mapping[str, Any] | Any) -> li
     elif isinstance(expected, Mapping):
         for key in ("total_rows", "subject_level_rows", "participant_count"):
             value = expected.get(key)
-            if value is not None and _positive_or_zero_int(value) is None:
+            if value is not None and count(value) is None:
                 errors.append(f"mvpa_table_export.expected.{key} must be a non-negative integer.")
 
     outputs = payload.get("outputs", {})
     if outputs is not None and not isinstance(outputs, Mapping):
         errors.append("mvpa_table_export.outputs must be a mapping when defined.")
     elif isinstance(outputs, Mapping):
-        path = _optional_text(outputs.get("path") or outputs.get("relative_path"))
-        if path is not None and configured_path_is_unsafe(path):
-            errors.append("mvpa_table_export.outputs.path must be relative and stay under its root_ref.")
+        validate_path_settings(outputs, "mvpa_table_export.outputs", errors)
         root_ref = _optional_text(outputs.get("root_ref"))
         if root_ref is not None and not _safe_label(root_ref):
             errors.append("mvpa_table_export.outputs.root_ref must be a safe label.")
@@ -131,7 +162,7 @@ def validate_mvpa_table_export_document(document: Mapping[str, Any] | Any) -> li
                 filename = _optional_text(value)
                 if filename is None:
                     errors.append(f"mvpa_table_export.outputs.filenames.{key_text} must be non-empty.")
-                elif configured_path_is_unsafe(filename) or "/" in filename or "\\" in filename:
+                elif not safe_stem(value):
                     errors.append(
                         f"mvpa_table_export.outputs.filenames.{key_text} must be a filename, not a path."
                     )
@@ -149,23 +180,24 @@ def plan_or_execute_mvpa_table_export(
     payload = _payload(document)
     config_errors = validate_mvpa_table_export_document(document)
     table_set = _optional_text(payload.get("name") or payload.get("id") or payload.get("table_set")) or "mvpa_table_export"
-    workspace = Path(workspace_root).resolve()
-    roots = {str(key): Path(value).expanduser().resolve() for key, value in root_refs.items()}
-    artifact_root = roots.get("artifact_root") or roots.get("artifacts_root") or workspace / "artifacts"
+    roots = export_roots(root_refs, execute, config_errors)
+    artifact_root = roots.get("artifact_root") or roots.get("artifacts_root")
+    if artifact_root is None:
+        artifact_root = export_roots({"artifact_root": Path(workspace_root) / "artifacts"}, execute, config_errors).get("artifact_root")
     output_root, output_relative_root, root_errors = _output_root(payload, table_set=table_set, roots=roots)
     targets = _output_targets(payload, output_root=output_root, output_relative_root=output_relative_root)
     warnings: list[str] = []
     errors: list[str] = [*config_errors, *root_errors]
 
+    if not errors:
+        validate_targets(targets.values(), output_root, errors, execute=execute)
     source_rows: list[dict[str, Any]] = []
     source_records: list[dict[str, Any]] = []
     if not errors:
         for source in _source_mappings(payload):
             source_result = _read_source_rows(
                 source,
-                payload,
-                artifact_root=artifact_root,
-                workspace_root=workspace,
+                artifact_root=roots.get(source["root_ref"]) if "root_ref" in source else artifact_root,
             )
             source_records.append(source_result["record"])
             warnings.extend(source_result["warnings"])
@@ -177,8 +209,6 @@ def plan_or_execute_mvpa_table_export(
     invariant_entities: dict[str, str] = {}
     table_a_columns = TABLE_A_BASE_COLUMNS
     audit_columns = AUDIT_COLUMNS
-    manifest: dict[str, Any] | None = None
-
     if not errors:
         table_rows, audit_rows, invariant_entities, table_a_columns, build_warnings, build_errors = _build_export_rows(
             source_rows,
@@ -186,54 +216,42 @@ def plan_or_execute_mvpa_table_export(
         )
         warnings.extend(build_warnings)
         errors.extend(build_errors)
+        for target in targets.values():
+            check_entities(source_rows, {}, "Table A", errors, basename=target["path"].stem)
 
     if not errors:
-        manifest = _manifest(
-            table_set=table_set,
-            targets=targets,
-            source_records=source_records,
-            table_rows=table_rows,
-            audit_rows=audit_rows,
-            table_a_columns=table_a_columns,
-            audit_columns=audit_columns,
-            invariant_entities=invariant_entities,
-            warnings=warnings,
-            executed=execute,
-        )
         errors.extend(_expected_count_errors(payload, table_rows=table_rows, source_records=source_records))
+    manifest = _manifest(
+        table_set=table_set,
+        targets=targets,
+        source_records=source_records,
+        table_rows=table_rows,
+        audit_rows=audit_rows,
+        table_a_columns=table_a_columns,
+        audit_columns=audit_columns,
+        invariant_entities=invariant_entities,
+        warnings=warnings,
+        executed=execute is True and not errors,
+    )
+    if execute is True and not errors:
+        def write() -> None:
+            write_tsv(targets["subject_level_distances"]["path"], table_rows, table_a_columns)
+            write_tsv(targets["subject_level_audit"]["path"], audit_rows, audit_columns)
+            write_manifest(targets["manifest"]["path"], manifest)
 
-    if execute and not errors:
-        existing = [name for name, target in targets.items() if target["path"].exists()]
-        if existing:
-            errors.append(f"MVPA table export refuses to overwrite existing output(s): {', '.join(sorted(existing))}.")
-        else:
-            assert manifest is not None
-            _write_export_targets(targets, table_rows=table_rows, audit_rows=audit_rows, manifest=manifest)
-
-    if manifest is None:
-        manifest = _manifest(
-            table_set=table_set,
-            targets=targets,
-            source_records=source_records,
-            table_rows=table_rows,
-            audit_rows=audit_rows,
-            table_a_columns=table_a_columns,
-            audit_columns=audit_columns,
-            invariant_entities=invariant_entities,
-            warnings=warnings,
-            executed=False,
-        )
+        publish_outputs(output_root, [targets], write, errors, warnings)
+        manifest["executed"] = not errors
 
     valid = not errors
     return {
         "valid": valid,
-        "executed": bool(execute and valid),
+        "executed": execute is True and valid,
         "table_set": table_set,
         "output_root": {
             "relative_path": output_relative_root,
             "path": output_root.as_posix(),
         },
-        "outputs": _json_targets(targets, executed=bool(execute and valid)),
+        "outputs": _json_targets(targets, executed=execute is True and valid),
         "source_mvpa_sets": [record["mvpa_set"] for record in source_records],
         "sources": source_records,
         "row_counts": {
@@ -274,17 +292,8 @@ def _output_root(
     root_ref = _optional_text(output_mapping.get("root_ref")) or "artifact_root"
     relative_template = _optional_text(output_mapping.get("path") or output_mapping.get("relative_path")) or DEFAULT_OUTPUT_RELATIVE_PATH
     errors: list[str] = []
-    if root_ref not in roots:
-        errors.append(f"mvpa_table_export.outputs.root_ref {root_ref!r} is not a known root_ref.")
-        root = Path(".").resolve()
-    else:
-        root = roots[root_ref]
-    if configured_path_is_unsafe(relative_template):
-        errors.append("mvpa_table_export.outputs.path must be relative and stay under its root_ref.")
-        relative_path = DEFAULT_OUTPUT_RELATIVE_PATH.format(table_set=table_set)
-    else:
-        relative_path = _render_template(relative_template, table_set=table_set)
-    return (root / relative_path).resolve(), relative_path, errors
+    relative = _render_template(relative_template, table_set=table_set)
+    return export_path(roots.get(root_ref), relative, errors, output=True), relative, errors
 
 
 def _output_targets(
@@ -337,16 +346,15 @@ def _filename_prefix(payload: Mapping[str, Any]) -> str:
 
 def _read_source_rows(
     source: Mapping[str, Any],
-    payload: Mapping[str, Any],
     *,
-    artifact_root: Path,
-    workspace_root: Path,
+    artifact_root: Path | None,
 ) -> dict[str, Any]:
     mvpa_set = str(source["mvpa_set"])
-    relative_template = _optional_text(source.get("distances_path") or source.get("path")) or DEFAULT_SOURCE_RELATIVE_PATH
+    relative_template = _optional_text(source.get("distances_path") or source.get("path") or source.get("relative_path")) or DEFAULT_SOURCE_RELATIVE_PATH
     relative_path = _render_template(relative_template, mvpa_set=mvpa_set)
-    source_path = (artifact_root / relative_path).resolve()
-    source_relpath = _relative_path(source_path, root=artifact_root, fallback_root=workspace_root)
+    errors: list[str] = []
+    source_path = export_path(artifact_root, relative_path, errors)
+    source_relpath = relative_path
     record = {
         "mvpa_set": mvpa_set,
         "phase_id": str(source["phase_id"]),
@@ -354,82 +362,87 @@ def _read_source_rows(
         "family_id": str(source["family_id"]),
         "source_distances_relpath": source_relpath,
         "exists": source_path.is_file(),
-        "expected_rows": _positive_or_zero_int(source.get("expected_rows")),
+        "expected_rows": count(source.get("expected_rows")),
         "row_count": 0,
     }
     warnings: list[str] = []
-    errors: list[str] = []
     rows: list[dict[str, Any]] = []
+    if errors:
+        return {"record": record, "rows": rows, "warnings": warnings, "errors": errors}
     if not source_path.is_file():
         return {"record": record, "rows": rows, "warnings": warnings, "errors": [f"Source distances TSV is missing for {mvpa_set}: {source_relpath}."]}
 
-    with source_path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-        fieldnames = tuple(reader.fieldnames or ())
-        missing = sorted(REQUIRED_DISTANCE_COLUMNS.difference(fieldnames))
-        if missing:
-            return {
-                "record": record,
-                "rows": rows,
-                "warnings": warnings,
-                "errors": [f"Source {mvpa_set} distances TSV is missing required column(s): {', '.join(missing)}."],
-            }
-        for row_index, row in enumerate(reader, start=2):
-            exported, row_errors = _source_row(source, payload, row, source_relpath=source_relpath, row_index=row_index)
+    source_rows, columns = read_table(source_path, errors, prepared_distances=True)
+    if errors:
+        return {"record": record, "rows": rows, "warnings": warnings, "errors": errors}
+    missing = sorted(REQUIRED_DISTANCE_COLUMNS.difference(columns))
+    if missing:
+        errors.append(f"Source {mvpa_set} distances TSV is missing required column(s): {', '.join(missing)}.")
+    elif not source_rows:
+        errors.append(f"Source {mvpa_set} distances TSV has no data rows.")
+    else:
+        for row_index, row in enumerate(source_rows, start=2):
+            exported, row_errors = _source_row(source, row, source_relpath=source_relpath)
             if row_errors:
                 errors.extend(f"{mvpa_set} row {row_index}: {message}" for message in row_errors)
                 continue
             rows.append(exported)
+        check_entities(rows, configured_entities(source), f"Source {mvpa_set}", errors)
     record["row_count"] = len(rows)
     return {"record": record, "rows": rows, "warnings": warnings, "errors": errors}
 
 
 def _source_row(
     source: Mapping[str, Any],
-    payload: Mapping[str, Any],
     row: Mapping[str, Any],
     *,
     source_relpath: str,
-    row_index: int,
 ) -> tuple[dict[str, Any], list[str]]:
     errors: list[str] = []
     subject_id = _required_text(row.get("subject_id"), "subject_id", errors)
-    session_id = _required_text(row.get("session_id") or _entity_value(payload, source, "session_id", "session"), "session_id", errors)
-    task_id = _optional_text(row.get("task_id") or _entity_value(payload, source, "task_id", "task"))
+    participant = participant_id(subject_id)
+    if not participant or ("participant_id" in row and participant_id(row["participant_id"]) != participant):
+        errors.append("Use one exact subject label for subject_id and participant_id.")
+    session_id = _required_text(row.get("session_id"), "session_id", errors)
+    task_id = _optional_text(row.get("task_id"))
+    run_id = _optional_text(row.get("run_id"))
+    for column in ("analysis_variant", "family_id", "phase_id", "mvpa_set"):
+        if column in row and row[column] != source[column]:
+            errors.append(f"{column} disagrees with the configured source.")
     roi_label = _required_text(row.get("roi_label"), "roi_label", errors)
     contrast_id = _optional_text(row.get("condition_pair_id"))
     if contrast_id is None:
         contrast_id = _contrast_from_conditions(row)
     if contrast_id is None:
         errors.append("condition_pair_id must be non-empty or condition_id_a/condition_id_b must be available.")
-    crossnobis = _finite_number(row.get("distance"), "distance", errors)
-    feature_count = _integer_number(row.get("feature_count"), "feature_count", errors)
-    cv_unit_count = _integer_number(row.get("cv_unit_count"), "cv_unit_count", errors)
-    observation_count = _integer_number(row.get("observation_count"), "observation_count", errors)
+    elif "contrast_id" in row and row["contrast_id"] != contrast_id:
+        errors.append("contrast_id disagrees with the source condition pair.")
+    crossnobis = finite_number(row.get("distance"))
+    if crossnobis is None:
+        errors.append("distance must be finite numeric. Check or rescale the distances.")
     if errors:
         return {}, errors
-    participant_id = _bids_participant_id(subject_id)
     return (
         {
-            "participant_id": participant_id,
+            "participant_id": participant,
             "subject_id": subject_id,
             "session_id": session_id,
-            "task_id": task_id or "",
+            "task_id": entity_value("task_id", task_id or ""),
+            "run_id": run_id or "",
             "mvpa_set": str(source["mvpa_set"]),
             "phase_id": str(source["phase_id"]),
             "analysis_variant": str(source["analysis_variant"]),
             "family_id": str(source["family_id"]),
             "roi_label": roi_label,
             "contrast_id": contrast_id,
+            **{column: row.get(column, "") for column in (*ENDPOINTS, *SOURCE_COLUMNS)},
             "crossnobis": crossnobis,
             "metric": str(row.get("metric") or ""),
             "engine_name": str(row.get("engine_name") or ""),
             "normalization_method": str(row.get("normalization_method") or ""),
-            "feature_count": feature_count,
-            "cv_unit_count": cv_unit_count,
-            "observation_count": observation_count,
+            "cv_unit": row.get("cv_unit", ""),
+            **{column: row[column] for column in COUNTS},
             "source_distances_relpath": source_relpath,
-            "_source_row_index": row_index,
         },
         [],
     )
@@ -444,17 +457,30 @@ def _build_export_rows(
     invariant_entities: dict[str, str] = {}
     variable_entity_columns: list[str] = []
     keep_entities = set(_text_sequence(_mapping(payload.get("table_a")).get("keep_entities")))
-    for column in ("session_id", "task_id"):
-        values = sorted({str(row.get(column) or "") for row in rows if str(row.get(column) or "")})
+    check_condition_pairs(rows, errors)
+    check_entities(rows, configured_entities(payload), "Table A", errors)
+    for column in ENTITIES:
+        values = sorted({row[column] for row in rows})
+        if values == [""] and column not in keep_entities:
+            continue
+        if column == "run_id":
+            variable_entity_columns.append(column)
+            continue
         if len(values) == 1 and column not in keep_entities:
             invariant_entities[column] = values[0]
         elif len(values) > 1 or column in keep_entities:
             variable_entity_columns.append(column)
 
+    if len({row["family_id"] for row in rows}) > 1:
+        variable_entity_columns.append("family_id")
+    method_columns = [column for column in METHODS if len({row[column] for row in rows}) > 1]
+
     table_a_columns = (
         ("participant_id",)
         + tuple(variable_entity_columns)
+        + tuple(method_columns)
         + tuple(column for column in TABLE_A_BASE_COLUMNS if column != "participant_id")
+        + tuple(column for column in (*ENDPOINTS, *SOURCE_COLUMNS) if any(row[column] for row in rows))
     )
     table_rows: list[dict[str, Any]] = []
     audit_rows: list[dict[str, Any]] = []
@@ -489,10 +515,11 @@ def _expected_count_errors(
 ) -> list[str]:
     errors: list[str] = []
     expected = _mapping(payload.get("expected"))
-    total_expected = _positive_or_zero_int(expected.get("total_rows", expected.get("subject_level_rows")))
-    if total_expected is not None and len(table_rows) != total_expected:
-        errors.append(f"Expected {total_expected} subject-level row(s), found {len(table_rows)}.")
-    participant_expected = _positive_or_zero_int(expected.get("participant_count"))
+    for key in ("total_rows", "subject_level_rows"):
+        total_expected = count(expected.get(key))
+        if total_expected is not None and len(table_rows) != total_expected:
+            errors.append(f"Expected {total_expected} subject-level row(s), found {len(table_rows)}.")
+    participant_expected = count(expected.get("participant_count"))
     participant_count = len({row.get("participant_id") for row in table_rows if row.get("participant_id")})
     if participant_expected is not None and participant_count != participant_expected:
         errors.append(f"Expected {participant_expected} participant(s), found {participant_count}.")
@@ -521,6 +548,7 @@ def _manifest(
     return {
         "table_set": table_set,
         "executed": executed,
+        "value_column": "distance",
         "outputs": {
             key: {"relative_path": str(target["relative_path"]), "filename": str(target["filename"])}
             for key, target in targets.items()
@@ -542,37 +570,6 @@ def _manifest(
         "pooled_exports_implemented": False,
         "warnings": list(_unique(warnings)),
     }
-
-
-def _write_export_targets(
-    targets: Mapping[str, Mapping[str, Any]],
-    *,
-    table_rows: Sequence[Mapping[str, Any]],
-    audit_rows: Sequence[Mapping[str, Any]],
-    manifest: Mapping[str, Any],
-) -> None:
-    _write_tsv_atomic(targets["subject_level_distances"]["path"], table_rows, list(table_rows[0]) if table_rows else list(TABLE_A_BASE_COLUMNS))
-    _write_tsv_atomic(targets["subject_level_audit"]["path"], audit_rows, list(AUDIT_COLUMNS))
-    _write_text_atomic(targets["manifest"]["path"], json.dumps(_json_safe(manifest), indent=2, sort_keys=True) + "\n")
-
-
-def _write_tsv_atomic(path: Path, rows: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="", dir=path.parent, delete=False) as handle:
-        tmp_path = Path(handle.name)
-        writer = csv.DictWriter(handle, fieldnames=list(columns), delimiter="\t", lineterminator="\n", extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({column: _format_cell(row.get(column)) for column in columns})
-    os.replace(tmp_path, path)
-
-
-def _write_text_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
-        tmp_path = Path(handle.name)
-        handle.write(text)
-    os.replace(tmp_path, path)
 
 
 def _json_targets(targets: Mapping[str, Mapping[str, Any]], *, executed: bool) -> dict[str, dict[str, Any]]:
@@ -599,15 +596,6 @@ def _mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-def _entity_value(payload: Mapping[str, Any], source: Mapping[str, Any], *keys: str) -> str | None:
-    for mapping in (source, _mapping(payload.get("entities"))):
-        for key in keys:
-            value = _optional_text(mapping.get(key))
-            if value is not None:
-                return value
-    return None
-
-
 def _contrast_from_conditions(row: Mapping[str, Any]) -> str | None:
     left = _optional_text(row.get("condition_id_a"))
     right = _optional_text(row.get("condition_id_b"))
@@ -622,48 +610,6 @@ def _required_text(value: Any, label: str, errors: list[str]) -> str:
         errors.append(f"{label} must be non-empty.")
         return ""
     return text
-
-
-def _finite_number(value: Any, label: str, errors: list[str]) -> float:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        errors.append(f"{label} must be finite numeric.")
-        return math.nan
-    if not math.isfinite(number):
-        errors.append(f"{label} must be finite numeric.")
-    return number
-
-
-def _integer_number(value: Any, label: str, errors: list[str]) -> int:
-    number = _finite_number(value, label, errors)
-    if not math.isfinite(number):
-        return 0
-    if not number.is_integer():
-        errors.append(f"{label} must be an integer numeric value.")
-        return 0
-    return int(number)
-
-
-def _positive_or_zero_int(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return None
-    if number < 0:
-        return None
-    return number
-
-
-def _bids_participant_id(subject_id: str) -> str:
-    text = subject_id.strip()
-    if text.startswith("sub-"):
-        return text
-    if text.isdigit():
-        return f"sub-{int(text):03d}"
-    return f"sub-{text}"
 
 
 def _text_sequence(value: Any) -> tuple[str, ...]:
@@ -687,41 +633,6 @@ def _render_template(template: str, **values: str) -> str:
     for key, value in values.items():
         rendered = rendered.replace("{" + key + "}", value)
     return rendered
-
-
-def _relative_path(path: Path, *, root: Path, fallback_root: Path) -> str:
-    for candidate_root in (root, fallback_root):
-        try:
-            return path.relative_to(candidate_root).as_posix()
-        except ValueError:
-            continue
-    return path.name
-
-
-def _format_cell(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, float):
-        if value.is_integer():
-            return f"{value:.1f}"
-        return format(value, ".17g")
-    return str(value)
-
-
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, Path):
-        return value.as_posix()
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            return None
-        return value
-    if isinstance(value, (str, int, bool)) or value is None:
-        return value
-    return str(value)
 
 
 def _unique(values: Sequence[str]) -> list[str]:

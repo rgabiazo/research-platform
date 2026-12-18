@@ -4,6 +4,7 @@ import ast
 import json
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -168,6 +169,69 @@ def _error_codes(payload: dict[str, object]) -> set[str]:
         for row in payload["validation_rows"]  # type: ignore[index]
         if row["status"] == "error"
     }
+
+
+@pytest.mark.parametrize("alias,other", [
+    ("id", "another-workflow"),
+    ("association_methods", [{"method_id": "pearson-alpha", "method": "spearman"}]),
+    ("association_families", []),
+    ("fdr_families", []),
+    ("duplicate_subjects", "allow"),
+    ("missing_data", "allow"),
+    ("non_finite_policy", "drop_rows"),
+    ("scaling_policy", "none"),
+])
+def test_competing_workflow_aliases_are_rejected(alias, other):
+    doc = _workflow_doc()
+    doc[alias] = other
+    with pytest.raises(ValueError, match=alias):
+        parse_tabular_association_workflow_document(doc)
+
+
+@pytest.mark.parametrize("section", ["methods", "families", "multiple_testing"])
+def test_keyed_declarations_cannot_claim_another_id(section):
+    doc = _workflow_doc()
+    doc[section] = {"different": doc[section][0]}
+    with pytest.raises(ValueError, match="different"):
+        parse_tabular_association_workflow_document(doc)
+
+
+def test_method_output_aliases_must_agree():
+    doc = _workflow_doc()
+    doc["methods"][0]["output"] = "another-output"
+    with pytest.raises(ValueError, match="output_id"):
+        parse_tabular_association_workflow_document(doc)
+
+
+def test_equivalent_workflow_aliases_are_compared_after_parsing():
+    doc = _workflow_doc()
+    method = dict(doc["methods"][0], method="PEARSON", outcome_id="outcome-alpha")
+    doc.update(
+        name="Display name", id="workflow-alpha", association_methods={"pearson-alpha": method},
+        association_families={"family-alpha": {"method_id": "pearson-alpha"}},
+        fdr_families={"family-alpha": {"correction": "BENJAMINI_HOCHBERG"}},
+        missing_data="listwise", non_finite_policy="error",
+        scaling_policy={"method": "z_score", "variable_ids": "predictor-alpha"},
+    )
+    workflow = parse_tabular_association_workflow_document(doc)
+    assert workflow.name == "Display name"
+    assert workflow.standardization_policy.variable_ids == ("predictor-alpha",)
+
+
+def test_typed_ids_are_exact_and_single_labels_are_not_split():
+    workflow = parse_tabular_association_workflow_document(_workflow_doc())
+    method = workflow.methods[0]
+    for spec, field in (
+        (workflow, "workflow_id"), (workflow.predictors[0], "variable_id"),
+        (method, "method_id"), (method, "predictor_ids"), (method, "family_id"),
+        (workflow.families[0], "family_id"), (workflow.families[0], "method_ids"),
+        (workflow.multiple_testing[0], "family_id"),
+    ):
+        for invalid in (" padded ", 17):
+            with pytest.raises((TypeError, ValueError), match=field):
+                replace(spec, **{field: invalid})
+    assert replace(method, predictor_ids="predictor-alpha") == method
+    assert replace(workflow.transformation_policy, variable_ids="outcome-alpha") == workflow.transformation_policy
 
 
 def test_minimal_valid_workflow_spec_returns_plan_only_preview() -> None:

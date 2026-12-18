@@ -218,6 +218,18 @@ def test_plan_identity_binds_execute_slurm_and_extra_file_bytes() -> None:
     assert sorted(base["files"]) == ["execute.sh", "hpc/stage-plan.yaml", "submit.sbatch"]
 
 
+def test_only_bids_slurm_can_omit_execute_script() -> None:
+    manifest = {"slice": "bids", "execution": {"mode": "slurm"}}
+    identity = build_plan_identity(manifest, execute_script=None, slurm_script=b"job")
+    assert set(identity["files"]) == {"submit.sbatch"}
+    manifest["plan_identity"] = identity
+    verify_plan_identity(manifest, execute_script=None, slurm_script=b"job")
+    with pytest.raises(RunLifecycleError, match="execute.sh"):
+        build_plan_identity(_manifest(), execute_script=None, slurm_script=b"job")
+    with pytest.raises(RunLifecycleError, match="execute.sh"):
+        build_plan_identity(manifest, execute_script=None)
+
+
 def test_plan_identity_rejects_nonbytes_and_duplicate_reviewed_labels() -> None:
     with pytest.raises(RunLifecycleError, match="must be supplied as bytes"):
         build_plan_identity(_manifest(), "not-bytes")  # type: ignore[arg-type]

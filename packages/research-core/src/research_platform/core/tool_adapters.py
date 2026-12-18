@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from importlib import import_module
+from inspect import signature
+from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Protocol, runtime_checkable
 
 FORBIDDEN_TOOL_OPTION_KEYS = frozenset(
@@ -27,6 +29,101 @@ _BIDS_TOOL_REGISTRY = {
 _BIDS_ANALYSIS_TOOL_REGISTRY = {
     "feat": "research_platform.neuro.fsl.feat.adapter:FeatAnalysisAdapter",
 }
+
+
+def remote_input_path(value: str) -> PurePosixPath:
+    path = PurePosixPath(value)
+    if path.anchor != "/" or ".." in path.parts or not value.isprintable() or value != value.strip():
+        raise ValueError(f"Use an absolute remote input path without traversal or control characters: {value!r}")
+    return path
+
+
+def input_root_specs(context: Mapping[str, Any]) -> list[dict[str, Any]]:
+    specs = [*context.get("data_roots", []), *context.get("analysis_input_roots", {}).values()]
+    for config in context.get("analysis_inputs", {}).values():
+        if isinstance(config, dict) and config.get("root") and not config.get("root_ref"):
+            root = Path(context["workspace_root"]) / str(config["root"]).strip()
+            specs.append({**config, "path": root})
+    return specs
+
+
+def remote_input_roots(context: Mapping[str, Any]) -> dict[Path, PurePosixPath]:
+    """Index explicit destinations, leaving workspace fallbacks relative in manifests."""
+    roots: dict[Path, PurePosixPath] = {}
+    specs = [
+        {"path": context.get("dataset_root"), "remote_root": context.get("remote_dataset_root")},
+        {"path": context.get("input_derivative_root"), "remote_root": context.get("remote_input_derivative_root")},
+        *input_root_specs(context),
+    ]
+    for spec in specs:
+        if not spec.get("path") or not spec.get("remote_root"):
+            continue
+        local = Path(spec["path"]).resolve()
+        remote = remote_input_path(str(spec["remote_root"]))
+        if roots.setdefault(local, remote) != remote:
+            raise ValueError(f"Conflicting remote roots for {local}: {roots[local]} and {remote}.")
+    return roots
+
+
+def mapped_input_path(path: Path, roots: Mapping[Path, PurePosixPath]) -> PurePosixPath | None:
+    for parent in (path, *path.parents):
+        if parent in roots:
+            return remote_input_path(str(roots[parent].joinpath(*path.relative_to(parent).parts)))
+    return None
+
+
+def project_remote_inputs(
+    groups: list[list[Path]], *, derivative_root: Path, remote_derivative_root: str, context: Mapping[str, Any],
+    input_anchors: Mapping[Path, Path] | None = None,
+) -> list[list[tuple[Path, str]]]:
+    """Map a batch in row order, preserving source identity across shared destinations."""
+    if not remote_derivative_root:
+        raise ValueError("Configure a remote input derivative root.")
+    roots = remote_input_roots({
+        **context, "input_derivative_root": derivative_root, "remote_input_derivative_root": remote_derivative_root,
+    })
+    workspace = context.get("workspace_root")
+    remote_workspace = context.get("remote_workspace_root") or context.get("compute", {}).get("slurm", {}).get(
+        "remote_workspace_root"
+    )
+    if workspace and remote_workspace:
+        roots.setdefault(Path(workspace).resolve(), PurePosixPath(str(remote_workspace)))
+    anchors = input_anchors or {}
+    sources: dict[PurePosixPath, Path] = {}
+    files: set[PurePosixPath] = set()
+    result = []
+    for group in groups:
+        pairs = []
+        for source in dict.fromkeys(group):
+            if source != source.resolve():
+                raise ValueError(f"Selected input is redirected by a symlink: {source}")
+            # Execution searches each template's root. A nested sync declaration
+            # can redirect a transfer, but cannot change the runtime template.
+            anchor = anchors.get(source, derivative_root)
+            destination = mapped_input_path(anchor, roots)
+            if destination is None or not source.is_relative_to(anchor):
+                raise ValueError(f"No remote destination for {source} under {anchor}. Configure a remote root.")
+            remote = remote_input_path(str(destination.joinpath(*source.relative_to(anchor).parts)))
+            declared = mapped_input_path(source, roots)
+            is_file = source.is_file()
+            if not is_file and not source.is_dir():
+                raise ValueError(f"Missing or unsupported selected input: {source}")
+            targets = [remote]
+            if declared is not None and declared != remote:
+                targets.append(declared)
+            for target in targets:
+                prior = sources.setdefault(target, source)
+                if prior != source and not source.samefile(prior):
+                    raise ValueError(f"Remote input collision at {target}: {prior} and {source}.")
+                if is_file:
+                    files.add(target)
+            pairs.append((source, str(remote)))
+        result.append(pairs)
+    for path in sources:
+        for parent in path.parents:
+            if parent in files:
+                raise ValueError(f"Remote input collision: file {parent} cannot contain {path}.")
+    return result
 
 
 @runtime_checkable
@@ -245,11 +342,13 @@ def load_bids_tool_adapter(preprocessing: Mapping[str, Any]) -> BidsToolAdapter:
     )
 
 
-def load_bids_analysis_tool_adapter(tool_entry: Mapping[str, Any]) -> BidsAnalysisToolAdapter:
-    adapter_ref = str(tool_entry.get("adapter", "")).strip()
-    if not adapter_ref:
+def load_bids_analysis_tool_adapter(
+    tool_entry: Mapping[str, Any], *, tool_name: str | None = None,
+) -> BidsAnalysisToolAdapter:
+    adapter_ref = tool_entry.get("adapter")
+    if not isinstance(adapter_ref, str) or not adapter_ref or adapter_ref != adapter_ref.strip():
         raise ValueError("config/analysis.yaml must define analysis.tools.<tool>.adapter for the BIDS analysis slice.")
-    return _load_adapter(
+    adapter = _load_adapter(
         adapter_ref,
         required_methods=(
             "tool_name",
@@ -264,6 +363,17 @@ def load_bids_analysis_tool_adapter(tool_entry: Mapping[str, Any]) -> BidsAnalys
         ),
         ref_label="analysis.tools.<tool>.adapter",
     )
+    if tool_name is not None:
+        declared = adapter.tool_name()
+        if declared != tool_name:
+            raise ValueError(f"The adapter declares tool {declared!r} and must be configured under that name.")
+    # Preprocessing adapters expose the same method names without analysis context.
+    try:
+        signature(adapter.discover_batch_rows).bind_partial(context={})
+        signature(adapter.expected_remote_input_files).bind_partial(context={})
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Set analysis.tools.{tool_name or '<tool>'}.adapter to a BIDS analysis adapter.") from exc
+    return adapter
 
 
 def registered_bids_tools() -> tuple[str, ...]:

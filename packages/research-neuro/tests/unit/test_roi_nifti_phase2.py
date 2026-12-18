@@ -28,6 +28,7 @@ sys.path.insert(0, str(BIDS_PACKAGE_ROOT / "src"))
 from research_platform.bids.roi import build_roi_extraction_table_path, build_roi_mask_path, build_roi_sidecar_path
 from research_platform.neuro.nifti import (
     GeometryMismatchError,
+    _validate_image_grid,
     create_sphere_mask,
     validate_compatible_geometry,
     voxel_to_xyz,
@@ -78,6 +79,36 @@ class RoiNiftiPhase2Tests(unittest.TestCase):
             validate_compatible_geometry(reference, shape_mismatch)
         with self.assertRaises(GeometryMismatchError):
             validate_compatible_geometry(reference, affine_mismatch)
+
+    def test_extraction_grid_rejects_singular_even_on_self_comparison(self) -> None:
+        for scale in (0, 1e-18):
+            image = _image(np.ones((2, 2, 1)))
+            image.affine[2, 2] = scale
+            with self.assertRaisesRegex(GeometryMismatchError, "rank|singular"):
+                _validate_image_grid(image, image)
+
+    def test_extraction_grid_allows_distinct_frames_and_uncoded_fallback(self) -> None:
+        image = _image(np.ones((2, 2, 1)), affine=np.diag([-1, 1, 1, 1]))
+        rotated = np.array([[0, 1, 0, 8], [1, 0, 0, 3], [0, 0, 1, 0], [0, 0, 0, 1]])
+        image.set_qform(rotated, code=1)
+        _validate_image_grid(image, image)
+        image.set_sform(None)  # qform alone
+        _validate_image_grid(image, image)
+        image.set_qform(np.eye(4), code=0)  # uncoded positive sign is irrelevant
+        _validate_image_grid(image, image)
+
+    def test_extraction_grid_checks_coded_forms_independently(self) -> None:
+        for version in (nib.Nifti1Image, nib.Nifti2Image):
+            for field, value in (
+                ("quatern_b", 2), ("quatern_c", np.nan), ("qoffset_x", np.inf),
+                ("srow_x", [0, 0, 0, 0]),
+            ):
+                with self.subTest(version=version, field=field):
+                    image = version(np.ones((2, 2, 1)), np.eye(4))
+                    image.header["qform_code"] = 1
+                    image.header[field] = value
+                    with self.assertRaisesRegex(GeometryMismatchError, "qform|sform"):
+                        _validate_image_grid(image, image)
 
     def test_sphere_mask_creation_counts_center_and_face_neighbors(self) -> None:
         mask = create_sphere_mask((5, 5, 5), np.eye(4), center_xyz_mm=[2, 2, 2], radius_mm=1.01)
@@ -307,7 +338,9 @@ class RoiNiftiPhase2Tests(unittest.TestCase):
 
 
 def _image(data: np.ndarray, *, affine: np.ndarray | None = None) -> object:
-    return nib.Nifti1Image(np.asarray(data), affine if affine is not None else np.eye(4))
+    image = nib.Nifti1Image(np.asarray(data), affine if affine is not None else np.eye(4))
+    image.header.set_xyzt_units("mm")
+    return image
 
 
 if __name__ == "__main__":

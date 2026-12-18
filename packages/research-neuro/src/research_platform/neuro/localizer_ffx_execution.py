@@ -8,146 +8,96 @@ read-only and consume the plan emitted by ``research_platform.neuro.localizer_ff
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 import json
+import os
+import stat
 import subprocess
 
-from research_platform.neuro.fsl.flame import write_fixed_effects_design
-from research_platform.neuro.localizer_ffx import LocalizerFixedEffectsPlan
-from research_platform.utils.text import optional_text as _optional_text
+from research_platform.neuro._roi_runtime_outputs import RoiRuntimeOutput, RoiRuntimeOutputTransaction
+from research_platform.neuro._localizer_ffx_receipts import (
+    IMAGE_ROLES, PROVENANCE_STEM, check_suffix as _check_suffix, image_sha256, provenance_warning,
+    regular_file as _regular_file,
+)
+from research_platform.neuro.fsl._process import process_returncode
+from research_platform.neuro.fsl.flame import (
+    _fixed_effects_design_files,
+    build_fixed_effects_command_plan,
+    fixed_effects_design_paths,
+)
+from research_platform.neuro.localizer_ffx import LocalizerFixedEffectsPlan, _file_revision, _replay_plan
 
 
 CommandRunner = Callable[[Sequence[str]], Any]
-
-_COMMAND_NAMES = ("fslmerge", "fslmerge", "flameo")
-_DIR_PATH_KINDS = frozenset({"output_dir", "work_dir"})
-_PLANNED_FILE_PATH_KINDS = frozenset(
-    {
-        "design_file",
-        "t_contrast_file",
-        "merged_cope",
-        "merged_varcope",
-        "output_cope",
-        "output_varcope",
-        "output_mask",
-    }
-)
-_EXPECTED_OUTPUT_KINDS = frozenset({"output_cope", "output_varcope", "output_mask"})
-_REQUIRED_OUTPUT_KINDS = _DIR_PATH_KINDS | _PLANNED_FILE_PATH_KINDS
-_PROVENANCE_BASENAME = "localizer_ffx_execution_provenance.json"
 
 
 def validate_localizer_fixed_effects_execution_plan(
     plan: LocalizerFixedEffectsPlan | Mapping[str, Any] | Any,
 ) -> dict[str, Any]:
-    """Validate that a localizer FFX plan is structurally executable."""
-
-    payload = _plan_payload(plan)
-    errors: list[str] = []
-    warnings: list[str] = []
-    malformed_job_rows: list[dict[str, Any]] = []
-    malformed_output_rows: list[dict[str, Any]] = []
-    fatal_error_rows: list[dict[str, Any]] = []
-
-    if payload is None:
-        errors.append("localizer fixed-effects execution plan must be a mapping or LocalizerFixedEffectsPlan.")
-        return _validation_result(
-            errors=errors,
-            warnings=warnings,
-            malformed_job_rows=malformed_job_rows,
-            malformed_output_rows=malformed_output_rows,
-            fatal_error_rows=fatal_error_rows,
-            job_count=0,
-            output_path_count=0,
-            root_ref_rows=(),
-        )
-
-    plan_status = _optional_text(payload.get("status"))
-    plan_errors = _text_sequence(payload.get("errors"))
-    if plan_status == "error" or payload.get("valid") is False or plan_errors:
-        message = "Plan contains fatal errors and cannot be executed."
-        errors.append(message)
-        fatal_error_rows.append(
-            {
-                "status": "error",
-                "message": message,
-                "plan_status": plan_status,
-                "plan_errors": list(plan_errors),
-            }
-        )
-
-    job_rows = _mapping_rows(payload.get("ffx_job_rows"))
-    output_rows = _mapping_rows(payload.get("output_path_rows"))
-    output_rows_by_job = _output_rows_by_job(output_rows, malformed_output_rows)
-    if payload.get("ffx_job_rows") is None:
-        errors.append("Plan is missing ffx_job_rows.")
-    if payload.get("output_path_rows") is None:
-        errors.append("Plan is missing output_path_rows.")
-
-    for index, job in enumerate(job_rows):
-        row_errors = _job_row_validation_errors(job, index=index)
-        if row_errors:
-            malformed_job_rows.append(
-                {
-                    "row_index": index,
-                    "job_id": _optional_text(job.get("job_id")),
-                    "status": "error",
-                    "errors": row_errors,
-                }
-            )
-            errors.extend(row_errors)
-            continue
-        job_output_errors = _job_output_validation_errors(job, output_rows_by_job.get(str(job["job_id"]), ()))
-        if job_output_errors:
-            malformed_output_rows.append(
-                {
-                    "job_id": str(job["job_id"]),
-                    "status": "error",
-                    "errors": job_output_errors,
-                }
-            )
-            errors.extend(job_output_errors)
-
-    output_job_ids = set(output_rows_by_job)
-    known_job_ids = {str(row.get("job_id")) for row in job_rows if _optional_text(row.get("job_id")) is not None}
-    for unknown_job_id in sorted(output_job_ids - known_job_ids):
-        message = f"Output path rows reference unknown job_id {unknown_job_id!r}."
-        malformed_output_rows.append({"job_id": unknown_job_id, "status": "error", "errors": [message]})
-        errors.append(message)
-
-    return _validation_result(
-        errors=errors,
-        warnings=warnings,
-        malformed_job_rows=malformed_job_rows,
-        malformed_output_rows=malformed_output_rows,
-        fatal_error_rows=fatal_error_rows,
-        job_count=len(job_rows),
-        output_path_count=len(output_rows),
-        root_ref_rows=tuple(_json_rows(payload.get("root_ref_rows"))),
-    )
+    """Check a complete plan against its local FEAT inputs without writing."""
+    validation, _ = _review_plan(plan)
+    return validation
 
 
 def select_executable_localizer_ffx_jobs(
     plan: LocalizerFixedEffectsPlan | Mapping[str, Any] | Any,
 ) -> list[dict[str, Any]]:
-    """Return structurally executable subject-level FFX job rows from ``plan``."""
+    """Return regenerated jobs only when the entire plan is current."""
+    validation, rebuilt = _review_plan(plan)
+    return rebuilt["ffx_job_rows"] if validation["valid"] else []
 
-    payload = _plan_payload(plan)
-    if payload is None:
-        return []
 
-    selected: list[dict[str, Any]] = []
-    for index, job in enumerate(_mapping_rows(payload.get("ffx_job_rows"))):
-        if _job_row_validation_errors(job, index=index):
-            continue
-        if _text_sequence(job.get("errors")):
-            continue
-        status = _optional_text(job.get("status"))
-        if status in {"error", "failed", "skipped"}:
-            continue
-        selected.append(_normalize_job_row(job))
-    return selected
+def _review_plan(plan: Any, *, skip_missing: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+    errors = []
+    warnings = []
+    fatal = []
+    payload = {}
+    rebuilt = {}
+    blocked = {}
+    try:
+        if isinstance(plan, LocalizerFixedEffectsPlan):
+            payload = plan.to_dict()
+        elif isinstance(plan, Mapping):
+            payload = dict(plan)
+        else:
+            raise ValueError("Expected a localizer fixed-effects plan or its saved mapping.")
+        if payload.get("status") == "error" or payload.get("valid") is False or payload.get("errors"):
+            message = "Plan contains fatal errors and cannot be executed."
+            plan_errors = payload.get("errors")
+            fatal.append({
+                "status": "error", "message": message, "plan_status": str(payload.get("status")),
+                "plan_errors": [e for e in plan_errors if isinstance(e, str)] if isinstance(plan_errors, list) else [],
+            })
+            raise ValueError(message)
+        rebuilt, blocked = _replay_plan(payload)
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, RuntimeError, OverflowError) as exc:
+        errors.append(f"{exc} Please regenerate the localizer fixed-effects plan.")
+
+    def row_count(key: str) -> int:
+        rows = (rebuilt or payload).get(key)
+        return len(rows) if isinstance(rows, list) else 0
+
+    # A damaged batch cannot establish individual rows as safe for dispatch.
+    malformed = [{"status": "error", "errors": list(errors)}] if errors and not fatal else []
+    for job_id, missing in blocked.items():
+        paths = ", ".join(row["path"] for row in missing)
+        message = f"Missing inputs for {job_id}: {paths}. Restore inputs and regenerate the plan."
+        (warnings if skip_missing else errors).append(message)
+    return {
+        "status": "error" if errors else "warning" if warnings else "ok",
+        "valid": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "malformed_job_rows": malformed,
+        "malformed_output_rows": malformed if row_count("output_path_rows") else [],
+        "fatal_error_rows": fatal,
+        "job_count": row_count("ffx_job_rows"),
+        "output_path_count": row_count("output_path_rows"),
+        "root_ref_rows": rebuilt.get("root_ref_rows", []),
+        "missing_inputs_by_job": blocked,
+    }, rebuilt
 
 
 def execute_localizer_fixed_effects_plan(
@@ -159,200 +109,121 @@ def execute_localizer_fixed_effects_plan(
 ) -> dict[str, Any]:
     """Execute planned subject-level fixed-effects jobs.
 
-    ``runner`` receives each planned command as an argv list. The default runner
+    ``runner`` receives the staged command as an argv list. The default runner
     uses ``subprocess.run`` with ``shell=False`` and captures stdout/stderr.
     """
 
     policy = str(missing_input_policy).strip().casefold()
-    validation = validate_localizer_fixed_effects_execution_plan(plan)
-    payload = _plan_payload(plan)
+    validation, payload = _review_plan(plan, skip_missing=policy == "skip")
     result = _empty_execution_result(
         validation=validation,
         missing_input_policy=policy,
-        overwrite=bool(overwrite),
-        root_ref_rows=tuple(_json_rows(payload.get("root_ref_rows"))) if payload is not None else (),
+        overwrite=overwrite is True,
+        root_ref_rows=validation["root_ref_rows"],
     )
+    result["plan_sha256"] = payload.get("plan_sha256")
 
+    if runner is not None and not callable(runner):
+        result["errors"].append("Supply a callable command runner.")
+    if not isinstance(overwrite, bool):
+        result["errors"].append("overwrite must be a boolean.")
     if policy not in {"fail", "skip"}:
-        result["status"] = "error"
         result["errors"].append("missing_input_policy must be 'fail' or 'skip'.")
-        return _json_safe(result)
+    if result["errors"]:
+        result["status"] = "error"
+        return result
 
-    if not validation["valid"] or payload is None:
+    blocked = validation["missing_inputs_by_job"]
+    skip = policy == "skip"
+    for job_id, missing in blocked.items():
+        result["skipped_job_rows" if skip else "failed_job_rows"].append({
+            "job_id": job_id, "status": "skipped" if skip else "failed",
+            "reason": "missing_inputs", "missing_inputs": missing,
+        })
+    if not validation["valid"]:
         result["status"] = "error"
         result["errors"].extend(validation["errors"])
-        return _json_safe(result)
+        return result
 
-    output_rows_by_job = _output_rows_by_job(_mapping_rows(payload.get("output_path_rows")), [])
-    command_runner = runner or _subprocess_runner
-    selected_jobs = select_executable_localizer_ffx_jobs(payload)
-    result["executed"] = True
-    result["selected_job_count"] = len(selected_jobs)
+    products: dict[str, dict[str, Path]] = {}
+    for row in payload["output_path_rows"]:
+        if row["path_kind"] not in {"output_dir", "work_dir"}:
+            products.setdefault(row["job_id"], {})[row["path_kind"]] = Path(row["path"])
+    inventory = {row["cope_path"]: row for row in payload["inventory_rows"]}
+    revisions = payload["input_revisions"]
+    selected = [job for job in payload["ffx_job_rows"] if job["job_id"] not in blocked]
+    result["selected_job_count"] = len(selected)
 
-    for job in selected_jobs:
-        job_id = str(job["job_id"])
-        planned_output_rows = output_rows_by_job.get(job_id, ())
-        work_dir = Path(str(job["work_dir"])).resolve()
-        output_dir = Path(str(job["output_dir"])).resolve()
-        job_command_records: list[dict[str, Any]] = []
-        job_output_checks: list[dict[str, Any]] = []
-        attempt_row = {
-            "job_id": job_id,
-            "status": "attempted",
-            "work_dir": str(work_dir),
-            "output_dir": str(output_dir),
-            "overwrite": bool(overwrite),
-        }
-        result["execution_attempt_rows"].append(attempt_row)
-
-        missing_rows = _missing_input_rows(job)
-        if missing_rows:
-            if policy == "skip":
-                skipped = {
-                    "job_id": job_id,
-                    "status": "skipped",
-                    "reason": "missing_inputs",
-                    "missing_inputs": missing_rows,
-                }
-                result["skipped_job_rows"].append(skipped)
-                _record_provenance(result, job, attempt_row, job_command_records, job_output_checks, skipped)
-            else:
-                failed = {
-                    "job_id": job_id,
-                    "status": "failed",
-                    "reason": "missing_inputs",
-                    "missing_inputs": missing_rows,
-                }
-                result["failed_job_rows"].append(failed)
-                _record_provenance(result, job, attempt_row, job_command_records, job_output_checks, failed)
-            continue
-
-        existing_rows = _existing_planned_file_rows(job, planned_output_rows)
-        if existing_rows and not overwrite:
-            refusal = {
-                "job_id": job_id,
-                "status": "refused",
-                "reason": "planned_outputs_exist",
-                "paths": existing_rows,
-            }
-            failed = {
-                "job_id": job_id,
-                "status": "failed",
-                "reason": "overwrite_refused",
-                "overwrite_refusal": refusal,
-            }
-            result["overwrite_refusal_rows"].append(refusal)
-            result["failed_job_rows"].append(failed)
-            _record_provenance(result, job, attempt_row, job_command_records, job_output_checks, failed)
-            continue
-
-        if overwrite:
-            removal_error = _remove_existing_planned_files(job, planned_output_rows)
-            if removal_error is not None:
-                failed = {
-                    "job_id": job_id,
-                    "status": "failed",
-                    "reason": "overwrite_failed",
-                    "error": removal_error,
-                }
-                result["failed_job_rows"].append(failed)
-                _record_provenance(result, job, attempt_row, job_command_records, job_output_checks, failed)
-                continue
-
+    # The transaction constructor is read-only. Enter only after the whole batch passes.
+    ready = []
+    for job in selected:
+        job_id = job["job_id"]
+        paths = products[job_id]
+        inputs = [inventory[path] for path in job["cope_inputs"]]
         try:
-            work_dir.mkdir(parents=True, exist_ok=True)
-            output_dir.mkdir(parents=True, exist_ok=True)
-            write_fixed_effects_design(work_dir, n_inputs=len(job["cope_inputs"]))
-        except OSError as exc:
-            failed = {
-                "job_id": job_id,
-                "status": "failed",
-                "reason": "design_write_failed",
-                "error": _exception_summary(exc),
-            }
-            result["failed_job_rows"].append(failed)
-            _record_provenance(result, job, attempt_row, job_command_records, job_output_checks, failed)
-            continue
-
-        failed_command: dict[str, Any] | None = None
-        commands = _command_vectors(job.get("commands"))
-        for command_index, command in enumerate(commands):
-            record = _run_command(
-                command,
-                command_index=command_index,
-                job_id=job_id,
-                runner=command_runner,
+            existing = _check_destinations(paths)
+            if existing and not overwrite:
+                refusal = {
+                    "job_id": job_id, "status": "refused", "reason": "planned_outputs_exist", "paths": existing,
+                }
+                result["overwrite_refusal_rows"].append(refusal)
+                result["failed_job_rows"].append({
+                    "job_id": job_id, "status": "failed", "reason": "overwrite_refused",
+                    "overwrite_refusal": refusal,
+                })
+                continue
+            transaction = RoiRuntimeOutputTransaction(
+                [RoiRuntimeOutput(path, kind) for kind, path in paths.items()],
+                existing_output="replace" if overwrite else "fail",
             )
-            job_command_records.append(record)
-            result["command_records"].append(record)
-            if record["status"] != "ok":
-                failed_command = record
-                break
+            _check_sources(inputs, revisions)
+            _validate_images(inputs)
+            ready.append((job, inputs, transaction))
+        except Exception as exc:
+            message = f"Preflight failed for {job_id}: {_exception_summary(exc)}"
+            result["errors"].append(message)
+            result["failed_job_rows"].append({
+                "job_id": job_id, "status": "failed", "reason": "preflight_failed", "error": message,
+            })
+    if result["failed_job_rows"]:
+        result["status"] = "error"
+        return result
 
-        if failed_command is not None:
-            failed = {
-                "job_id": job_id,
-                "status": "failed",
-                "reason": "command_failed",
-                "failed_command_index": failed_command["command_index"],
-                "failed_command": failed_command,
-                "skipped_command_count": len(commands) - int(failed_command["command_index"]) - 1,
-            }
-            result["failed_job_rows"].append(failed)
-            _record_provenance(result, job, attempt_row, job_command_records, job_output_checks, failed)
-            continue
-
-        job_output_checks = _expected_output_checks(job, planned_output_rows)
-        result["expected_output_check_rows"].extend(job_output_checks)
-        missing_expected = [row for row in job_output_checks if row["status"] != "present"]
-        if missing_expected:
-            failed = {
-                "job_id": job_id,
-                "status": "failed",
-                "reason": "missing_expected_outputs",
-                "missing_expected_outputs": missing_expected,
-            }
-            result["failed_job_rows"].append(failed)
-            _record_provenance(result, job, attempt_row, job_command_records, job_output_checks, failed)
-            continue
-
-        completed = {
-            "job_id": job_id,
-            "status": "completed",
-            "expected_outputs": job_output_checks,
+    command_runner = _subprocess_runner if runner is None else runner
+    for job, inputs, transaction in ready:
+        job_id = job["job_id"]
+        records = []
+        checks = []
+        attempt = {
+            "job_id": job_id, "status": "attempted", "work_dir": job["work_dir"],
+            "output_dir": job["output_dir"], "overwrite": overwrite,
         }
-        result["completed_job_rows"].append(completed)
-        _record_provenance(result, job, attempt_row, job_command_records, job_output_checks, completed)
+        result["execution_attempt_rows"].append(attempt)
+        outcome = None
+        try:
+            with transaction:
+                outcome = _stage_job(
+                    job, inputs, revisions, products[job_id], transaction, command_runner, records, checks,
+                )
+        except Exception as exc:
+            message = f"Fixed-effects job {job_id}: {_exception_summary(exc)}"
+            if outcome and outcome["status"] == "completed":
+                result["warnings"].append(f"Products committed but staging cleanup failed. {message}")
+            else:
+                result["errors"].append(message)
+                outcome = {"status": "failed", "reason": "job_failed", "error": message}
+        outcome["job_id"] = job_id
+        result["command_records"].extend(records)
+        result["expected_output_check_rows"].extend(checks)
+        result["completed_job_rows" if outcome["status"] == "completed" else "failed_job_rows"].append(outcome)
+        try:
+            _record_provenance(result, job, attempt, records, checks, outcome)
+        except (OSError, RuntimeError, ValueError) as exc:
+            result["warnings"].append(provenance_warning(job_id) + str(exc))
 
+    result["executed"] = bool(result["command_records"])
     result["status"] = _execution_status(result)
-    return _json_safe(result)
-
-
-def _validation_result(
-    *,
-    errors: Sequence[str],
-    warnings: Sequence[str],
-    malformed_job_rows: Sequence[Mapping[str, Any]],
-    malformed_output_rows: Sequence[Mapping[str, Any]],
-    fatal_error_rows: Sequence[Mapping[str, Any]],
-    job_count: int,
-    output_path_count: int,
-    root_ref_rows: Sequence[Mapping[str, Any]],
-) -> dict[str, Any]:
-    return _json_safe(
-        {
-            "status": "error" if errors else "warning" if warnings else "ok",
-            "valid": not errors,
-            "errors": list(dict.fromkeys(str(error) for error in errors)),
-            "warnings": list(dict.fromkeys(str(warning) for warning in warnings)),
-            "malformed_job_rows": list(malformed_job_rows),
-            "malformed_output_rows": list(malformed_output_rows),
-            "fatal_error_rows": list(fatal_error_rows),
-            "job_count": int(job_count),
-            "output_path_count": int(output_path_count),
-            "root_ref_rows": list(root_ref_rows),
-        }
-    )
+    return result
 
 
 def _empty_execution_result(
@@ -370,7 +241,7 @@ def _empty_execution_result(
         "selected_job_count": 0,
         "validation": dict(validation),
         "errors": [],
-        "warnings": [],
+        "warnings": list(validation["warnings"]),
         "execution_attempt_rows": [],
         "command_records": [],
         "skipped_job_rows": [],
@@ -383,255 +254,143 @@ def _empty_execution_result(
     }
 
 
-def _plan_payload(plan: LocalizerFixedEffectsPlan | Mapping[str, Any] | Any) -> Mapping[str, Any] | None:
-    if isinstance(plan, LocalizerFixedEffectsPlan):
-        return plan.to_dict()
-    if isinstance(plan, Mapping):
-        return plan
-    to_dict = getattr(plan, "to_dict", None)
-    if callable(to_dict):
-        payload = to_dict()
-        if isinstance(payload, Mapping):
-            return payload
-    return None
+def _require_fresh(path: Path) -> None:
+    _check_suffix(path)
+    if path.resolve() != path or os.path.lexists(path):
+        raise ValueError(f"Expected a fresh, unredirected staging path at {path}.")
 
 
-def _mapping_rows(raw: Any) -> tuple[dict[str, Any], ...]:
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
-        return ()
-    rows: list[dict[str, Any]] = []
-    for item in raw:
-        if isinstance(item, Mapping):
-            rows.append(dict(item))
-            continue
-        to_dict = getattr(item, "to_dict", None)
-        if callable(to_dict):
-            payload = to_dict()
-            if isinstance(payload, Mapping):
-                rows.append(dict(payload))
-    return tuple(rows)
-
-
-def _json_rows(raw: Any) -> tuple[dict[str, Any], ...]:
-    return tuple(_json_safe(row) for row in _mapping_rows(raw))
-
-
-def _normalize_job_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    normalized = dict(row)
-    normalized["cope_inputs"] = list(_text_sequence(row.get("cope_inputs")))
-    normalized["varcope_inputs"] = list(_text_sequence(row.get("varcope_inputs")))
-    normalized["commands"] = [list(command) for command in _command_vectors(row.get("commands"))]
-    return _json_safe(normalized)
-
-
-def _job_row_validation_errors(row: Mapping[str, Any], *, index: int) -> list[str]:
-    errors: list[str] = []
-    label = f"ffx_job_rows[{index}]"
-    job_id = _optional_text(row.get("job_id"))
-    if job_id is None:
-        errors.append(f"{label}.job_id must be defined.")
-    for key in ("mask_path", "output_dir", "work_dir"):
-        if _optional_text(row.get(key)) is None:
-            errors.append(f"{label}.{key} must be defined.")
-
-    row_errors = _text_sequence(row.get("errors"))
-    if row_errors:
-        errors.append(f"{label} contains planned job errors: {'; '.join(row_errors)}")
-
-    cope_inputs = _text_sequence(row.get("cope_inputs"))
-    varcope_inputs = _text_sequence(row.get("varcope_inputs"))
-    if not cope_inputs:
-        errors.append(f"{label}.cope_inputs must contain at least one path.")
-    if not varcope_inputs:
-        errors.append(f"{label}.varcope_inputs must contain at least one path.")
-    if cope_inputs and varcope_inputs and len(cope_inputs) != len(varcope_inputs):
-        errors.append(f"{label}.cope_inputs and varcope_inputs must have matching lengths.")
-
-    commands = _command_vectors(row.get("commands"))
-    if len(commands) != 3:
-        errors.append(f"{label}.commands must contain fslmerge, fslmerge, and flameo argv vectors.")
-        return errors
-    for command_index, (command, expected_name) in enumerate(zip(commands, _COMMAND_NAMES, strict=True)):
-        if not command:
-            errors.append(f"{label}.commands[{command_index}] must not be empty.")
-            continue
-        if command[0] != expected_name:
-            errors.append(f"{label}.commands[{command_index}] must start with {expected_name!r}.")
-        if any(not isinstance(part, str) or part == "" for part in command):
-            errors.append(f"{label}.commands[{command_index}] must contain non-empty string argv elements.")
-
-    if len(commands[0]) < 4 or commands[0][1] != "-t":
-        errors.append(f"{label}.commands[0] must be an fslmerge -t argv vector.")
-    if len(commands[1]) < 4 or commands[1][1] != "-t":
-        errors.append(f"{label}.commands[1] must be an fslmerge -t argv vector.")
-    if not errors:
-        errors.extend(_planned_command_boundary_errors(row, commands, label=label))
-    return errors
-
-
-def _planned_command_boundary_errors(
-    row: Mapping[str, Any],
-    commands: Sequence[Sequence[str]],
-    *,
-    label: str,
-) -> list[str]:
-    errors: list[str] = []
-    work_dir = Path(str(row["work_dir"])).resolve()
-    output_dir = Path(str(row["output_dir"])).resolve()
-    mask_path = Path(str(row["mask_path"])).resolve()
-    merged_cope = Path(commands[0][2]).resolve()
-    merged_varcope = Path(commands[1][2]).resolve()
-    if not _is_relative_to(merged_cope, work_dir):
-        errors.append(f"{label}.commands[0] writes outside work_dir.")
-    if not _is_relative_to(merged_varcope, work_dir):
-        errors.append(f"{label}.commands[1] writes outside work_dir.")
-
-    flameo = commands[2]
-    flags = _flameo_flags(flameo)
-    if flags.get("--runmode") != "fe":
-        errors.append(f"{label}.commands[2] must use --runmode=fe.")
-    path_expectations = {
-        "--cope": merged_cope,
-        "--vc": merged_varcope,
-        "--mask": mask_path,
-        "--dm": work_dir / "design.mat",
-        "--tc": work_dir / "design.con",
-        "--ld": output_dir,
-    }
-    for flag, expected in path_expectations.items():
-        value = flags.get(flag)
-        if value is None:
-            errors.append(f"{label}.commands[2] is missing {flag}=.")
-            continue
-        if Path(value).resolve() != expected.resolve():
-            errors.append(f"{label}.commands[2] {flag}= path does not match the planned path.")
-    return errors
-
-
-def _job_output_validation_errors(
-    job: Mapping[str, Any],
-    output_rows: Sequence[Mapping[str, Any]],
-) -> list[str]:
-    errors: list[str] = []
-    job_id = str(job["job_id"])
-    rows_by_kind = _output_rows_by_kind(output_rows)
-    missing_kinds = sorted(_REQUIRED_OUTPUT_KINDS - set(rows_by_kind))
-    if missing_kinds:
-        errors.append(f"output_path_rows for job_id {job_id!r} are missing: {', '.join(missing_kinds)}.")
-        return errors
-
-    work_dir = Path(str(job["work_dir"])).resolve()
-    output_dir = Path(str(job["output_dir"])).resolve()
-    expected_paths = {
-        "output_dir": output_dir,
-        "work_dir": work_dir,
-        "merged_cope": work_dir / "merged_cope.nii.gz",
-        "merged_varcope": work_dir / "merged_varcope.nii.gz",
-        "design_file": work_dir / "design.mat",
-        "t_contrast_file": work_dir / "design.con",
-        "output_cope": output_dir / "stats" / "cope1.nii.gz",
-        "output_varcope": output_dir / "stats" / "varcope1.nii.gz",
-        "output_mask": output_dir / "mask.nii.gz",
-    }
-    for kind, expected in expected_paths.items():
-        actual = Path(str(rows_by_kind[kind]["path"])).resolve()
-        if actual != expected.resolve():
-            errors.append(f"output_path_rows for job_id {job_id!r} have unexpected {kind} path.")
-    for kind in _PLANNED_FILE_PATH_KINDS:
-        path = Path(str(rows_by_kind[kind]["path"])).resolve()
-        if not (_is_relative_to(path, work_dir) or _is_relative_to(path, output_dir)):
-            errors.append(f"output_path_rows for job_id {job_id!r} include {kind} outside planned directories.")
-    return errors
-
-
-def _output_rows_by_job(
-    output_rows: Sequence[Mapping[str, Any]],
-    malformed_rows: list[dict[str, Any]],
-) -> dict[str, tuple[dict[str, Any], ...]]:
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for index, row in enumerate(output_rows):
-        job_id = _optional_text(row.get("job_id"))
-        path_kind = _optional_text(row.get("path_kind"))
-        path = _optional_text(row.get("path"))
-        row_errors: list[str] = []
-        if job_id is None:
-            row_errors.append(f"output_path_rows[{index}].job_id must be defined.")
-        if path_kind is None:
-            row_errors.append(f"output_path_rows[{index}].path_kind must be defined.")
-        if path is None:
-            row_errors.append(f"output_path_rows[{index}].path must be defined.")
-        if row_errors:
-            malformed_rows.append({"row_index": index, "status": "error", "errors": row_errors})
-            continue
-        grouped.setdefault(str(job_id), []).append(dict(row))
-    return {job_id: tuple(rows) for job_id, rows in grouped.items()}
-
-
-def _output_rows_by_kind(output_rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
-    rows: dict[str, dict[str, Any]] = {}
-    for row in output_rows:
-        kind = _optional_text(row.get("path_kind"))
-        if kind is not None:
-            rows[kind] = dict(row)
-    return rows
-
-
-def _missing_input_rows(job: Mapping[str, Any]) -> list[dict[str, str]]:
-    rows: list[dict[str, str]] = []
-    for kind, values in (
-        ("cope", _text_sequence(job.get("cope_inputs"))),
-        ("varcope", _text_sequence(job.get("varcope_inputs"))),
-        ("mask", (_optional_text(job.get("mask_path")) or "",)),
-    ):
-        for value in values:
-            path = Path(value)
-            if not path.is_file():
-                rows.append({"input_kind": kind, "path": str(path), "status": "missing"})
-    return rows
-
-
-def _existing_planned_file_rows(
-    job: Mapping[str, Any],
-    output_rows: Sequence[Mapping[str, Any]],
-) -> list[dict[str, str]]:
-    work_dir = Path(str(job["work_dir"])).resolve()
-    output_dir = Path(str(job["output_dir"])).resolve()
-    existing: list[dict[str, str]] = []
-    for row in output_rows:
-        kind = _optional_text(row.get("path_kind"))
-        path_text = _optional_text(row.get("path"))
-        if kind not in _PLANNED_FILE_PATH_KINDS or path_text is None:
-            continue
-        path = Path(path_text).resolve()
-        if not (_is_relative_to(path, work_dir) or _is_relative_to(path, output_dir)):
-            existing.append({"path_kind": str(kind), "path": str(path), "status": "outside_planned_directories"})
-        elif path.exists():
-            existing.append({"path_kind": str(kind), "path": str(path), "status": "exists"})
+def _check_destinations(paths: Mapping[str, Path]) -> list[dict[str, str]]:
+    existing = []
+    for kind, path in paths.items():
+        _check_suffix(path)
+        if path.resolve() != path:
+            raise ValueError(f"Redirected fixed-effects destination: {path}.")
+        if os.path.lexists(path):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError(f"Unsafe fixed-effects destination: {path}.")
+            existing.append({"path_kind": kind, "path": str(path), "status": "exists"})
     return existing
 
 
-def _remove_existing_planned_files(
+def _check_sources(inputs: Sequence[Mapping[str, Any]], revisions: Mapping[str, Any]) -> None:
+    for row in inputs:
+        for key in ("design_path", "mask_path", "cope_path", "varcope_path"):
+            path = Path(row[key])
+            resolved = path.resolve()
+            previous = revisions[str(path)]
+            info = resolved.stat()
+            current = _file_revision(path, resolved, info)
+            if not stat.S_ISREG(info.st_mode) or previous.get("resolved", str(path)) != str(resolved):
+                raise ValueError(f"Replaced localizer input {path}. Regenerate the plan.")
+            if key == "design_path":
+                current["sha256"] = sha256(path.read_bytes()).hexdigest()
+                current["contrasts"] = previous["contrasts"]
+            else:
+                _check_suffix(path)
+                if path != resolved:
+                    _check_suffix(resolved)
+            if previous != current:
+                raise ValueError(f"Changed localizer input {path}. Regenerate the plan.")
+
+
+def _validate_images(inputs: Sequence[Mapping[str, Any]]) -> None:
+    from . import _localizer_ffx_images as images
+
+    reference, support = images.read_mask(Path(inputs[0]["mask_path"]))
+    for index, row in enumerate(inputs):
+        if index:
+            images.check_mask(Path(row["mask_path"]), reference, support)
+        images.estimate(Path(row["cope_path"]), reference, support, variance=False)
+        images.estimate(Path(row["varcope_path"]), reference, support, variance=True)
+
+
+def _stage_job(
     job: Mapping[str, Any],
-    output_rows: Sequence[Mapping[str, Any]],
-) -> str | None:
-    work_dir = Path(str(job["work_dir"])).resolve()
-    output_dir = Path(str(job["output_dir"])).resolve()
-    for row in output_rows:
-        kind = _optional_text(row.get("path_kind"))
-        path_text = _optional_text(row.get("path"))
-        if kind not in _PLANNED_FILE_PATH_KINDS or path_text is None:
-            continue
-        path = Path(path_text).resolve()
-        if not (_is_relative_to(path, work_dir) or _is_relative_to(path, output_dir)):
-            return f"Refusing to overwrite {path}; it is outside planned work/output directories."
-        if path.exists() and not path.is_file() and not path.is_symlink():
-            return f"Refusing to overwrite non-file planned path: {path}."
-        if path.exists():
-            try:
-                path.unlink()
-            except OSError as exc:
-                return _exception_summary(exc)
-    return None
+    inputs: Sequence[Mapping[str, Any]],
+    revisions: Mapping[str, Any],
+    paths: Mapping[str, Path],
+    transaction: RoiRuntimeOutputTransaction,
+    runner: CommandRunner,
+    records: list[dict[str, Any]],
+    checks: list[dict[str, Any]],
+) -> dict[str, Any]:
+    from . import _localizer_ffx_images as images
+
+    candidates = {kind: transaction.candidate_path(path) for kind, path in paths.items()}
+    work = candidates["design_file"].parent
+    output = candidates["output_cope"].parent
+    design = fixed_effects_design_paths(work)
+    for path, text in _fixed_effects_design_files(design, len(inputs)).items():
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(text)
+    plan = build_fixed_effects_command_plan(
+        cope_inputs=job["cope_inputs"], varcope_inputs=job["varcope_inputs"], mask_path=job["mask_path"],
+        work_dir=work, output_dir=output, design_file=design.design_mat, t_contrast_file=design.design_con,
+        merged_cope_path=candidates["merged_cope"], merged_varcope_path=candidates["merged_varcope"],
+    )
+    # The design writer and FLAMEO each produce siblings. Promote only named files.
+    staged = dict(candidates)
+    staged.update(
+        t_contrast_file=design.design_con, cov_split_file=design.design_grp,
+        output_cope=output / "stats/cope1.nii.gz", output_varcope=output / "stats/varcope1.nii.gz",
+    )
+    verified = {path: _regular_file(path) for path in (design.design_mat, design.design_con, design.design_grp)}
+    _check_sources(inputs, revisions)
+    reference, support = images.read_mask(Path(job["mask_path"]))
+    targets = (plan.merged_cope_path, plan.merged_varcope_path, output / "stats")
+    for index, command in enumerate(plan.commands):
+        _require_fresh(targets[index])
+        record = _run_command(command, command_index=index, job_id=job["job_id"], runner=runner)
+        record["planned_argv"] = job["commands"][index]
+        records.append(record)
+        if record["status"] != "ok":
+            return {
+                "status": "failed", "reason": "command_failed", "failed_command_index": index,
+                "failed_command": record, "skipped_command_count": len(plan.commands) - index - 1,
+            }
+        _check_sources(inputs, revisions)
+        for path, revision in verified.items():
+            if _regular_file(path) != revision:
+                raise ValueError(f"Staged file changed after validation: {path}.")
+        if index < 2:
+            stack = targets[index]
+            verified[stack] = _regular_file(stack)
+            images.check_stack(stack, command[3:], reference, support, variance=index == 1)
+
+    if all(staged[k].is_file() for k in ("output_cope", "output_varcope")):
+        for kind in ("output_cope", "output_varcope"):
+            _regular_file(staged[kind])
+            images.estimate(staged[kind], reference, support, variance=kind == "output_varcope")
+        _require_fresh(staged["output_mask"])
+        images.write_mask(staged["output_mask"], reference, support)
+        _regular_file(staged["output_mask"])
+    for kind in IMAGE_ROLES:
+        checks.append({
+            "job_id": job["job_id"], "path_kind": kind, "path": str(paths[kind]),
+            "staged_path": str(staged[kind]), "published": False,
+            "status": "present" if staged[kind].is_file() else "missing",
+        })
+    missing = [row for row in checks if row["status"] == "missing"]
+    if missing:
+        return {"status": "failed", "reason": "missing_expected_outputs", "missing_expected_outputs": missing}
+
+    for check in checks:
+        check["sha256"] = image_sha256(staged[check["path_kind"]])
+    _check_destinations(paths)
+    for kind, path in staged.items():
+        if path != candidates[kind]:
+            _require_fresh(candidates[kind])
+            os.replace(path, candidates[kind])
+    transaction.promote()
+    for check in checks:
+        check["published"] = True
+    return {
+        "status": "completed", "expected_outputs": checks,
+        "committed_paths": {kind: str(path) for kind, path in paths.items()},
+        "staged_paths": {kind: str(path) for kind, path in staged.items()},
+    }
 
 
 def _run_command(
@@ -641,57 +400,37 @@ def _run_command(
     job_id: str,
     runner: CommandRunner,
 ) -> dict[str, Any]:
-    argv = [str(part) for part in command]
+    argv = list(command)
+    returncode = None
+    stdout = stderr = error = ""
     try:
-        outcome = runner(argv)
-    except Exception as exc:  # pragma: no cover - exercised through tests, not branch-specific.
-        return {
-            "job_id": job_id,
-            "command_index": command_index,
-            "argv": argv,
-            "status": "failed",
-            "returncode": None,
-            "stdout": "",
-            "stderr": "",
-            "stdout_summary": "",
-            "stderr_summary": "",
-            "error": _exception_summary(exc),
-        }
-
-    returncode = _returncode(outcome)
-    stdout = _summary_text(getattr(outcome, "stdout", ""))
-    stderr = _summary_text(getattr(outcome, "stderr", ""))
+        sent = argv.copy()
+        outcome = runner(sent)
+        if sent != argv:
+            raise ValueError("Runner changed the supplied command.")
+        returncode = process_returncode(outcome, argv)
+        if isinstance(outcome, Mapping):
+            stdout = _summary_text(outcome.get("stdout"))
+            stderr = _summary_text(outcome.get("stderr"))
+        else:
+            stdout = _summary_text(getattr(outcome, "stdout", ""))
+            stderr = _summary_text(getattr(outcome, "stderr", ""))
+        if returncode:
+            error = f"Command returned non-zero exit status {returncode}."
+    except Exception as exc:
+        error = _exception_summary(exc)
     return {
         "job_id": job_id,
         "command_index": command_index,
         "argv": argv,
-        "status": "ok" if returncode == 0 else "failed",
+        "status": "failed" if error else "ok",
         "returncode": returncode,
         "stdout": stdout,
         "stderr": stderr,
         "stdout_summary": stdout,
         "stderr_summary": stderr,
-        "error": "" if returncode == 0 else f"Command returned non-zero exit status {returncode}.",
+        "error": error,
     }
-
-
-def _expected_output_checks(
-    job: Mapping[str, Any],
-    output_rows: Sequence[Mapping[str, Any]],
-) -> list[dict[str, str]]:
-    rows_by_kind = _output_rows_by_kind(output_rows)
-    checks: list[dict[str, str]] = []
-    for kind in sorted(_EXPECTED_OUTPUT_KINDS):
-        path = Path(str(rows_by_kind[kind]["path"])).resolve()
-        checks.append(
-            {
-                "job_id": str(job["job_id"]),
-                "path_kind": kind,
-                "path": str(path),
-                "status": "present" if path.is_file() else "missing",
-            }
-        )
-    return checks
 
 
 def _record_provenance(
@@ -702,39 +441,29 @@ def _record_provenance(
     output_checks: Sequence[Mapping[str, Any]],
     outcome: Mapping[str, Any],
 ) -> None:
-    work_dir = Path(str(job["work_dir"])).resolve()
+    work_dir = Path(job["work_dir"])
+    if work_dir.resolve() != work_dir:
+        raise ValueError(f"Redirected provenance directory {work_dir}.")
     work_dir.mkdir(parents=True, exist_ok=True)
-    path = _next_provenance_path(work_dir)
-    payload = _json_safe(
-        {
-            "job": _normalize_job_row(job),
-            "attempt": dict(attempt_row),
-            "commands": list(command_records),
-            "expected_output_checks": list(output_checks),
-            "outcome": dict(outcome),
-        }
-    )
-    path.write_text(json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    result["provenance_rows"].append(
-        {
-            "job_id": str(job["job_id"]),
-            "status": "written",
-            "path": str(path),
-            "work_dir": str(work_dir),
-        }
-    )
-
-
-def _next_provenance_path(work_dir: Path) -> Path:
-    base = work_dir / _PROVENANCE_BASENAME
-    if not base.exists():
-        return base
-    stem = base.name.removesuffix(".json")
-    for index in range(1, 10000):
-        candidate = work_dir / f"{stem}-{index}.json"
-        if not candidate.exists():
-            return candidate
-    raise RuntimeError("Could not allocate a provenance JSON path.")
+    payload = {
+        "plan_sha256": result["plan_sha256"],
+        "job": job, "attempt": attempt_row, "commands": command_records,
+        "expected_output_checks": output_checks, "outcome": outcome,
+    }
+    text = json.dumps(payload, allow_nan=False, indent=2, sort_keys=True) + "\n"
+    base = work_dir / f"{PROVENANCE_STEM}.json"
+    for index in range(10000):
+        path = base if index == 0 else base.with_stem(f"{base.stem}-{index}")
+        try:
+            with path.open("x", encoding="utf-8") as stream:
+                stream.write(text)
+        except FileExistsError:
+            continue
+        result["provenance_rows"].append({
+            "job_id": job["job_id"], "status": "written", "path": str(path), "work_dir": str(work_dir),
+        })
+        return
+    raise RuntimeError(f"No unused provenance filename in {work_dir}.")
 
 
 def _execution_status(result: Mapping[str, Any]) -> str:
@@ -756,44 +485,6 @@ def _subprocess_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _command_vectors(raw: Any) -> tuple[tuple[str, ...], ...]:
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
-        return ()
-    commands: list[tuple[str, ...]] = []
-    for command in raw:
-        if not isinstance(command, Sequence) or isinstance(command, (str, bytes, bytearray)):
-            return ()
-        parts: list[str] = []
-        for part in command:
-            if not isinstance(part, str):
-                return ()
-            parts.append(part)
-        commands.append(tuple(parts))
-    return tuple(commands)
-
-
-def _flameo_flags(command: Sequence[str]) -> dict[str, str]:
-    flags: dict[str, str] = {}
-    for arg in command[1:]:
-        if not arg.startswith("--") or "=" not in arg:
-            continue
-        key, value = arg.split("=", 1)
-        flags[key] = value
-    return flags
-
-
-def _returncode(outcome: Any) -> int:
-    if outcome is None:
-        return 0
-    if isinstance(outcome, int):
-        return outcome
-    value = getattr(outcome, "returncode", 0)
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 1
-
-
 def _summary_text(value: Any, *, limit: int = 4000) -> str:
     if value is None:
         return ""
@@ -807,46 +498,8 @@ def _summary_text(value: Any, *, limit: int = 4000) -> str:
 
 
 def _exception_summary(exc: BaseException) -> str:
-    return f"{type(exc).__name__}: {exc}"
-
-
-def _is_relative_to(path: Path, root: Path) -> bool:
-    try:
-        path.resolve().relative_to(root.resolve())
-    except ValueError:
-        return False
-    return True
-
-
-def _text_sequence(raw: Any) -> tuple[str, ...]:
-    if raw is None:
-        return ()
-    if isinstance(raw, str):
-        text = raw.strip()
-        return (text,) if text else ()
-    if isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
-        values: list[str] = []
-        for item in raw:
-            text = _optional_text(item)
-            if text is not None:
-                values.append(text)
-        return tuple(values)
-    text = _optional_text(raw)
-    return (text,) if text is not None else ()
-
-
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, Mapping):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, tuple):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, list):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, set):
-        return sorted(_json_safe(item) for item in value)
-    return value
+    cause = f" ({exc.__cause__})" if exc.__cause__ is not None else ""
+    return f"{type(exc).__name__}: {exc}{cause}"
 
 
 __all__ = [

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from string import Formatter
 from typing import Any
@@ -22,7 +23,9 @@ from research_platform.bids.roi import (
 )
 from research_platform.neuro.roi import (
     ExtractionSet,
+    LOSO_FLAME1_BIDSLIKE_LAYOUT,
     RoiSet,
+    _publication_enabled,
     parse_extraction_set_document,
     parse_roi_set_document,
 )
@@ -32,9 +35,18 @@ from research_platform.neuro._roi_path_safety import (
     published_text_contains_local_path_reference,
     published_value_local_path_fields,
 )
+from research_platform.neuro._roi_runtime_outputs import (
+    RoiRuntimeOutputError,
+    _CsvDigest,
+    _delimiter,
+    _named_root_relative_path,
+    _qc_summary_table_path,
+    _validate_staged_file,
+    validate_output_paths,
+)
+from research_platform.utils.hashing import file_sha256
 
 
-LOSO_FLAME1_BIDSLIKE_LAYOUT = "loso_flame1_bidslike"
 DEFAULT_PUBLICATION_DIRNAME = "roi-loso-flame1"
 DEFAULT_BIDS_VERSION = "1.11.1"
 _PRIVATE_RUNTIME_TABLE_COLUMNS = frozenset({"featquery_command", "featquery_output_dir", "report_path"})
@@ -61,7 +73,7 @@ class _PublicationFile:
 
 @dataclass(frozen=True)
 class RoiPublicationResult:
-    """Summary used to gate destructive runtime cleanup."""
+    """Publication outcome reported to local callers."""
 
     enabled: bool
     root: Path | None = None
@@ -75,7 +87,9 @@ class RoiPublicationResult:
     @property
     def complete(self) -> bool:
         return (
-            self.enabled
+            self.enabled is True
+            and isinstance(self.root, Path)
+            and type(self.expected_sources) is int
             and self.expected_sources > 0
             and bool(self.paths)
             and not self.missing_sources
@@ -99,6 +113,59 @@ class RoiPublicationResult:
         )
 
 
+@dataclass
+class _ManagedPublication:
+    """Bind one execution's inputs to the exact files promoted by the publisher."""
+
+    actions: Sequence[Any]
+    tables: Mapping[Path, str] = field(default_factory=dict)
+    expected: RoiPublicationResult | None = None
+    digests: dict[Path, str] = field(default_factory=dict)
+
+    def begin(self, actions: Sequence[Any], settings: Mapping[str, Any] | None, tables: Sequence[Path] = ()) -> None:
+        if actions != self.actions or tuple(tables) != tuple(self.tables):
+            raise RoiPublicationError("ROI publication request differs from the completed runtime outputs.")
+        if settings is None:
+            self.expected = RoiPublicationResult(enabled=False)
+        else:
+            _verify_files(self.tables)
+
+    def record(self, files: Sequence[_PublicationFile], root: Path, digests: Mapping[Path, str]) -> None:
+        self.digests = dict(digests)
+        self.expected = RoiPublicationResult(
+            enabled=True,
+            root=root,
+            paths=tuple(entry.destination for entry in files),
+            expected_sources=sum(entry.table_source is not None or entry.source is not None for entry in files),
+            details={"kind": "loso_featquery_extraction" if self.tables else "loso_roi_build"},
+        )
+
+    def verify(self, result: RoiPublicationResult) -> None:
+        if isinstance(result, RoiPublicationResult) and result.duplicate_destinations:
+            raise RoiPublicationError(
+                "ROI publication has duplicate destinations. Use distinct names. Runtime outputs retained."
+            )
+        if self.expected is None or result != self.expected or result.complete is not self.expected.enabled:
+            raise RoiPublicationError(
+                "ROI publication incomplete. Check missing files and destinations. Runtime outputs retained."
+            )
+        if result.enabled:
+            _verify_files(self.tables)
+            _verify_files(self.digests)
+
+
+def _verify_files(expected: Mapping[Path, str]) -> None:
+    try:
+        for path, digest in expected.items():
+            _validate_staged_file(path)
+            if not path.stat().st_size or file_sha256(path) != digest:
+                raise RoiRuntimeOutputError("Changed output.")
+    except (OSError, RoiRuntimeOutputError):
+        raise RoiPublicationError(
+            "ROI publication could not verify runtime or published files. Inspect both locations before retrying."
+        ) from None
+
+
 def publish_loso_roi_build(
     document: Mapping[str, Any],
     *,
@@ -115,11 +182,14 @@ def publish_loso_roi_build_result(
     *,
     actions: Sequence[Any],
     context: Any,
+    _managed: _ManagedPublication | None = None,
 ) -> RoiPublicationResult:
     """Publish executed LOSO FLAME1 maps and masks and report completeness."""
 
     roi_set = parse_roi_set_document(document, validate_personal_paths=False)
     settings = _publication_settings(roi_set.fields)
+    if _managed is not None:
+        _managed.begin(actions, settings)
     if settings is None or not _has_loso_publication_actions(actions):
         return RoiPublicationResult(enabled=False)
 
@@ -260,7 +330,12 @@ def publish_loso_roi_build_result(
     if not missing_sources and not duplicate_destinations and expected_sources > 0:
         if portability_errors:
             raise portability_errors[0]
-        _render_validate_and_promote_publication(files, root=root, settings=settings, context=context)
+        from ._roi_build_outputs import build_inputs
+
+        _render_validate_and_promote_publication(
+            files, root=root, settings=settings, context=context, sources=build_inputs(actions, publication=True),
+            managed=_managed,
+        )
     missing_destinations = tuple(path for path in published_paths if not path.exists())
     return RoiPublicationResult(
         enabled=True,
@@ -300,17 +375,27 @@ def publish_loso_featquery_extraction_result(
     actions: Sequence[Any],
     tables: Sequence[Path],
     context: Any,
+    _extra_inputs: Sequence[Path] = (),
+    _managed: _ManagedPublication | None = None,
 ) -> RoiPublicationResult:
     """Publish executed FSL featquery tables and report completeness."""
 
     extraction_set = parse_extraction_set_document(extraction_document, validate_personal_paths=False)
     roi_set = parse_roi_set_document(roi_set_document, validate_personal_paths=False) if roi_set_document is not None else None
     settings = _publication_settings(extraction_set.fields, fallback=roi_set.fields if roi_set is not None else None)
+    if _managed is not None:
+        _managed.begin(actions, settings, tables)
     if settings is None or not any(action.backend == "fsl_featquery" for action in actions):
         return RoiPublicationResult(enabled=False)
+    if any(action.backend != "fsl_featquery" for action in actions):
+        raise RoiPublicationError(
+            "Canonical Featquery publication requires separate extraction sets for different backends. "
+            "Runtime tables are retained."
+        )
 
     root = _publication_root(settings, context=context, default_root=_default_extraction_publication_base(actions, tables))
-    contrast_aliases = _contrast_aliases_from_extraction_set(extraction_set, settings=settings, roi_set=roi_set)
+    contrast_aliases = _contrast_aliases_from_extraction_set(extraction_set, actions, settings=settings, roi_set=roi_set)
+    contrasts = _table_contrasts(actions, aliases=contrast_aliases, settings=settings)
     files = list(_dataset_publication_files(root, settings=settings, contrast_aliases=contrast_aliases))
     expected_destinations: list[Path] = [entry.destination for entry in files]
     destination_owners: dict[Path, str] = {}
@@ -318,15 +403,26 @@ def publish_loso_featquery_extraction_result(
     missing_sources: list[Path] = []
     expected_sources = 0
     table_paths = tuple(_unique_paths(Path(path) for path in tables))
+    grouped: dict[Path, list[Any]] = {}
+    for action in actions:
+        grouped.setdefault(Path(action.table_path), []).append(action)
+    qc_partners = {_qc_summary_table_path(path): path for path in grouped}
     for table_index, table_path in enumerate(table_paths):
         expected_sources += 1
         if not table_path.is_file():
             missing_sources.append(table_path)
-        table_actions = [action for action in actions if Path(action.table_path) == table_path]
+        # Managed QC shares its values actions. Direct callers may annotate QC separately.
+        partner = qc_partners.get(table_path)
+        table_actions = grouped.get(table_path) or (grouped[partner] if partner else [])
+        is_qc = partner is not None or (
+            _qc_summary_table_path(table_path) not in table_paths and table_path.stem.casefold().endswith("_qc")
+        )
         entities = _table_entities(table_actions, extraction_set=extraction_set)
+        if any(_table_entities([action], extraction_set=extraction_set) != entities for action in table_actions[1:]):
+            raise RoiPublicationError("Conflicting entities in one ROI table. Use separate runtime tables per target.")
         desc_values = _table_template_values(table_actions, extraction_set=extraction_set, roi_set=roi_set, entities=entities)
         base_desc = _bids_label(_format_desc(settings.get("table_desc") or "{model}LOSOFlame1Featquery", desc_values))
-        table_desc = f"{base_desc}QC" if _is_qc_table(table_path) else base_desc
+        table_desc = f"{base_desc}QC" if is_qc else base_desc
         published_table = build_loso_flame1_roistats_path(
             root,
             session_id=entities.get("session_id"),
@@ -361,15 +457,22 @@ def publish_loso_featquery_extraction_result(
                             extraction_set=extraction_set,
                             roi_set=roi_set,
                             actions=table_actions or actions,
-                            settings=settings,
-                            is_qc=_is_qc_table(table_path),
+                            contrasts=contrasts,
+                            is_qc=is_qc,
                         ),
                     ),
                 )
             )
     published_paths = tuple(_unique_paths(expected_destinations))
     if not missing_sources and not duplicate_destinations and expected_sources > 0:
-        _render_validate_and_promote_publication(files, root=root, settings=settings, context=context)
+        from ._roi_extraction_outputs import extraction_inputs
+
+        sources = extraction_inputs(actions, _extra_inputs)
+        sources.update(table_paths)
+        sources.update(grouped)
+        _render_validate_and_promote_publication(
+            files, root=root, settings=settings, context=context, sources=sources, managed=_managed,
+        )
     missing_destinations = tuple(path for path in published_paths if not path.exists())
     return RoiPublicationResult(
         enabled=True,
@@ -444,10 +547,12 @@ def _publication_settings(
     primary_publication = _mapping(_mapping(primary).get("publication"))
     if not fallback_publication and not primary_publication:
         return None
-    settings = {**fallback_publication, **primary_publication}
-    if not _bool_value(settings.get("enabled"), default=False):
-        return None
-    if _text(settings.get("layout")) not in {None, LOSO_FLAME1_BIDSLIKE_LAYOUT}:
+    settings = dict(fallback_publication)
+    if "root" in primary_publication or "output_root" in primary_publication:
+        settings.pop("root", None)
+        settings.pop("output_root", None)
+    settings.update(primary_publication)
+    if not _publication_enabled(settings):
         return None
     settings["layout"] = LOSO_FLAME1_BIDSLIKE_LAYOUT
     return settings
@@ -497,9 +602,9 @@ def _publication_root(settings: Mapping[str, Any], *, context: Any, default_root
     raw = settings.get("root") or settings.get("output_root")
     if isinstance(raw, Mapping):
         root_ref = _text(raw.get("root_ref"))
-        base = Path(context.resolve_root_ref(root_ref)).resolve() if root_ref else Path(context.project_root).resolve()
+        base = Path(context.resolve_root_ref(root_ref) if root_ref else context.project_root)
         subpath = _text(raw.get("path") or raw.get("subpath"))
-        return (base / subpath).resolve() if subpath else base
+        return base / _named_root_relative_path(subpath, label="publication.root.path") if subpath else base
     if raw is not None:
         path = Path(str(raw)).expanduser()
         if path.is_absolute():
@@ -509,16 +614,14 @@ def _publication_root(settings: Mapping[str, Any], *, context: Any, default_root
                 and resolved_path == (Path(default_root) / DEFAULT_PUBLICATION_DIRNAME).resolve()
                 and "dataset_derivatives_root" in getattr(context, "root_refs", {})
             ):
-                return (Path(context.resolve_root_ref("dataset_derivatives_root")) / DEFAULT_PUBLICATION_DIRNAME).resolve()
+                return Path(context.resolve_root_ref("dataset_derivatives_root")) / DEFAULT_PUBLICATION_DIRNAME
             if str(path) == f"/{DEFAULT_PUBLICATION_DIRNAME}" and not os.environ.get("ROI_DERIV_ROOT") and default_root is not None:
                 if "dataset_derivatives_root" in getattr(context, "root_refs", {}):
-                    return (Path(context.resolve_root_ref("dataset_derivatives_root")) / DEFAULT_PUBLICATION_DIRNAME).resolve()
-                return (default_root / DEFAULT_PUBLICATION_DIRNAME).resolve()
-            return resolved_path
-        return (Path(context.project_root) / path).resolve()
-    if default_root is not None:
-        return (default_root / DEFAULT_PUBLICATION_DIRNAME).resolve()
-    return (Path(context.artifacts_root) / DEFAULT_PUBLICATION_DIRNAME).resolve()
+                    return Path(context.resolve_root_ref("dataset_derivatives_root")) / DEFAULT_PUBLICATION_DIRNAME
+                return default_root / DEFAULT_PUBLICATION_DIRNAME
+            return path
+        return Path(context.project_root) / path
+    return (default_root or Path(context.artifacts_root)) / DEFAULT_PUBLICATION_DIRNAME
 
 
 def _default_build_publication_base(actions: Sequence[Any]) -> Path | None:
@@ -723,11 +826,11 @@ def _roistats_dictionary(
     extraction_set: ExtractionSet,
     roi_set: RoiSet | None,
     actions: Sequence[Any],
-    settings: Mapping[str, Any],
+    contrasts: Mapping[str, Mapping[str, Any]],
     is_qc: bool,
 ) -> dict[str, Any]:
     column_dict = {column: _column_description(column) for column in columns}
-    contrasts = _table_contrasts(actions, settings=settings)
+    ids = {_text(action.metadata.get("source_contrast")) for action in actions}
     payload = {
         "Description": "QC/audit ROI extraction table." if is_qc else "Analysis-facing ROI extraction values table.",
         "Columns": column_dict,
@@ -737,7 +840,7 @@ def _roistats_dictionary(
             "Backend": "fsl_featquery",
             "Metrics": sorted({metric for action in actions for metric in getattr(action, "metrics", ())}),
         },
-        "Contrasts": contrasts,
+        "Contrasts": [contrasts[key] for key in sorted(ids - {None})],
         "ROIs": sorted({str(action.roi_label) for action in actions}),
     }
     return _compact(payload)
@@ -748,16 +851,35 @@ def _column_description(column: str) -> dict[str, Any]:
         "subject_id": "Participant identifier without the `sub-` prefix.",
         "session_id": "Session identifier without the `ses-` prefix.",
         "task_id": "Task identifier.",
-        "model": "Model identifier used for the source fixed-effects analysis.",
+        "model": "Configured identifier for the sampled analysis model.",
         "roi_set": "ROI set identifier.",
         "roi_label": "ROI label.",
         "roi_desc": "ROI description.",
         "roi_family": "ROI-generation family.",
         "source_contrast": "Configured source contrast identifier.",
-        "cope": "FSL COPE index.",
+        "cope": "Configured source contrast COPE index.",
+        "local_cope": "COPE image index within the selected FEAT directory.",
+        "feat_index": "Zero-based position in the target's FEAT directory list before skipping missing inputs.",
         "mean_cope": "Raw mean COPE value reported by featquery without percent-signal-change conversion.",
-        "mean_psc": "Mean percent signal change reported by featquery with FSL's -p conversion.",
-        "roi_voxel_count": "Number of ROI voxels.",
+        "mean_psc": "Mean percent signal change reported by Featquery after requesting conversion with -p.",
+        "roi_voxel_count": "Verified returned mask support for managed PSC. For raw COPE use the sidecar or report count.",
+        "source_mask_voxel_count": "Number of selected voxels on the original binary mask grid.",
+        "sidecar_voxel_count": "Optional count declared by the source mask sidecar.",
+        "nonzero_cope_voxel_count": "Nonzero COPE values within the selected mask before conversion.",
+        "reported_voxel_count": "Count reported by featquery, which can differ from the original mask count.",
+        "roi_voxel_count_source": "Source of roi_voxel_count (returned_mask, sidecar or report).",
+        "value_image": "Selected COPE filename relative to the FEAT directory.",
+        "psc_baseline": "Selected mean_func filename relative to the FEAT directory.",
+        "psc_height": "Selected local PPheights entry from design.con.",
+        "psc_mean_run_height": "Lower-level height from design.lcon when required.",
+        "design_evidence": "Evidence for the local contrast count in design.con.",
+        "level": "Declared model level or interpretation of the directory layout.",
+        "level_source": "Basis for level (declared, layout or assumed).",
+        "include_percent_signal_change": "Whether the Featquery command requested conversion with -p.",
+        "returned_mask": "Verified mask filename within the Featquery output directory.",
+        "returned_mask_sha256": "SHA-256 of the staged mask file.",
+        "support_sha256": "SHA-256 of the matching binary support in C order, one byte per voxel.",
+        "report_sha256": "SHA-256 of the parsed Featquery report file.",
         "thresholded_peak": "Whether the ROI peak met the configured z threshold.",
         "below_threshold_fallback": "Whether the ROI used the below-threshold fallback peak.",
         "peak_x_mm": "Selected peak x coordinate in millimeters.",
@@ -785,25 +907,36 @@ def _column_description(column: str) -> dict[str, Any]:
         payload["Units"] = "millimeters"
     if column == "z_at_peak":
         payload["Units"] = "z statistic"
-    if column in {"cope", "roi_voxel_count"}:
+    if column in {
+        "cope", "local_cope", "feat_index", "roi_voxel_count", "source_mask_voxel_count",
+        "reported_voxel_count", "nonzero_cope_voxel_count", "sidecar_voxel_count",
+    }:
         payload["Format"] = "integer"
     return payload
 
 
-def _table_contrasts(actions: Sequence[Any], *, settings: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _table_contrasts(
+    actions: Sequence[Any], *, aliases: dict[str, str], settings: Mapping[str, Any],
+) -> dict[str, dict[str, Any]]:
     contrasts: dict[str, dict[str, Any]] = {}
     for action in actions:
         metadata = _mapping(action.metadata)
         contrast_id = _text(metadata.get("source_contrast"))
         if contrast_id is None:
             continue
-        alias = contrast_alias_for(contrast_id, contrast_desc=contrast_id, settings=settings)
+        cope = _maybe_int(metadata.get("cope"))
+        if contrast_id in contrasts:
+            if contrasts[contrast_id]["FSLCOPE"] != cope:
+                raise RoiPublicationError("One extraction contrast identifies different COPEs. Use distinct contrast IDs.")
+            continue
+        if contrast_id not in aliases:
+            aliases[contrast_id] = contrast_alias_for(contrast_id, settings=settings)
         contrasts[contrast_id] = {
-            "ContrastAlias": alias,
+            "ContrastAlias": aliases[contrast_id],
             "ContrastName": contrast_id,
-            "FSLCOPE": _maybe_int(metadata.get("cope")),
+            "FSLCOPE": cope,
         }
-    return [contrasts[key] for key in sorted(contrasts)]
+    return contrasts
 
 
 def _contrast_aliases_from_roi_set(roi_set: RoiSet, *, settings: Mapping[str, Any]) -> dict[str, str]:
@@ -823,23 +956,47 @@ def _contrast_aliases_from_roi_set(roi_set: RoiSet, *, settings: Mapping[str, An
 
 def _contrast_aliases_from_extraction_set(
     extraction_set: ExtractionSet,
+    actions: Sequence[Any],
     *,
     settings: Mapping[str, Any],
     roi_set: RoiSet | None,
 ) -> dict[str, str]:
-    aliases = _contrast_aliases_from_roi_set(roi_set, settings=settings) if roi_set is not None else {}
+    from ._featquery_selection import contrasts
+
+    localizers = _contrast_aliases_from_roi_set(roi_set, settings=settings) if roi_set is not None else {}
+    selections = {}
     for target in extraction_set.targets:
-        raw = target.fields.get("contrasts") or target.fields.get("source_contrasts")
-        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-            for item in raw:
-                if not isinstance(item, Mapping):
-                    continue
-                contrast_id = _text(item.get("id") or item.get("name") or item.get("source_contrast") or item.get("contrast_id"))
-                if contrast_id is None:
-                    continue
-                desc = _text(item.get("desc") or item.get("contrast_desc")) or contrast_id
-                aliases[contrast_id] = contrast_alias_for(contrast_id, contrast_desc=desc, contrast_fields=item, settings=settings)
-    return aliases
+        try:
+            selected = contrasts(extraction_set.fields, target.fields, required=False)
+        except ValueError as exc:
+            raise RoiPublicationError(f"Invalid extraction contrast or alias for {target.name}: {exc}") from exc
+        if target.name in selections and (selected or selections[target.name]):
+            raise RoiPublicationError("Use distinct target names when declaring extraction contrasts.")
+        selections[target.name] = {item.source_contrast: item for item in selected}
+    if not any(selections.values()):
+        return localizers
+
+    # Legacy direct actions may omit the target name for a single target.
+    default = next(iter(selections)) if len(selections) == 1 else None
+    aliases: dict[str, str] = {}
+    for action in actions:
+        metadata = _mapping(action.metadata)
+        name = getattr(action, "target_name", default)
+        if not isinstance(name, str) or name not in selections:
+            raise RoiPublicationError("Match each extraction action to a declared target_name.")
+        if not selections[name]:
+            continue
+        contrast_id = metadata.get("source_contrast")
+        item = selections[name].get(contrast_id) if isinstance(contrast_id, str) else None
+        cope = metadata.get("cope")
+        if item is None or type(cope) not in (int, str) or str(cope) != item.cope:
+            raise RoiPublicationError(f"Match the action's source_contrast and COPE to target {name}.")
+        if not item.fields:
+            continue
+        alias = contrast_alias_for(contrast_id, contrast_desc=item.desc, contrast_fields=item.fields, settings=settings)
+        if aliases.setdefault(contrast_id, alias) != alias:
+            raise RoiPublicationError("Conflicting extraction aliases. Use one alias for each contrast ID.")
+    return {**localizers, **aliases}
 
 
 def _action_entities(action: Any, *, job: Mapping[str, Any]) -> dict[str, Any]:
@@ -926,6 +1083,8 @@ def _reject_unsafe_filename_component(value: Any) -> None:
 def _render_validate_and_promote_publication(
     files: Sequence[_PublicationFile],
     *,
+    sources: set[Path],
+    managed: _ManagedPublication | None,
     root: Path,
     settings: Mapping[str, Any],
     context: Any,
@@ -934,6 +1093,12 @@ def _render_validate_and_promote_publication(
     duplicate_destinations = _duplicate_paths(entry.destination for entry in ordered)
     if duplicate_destinations:
         raise RoiPublicationError("ROI publication produced duplicate destination paths before rendering.")
+    try:
+        validate_output_paths(sources, (entry.destination for entry in ordered), publication=True)
+    except RoiRuntimeOutputError as exc:
+        raise RoiPublicationError(str(exc)) from None
+    except (OSError, RuntimeError):
+        raise RoiPublicationError("Could not inspect ROI paths. Check input links and destinations.") from None
     for entry in ordered:
         _preflight_destination(entry.destination, root=root)
 
@@ -941,9 +1106,13 @@ def _render_validate_and_promote_publication(
     transaction_root = Path(tempfile.mkdtemp(prefix=f".{root.name}.publication-", dir=staging_parent))
     try:
         candidate_root = transaction_root / "candidate"
-        for entry in ordered:
-            _render_publication_file(entry, candidate_root=candidate_root, root=root, context=context)
-        _validate_staged_publication(ordered, candidate_root=candidate_root, root=root)
+        digests = {
+            entry.destination: _render_publication_file(entry, candidate_root=candidate_root, root=root, context=context)
+            for entry in ordered
+        }
+        _validate_staged_publication(ordered, candidate_root=candidate_root, root=root, digests=digests)
+        if managed is not None:
+            _verify_files(managed.tables)
         _promote_publication_transaction(
             ordered,
             candidate_root=candidate_root,
@@ -960,6 +1129,15 @@ def _render_validate_and_promote_publication(
         raise RoiPublicationError(
             "ROI publication completed, but its temporary staging directory could not be removed."
         )
+    if managed is not None:
+        managed.record(files, root, digests)
+
+
+def _publication_text(entry: _PublicationFile) -> str:
+    if entry.json_payload is not None:
+        return json.dumps(_json_ready(entry.json_payload), indent=2, sort_keys=True) + "\n"
+    assert entry.text is not None
+    return entry.text
 
 
 def _render_publication_file(
@@ -968,7 +1146,7 @@ def _render_publication_file(
     candidate_root: Path,
     root: Path,
     context: Any,
-) -> None:
+) -> str:
     relative = _publication_relative_path(entry.destination, root)
     target = candidate_root / relative
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -983,22 +1161,19 @@ def _render_publication_file(
     try:
         if entry.source is not None:
             _stage_source_file(entry.source, target)
-        elif entry.json_payload is not None:
-            target.write_text(
-                json.dumps(_json_ready(entry.json_payload), indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-        elif entry.text is not None:
-            target.write_text(entry.text, encoding="utf-8", newline="\n")
-        elif entry.table_source is not None:
-            _write_portable_table(
-                entry.table_source,
-                target,
-                output_name=relative.as_posix(),
-                publication_root=root,
-                context=context,
-            )
+            return file_sha256(entry.source)
+        if entry.json_payload is not None or entry.text is not None:
+            content = _publication_text(entry).encode("utf-8")
+            target.write_bytes(content)
+            return sha256(content).hexdigest()
+        assert entry.table_source is not None
+        return _write_portable_table(
+            entry.table_source,
+            target,
+            output_name=relative.as_posix(),
+            publication_root=root,
+            context=context,
+        )
     except RoiPublicationError:
         raise
     except Exception as exc:
@@ -1014,6 +1189,7 @@ def _stage_source_file(source: Path, target: Path) -> None:
 def _validate_staged_publication(
     files: Sequence[_PublicationFile],
     *,
+    digests: Mapping[Path, str],
     candidate_root: Path,
     root: Path,
 ) -> None:
@@ -1025,46 +1201,28 @@ def _validate_staged_publication(
                 f"ROI publication rejected output '{relative_text}': output filename contains a local path reference."
             )
         staged = candidate_root / relative
-        suffix = staged.suffix.casefold()
-        if suffix == ".json":
-            try:
-                payload = json.loads(staged.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-                raise RoiPublicationError(
-                    f"ROI publication could not validate output '{relative_text}' as JSON."
-                ) from exc
+        try:
+            _validate_staged_file(staged)
+            if entry.source is not None or entry.table_source is not None:
+                if not staged.stat().st_size or file_sha256(staged) != digests[entry.destination]:
+                    raise ValueError("Staged file differs from the expected content.")
+            elif entry.json_payload is not None or entry.text is not None:
+                text = staged.read_bytes().decode("utf-8")
+                if text != _publication_text(entry):
+                    raise ValueError("Staged metadata differs from expected contents.")
+        except (OSError, RoiRuntimeOutputError, ValueError):
+            raise RoiPublicationError(
+                f"ROI publication could not verify staged output '{relative_text}' ({entry.category})."
+            ) from None
+        if entry.json_payload is not None:
+            payload = json.loads(text)
             fields = published_value_local_path_fields(payload, label="JSON")
             if fields:
                 category = "JSON mapping key" if "<mapping-key:" in fields[0] else "JSON value"
                 raise RoiPublicationError(
                     f"ROI publication rejected output '{relative_text}': {category} contains a local path reference."
                 )
-        elif suffix in {".tsv", ".csv"}:
-            delimiter = "\t" if suffix == ".tsv" else ","
-            try:
-                with staged.open(newline="", encoding="utf-8") as handle:
-                    reader = csv.DictReader(handle, delimiter=delimiter)
-                    table_payload = {
-                        "columns": list(reader.fieldnames or ()),
-                        "rows": [dict(row) for row in reader],
-                    }
-            except (OSError, UnicodeError, csv.Error) as exc:
-                raise RoiPublicationError(
-                    f"ROI publication could not validate output '{relative_text}' as a table."
-                ) from exc
-            fields = published_value_local_path_fields(table_payload, label="table")
-            if fields:
-                category = "table header" if "columns" in fields[0] or "<mapping-key:" in fields[0] else "table cell"
-                raise RoiPublicationError(
-                    f"ROI publication rejected output '{relative_text}': {category} contains a local path reference."
-                )
-        elif suffix in {".md", ".txt"}:
-            try:
-                text = staged.read_text(encoding="utf-8")
-            except (OSError, UnicodeError) as exc:
-                raise RoiPublicationError(
-                    f"ROI publication could not validate output '{relative_text}' as text."
-                ) from exc
+        elif entry.text is not None:
             if published_text_contains_local_path_reference(text):
                 raise RoiPublicationError(
                     f"ROI publication rejected output '{relative_text}': Markdown content contains a local path reference."
@@ -1250,13 +1408,24 @@ def _publication_relative_path(destination: Path, root: Path) -> Path:
     return relative
 
 
+def _public_columns(header: list[str]) -> dict[str, int]:
+    if len(set(header)) != len(header) or any(not name or name != name.strip() or "\ufeff" in name for name in header):
+        raise RoiPublicationError("ROI publication requires unique, nonblank, unpadded table headers.")
+    columns = {name: i for i, name in enumerate(header) if name.casefold() not in _PRIVATE_RUNTIME_TABLE_COLUMNS}
+    if not columns or any(published_text_contains_local_path_reference(name) for name in columns):
+        raise RoiPublicationError("ROI publication requires a portable table header.")
+    return columns
+
+
 def _public_table_columns(path: Path) -> list[str]:
     if not path.is_file():
         return []
-    delimiter = "\t" if path.suffix.casefold() == ".tsv" else ","
-    with path.open(newline="", encoding="utf-8") as handle:
-        reader = csv.reader(handle, delimiter=delimiter)
-        return [column for column in next(reader, []) if column not in _PRIVATE_RUNTIME_TABLE_COLUMNS]
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as handle:
+            header = next(csv.reader(handle, delimiter=_delimiter(path), strict=True), [])
+            return list(_public_columns(header))
+    except (OSError, UnicodeError, csv.Error):
+        raise RoiPublicationError("ROI publication could not read the table header.") from None
 
 
 def _write_portable_table(
@@ -1266,34 +1435,34 @@ def _write_portable_table(
     output_name: str,
     publication_root: Path,
     context: Any,
-) -> None:
-    delimiter = "\t" if source.suffix.casefold() == ".tsv" else ","
-    with source.open(newline="", encoding="utf-8") as input_handle:
-        reader = csv.DictReader(input_handle, delimiter=delimiter)
-        if reader.fieldnames is None:
-            raise RoiPublicationError(f"ROI publication could not render output '{output_name}': table has no header.")
-        fieldnames = [column for column in reader.fieldnames if column not in _PRIVATE_RUNTIME_TABLE_COLUMNS]
-        with target.open("w", newline="", encoding="utf-8") as output_handle:
-            writer = csv.DictWriter(output_handle, fieldnames=fieldnames, delimiter=delimiter, lineterminator="\n")
-            writer.writeheader()
-            for row in reader:
-                if None in row:
-                    raise RoiPublicationError(
-                        f"ROI publication could not render output '{output_name}': table row has unexpected fields."
+) -> str:
+    delimiter = _delimiter(source)
+    with source.open(newline="", encoding="utf-8-sig") as input_handle, target.open(
+        "w", newline="", encoding="utf-8"
+    ) as output_handle:
+        reader = csv.reader(input_handle, delimiter=delimiter, strict=True)
+        header = next(reader, [])
+        columns = _public_columns(header)
+        sink = _CsvDigest(output_handle)
+        # The CSV dialect quotes both CR and LF in multiline cells.
+        writer = csv.writer(sink, delimiter=delimiter)
+        writer.writerow(columns)
+        for row in reader:
+            if len(row) != len(header):
+                raise RoiPublicationError(f"ROI publication rejected '{output_name}': mismatched table row width.")
+            public_row = []
+            for column, index in columns.items():
+                value = row[index]
+                if column in _PORTABLE_INPUT_TABLE_COLUMNS and value:
+                    value = _portable_source_reference(
+                        value, publication_root=publication_root, context=context,
+                        output_name=output_name, category=f"{column} table cell",
                     )
-                public_row: dict[str, Any] = {}
-                for column in fieldnames:
-                    value = row.get(column, "")
-                    if column in _PORTABLE_INPUT_TABLE_COLUMNS and value:
-                        value = _portable_source_reference(
-                            value,
-                            publication_root=publication_root,
-                            context=context,
-                            output_name=output_name,
-                            category=f"{column} table cell",
-                        )
-                    public_row[column] = value
-                writer.writerow(public_row)
+                if published_text_contains_local_path_reference(value):
+                    raise RoiPublicationError(f"ROI publication rejected '{output_name}': local path in table cell.")
+                public_row.append(value)
+            writer.writerow(public_row)
+        return sink.digest.hexdigest()
 
 
 def _portable_source_references(
@@ -1400,11 +1569,6 @@ def _table_sidecar_path(path: Path) -> Path:
     return path.with_suffix(".json")
 
 
-def _is_qc_table(path: Path) -> bool:
-    stem = path.stem.lower()
-    return stem.endswith("_qc") or "_qc_" in stem or stem.endswith("qc")
-
-
 def _has_loso_publication_actions(actions: Sequence[Any]) -> bool:
     return any(getattr(action, "family", None) == "loso_group_map" for action in actions)
 
@@ -1443,14 +1607,6 @@ def _text(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
-
-
-def _bool_value(value: Any, *, default: bool) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _strip_prefix(value: str | None, prefix: str) -> str | None:

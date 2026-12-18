@@ -93,6 +93,11 @@ rp batch show \
   --batch toy_binary_logreg
 ```
 
+The pilot holds out three of twelve synthetic pairs. In
+`config/preprocessing.yaml`, `objective: new_groups` keeps each pair's
+`level_id` together. `record_id` is the unique join key. Exclude both IDs
+from predictors.
+
 The selected batch row owns `feature_table` and `target_column`. Before
 planning, review the ordered predictor list at
 `project/project-pilot-tabular/config/models.yaml` under
@@ -157,14 +162,14 @@ stale sibling-claim recovery evidence, then use a new run ID. There is no
 resume, retry, overwrite, replace, force, automatic adoption, or stale-claim
 cleanup operation.
 
-Evaluation is stricter than a path lookup: its `--input-run` must name a
+For local evaluation, `--input-run` must name a
 successful local `train model` transaction for the same project and batch, with
 an intact reviewed plan, exact train inventory, valid transaction manifest, and
 unchanged recorded bytes. A planned, failed, remote-only, claimed, legacy, or
 modified training run cannot be used. If the training transaction changes
 after evaluation planning, preserve the rejected evaluation plan and choose a
-new run ID. These local guarantees do not cover SLURM or remote execution. See
-`docs/analysis-workflows.md` for the complete contract.
+new run ID. For the separate SLURM planning workflow, see
+[training and evaluation plans](../analysis-workflows.md#slurm-tabular-training-and-evaluation-plans).
 
 Use the analysis package through its implemented module entry point, for
 example:

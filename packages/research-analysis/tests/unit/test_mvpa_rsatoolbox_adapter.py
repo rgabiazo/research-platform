@@ -179,6 +179,66 @@ def test_adapter_has_no_forbidden_imports() -> None:
         )
 
 
+@pytest.mark.parametrize("engine", [NativeReferenceDistanceEngine, RsatoolboxDistanceEngine])
+def test_crossnobis_requires_two_units_even_when_configured_minimum_is_one(engine, monkeypatch) -> None:
+    monkeypatch.setattr(rsatoolbox_adapter, "_require_rsatoolbox", lambda: pytest.fail("unexpected import"))
+    dataset = _dataset(
+        [
+            {"pattern_id": "p1", "condition_id": "a", "cv_unit": "u", "f1": 1, "f2": 2},
+            {"pattern_id": "p2", "condition_id": "b", "cv_unit": "u", "f1": 0, "f2": 0},
+        ]
+    )
+    request = DistanceRequest(METRIC_CROSSNOBIS, cross_validation=CrossValidationSpec(minimum_units=1))
+    with pytest.raises(ValueError, match="at least (two|2) CV units"):
+        engine().compute_distances(dataset, request)
+
+
+@pytest.mark.parametrize("engine", [NativeReferenceDistanceEngine, RsatoolboxDistanceEngine])
+def test_diagonal_variance_requires_real_scalars_before_dependency_checks(engine, monkeypatch) -> None:
+    np = pytest.importorskip("numpy")
+    monkeypatch.setattr(rsatoolbox_adapter, "_require_rsatoolbox", lambda: pytest.fail("unexpected import"))
+    request = DistanceRequest(METRIC_CROSSNOBIS, noise_normalization=NoiseNormalization("diagonal"))
+    for invalid in (np.bool_(True), np.complex128(1 + 1j), np.timedelta64(1, "ns"), "1e-700", 10**500):
+        with pytest.raises(ValueError, match="diagonal_variances"):
+            engine([invalid, 1]).compute_distances(_phase_1b_identity_dataset(), request)
+
+
+def test_adapter_rejects_infinite_precision_before_dependency_checks(monkeypatch) -> None:
+    monkeypatch.setattr(rsatoolbox_adapter, "_require_rsatoolbox", lambda: pytest.fail("unexpected import"))
+    request = DistanceRequest(METRIC_CROSSNOBIS, noise_normalization=NoiseNormalization("diagonal"))
+    with pytest.raises(ValueError, match="(?i)rescale"):
+        RsatoolboxDistanceEngine([5e-324, 1]).compute_distances(_phase_1b_identity_dataset(), request)
+
+
+def test_adapter_passes_cell_means_and_restores_the_feature_sum(monkeypatch) -> None:
+    np = pytest.importorskip("numpy")
+    dataset = _dataset(
+        [
+            {"pattern_id": "1", "condition_id": "a", "cv_unit": "v", "f1": 1, "f2": 1},
+            {"pattern_id": "2", "condition_id": "a", "cv_unit": "v", "f1": 3, "f2": 1},
+            {"pattern_id": "3", "condition_id": "b", "cv_unit": "v", "f1": 0, "f2": 0},
+            {"pattern_id": "4", "condition_id": "a", "cv_unit": "u", "f1": 4, "f2": 2},
+            {"pattern_id": "5", "condition_id": "b", "cv_unit": "u", "f1": 0, "f2": 0},
+        ]
+    )
+
+    def calc_rdm(data, *, method, descriptor, cv_descriptor, noise):
+        assert method == METRIC_CROSSNOBIS
+        assert data.measurements.tolist() == [[0, 0], [2, 1], [0, 0], [4, 2]]
+        assert data.obs_descriptors[descriptor].tolist() == [0, 1, 0, 1]
+        assert data.obs_descriptors[cv_descriptor].tolist() == [0, 0, 1, 1]
+        assert noise.tolist() == [[0.5, 0], [0, 1]]
+        return SimpleNamespace(get_matrices=lambda: np.array([[[0, 3], [3, 0]]]))
+
+    deps = SimpleNamespace(np=np, data=SimpleNamespace(Dataset=SimpleNamespace), rdm=SimpleNamespace(calc_rdm=calc_rdm))
+    monkeypatch.setattr(rsatoolbox_adapter, "_require_rsatoolbox", lambda: deps)
+    request = DistanceRequest(METRIC_CROSSNOBIS, ["b", "a"], noise_normalization=NoiseNormalization("diagonal"))
+    (estimate,) = RsatoolboxDistanceEngine([2, 1]).compute_distances(dataset, request)
+    assert estimate.distance == 6
+    assert estimate.context["cv_labels"] == ("v", "u")
+    assert estimate.context["observation_count"] == 5
+
+
 def _require_optional_rsatoolbox() -> None:
     pytest.importorskip("numpy")
     pytest.importorskip("rsatoolbox")

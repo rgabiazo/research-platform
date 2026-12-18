@@ -24,17 +24,17 @@ in `research-analysis`. The stable public API should expose research-platform
 config, table, and data contracts. It should not expose `rsatoolbox`, PyMVPA,
 Nilearn, scikit-learn, or any other third-party object model as the stable API.
 
-The preferred v1 external distance engine for crossnobis/RDM computation is
-`rsatoolbox` through an optional RSA adapter. `rsatoolbox` is not a hard
-required dependency for the platform. A lightweight
-`native_reference` implementation remains planned for tests, validation,
-numerical checks, and fallback.
+Prepared crossnobis uses `native_reference` by default. The preferred
+external engine is `rsatoolbox`, available through an explicitly selected
+optional adapter. Installing it leaves the default unchanged. A missing or
+failed engine reports an error without substituting another estimator.
+Both engines use the [feature-sum convention](../mvpa-crossnobis.md#distance-conventions).
 
 Package ownership is:
 
 - `research-analysis`: adapter-neutral MVPA contracts, distance/RDM table
   schemas, cross-validation units, statistics, optional distance-engine adapter
-  contracts, and native reference validation plans.
+  contracts, and native reference calculations.
 - `research-neuro`: neuro-specific NIfTI, ROI, FEAT, `design.fsf`,
   `sigmasquareds`, pattern-source discovery, and pattern extraction logic. FSL
   FEAT is the first neuro pattern-source backend, not the core architecture.
@@ -57,8 +57,7 @@ population.
 
 Optional adapters remain adapter-based:
 
-- `rsatoolbox`: preferred/default v1 external distance engine for crossnobis/RDM
-  computation when the optional adapter is installed.
+- `rsatoolbox`: optional external crossnobis engine for balanced CV units.
 - PyMVPA: legacy/reference MVPA adapter to evaluate cautiously, not the default
   v1 backend.
 - Nilearn: future neuroimaging pattern extraction, GLM, searchlight, and
@@ -89,9 +88,8 @@ Positive:
 
 - The platform can define stable MVPA contracts before committing to runtime
   details.
-- `rsatoolbox` can be the preferred v1 distance engine without becoming a core
-  dependency or public API model.
-- A native reference path keeps validation and fallback possible.
+- The native path supports independent numerical checks without installing
+  `rsatoolbox` or exposing third-party types in the public API.
 - Neuro-specific source discovery stays separate from generic distance math.
 - Future decoding and visualization work has clear package ownership.
 

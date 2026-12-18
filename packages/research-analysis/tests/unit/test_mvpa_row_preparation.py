@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import builtins
 import csv
+from enum import Enum
 import io
 import json
 import math
@@ -70,6 +71,18 @@ def test_cv_unit_run_derives_fold_labels_from_run_id() -> None:
     prepared = result.groups[0].rows[0]
     assert prepared.cv_unit == "run"
     assert prepared.cv_label == "run-actual"
+
+
+@pytest.mark.parametrize("unit,prefix", [("run", "run-"), ("session", "ses-"), ("subject", "sub-")])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_typed_cv_rejects_aliases_in_the_selected_column(unit, prefix, explicit) -> None:
+    column = "fold" if explicit else f"{unit}_id"
+    for label in (prefix + "01", prefix, prefix * 2 + "02", prefix + "0 2"):
+        result = prepare_mvpa_pattern_row_groups(
+            [_row(**{column: "01"}), _row(**{column: label})],
+            cv_unit=unit, group_by=(), cv_label_column=column if explicit else None,
+        )
+        assert not result.groups and "invalid_cv_labels" in _codes(result)
 
 
 def test_default_cv_label_derivation_ignores_unrequested_canonical_column() -> None:
@@ -218,12 +231,109 @@ def test_cv_unit_modes_derive_actual_fold_labels(cv_unit: str, column: str, valu
     assert result.groups[0].rows[0].cv_label == value
 
 
-def test_unusable_rows_are_excluded_from_groups_and_emit_qc() -> None:
-    result = prepare_mvpa_pattern_row_groups([_row(usable=False)])
+@pytest.mark.parametrize("flag", [False, "false", "NO", "0", " n "])
+def test_unusable_rows_are_excluded_from_groups_and_emit_qc(flag: object) -> None:
+    result = prepare_mvpa_pattern_row_groups([_row(usable=flag), _row(usable=flag, feature_values=None)])
 
     assert result.groups == ()
     assert _codes(result) == {"row_unusable"}
     assert result.qc_rows[0].status == "excluded"
+    assert result.errors == ()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"usable": None}, {"usable": "maybe"}, {"usable": 1},
+        {"pattern_id": None}, {"pattern_id": " p1"}, {"pattern_id": 1},
+        {"condition_id": True}, {"condition_id": "face "}, {"run_id": 1},
+        {"run_id": " run-1"}, {"subject_id": "sub-01 "}, {"subject_id": math.nan},
+        {"voxel_index_hash": 1}, {"voxel_order": " c_flat_index"},
+        {"mean_centering_applied": "unknown"}, {"mean_centering_scope": "roi "},
+        {"mean_centering_applied": True, "mean_centering_scope": "none"},
+        {"feature_count": 2.0}, {"event_count": 2.0}, {"n_events": True},
+        {"event_count": 2, "n_events": "3"}, {"event_count": 2, "n_events": "bad"},
+    ],
+)
+def test_malformed_row_metadata_fails_qc(changes) -> None:
+    result = prepare_mvpa_pattern_row_groups([_row(**changes)])
+
+    assert result.groups == ()
+    assert result.errors
+    json.dumps(result.to_dict(), allow_nan=False)
+
+
+def test_unusable_rows_do_not_add_inferred_grouping_columns() -> None:
+    rows = [
+        {"run_id": run, "condition_id": condition, "feature_values": [value]}
+        for run in ("1", "2", "3")
+        for condition, value in (("a", 1), ("b", 0))
+    ]
+    rows.append({"usable": "false", "roi_label": "unused"})
+
+    result = prepare_mvpa_pattern_row_groups(rows)
+    assert not result.errors
+    assert result.groups[0].group_by == ()
+    assert len(result.groups[0].rows) == 6
+    assert _codes(result) == {"row_unusable"}
+    explicit = prepare_mvpa_pattern_row_groups(rows, group_by=("roi_label",))
+    assert not explicit.groups
+    assert "missing_group_value" in _codes(explicit)
+
+
+@pytest.mark.parametrize("column", ["run_id", "condition_id", "subject_id", "pattern_id"])
+def test_ambiguous_text_labels_fail_preparation(column: str) -> None:
+    class Unit(str, Enum):
+        ONE = "1"
+
+    result = prepare_mvpa_pattern_row_groups([_row(**{column: Unit.ONE})])
+    assert not result.groups
+    assert result.errors
+
+
+def test_missing_usable_and_consistent_text_counts_are_valid() -> None:
+    row = _row(feature_values=["0", "-1.2e-2"], feature_count="2", event_count="4", n_events=4)
+    del row["usable"]
+    result = prepare_mvpa_pattern_row_groups([row, _row(usable="YES")], group_by=())
+
+    assert result.errors == ()
+    group = result.groups[0]
+    assert group.group_key == {}
+    assert group.rows[0].feature_values == (0.0, -0.012)
+    assert group.rows[0].event_count == 4
+    assert len(group.rows) == 2
+
+
+@pytest.mark.parametrize("first", [{}, {"pattern_id": "mvpa-pattern-row-000000"}])
+def test_pattern_id_collision_is_local_to_group(first) -> None:
+    repeated = "mvpa-pattern-row-000000"
+    result = prepare_mvpa_pattern_row_groups([
+        _row(**first), _row(pattern_id=repeated, condition_id="house"),
+        _row(pattern_id=repeated, subject_id="sub-02"),
+    ])
+
+    assert [group.group_key["subject_id"] for group in result.groups] == ["sub-02"]
+    assert "duplicate_pattern_id" in _codes(result)
+
+
+def test_centering_declarations_must_agree_across_rows() -> None:
+    result = prepare_mvpa_pattern_row_groups([
+        _row(mean_centering_applied="yes", mean_centering_scope="roi"),
+        _row(mean_centering_applied=False, mean_centering_scope="none"),
+    ])
+
+    assert not result.groups
+    assert result.errors
+
+
+def test_extraction_noise_status_survives_preparation() -> None:
+    result = prepare_mvpa_pattern_row_groups([
+        _row(noise_status="nonpositive_noise_values", noise_usable=False, noise_values=[0, 1]),
+    ])
+
+    prepared = result.groups[0].rows[0]
+    assert prepared.noise_usable is False
+    assert prepared.noise_status == "nonpositive_noise_values"
 
 
 def test_missing_condition_id_produces_qc_failure() -> None:
@@ -241,7 +351,7 @@ def test_missing_cv_label_produces_qc_failure() -> None:
     assert "missing_cv_label" in _codes(result)
 
 
-@pytest.mark.parametrize("bad_value", ["bad", True, math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize("bad_value", ["bad", True, math.nan, math.inf, -math.inf, "1e-500", 10**400, 1j])
 def test_invalid_feature_values_produce_qc_failure(bad_value: object) -> None:
     result = prepare_mvpa_pattern_row_groups([_row(feature_values=[1.0, bad_value])])
 
@@ -327,6 +437,23 @@ def test_grouping_columns_mean_centering_and_event_count_are_preserved_in_prepar
     assert prepared.mean_centering_scope == "roi"
     assert prepared.event_count == 4
     assert result.groups[0].group_by == ("participant_id", "task_id")
+
+
+@pytest.mark.parametrize("sweeps", [
+    [{"min_events": 1, "min_events_per_condition": True}],
+    [{"min_events": 1, "min_observations": None}],
+    [{"min_events_per_condition_per_run": 3, "min_observations": 1}],
+    [{"min_events": 1, "min_events_per_condition": 2}],
+    [{"min_events": 1, "min_observations": 1.0}],
+    [{"min_events": 1, "id": ""}],
+    [{"min_events": 1, "id": "t", "name": "other"}],
+    [{"min_events": 1}, {"min_events": 2, "id": "threshold-1"}],
+    [{"id": "t", "min_events": 1}, {"name": "t", "min_observations": 2}],
+])
+@pytest.mark.parametrize("api", [prepare_mvpa_pattern_row_groups, compute_mvpa_distances_from_prepared_groups])
+def test_invalid_sweep_declarations_fail_in_both_apis(sweeps, api) -> None:
+    with pytest.raises(ValueError, match="threshold"):
+        api([], threshold_sweeps=sweeps)
 
 
 def test_min_events_threshold_failure_records_json_safe_context() -> None:

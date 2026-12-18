@@ -10,6 +10,8 @@
 - `output_targets`: `resolved_output_root`, `has_parent_traversal`,
   `reject_duplicate_targets` and `reject_existing_targets` check output paths.
 - `yaml_writer`: `dump_yaml` and `write_yaml` render mappings, lists and scalars as YAML.
+  In mappings and lists, Core and HPC reload finite floats exactly,
+  including signed zero. Both readers require a mapping or list at the top level.
 - `_version`: `package_version` returns the installed distribution version.
 
 ## Examples

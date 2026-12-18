@@ -225,6 +225,7 @@ def test_execute_writes_rdm_outputs_with_editable_svg_text_and_symmetric_matrix(
     assert list(long_rows[0]) == list(LONG_COLUMNS)
     assert list(subject_rows[0]) == list(SUBJECT_PAIR_COLUMNS)
     assert manifest["editable_text_settings"]["svg.fonttype"] == "none"
+    assert manifest["value_column"] == "crossnobis"
     assert manifest["layout_qc"]["status"] == "ok"
     assert manifest["absolute_source_paths_excluded"] is True
 
@@ -245,7 +246,7 @@ def test_recognition_like_two_condition_heatmap_has_no_layout_warnings(tmp_path:
             {
                 "participant_id": "sub-002",
                 "phase_id": "recognition",
-                "roi_label": "RecognitionTemporalOccipitalFusiformLingual",
+                "roi_label": "RecognitionPrecuneus",
                 "contrast_id": "recog_minus_item",
                 "crossnobis": 0.2,
             },
@@ -450,6 +451,7 @@ def test_filters_select_rows_and_custom_value_column_is_supported(tmp_path: Path
 
     assert result["valid"] is True
     assert [row["participant_id"] for row in result["rdms"][0]["subject_pair_rows"]] == ["sub-001", "sub-002"]
+    assert result["rdms"][0]["manifest"]["value_column"] == "distance_value"
     assert result["rdms"][0]["long_rows"][0]["group_mean_crossnobis"] == pytest.approx(2.0)
 
 
@@ -547,3 +549,494 @@ def test_manifest_records_layout_warnings(tmp_path: Path) -> None:
     manifest = json.loads(Path(result["rdms"][0]["outputs"]["manifest_json"]["path"]).read_text(encoding="utf-8"))
     assert manifest["layout_qc"]["status"] == "warning"
     assert manifest["layout_qc"]["warnings"]
+
+
+@pytest.mark.parametrize("problem", ["missing", "duplicate", "no_across", "mixed_run", "blank_level", "disjoint", "wrong_id"])
+def test_rdm_rejects_ambiguous_participant_means(tmp_path: Path, problem: str) -> None:
+    rdm = _two_condition_rdm()
+    rows = _rows_for_two_condition()[:-1]
+    columns = ["participant_id", "roi_label", "crossnobis", "analysis_variant", "phase_id", "contrast_id"]
+    if problem == "missing":
+        rows.pop()
+    elif problem == "duplicate":
+        rows.append({**rows[0], "participant_id": "001"})
+    elif problem == "no_across":
+        del rdm["aggregate_within_participant"]["across"]
+    elif problem == "mixed_run":
+        columns.append("run_id")
+        for row in rows:
+            row["run_id"] = "01" if row["roi_label"] == "RoiA" else "02"
+    elif problem == "blank_level":
+        rows[0]["roi_label"] = ""
+    elif problem == "disjoint":
+        rows = [rows[0], rows[3]]
+    elif problem == "wrong_id":
+        columns.append("rdm_id")
+        for row in rows:
+            row["rdm_id"] = "other"
+    path = _write_table(tmp_path, rows, columns=columns)
+    for execute in (False, True):
+        result = plan_or_execute_mvpa_rdm_export(
+            _config(rdms=[rdm]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+        )
+        assert not result["valid"] and result["errors"] and not result["executed"]
+        assert not (path.parent / "rdms").exists()
+
+
+def test_rdm_balanced_repeated_runs_keep_pair_membership(tmp_path: Path) -> None:
+    rows = _rows_for_two_condition()[:-1]
+    for row in rows:
+        row["run_id"] = "01" if row["roi_label"] == "RoiA" else "02"
+        row["roi_label"] = "RoiA"
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "roi_label", "run_id", "crossnobis", "analysis_variant", "phase_id", "contrast_id",
+    ])
+    rdm = _two_condition_rdm(aggregate_within_participant={"enabled": True, "across": "run_id"})
+    result = plan_or_execute_mvpa_rdm_export(
+        _config(rdms=[rdm]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert result["valid"], result["errors"]
+    participants = result["rdms"][0]["subject_pair_rows"]
+    assert [row["crossnobis"] for row in participants] == [2, 6]
+    assert all(json.loads(row["pooled_levels"]) == ["01", "02"] for row in participants)
+    summary = result["rdms"][0]["long_rows"][0]
+    assert summary["n"] == 2 and summary["group_mean_crossnobis"] == 4
+    assert summary["pooled_across"] == "run_id"
+    assert summary["within_participant_aggregation"] == "mean"
+
+
+def test_rejects_ignored_entity_assertions() -> None:
+    rdm = _two_condition_rdm(ses="01")
+    config = _config(rdms=[rdm], entities={"session_id": "ses-01"})
+    assert not validate_mvpa_rdm_export_document(config)
+    payload = config["mvpa_rdm_export"]
+    rdm["input_table"] = dict(payload["input"])
+    for target in (rdm["aggregate_within_participant"], rdm["group_summary"], rdm["input_table"],
+                   payload["input"], payload["outputs"]):
+        target["entities"] = {"session_id": "ses-02"}
+        assert "top-level" in str(validate_mvpa_rdm_export_document(config))
+        del target["entities"]
+
+
+@pytest.mark.parametrize("axis", ["session", "task", "dir", "subject", "distance", "wave"])
+def test_rdm_pool_axis_roles(tmp_path: Path, axis: str) -> None:
+    rows = _rows_for_two_condition()[:-1]
+    for row in rows:
+        row[axis] = "01" if row.pop("roi_label") == "RoiA" else "02"
+    _write_table(tmp_path, rows, columns=[*rows[0], "contrast_id"])
+    rdm = _two_condition_rdm(filters={}, aggregate_within_participant={"enabled": True, "across": axis})
+    result = _plan(tmp_path, rdm)
+    assert result["valid"] == (axis == "wave"), result["errors"]
+    if axis == "session":
+        assert "session_id" in str(result["errors"])
+
+
+@pytest.mark.parametrize("problem", ["aliases", "enabled", "null_filter", "metric"])
+def test_rdm_rejects_ambiguous_selection(tmp_path: Path, problem: str) -> None:
+    rows = _rows_for_two_condition()[:-1]
+    rdm = _two_condition_rdm()
+    for row in rows:
+        row["metric"] = "euclidean" if problem == "metric" else "crossnobis"
+    if problem == "aliases":
+        for row in rows:
+            row["run_id"] = "01" if row["roi_label"] == "RoiA" else "run-01"
+            row["roi_label"] = "RoiA"
+        rdm["aggregate_within_participant"]["across"] = "run_id"
+    if problem == "enabled":
+        rdm["aggregate_within_participant"]["enabled"] = "false"
+    if problem == "null_filter":
+        rdm["filters"]["analysis_variant"] = ["main", None]
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "roi_label", "run_id", "metric", "crossnobis", "analysis_variant", "phase_id", "contrast_id",
+    ])
+    result = plan_or_execute_mvpa_rdm_export(
+        _config(rdms=[rdm]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and result["errors"]
+
+
+def test_rdm_rejects_previously_pooled_rows(tmp_path: Path) -> None:
+    rows = [{**row, "within_participant_aggregation": "mean"} for row in _rows_for_two_condition()[:4]]
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id",
+        "crossnobis", "within_participant_aggregation",
+    ])
+    result = plan_or_execute_mvpa_rdm_export(
+        _config(), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert not result["valid"] and any("pool" in error for error in result["errors"])
+
+
+@pytest.mark.parametrize("left,right,valid", [("face", "place", False), ("pair", "item", True), ("", "", True)])
+def test_rdm_matches_supplied_endpoint_evidence(tmp_path: Path, left: str, right: str, valid: bool) -> None:
+    rows = [{**row, "condition_id_a": left, "condition_id_b": right} for row in _rows_for_two_condition()]
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id",
+        "crossnobis", "condition_id_a", "condition_id_b",
+    ])
+    result = plan_or_execute_mvpa_rdm_export(
+        _config(), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert result["valid"] is valid, result["errors"]
+
+
+def test_rdm_records_actual_student_level_and_method(tmp_path: Path) -> None:
+    _write_table(tmp_path, _rows_for_two_condition())
+    config = _config(rdms=[_two_condition_rdm(group_summary={"ci_level": 0.90})])
+    result = plan_or_execute_mvpa_rdm_export(config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path})
+    assert result["valid"], result["errors"]
+    row = result["rdms"][0]["long_rows"][0]
+    assert row["ci_high"] == pytest.approx(4 + 2 * 6.313751515)
+    assert row["ci_level"] == 0.9
+    assert row["ci_method"] == "student_t_two_sided"
+
+
+@pytest.mark.parametrize("settings", [{"ci_level": 95}, {"ci_method": "normal"}, "median"])
+def test_rdm_rejects_invalid_intervals(settings: object) -> None:
+    assert validate_mvpa_rdm_export_document(_config(rdms=[_two_condition_rdm(group_summary=settings)]))
+
+
+def test_rdm_rejects_colliding_outputs(tmp_path: Path) -> None:
+    _write_table(tmp_path, _rows_for_two_condition())
+    config = _config(rdms=[_two_condition_rdm(), _two_condition_rdm(rdm_id="another")])
+    result = plan_or_execute_mvpa_rdm_export(config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path})
+    assert not result["valid"] and result["errors"]
+
+
+def test_rdm_rejects_underflowed_participant_mean(tmp_path: Path) -> None:
+    rows = _rows_for_two_condition()
+    for row in rows:
+        row["crossnobis"] = 5e-324 if row["roi_label"] == "RoiA" else 0.0
+    _write_table(tmp_path, rows)
+    result = plan_or_execute_mvpa_rdm_export(_config(), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path})
+    assert not result["valid"] and "rescale" in str(result["errors"]).lower()
+
+
+@pytest.mark.parametrize("options", [
+    {"statistics": {}}, {"group_summary": {"fdr_by": ["N"]}}, {"output_basename": r"nested\plot"}, {"output_formats": ["svg", ".SVG"]},
+])
+def test_rdm_rejects_ignored_settings_or_bad_stems(options: dict) -> None:
+    assert validate_mvpa_rdm_export_document(_config(rdms=[_two_condition_rdm(**options)]))
+
+
+@pytest.mark.parametrize("pairs,key,expected", [
+    ([(1e16, 1.), (-1e16, -0.25), (0., 1.)], "group_mean_crossnobis", 7 / 24),
+    ([(1e16, 1.), (1e16, 3.)], "sd", 0.5 ** 0.5),
+])
+def test_pooled_precision_reaches_rdm_summary(tmp_path: Path, pairs: list, key: str, expected: float) -> None:
+    rows = [
+        {"participant_id": f"sub-{index}", "roi_label": roi, "crossnobis": value}
+        for index, pair in enumerate(pairs) for roi, value in zip(("RoiA", "RoiB"), pair)
+    ]
+    _write_table(tmp_path, rows)
+    result = plan_or_execute_mvpa_rdm_export(
+        _config(), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+    assert result["valid"], result["errors"]
+    export = result["rdms"][0]
+    assert export["summary_rows"][0][key] == expected
+    assert all(isinstance(row["crossnobis"], float) for row in export["subject_pair_rows"])
+    assert export["subject_pair_rows"][0]["pooled_mean_ratio"] == "10000000000000001/2"
+    json.dumps(result, allow_nan=False)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"conditions": [{"id": "item", "label": "pair"}, {"id": "pair"}]},
+    {"conditions": [{"id": "item", "label": "condition_id"}, {"id": "pair"}]},
+    {"conditions": [{"id": "item", "label": " Item"}, {"id": "pair"}]},
+    {"conditions": [{"id": "item", "label": 1}, {"id": "pair"}]},
+    {"conditions": [{"id": "item "}, {"id": "pair"}]},
+    {"conditions": [{"id": "other", "condition_id": "item"}, {"id": "pair"}]},
+    {"conditions": [{"id": "item"}, {"id": "pair"}, None]},
+    {"pair_mappings": [{"contrast_id": "x", "condition_a": "item ", "condition_b": "pair"}]},
+    {"pair_mappings": [{"contrast_id": 1, "condition_a": "item", "condition_b": "pair"}]},
+    {"pair_mappings": [{"contrast_id": "x", "source_contrast_id": "y", "condition_a": "item", "condition_b": "pair"}]},
+    {"pairs": []}, {"id": "other"}, {"strict_all_pairs": "false"}, {"symmetric": 1},
+    {"diagonal_value": 1}, {"diagonal_value": False}, {"diagonal_value": "1e-500"}, {"diagonal_value": float("nan")},
+])
+def test_rdm_rejects_ambiguous_matrix_configuration(overrides: dict) -> None:
+    assert validate_mvpa_rdm_export_document(_config(rdms=[_two_condition_rdm(**overrides)]))
+
+
+def _plan(tmp_path: Path, rdm: dict) -> dict:
+    return plan_or_execute_mvpa_rdm_export(
+        _config(rdms=[rdm]), workspace_root=tmp_path, root_refs={"artifact_root": tmp_path},
+    )
+
+
+@pytest.mark.parametrize("column", [
+    "feature_count", "cv_unit_count", "observation_count", "participant_id", "direction",
+    "run_id", "model", "condition_pair_id", "engine_name", "retained_feature_count",
+    "n_voxels_used", "pooled_row_count", "pattern_source_name", "roi_source_name", "feature_space_id",
+    "roi_definition_id", "feature_count_mean", "mean_cv_unit_count", "source_contrast_id", None, "", " crossnobis",
+    "mean_valid_cv_units", "mean_roi_count_per_participant", "dropped_noise_feature_count",
+    "dropped_nonfinite_feature_count", "dropped_noise_count", "nonfinite_feature_count", "dropped_feature_fraction",
+])
+def test_rdm_requires_a_distance_column(column: object) -> None:
+    errors = validate_mvpa_rdm_export_document(_config(rdms=[_two_condition_rdm(value_column=column)]))
+    assert "value_column" in str(errors)
+
+
+@pytest.mark.parametrize("change", [{"value": "distance_value"}, {"value": ""}, {"across": "feature_count"}])
+def test_rdm_aggregation_respects_distance_and_support_roles(change: dict) -> None:
+    rdm = _two_condition_rdm()
+    rdm["aggregate_within_participant"].update(change)
+    assert validate_mvpa_rdm_export_document(_config(rdms=[rdm]))
+
+
+@pytest.mark.parametrize("field", ["n_voxels_used", "retained_feature_count"])
+def test_manual_width_aliases_belong_in_context(tmp_path: Path, field: str) -> None:
+    rows = [dict(row, engine_name="manual_diagonal_crossnobis_v1", **{field: 1})
+            for row in _rows_for_two_condition()[:4]]
+    _write_table(tmp_path, rows, columns=[*rows[0], "analysis_variant", "phase_id", "contrast_id"])
+    result = _plan(tmp_path, _two_condition_rdm())
+    assert not result["valid"] and field in str(result["errors"]) and "context" in str(result["errors"])
+
+
+def test_partial_triangular_rdm_preserves_mapping_and_blanks(tmp_path: Path) -> None:
+    _write_table(tmp_path, _rows_for_two_condition())
+    rdm = _two_condition_rdm(
+        conditions=[{"id": "pair"}, {"id": "item"}, {"id": "other"}], symmetric=False, strict_all_pairs=False,
+    )
+    result = _plan(tmp_path, rdm)
+    assert result["valid"], result["errors"]
+    export = result["rdms"][0]
+    assert export["matrix_rows"] == [
+        {"condition_id": "pair", "pair": 0, "item": "", "other": ""},
+        {"condition_id": "item", "pair": 4, "item": 0, "other": ""},
+        {"condition_id": "other", "pair": "", "item": "", "other": 0},
+    ]
+    assert len(export["long_rows"]) == 1
+    assert export["manifest"]["participant_support"] == "common"
+
+
+@pytest.mark.parametrize("column", [
+    "analysis_variant", "family_id", "phase_id", "roi_label", "roi_source_name", "pattern_source_name",
+    "direction", "model", "engine_name", "normalization_method", "session_id", "task_id", "run_id",
+])
+def test_rdm_checks_context_between_pairs(tmp_path: Path, column: str) -> None:
+    ids = ["a", "b", "c"]
+    rows = _rows_for_all_pairs(ids)
+    for row in rows:
+        row[column] = "first" if row["contrast_id"] == "a_minus_b" else "other"
+    _write_table(tmp_path, rows, columns=["participant_id", "crossnobis", "contrast_id", column])
+    rdm = _n_condition_rdm(ids)
+    rdm.update(filters={}, output_basename="matrix")
+    result = _plan(tmp_path, rdm)
+    assert not result["valid"] and column in str(result["errors"])
+
+
+@pytest.mark.parametrize("second", ["run", "session", ""])
+def test_rdm_one_cv_unit_across_pairs(tmp_path: Path, second: str) -> None:
+    ids = ["a", "b", "c"]
+    rows = _rows_for_all_pairs(ids)
+    for row in rows:
+        row["cv_unit"] = "run" if row["contrast_id"] == "a_minus_b" else second
+    _write_table(tmp_path, rows, columns=[*rows[0], "analysis_variant"])
+    result = _plan(tmp_path, _n_condition_rdm(ids))
+    if second != "run":
+        assert not result["valid"] and "cv_unit" in str(result["errors"])
+        return
+    assert result["valid"], result["errors"]
+    for key in ("subject_pair_rows", "long_rows"):
+        assert {row["cv_unit"] for row in result["rdms"][0][key]} == {"run"}
+
+
+@pytest.mark.parametrize("column", ["roi_label", "roi_source_name"])
+def test_rdm_checks_complete_roi_pool_between_pairs(tmp_path: Path, column: str) -> None:
+    ids = ["a", "b", "c"]
+    rows = [{**row, "roi_label": roi, "roi_source_name": roi} for row in _rows_for_all_pairs(ids) for roi in ("X", "Y")]
+    for row in rows:
+        if row["contrast_id"] == "a_minus_b" and row["roi_label"] == "X":
+            row[column] = "Z"
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "contrast_id", "crossnobis", "roi_label", "roi_source_name",
+    ])
+    rdm = _n_condition_rdm(ids)
+    rdm["aggregate_within_participant"] = {"enabled": True, "across": "roi_label"}
+    result = _plan(tmp_path, rdm)
+    assert not result["valid"] and result["errors"]
+
+
+@pytest.mark.parametrize("change_roster", [False, True])
+def test_rdm_reports_actual_rosters_even_with_equal_counts(tmp_path: Path, change_roster: bool) -> None:
+    ids = ["a", "b", "c"]
+    rows = _rows_for_all_pairs(ids)
+    rows[0].update(participant_id="003" if change_roster else "001", crossnobis=-8)
+    for row in rows:
+        units = 2 if row["contrast_id"] == "a_minus_b" else 3
+        row.update(feature_count=4 if row["participant_id"] == "sub-002" else 5,
+                   cv_unit_count=units, observation_count=2 * units)
+    _write_table(tmp_path, rows)
+    result = _plan(tmp_path, _n_condition_rdm(ids))
+    assert result["valid"], result["errors"]
+    export = result["rdms"][0]
+    assert export["manifest"]["participant_support"] == ("pair_specific" if change_roster else "common")
+    assert any("participant" in msg.lower() for msg in result["warnings"]) == change_roster
+    assert [row["n"] for row in export["long_rows"]] == [2, 2, 2]
+    assert export["matrix_rows"][0]["B"] == (-8 + 4.5) / 2
+    assert len(export["subject_pair_rows"]) == 6
+
+
+@pytest.mark.parametrize("change", [
+    {"cv_labels": ["1", "1", "3"]}, {"cv_labels": ["1", "2"]}, {"cv_labels": "123"},
+    {"excluded_cv_labels": ["run-1"]}, {"excluded_cv_labels": ["4", "4"]}, {"excluded_cv_labels": "4"},
+    {"invalid_runs": ["3"]}, {"excluded_runs": ["run-3"]}, {"invalid_runs": ["4", "run-4"]},
+    {"valid_runs": ["1", "2", "4"]}, {"sigma_pooling_source_runs": ["1", "2", "4"]},
+    {"sigma_pooling_source_runs": ["1", "2", "2"]}, {"pattern_ids": ["a"] * 6},
+    {"pattern_ids": list("abcde")}, {"excluded_pattern_ids": ["a"]},
+    {"observation_counts": {"pair": 3, "item": 4}}, {"observation_counts": {"pair": 2, "item": 4}},
+    {"observation_counts": {"other": 3, "item": 3}}, {"observation_counts": [3, 3]},
+    {"retained_feature_count": 8}, {"original_feature_count": 9}, {"dropped_feature_count": 1},
+    {},
+])
+def test_rdm_checks_prepared_pair_evidence(tmp_path: Path, change: dict) -> None:
+    context = {
+        "cv_labels": ["1", "2", "3"], "valid_runs": ["3", "2", "1"],
+        "sigma_pooling_source_runs": ["run-1", "run-2", "run-3"],
+        "excluded_cv_labels": ["4"], "excluded_runs": [], "invalid_runs": [],
+        "pattern_ids": list("abcdef"), "excluded_pattern_ids": ["g"], "observation_counts": {"pair": 3, "item": 3},
+        "retained_feature_count": 10, "original_feature_count": 12, "dropped_feature_count": 2,
+    }
+    rows = _rows_for_two_condition()[:4]
+    for row in rows:
+        row.update(engine_name="manual_diagonal_crossnobis_v1", context=json.dumps(context),
+                   condition_id_a="item", condition_id_b="pair")
+    rows[0]["context"] = json.dumps({**context, **change})
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id", "crossnobis", "context",
+        "engine_name", "condition_id_a", "condition_id_b", "feature_count", "cv_unit_count", "observation_count",
+    ])
+    result = _plan(tmp_path, _two_condition_rdm())
+    assert result["valid"] is (not change), result["errors"]
+
+
+@pytest.mark.parametrize("unit,context,valid", [
+    ("run", {"cv_labels": ["1", "run-1", "3"]}, False),
+    ("session", {"cv_unit": "run"}, False),
+    ("subject", {"cv_labels": ["1", "2", "3"], "excluded_cv_labels": ["sub-2"]}, False),
+    ("run", {"cv_unit": "run", "cv_labels": ["1", "run-01", "3"]}, True),
+    ("custom", {"cv_labels": ["1", "run-1", "3"]}, True),
+])
+def test_typed_cv_in_rdm_distance_tables(tmp_path: Path, unit, context, valid) -> None:
+    rows = _rows_for_two_condition()[:4]
+    for row in rows:
+        row.update(cv_unit=unit, context=json.dumps(context), engine_name="native_reference")
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id", "crossnobis",
+        "engine_name", "cv_unit_count", "cv_unit", "context",
+    ])
+    result = _plan(tmp_path, _two_condition_rdm())
+    assert result["valid"] is valid, result["errors"]
+
+
+@pytest.mark.parametrize("column", ["cv_labels", "valid_runs", "invalid_runs", "excluded_cv_labels",
+                                    "sigma_pooling_source_runs", "run_pair_details", "observation_counts",
+                                    "n_valid_runs"])
+def test_rdm_requires_context_for_flat_support(tmp_path: Path, column: str) -> None:
+    rows = _rows_for_two_condition()[:4]
+    rows[0].update(cv_unit="session", **{column: "2" if column == "n_valid_runs" else '["1","ses-1"]'})
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id", "crossnobis",
+        "cv_unit", column,
+    ])
+    result = _plan(tmp_path, _two_condition_rdm())
+    assert not result["valid"] and column in str(result["errors"]) and "context" in str(result["errors"])
+
+
+@pytest.mark.parametrize("change", [
+    {}, {"run_id_j": "03"}, {"n_voxels_used": 9}, {"distance": 0.5}, {"dot_product": 1, "distance": 0.1},
+])
+def test_rdm_checks_manual_run_pair_details(tmp_path: Path, change: dict) -> None:
+    pairs = [
+        dict(run_id_i=left, run_id_j=right, n_voxels_used=10, dot_product=-1, distance=-0.1)
+        for left, right in (("ses-03", "04"), ("04", "05"), ("05", "03"))
+    ]
+    pairs[0].update(change)
+    context = {"cv_unit": "session", "n_valid_runs": 3, "run_pair_details": pairs}
+    rows = _rows_for_two_condition()[:4]
+    for row in rows:
+        row.update(engine_name="manual_diagonal_crossnobis_v1", context=json.dumps(context), crossnobis=-0.1)
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id", "crossnobis",
+        "engine_name", "context", "feature_count", "cv_unit_count",
+    ])
+    result = _plan(tmp_path, _two_condition_rdm())
+    assert result["valid"] is (not change), result["errors"]
+
+
+def test_rdm_requires_flat_endpoints_with_condition_counts(tmp_path: Path) -> None:
+    rows = _rows_for_two_condition()[:4]
+    for row in rows:
+        row["context"] = json.dumps({"observation_counts": {"left": 3, "right": 3}})
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id", "crossnobis", "context",
+    ])
+    result = _plan(tmp_path, _two_condition_rdm())
+    assert not result["valid"] and "condition_id_a" in str(result["errors"])
+
+
+@pytest.mark.parametrize("fields", [
+    {"context": json.dumps({"estimator": "manual_diagonal_crossnobis_v1"})},
+    {"engine_name": "manual_diagonal_crossnobis_v1", "context": json.dumps({"estimator": "other"})},
+    {"engine_name": "manual_diagonal_crossnobis_v1", "normalization_method": "identity"},
+    {"engine_name": "manual_diagonal_crossnobis_v1", "feature_count": 1},
+    {"engine_name": "manual_diagonal_crossnobis_v1",
+     "context": json.dumps({"original_feature_count": 4, "dropped_feature_count": 3})},
+])
+def test_rdm_rejects_inconsistent_manual_evidence(tmp_path: Path, fields: dict) -> None:
+    rows = [{**row, **fields} for row in _rows_for_two_condition()[:4]]
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id", "crossnobis", *fields,
+    ])
+    result = _plan(tmp_path, _two_condition_rdm())
+    assert not result["valid"] and result["errors"]
+
+
+@pytest.mark.parametrize("varies", [False, True])
+def test_rdm_keeps_custom_group_constant_across_pairs(tmp_path: Path, varies: bool) -> None:
+    ids = ["a", "b", "c"]
+    rows = _rows_for_all_pairs(ids)
+    for row in rows:
+        row["variant_group"] = "alt" if varies and row["contrast_id"] == "a_minus_b" else "main"
+    _write_table(tmp_path, rows, columns=[
+        "participant_id", "analysis_variant", "roi_label", "contrast_id", "crossnobis", "variant_group",
+    ])
+    rdm = _n_condition_rdm(ids)
+    rdm["aggregate_within_participant"] = {
+        "enabled": True, "across": "roi_label", "group_by": ["participant_id", "contrast_id", "variant_group"],
+    }
+    result = _plan(tmp_path, rdm)
+    assert result["valid"] is (not varies), result["errors"]
+
+
+@pytest.mark.parametrize("use_default", [True, False])
+def test_rdm_reads_selected_tables_only_and_reports_default_columns(tmp_path: Path, monkeypatch, use_default: bool) -> None:
+    from research_platform.analysis.mvpa import rdm_export
+
+    default = _write_table(tmp_path, _rows_for_two_condition())
+    selected = _write_table(tmp_path, _rows_for_two_condition(), filename="extra.tsv", columns=[
+        "participant_id", "analysis_variant", "phase_id", "roi_label", "contrast_id", "crossnobis", "extra",
+    ])
+    if not use_default:
+        default.write_text("x\tx\n")
+    reads = []
+    reader = rdm_export.read_table
+
+    def read(path, errors):
+        reads.append(path)
+        return reader(path, errors)
+
+    monkeypatch.setattr(rdm_export, "read_table", read)
+    config = _config(rdms=[
+        _two_condition_rdm(enabled=use_default),
+        _two_condition_rdm(enabled=use_default, rdm_id="again", output_basename="another"),
+        _two_condition_rdm(rdm_id="extra", input={"relative_path": str(selected.relative_to(tmp_path))},
+                           output_basename="extra"),
+    ])
+    result = plan_or_execute_mvpa_rdm_export(config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path})
+    assert result["valid"], result["errors"]
+    assert reads == ([default, selected] if use_default else [selected])
+    assert result["input_table"]["columns"] == (default.read_text().splitlines()[0].split("\t") if use_default else [])
+    assert result["input_table"]["row_count"] == (5 if use_default else 0)
+    assert result["rdms"][-1]["input_table"]["columns"][-1] == "extra"

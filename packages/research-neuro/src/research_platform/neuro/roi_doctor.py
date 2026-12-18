@@ -1,6 +1,6 @@
 """Preflight checks for reusable ROI build and extraction workflows.
 
-Doctor helpers validate configuration and inspect resolvable paths only. They
+Doctor helpers validate configuration and check local extraction inputs. They
 do not execute FLAME1, create ROI masks, run featquery, or write outputs.
 """
 
@@ -12,6 +12,7 @@ from string import Formatter
 from typing import Any
 import shutil
 
+from research_platform.neuro import _roi_native_psc
 from research_platform.neuro.roi import (
     ExtractionSet,
     RoiSet,
@@ -22,6 +23,7 @@ from research_platform.neuro.roi import (
 )
 from research_platform.neuro.roi_execution import (
     RoiExecutionContext,
+    _roi_set_common_fields,
     plan_roi_extraction,
 )
 from research_platform.utils.text import optional_text as _optional_text
@@ -31,6 +33,7 @@ CommandFinder = Callable[[str], str | None]
 
 
 _CHECK_ACTIONS = {
+    "native_psc_support": "Check mask coverage, finite estimates and positive signal baselines for this ROI.",
     "configuration_valid": "Fix the reported configuration issue, then rerun validate and doctor.",
     "roi_family_supported": "Choose a locally supported ROI family or backend before execution.",
     "configured_root_available": "Configure or create the required named root before execution.",
@@ -40,7 +43,8 @@ _CHECK_ACTIONS = {
     "image_readable": "Replace or correct the input with a readable NIfTI image.",
     "image_geometry_compatible": "Use inputs with compatible image geometry before execution.",
     "output_collision": (
-        "Choose an unused output location, or deliberately set runtime.existing_output to replace."
+        "Choose distinct, unlinked outputs separate from inputs. Use runtime.existing_output: replace "
+        "only for reviewed existing outputs."
     ),
 }
 
@@ -115,7 +119,7 @@ def doctor_roi_set(
             )
             preflight_payload = preflight.to_dict()
             preflight_ready = bool(preflight_payload.get("ready_for_execution", False))
-            checks.extend(_preflight_check_rows(preflight_payload, skip_configuration=True))
+            checks.extend(_preflight_check_rows(preflight_payload))
         except (ValueError, RuntimeError, FileNotFoundError, ImportError) as exc:
             checks.append(
                 _actionable_check(
@@ -221,6 +225,7 @@ def doctor_extraction_set(
         except ValueError as exc:
             compatibility_errors.append(str(exc))
 
+    inventory_complete = False
     if extraction_set is not None and not schema_errors and not compatibility_errors:
         try:
             plan = plan_roi_extraction(
@@ -230,22 +235,27 @@ def doctor_extraction_set(
                 validate_personal_paths=False,
             )
             expected_actions = len(plan.actions)
-            target_fields = {target.name: target.fields for target in extraction_set.targets}
-            common_fields = _extraction_set_common_fields(extraction_set)
             for action in plan.actions:
                 _check_extraction_action_inputs(action, checked_inputs=checked_inputs, missing_inputs=missing_inputs)
                 if action.backend == "fsl_featquery":
-                    check = _featquery_command_check(
-                        action,
-                        target_fields=target_fields.get(action.target_name, {}),
-                        common_fields=common_fields,
-                    )
+                    check = _featquery_command_check(action)
                     command_checks.append(check)
                     compatibility_errors.extend(check["errors"])
                     compatibility_warnings.extend(check["warnings"])
+            inventory_complete = True
         except (ValueError, RuntimeError, FileNotFoundError, ImportError) as exc:
             compatibility_errors.append(str(exc))
+            if isinstance(exc, _roi_native_psc.MissingInput):
+                _record_input_check(
+                    exc.role, exc.path, checked_inputs=checked_inputs, missing_inputs=missing_inputs,
+                    target_name=exc.target, roi_label=exc.label,
+                )
 
+    native = extraction_set and any(
+        (target.backend or extraction_set.backend) == "native_psc" for target in extraction_set.targets
+    )
+    if native and not inventory_complete:
+        compatibility_warnings.append("Input inventory incomplete. Correct the planning error and rerun doctor.")
     if missing_inputs:
         compatibility_warnings.append(f"{len(missing_inputs)} required extraction input path(s) are missing.")
 
@@ -263,7 +273,7 @@ def doctor_extraction_set(
             )
             preflight_payload = preflight.to_dict()
             preflight_ready = bool(preflight_payload.get("ready_for_execution", False))
-            checks.extend(_preflight_check_rows(preflight_payload, skip_configuration=True))
+            checks.extend(_preflight_check_rows(preflight_payload, include_planning_errors=True))
         except (ValueError, RuntimeError, FileNotFoundError, ImportError) as exc:
             checks.append(
                 _actionable_check(
@@ -295,6 +305,7 @@ def doctor_extraction_set(
         "expected_actions": expected_actions,
         "checked_inputs": checked_inputs,
         "missing_inputs": missing_inputs,
+        **({"input_inventory_complete": inventory_complete} if native else {}),
         "command_checks": command_checks,
         "checks": checks,
         "warnings": warnings,
@@ -345,7 +356,7 @@ def _schema_check(label: str, errors: Sequence[str]) -> dict[str, Any]:
 def _preflight_check_rows(
     payload: Mapping[str, Any],
     *,
-    skip_configuration: bool,
+    include_planning_errors: bool = False,
 ) -> list[dict[str, Any]]:
     raw_checks = payload.get("checks", ())
     if not isinstance(raw_checks, Sequence) or isinstance(raw_checks, (str, bytes)):
@@ -355,7 +366,7 @@ def _preflight_check_rows(
         if not isinstance(raw, Mapping):
             continue
         check_id = str(raw.get("check_id", raw.get("id", "preflight")))
-        if skip_configuration and check_id == "configuration_valid":
+        if check_id == "configuration_valid" and not (include_planning_errors and raw.get("category") == "planning"):
             continue
         rows.append(_actionable_check({**dict(raw), "check_id": check_id}))
     return rows
@@ -540,6 +551,13 @@ def _check_extraction_action_inputs(
     missing_inputs: list[dict[str, Any]],
 ) -> None:
     metadata = action.metadata if isinstance(action.metadata, Mapping) else {}
+    if action.backend == "native_psc":
+        for role, path in _roi_native_psc.input_paths(action).items():
+            _record_input_check(
+                role, path, checked_inputs=checked_inputs, missing_inputs=missing_inputs,
+                target_name=action.target_name, roi_label=action.roi_label,
+            )
+        return
     if action.backend == "fsl_featquery":
         feat_dir = _optional_path(metadata.get("feat_dir"))
         if feat_dir is not None:
@@ -593,19 +611,14 @@ def _check_extraction_action_inputs(
     )
 
 
-def _featquery_command_check(
-    action: Any,
-    *,
-    target_fields: Mapping[str, Any],
-    common_fields: Mapping[str, Any],
-) -> dict[str, Any]:
+def _featquery_command_check(action: Any) -> dict[str, Any]:
     metadata = action.metadata if isinstance(action.metadata, Mapping) else {}
     command = tuple(str(part) for part in metadata.get("command", ()))
     roi_mask = str(action.mask_path)
     roi_positions = [index for index, part in enumerate(command) if part == roi_mask]
     extra_one = any(index > 0 and command[index - 1] == "1" for index in roi_positions)
     includes_percent_flag = "-p" in command
-    explicit_percent_flag = _include_percent_signal_change_configured(common_fields, target_fields)
+    explicit_percent_flag = metadata.get("percent_signal_change_explicitly_configured") is True
     metrics = tuple(str(metric) for metric in action.metrics)
     requests_percent_signal_change = explicit_percent_flag or "percent_signal_change" in metrics
     warnings: list[str] = []
@@ -731,39 +744,6 @@ def _roi_set_uses_backend(roi_set: RoiSet, backend: str) -> bool:
     return any((roi.backend or roi_set.backend) == backend for roi in roi_set.rois)
 
 
-def _include_percent_signal_change_configured(*payloads: Mapping[str, Any]) -> bool:
-    for payload in payloads:
-        if _truthy(payload.get("include_percent_signal_change")):
-            return True
-        for key in ("featquery", "fsl", "backend_settings", "fsl_featquery"):
-            block = payload.get(key)
-            if isinstance(block, Mapping) and _truthy(block.get("include_percent_signal_change")):
-                return True
-    return False
-
-
-def _roi_set_common_fields(roi_set: RoiSet) -> dict[str, Any]:
-    return {
-        **dict(roi_set.fields),
-        "name": roi_set.name,
-        "roi_set": roi_set.name,
-        "desc": roi_set.desc,
-        "backend": roi_set.backend,
-        **dict(roi_set.provenance if isinstance(roi_set.provenance, Mapping) else {}),
-    }
-
-
-def _extraction_set_common_fields(extraction_set: ExtractionSet) -> dict[str, Any]:
-    return {
-        **dict(extraction_set.fields),
-        "name": extraction_set.name,
-        "extraction_set": extraction_set.name,
-        "roi_set": extraction_set.roi_set,
-        "backend": extraction_set.backend,
-        **dict(extraction_set.provenance if isinstance(extraction_set.provenance, Mapping) else {}),
-    }
-
-
 def _payload_name(document: Mapping[str, Any], key: str) -> str:
     payload = document.get(key, document)
     if isinstance(payload, Mapping):
@@ -776,13 +756,6 @@ def _payload_name(document: Mapping[str, Any], key: str) -> str:
 def _optional_path(value: Any) -> Path | None:
     text = _optional_text(value)
     return Path(text) if text is not None else None
-
-
-def _truthy(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    text = _optional_text(value)
-    return text is not None and text.lower() in {"1", "true", "yes", "on"}
 
 
 def _render_template(template: str, values: Mapping[str, Any], *, label: str) -> str:

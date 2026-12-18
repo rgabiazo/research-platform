@@ -12,10 +12,14 @@ CORE_PACKAGE_ROOT = WORKSPACE_ROOT / "packages" / "research-core"
 sys.path.insert(0, str(PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(CORE_PACKAGE_ROOT / "src"))
 
+from research_platform.neuro.fsl.timing import Timing
 from research_platform.neuro.fsl.feat.adapter import FeatAnalysisAdapter
 
 
 class FeatAnalysisAdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch("shutil.which", return_value=None))
+
     def test_scaffold_project_defaults_make_slurm_container_ready_without_tool_profile_modules(self) -> None:
         defaults = FeatAnalysisAdapter().scaffold_project_defaults(
             project_name="project-demo",
@@ -52,6 +56,40 @@ class FeatAnalysisAdapterTests(unittest.TestCase):
         self.assertEqual(defaults["stage"]["validation"]["empty_ev_policy"], "as_zero")
         self.assertEqual(defaults["template"], "generic")
 
+    def test_generic_scaffold_uses_requested_auxiliary_roots(self):
+        for template in ("generic", "auto"):
+            for options in (
+                {"events_root": "/example/evs"}, {"confounds_root": "/example/motion"},
+                {"events_root": "/example/evs", "remote_events_root": "/site/events",
+                 "confounds_root": "/example/motion", "remote_confounds_root": "/site/motion"},
+            ):
+                result = FeatAnalysisAdapter().scaffold_project_defaults(
+                    project_name="study", study_root="/example", derivative_root="/example/derivative",
+                    task_id="study", template=template, **options,
+                )
+                for name, arg in (("evs", "events_root"), ("confounds", "confounds_root")):
+                    if arg not in options:
+                        continue
+                    with self.subTest(template=template, name=name, options=options):
+                        config = result["inputs"][name]
+                        declaration = result["external_input_roots"][config["root_ref"]]
+                        self.assertEqual(declaration["local_root"], options[arg])
+                        self.assertEqual(declaration["remote_root"], options.get("remote_" + arg, ""))
+                        self.assertTrue(all(p.startswith(("{input_root}/", "{ev_root}/")) for p in config["patterns"]))
+                        if name == "confounds":
+                            self.assertTrue(config["required"])
+                            self.assertTrue(all(p.endswith("_desc-confounds_timeseries.tsv") for p in config["patterns"]))
+
+    def test_separate_local_roots_do_not_inherit_other_remote_path(self):
+        for template in ("fmripost-aroma-first-level", "deepprep-t1w-first-level"):
+            result = FeatAnalysisAdapter().scaffold_project_defaults(
+                project_name="study", study_root="/example", derivative_root="/example/derivative",
+                task_id="study", template=template, events_root="/example/events",
+                remote_events_root="/site/events", confounds_root="/example/motion",
+            )
+            with self.subTest(template=template):
+                self.assertFalse(result["external_input_roots"]["feat_confounds"]["remote_root"])
+
     def test_fmripost_aroma_template_sets_external_roots_and_patterns(self) -> None:
         defaults = FeatAnalysisAdapter().scaffold_project_defaults(
             project_name="project-demo",
@@ -72,6 +110,7 @@ class FeatAnalysisAdapterTests(unittest.TestCase):
         self.assertEqual(defaults["inputs"]["confounds"]["root_ref"], "feat_confounds")
         self.assertEqual(defaults["inputs"]["evs"]["root_ref"], "evs")
         self.assertIn("desc-nonaggrDenoised_bold.nii.gz", "\n".join(defaults["inputs"]["bold"]["patterns"]))
+        self.assertNotIn("desc-preproc", "\n".join(defaults["inputs"]["bold"]["patterns"]))
         self.assertIn("desc-confounds_noGSR.txt", "\n".join(defaults["inputs"]["confounds"]["patterns"]))
         self.assertEqual(defaults["stage"]["settings"]["norm"], 1)
 
@@ -232,8 +271,9 @@ class FeatAnalysisAdapterTests(unittest.TestCase):
             plan_path = workspace_root / "artifacts" / "runs" / "feat-plan" / "outputs" / "fsl-feat-plan.json"
             command_script_path = workspace_root / "artifacts" / "runs" / "feat-plan" / "outputs" / "run-fsl-feat.sh"
 
+            timing = Timing(120, 2.0, "header", 2.0, "s")
             with (
-                mock.patch("research_platform.neuro.fsl.feat.runtime.infer_nvols_and_tr", return_value=(120, 2.0)),
+                mock.patch("research_platform.neuro.fsl.feat.runtime.resolve_timing", return_value=timing),
                 mock.patch("research_platform.neuro.fsl.feat.runtime.preflight_feat_model", return_value=(True, "feat_model ok")),
             ):
                 plan = FeatAnalysisAdapter().build_runtime_plan(

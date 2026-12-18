@@ -936,7 +936,9 @@ def _format_template(
 def _format_number(value: Any, spec: NumericFormatSpec, *, missing_value: str) -> str:
     if _is_missing(value):
         return spec.missing_value if spec.missing_value is not None else missing_value
-    number = _require_number(value)
+    number = _numeric_or_none(value) if spec.precision == 0 else _require_number(value)
+    if isinstance(number, int):
+        return str(int(number))
     rendered = f"{number:.{spec.precision}f}"
     if spec.trim_trailing_zeros and "." in rendered:
         rendered = rendered.rstrip("0").rstrip(".")
@@ -1013,10 +1015,9 @@ def _numeric_or_none(value: Any) -> int | float | None:
         if not math.isfinite(value):
             raise ValueError("Publication table values cannot contain non-finite floats.")
         return value
-    number = _require_number(value)
     if isinstance(value, str) and _looks_like_integer(value):
-        return int(number)
-    return number
+        return int(value)
+    return _require_number(value)
 
 
 def _maybe_number(value: Any) -> float | None:
@@ -1313,6 +1314,8 @@ def _json_safe_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _json_safe(value: Any) -> Any:
+    if value is None or type(value) in (str, int, bool) or (type(value) is float and math.isfinite(value)):
+        return value
     if is_dataclass(value):
         return _json_safe_dataclass(value)
     if isinstance(value, Path):

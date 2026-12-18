@@ -2196,6 +2196,10 @@ class FilePublicationTests(unittest.TestCase):
         )
         probes = []
         with ExitStack() as stack:
+            # Unrelated cyclic handles can finalize against the process-wide I/O mocks.
+            if gc.isenabled():
+                gc.disable()
+                stack.callback(gc.enable)
             for owner, name in targets:
                 probes.append(
                     stack.enter_context(
