@@ -94,8 +94,22 @@ as one unrestricted import graph:
   become alternate homes for package logic.
 - Pipelines orchestrate packages and external tools. Scientific and operational
   semantics remain in their owning packages.
-- Core may compose and orchestrate another package through generic wrappers, but
-  it should not absorb scientific or tool semantics owned by that package.
+- Every package may use its own modules and Utils. Core may also orchestrate
+  HPC, Analysis and Neuro. Analysis may use ML. Neuro may use BIDS and
+  Analysis ([ADR-0024](docs/decisions/ADR-0024-bids-below-neuro.md)). These
+  are the general sibling dependencies permitted in package source. Other
+  sibling imports require a specific reviewed contract.
+- Utils uses only its own modules and the standard library
+  ([ADR-0025](docs/decisions/ADR-0025-research-utils-leaf-package.md)).
+- Reusable modules cannot import CLI, entry-point or `__main__` modules.
+  CLI adapters may call reusable operations, and Core's installed entry point
+  may delegate to its CLI. Rendering a command for later execution does not
+  load its CLI module.
+- Core's initialization and lower contracts (`runtime_plan`, `manifests`,
+  `bids_batches`, `compute`, `version`, `container_runtime`, `config_values`)
+  must load independently of application operations and other packages except
+  Utils. `config`, `paths` and `run_lifecycle` have additional counted imports
+  for workspace discovery, adapter validation and durable attempt evidence.
 - Core's `config_values` provides environment substitution and parsing checks
   using only the standard library. Runtime plan decoding uses these checks
   independently of workspace discovery and application configuration.
@@ -110,17 +124,26 @@ as one unrestricted import graph:
   provider-neutral remote mechanics and safety contracts.
 - Generic Analysis contracts remain separate from image and pattern extraction
   owned by Neuro.
-- Utils depends on nothing; every package may depend on it.
 - Application or product assembly may compose packages without making every
   package depend on every other package.
 - Third-party library objects should not become the platform's public
   compatibility boundary unintentionally. Adapters should translate them into
   package-owned contracts.
 
-These rules describe the intended direction. They do not claim that every
-current import already follows an ideal dependency graph. Discrepancies are
-handled through focused source changes and reviewed decision records, not hidden
-in this overview.
+The [import boundary tests](ops/tests/test_import_boundaries.py) enforce this
+direction for absolute, relative and ordinary `importlib` and `builtins`
+dynamic imports, along with private sibling symbols, distribution dependency
+declarations and the built-in tool adapter references. Static analysis covers
+those import forms without evaluating arbitrary runtime code. The tests count
+permitted Neuro imports of Core's checked runtime preview, encoding and path
+key, and the configuration value resolver. Temporary counted dependencies
+document the reason and retirement condition for remaining container, runtime
+table, registry and lifecycle coupling. Both types of allowance name the
+importing file and imported symbol.
+Remove unused allowances when an edge disappears. Core's configured adapter
+loader is the single counted unresolved import call. Fresh source-only import
+tests check that lower contracts and selected application operations load from
+their owning source roots without loading CLI modules.
 
 ## Package boundaries
 
