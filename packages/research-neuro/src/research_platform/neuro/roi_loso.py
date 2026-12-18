@@ -440,6 +440,17 @@ def _generated_digests(job: Mapping[str, Any]) -> dict[str, str] | None:
     return None
 
 
+def _flame1_arguments(job: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "cope_inputs": [item["cope_path"] for item in job["training_inputs"]],
+        "varcope_inputs": [item["varcope_path"] for item in job["training_inputs"]],
+        "mask_path": job["group_mask_path"],
+        "work_dir": job["work_dir"],
+        "output_zstat_path": job["zstat_path"],
+        "environment": dict(job.get("backend_config", {})).get("environment", {}),
+    }
+
+
 def execute_loso_build_action(
     action: Any,
     roi: RoiDefinition,
@@ -485,22 +496,8 @@ def execute_loso_build_action(
                 provenance_job=recorded_job,
             )
         mask_digests = _generated_digests(job)
-        command_plan = flame.build_flame1_command_plan(
-            cope_inputs=[item["cope_path"] for item in job["training_inputs"]],
-            varcope_inputs=[item["varcope_path"] for item in job["training_inputs"]],
-            mask_path=job["group_mask_path"],
-            work_dir=job["work_dir"],
-            output_zstat_path=job["zstat_path"],
-            environment=dict(job.get("backend_config", {})).get("environment", {}),
-        )
-        recorded_command_plan = flame.build_flame1_command_plan(
-            cope_inputs=[item["cope_path"] for item in recorded_job["training_inputs"]],
-            varcope_inputs=[item["varcope_path"] for item in recorded_job["training_inputs"]],
-            mask_path=recorded_job["group_mask_path"],
-            work_dir=recorded_job["work_dir"],
-            output_zstat_path=recorded_job["zstat_path"],
-            environment=dict(recorded_job.get("backend_config", {})).get("environment", {}),
-        )
+        command_plan = flame.build_flame1_command_plan(**_flame1_arguments(job))
+        recorded_command_plan = flame.build_flame1_command_plan(**_flame1_arguments(recorded_job))
         flame.execute_flame1_command_plan(command_plan)
         _verify_group_inputs(job)
         if mask_digests != _generated_digests(job):

@@ -405,7 +405,10 @@ synthetic or mocked boundaries.
 
 The [LOSO example](../../docs/roi-workflows.md#example-loso-modela-style-roi-set)
 shows how to check fold membership, complete inputs and cache reuse.
-Its cleanup policy removes the runtime cache after successful publication.
+The example's cleanup policy removes the runtime cache after successful publication.
+Managed builds preserve the declared training order in the FLAME1 execution
+plan and the group-map sidecar. Execution uses staged output paths, and the
+sidecar records portable references to final paths.
 Distinct participant IDs and files alone cannot establish independence.
 
 The experimental `percent_signal_change` route requires local FSL for

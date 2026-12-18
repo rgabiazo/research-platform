@@ -1616,6 +1616,75 @@ class RoiLosoPhase4Tests(unittest.TestCase):
             self.assertFalse(any(root.rglob(".roi-runtime-*")))
 
     @unittest.skipIf(nib is None or np is None, "numpy and nibabel are required for LOSO NIfTI execution tests")
+    def test_managed_fit_records_the_ordered_command_plan_at_final_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            context = _context(root)
+            document = _loso_document(two_rois=True)
+            fields = document["roi_set"]
+            ordered_subjects = ["sub-003", "sub-002"]
+            environment = {"FSLOUTPUTTYPE": "NIFTI_GZ", "OMP_NUM_THREADS": "2"}
+            fields["subjects"] = [*ordered_subjects, "sub-001"]
+            fields["backend_config"] = {"environment": environment}
+            fields["group_mask"] = {
+                "strategy": "fixed_effects_mask_intersection", "root_ref": "artifacts_root",
+                "path": "generated-masks/{heldout_subject_dir}/{contrast_desc}_mask.nii.gz",
+            }
+            _write_fixed_effects_tree(root, subjects=("001", "002", "003"), nifti_masks=True)
+            planned = plan_roi_build(document, context=context)
+            job = planned.actions[0].metadata["loso_group_job"]
+            directories = [
+                root / "derivatives" / subject / "ses-01/func/task-memory_model-ModelA_contrast-CondA"
+                for subject in ordered_subjects
+            ]
+            expected = build_flame1_command_plan(
+                cope_inputs=[directory / "cope1.nii.gz" for directory in directories],
+                varcope_inputs=[directory / "varcope1.nii.gz" for directory in directories],
+                mask_path=job["group_mask_path"], work_dir=job["work_dir"],
+                output_zstat_path=job["zstat_path"], environment=environment,
+            )
+            runner = mock.Mock(side_effect=_fake_flame1)
+            with (
+                mock.patch("research_platform.neuro.roi_execution.shutil.which", side_effect=fake_find_loso_fsl_tool),
+                mock.patch("research_platform.neuro.fsl.flame._subprocess_runner", return_value=runner) as make_runner,
+                mock.patch(
+                    "research_platform.neuro.fsl.flame.execute_flame1_command_plan",
+                    wraps=execute_flame1_command_plan,
+                ) as execute,
+            ):
+                result = run_roi_build(document, context=context)
+
+            self.assertEqual(len(result.actions), 2)
+            self.assertEqual(execute.call_count, 1)
+            make_runner.assert_called_once_with(environment)
+            self.assertEqual(runner.call_count, 3)
+            staged = execute.call_args.args[0]
+            self.assertEqual(staged.cope_inputs, expected.cope_inputs)
+            self.assertEqual(staged.varcope_inputs, expected.varcope_inputs)
+            self.assertEqual(staged.environment, environment)
+            for source, final in (
+                (staged.mask_path, expected.mask_path),
+                (staged.work_dir, expected.work_dir),
+                (staged.output_zstat_path, expected.output_zstat_path),
+            ):
+                self.assertNotEqual(source, final)
+                self.assertTrue(any(part.startswith(".roi-runtime-") for part in source.parts))
+                self.assertTrue(final.exists())
+            commands = [call.args[0] for call in runner.call_args_list]
+            self.assertEqual(commands[0][3:], tuple(map(str, expected.cope_inputs)))
+            self.assertEqual(commands[1][3:], tuple(map(str, expected.varcope_inputs)))
+            self.assertIn(f"--mask={staged.mask_path}", commands[2])
+            sidecar = json.loads(Path(job["sidecar_path"]).read_text(encoding="utf-8"))
+            recorded = normalize_sidecar_provenance(
+                expected.to_dict(), env_roots={"ROI_FEAT_ROOT": job["input_root"], "ROI_DERIV_ROOT": job["output_root"]},
+                root_refs=context.root_refs,
+            )
+            self.assertEqual(sidecar["training_subjects"], ordered_subjects)
+            self.assertEqual(sidecar["command_plan"], recorded)
+            self.assertEqual(validate_portable_provenance_paths(sidecar), [])
+            self.assertNotIn(".roi-runtime-", json.dumps(sidecar))
+
+    @unittest.skipIf(nib is None or np is None, "numpy and nibabel are required for LOSO NIfTI execution tests")
     def test_publication_failure_leaves_complete_committed_runtime_set(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
