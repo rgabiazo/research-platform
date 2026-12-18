@@ -61,8 +61,6 @@ TEMPORARY_IMPORTS = Counter({
     # configuration can reach Neuro through its own contracts.
     ("neuro/deepprep/command.py", "research_platform.core.config_values.resolve_env_value"): 1,
     ("neuro/deepprep/adapter.py", "research_platform.core.config_values.resolve_env_value"): 1,
-    # IO: retire when the Polars adapter owns preview settings and formatting.
-    ("io/dataframe/_preview.py", "polars"): 2,
     # Core: config discovery, workspace paths and run custody still couple
     # application and infrastructure. Retire each edge as ownership separates.
     ("core/config.py", "research_platform.core.paths.dataset_path"): 1,
@@ -225,6 +223,8 @@ def test_resolves_every_imported_name_with_statement_location() -> None:
     ("hpc/remote.py", "import research_platform.bids", "HPC"),
     ("io/dataframe/pandas_ops.py", "import polars.selectors as ps", "dataframe backend"),
     ("io/dataframe/polars_ops.py", "from pandas.api import types", "dataframe backend"),
+    ("io/dataframe/_preview.py", "def preview():\n    import polars as pl", "dataframe backend"),
+    ("io/dataframe/_preview.py", "import pandas as pd", "dataframe backend"),
     ("io/readers/tabular.py", "if TYPE_CHECKING:\n    import pandas as pd", "dataframe backend"),
     ("core/__init__.py", "from . import cli", "Core lower"),
     ("core/compute.py", "from .runtime_runner import run", "Core lower"),
@@ -258,6 +258,7 @@ def test_forbidden_imports(caller: str, source: str, reason: str) -> None:
     ("hpc/remote.py", "from research_platform import utils as u"),
     ("io/dataframe/polars_ops.py", "import polars.selectors as ps"),
     ("io/dataframe/pandas_ops.py", "from pandas.api import types"),
+    ("io/dataframe/_preview.py", "from .polars_ops import _format_polars"),
     ("core/bids_batches.py", "from . import manifests"),
     ("core/manifests.py", "from .compute import _positive_int"),
     ("core/runtime_plan.py", "from ..utils import text"),

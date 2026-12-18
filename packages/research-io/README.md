@@ -48,10 +48,9 @@ Supported table formats are:
 
 Callers choose the backend explicitly when behaviour depends on it. Only
 `dataframe/polars_ops.py` and `dataframe/pandas_ops.py` import `polars` or
-`pandas` directly; the reader and writer modules re-export and orchestrate
-rather than implement backend details. The current preview formatter also
-lazy-imports Polars; that known implementation discrepancy is not a public
-compatibility contract.
+`pandas` directly. The reader, writer and preview modules delegate
+backend-specific behaviour to these adapters. Preview formatting restores
+temporary Polars display settings after use.
 
 Two-input merges accept a shared key or explicit left and right keys. Merges of
 three or more tables require one shared key and join mode. Non-key name
