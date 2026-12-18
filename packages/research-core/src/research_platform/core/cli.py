@@ -10013,30 +10013,13 @@ def _execute_sync_actions(actions: list[dict[str, Any]], workspace: str) -> int:
 
 
 def _transfer_sync_entries(actions: list[dict[str, Any]]) -> int:
-    created_targets: set[tuple[str, ...]] = set()
-    for index, action in enumerate(actions):
-        for operation in ("mkdir", "rsync"):
-            command = action[f"{operation}_command"]
-            if operation == "mkdir" and tuple(command) in created_targets:
-                continue
-            try:
-                if operation == "rsync":
-                    _check_selected_source(action)
-                result = subprocess.run(command.copy(), check=False, text=True)
-                code = getattr(result, "returncode", None)
-                if getattr(result, "args", None) != command or type(code) is not int or not 0 <= code <= 255:
-                    raise ValueError("incorrect child command or invalid exit status")
-                if not code:
-                    if operation == "mkdir":
-                        created_targets.add(tuple(command))
-                    continue
-                reason = f"exit {code}"
-            except (OSError, ValueError) as exc:
-                code, reason = 1, str(exc)
-            print(f"{operation} failed for {action['destination_path']} ({reason}). "
-                  f"{index} earlier rsync commands exited successfully, {len(actions) - index - 1} unattempted actions.")
-            return code
-    return 0
+    failure = hpc_workspace.transfer_sync_entries(actions, check_source=_check_selected_source)
+    if failure is None:
+        return 0
+    reason = f"exit {failure.status}" if failure.reason is None else failure.reason
+    print(f"{failure.operation} failed for {failure.destination} ({reason}). "
+          f"{failure.completed} earlier rsync commands exited successfully, {failure.unattempted} unattempted actions.")
+    return failure.status
 
 
 def _build_ssh_tunnel_command(
