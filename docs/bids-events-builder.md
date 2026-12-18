@@ -5,8 +5,8 @@
 > verifies event output. Separate checked-in synthetic tests cover traversal,
 > anchor discovery, and publish mechanics. This advanced package-specific
 > interface does not prove BOLD preprocessing or another imaging workflow. The
-> default Polars path is in the minimal environment; pandas-compatible golden
-> bytes use the optional pandas extra.
+> default Polars path is in the minimal environment, and the pandas event writer
+> uses the optional pandas extra.
 
 ## Where It Lives
 
@@ -55,4 +55,16 @@ python -m research_platform.bids.cli events publish --dataset-root ... --manifes
 
 - `polars` is the default backend
 - `pandas` is the compatibility backend for the established encoding/recognition numeric output
-- in the current pandas path, `onset` is preserved exactly as emitted by the row builder while selected numeric columns are normalized before `DataFrame.to_csv(...)`
+- the pandas path preserves emitted `onset` strings and normalizes `duration`
+  and `response_time` before pandas infers column types
+- decimal strings and `Decimal` values retain their numeric value without
+  redundant fractional zeros. Python floats use their shortest round-trip text.
+- nonzero magnitudes below `1e-4` or at least `1e16` use scientific notation.
+  In fixed-point notation, whole seconds always include `.0`, even in a column
+  of integers. Signed zero is preserved.
+- missing and invalid timings are written as `n/a`, and infinities as `inf` or
+  `-inf`. Rows use LF line endings.
+
+High-precision timings can produce different TSV bytes from legacy pandas
+numeric conversion. `1.7962680830387399` keeps all of its digits. Legacy
+conversion could round it to `1.79626808303874`.

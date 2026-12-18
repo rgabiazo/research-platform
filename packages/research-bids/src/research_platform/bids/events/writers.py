@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,37 @@ def _serialize_value(value: Any) -> str:
     if isinstance(value, float):
         return str(value)
     return str(value)
+
+
+def _serialize_timing(value: Any) -> str:
+    """Format seconds without rounding decimal input through a binary float."""
+    text = str(value).strip()
+    if "_" in text or not text.isascii():
+        return "n/a"
+    with localcontext():
+        try:
+            number = Decimal(text)
+        except InvalidOperation:
+            return "n/a"
+
+    if number.is_nan():
+        return "n/a"
+    if number.is_infinite():
+        return "-inf" if number.is_signed() else "inf"
+    if isinstance(value, float):
+        return text
+    if number.is_zero():
+        return "-0.0" if number.is_signed() else "0.0"
+
+    # Match Python float notation thresholds without limiting significant digits.
+    # Scientific notation also bounds expansion for extreme exponents.
+    if -4 <= number.adjusted() < 16:
+        whole, _, fraction = format(number, "f").partition(".")
+        return f"{whole}.{fraction.rstrip('0') or '0'}"
+    mantissa, exponent = format(number, "e").split("e")
+    if "." in mantissa:
+        mantissa = mantissa.rstrip("0").rstrip(".")
+    return f"{mantissa}e{int(exponent):+03d}"
 
 
 def _write_events_tsv_polars(path: Path, rows: list[dict[str, Any]], columns: list[str]) -> None:
@@ -31,15 +63,16 @@ def _write_events_tsv_pandas(path: Path, rows: list[dict[str, Any]], columns: li
             "Install research-bids with the pandas extra or provide pandas in the active environment."
         ) from exc
 
-    frame = pd.DataFrame(rows, columns=columns)
-    # Compatibility shim: established encoding/recognition goldens use a pandas write
-    # path that preserves emitted onset strings while normalizing selected numeric
-    # columns. Keep that behavior explicit until a more general output-format contract
-    # replaces this compatibility mode.
-    for column in NUMERIC_COLUMNS:
-        if column in frame.columns:
-            frame[column] = pd.to_numeric(frame[column], errors="coerce")
-    frame.to_csv(path, sep="\t", index=False, na_rep="n/a")
+    # Serialize timings from the original row values before pandas infers dtypes.
+    numeric_columns = [column for column in NUMERIC_COLUMNS if column in columns]
+    serialized_rows = []
+    for row in rows:
+        serialized_row = row.copy()
+        for column in numeric_columns:
+            serialized_row[column] = _serialize_timing(row.get(column))
+        serialized_rows.append(serialized_row)
+    frame = pd.DataFrame(serialized_rows, columns=columns)
+    frame.to_csv(path, sep="\t", index=False, na_rep="n/a", lineterminator="\n")
 
 
 def write_events_tsv(path: str | Path, rows: list[dict[str, Any]], columns: list[str], *, backend: str = "polars") -> None:
