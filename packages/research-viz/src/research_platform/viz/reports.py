@@ -6,12 +6,16 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 import html
-import json
-import math
 from pathlib import Path
 from string import Formatter
 from typing import Any
 
+from research_platform.viz._values import (
+    _display_scalar,
+    _json_safe as _json_safe,
+    _json_safe_dataclass,
+    _json_safe_mapping,
+)
 from research_platform.utils.text import non_empty_text as _non_empty_text
 
 
@@ -655,19 +659,6 @@ def _markdown_inline(value: Any) -> str:
     return _display_scalar(value).replace("|", "\\|")
 
 
-def _display_scalar(value: Any) -> str:
-    safe_value = _json_safe(value)
-    if safe_value is None:
-        return ""
-    if isinstance(safe_value, bool):
-        return "true" if safe_value else "false"
-    if isinstance(safe_value, int | float):
-        return repr(safe_value)
-    if isinstance(safe_value, str):
-        return safe_value.replace("\t", " ").replace("\r", " ").replace("\n", " ")
-    return json.dumps(safe_value, allow_nan=False, sort_keys=True, separators=(",", ":"))
-
-
 def _as_mapping(value: Any, *, field_name: str) -> Mapping[str, Any]:
     to_dict = getattr(value, "to_dict", None)
     if callable(to_dict):
@@ -677,32 +668,6 @@ def _as_mapping(value: Any, *, field_name: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise TypeError(f"{field_name} must be a mapping or expose to_dict().")
     return value
-
-
-def _json_safe_dataclass(instance: object) -> dict[str, Any]:
-    if not is_dataclass(instance):
-        raise TypeError("_json_safe_dataclass requires a dataclass instance.")
-    return {field_.name: _json_safe(getattr(instance, field_.name)) for field_ in fields(instance)}
-
-
-def _json_safe_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
-    return {str(key): _json_safe(item) for key, item in value.items()}
-
-
-def _json_safe(value: Any) -> Any:
-    if is_dataclass(value):
-        return _json_safe_dataclass(value)
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, Mapping):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, tuple | list):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, float):
-        return value if math.isfinite(value) else str(value)
-    if isinstance(value, int | str | bool) or value is None:
-        return value
-    return str(value)
 
 
 __all__ = [

@@ -125,6 +125,14 @@ The renderer uses supplied estimates and interval bounds as-is. It does not
 derive intervals, calculate statistics, select scientific labels, or decide
 which result is publishable.
 
+Supply computed statistics and raw metadata as Python values. JSON projections
+preserve integers and finite Python floats, booleans, and nulls, convert paths
+and non-finite floats (`nan`, `inf`, `-inf`) to strings, and normalize mappings,
+lists, tuples, and dataclasses. Plot and report display uses lowercase booleans,
+blank nulls, and spaces in place of tabs and line breaks in scalar text. Plot
+points require finite numeric inputs. Visual QC checks layout and supplied plot
+values. Scientific validation belongs with the analysis.
+
 ## Formats and dependencies
 
 `research-viz` declares no third-party runtime dependency; it depends on
