@@ -7,6 +7,7 @@ import subprocess
 
 from .ssh import render_ssh_shell
 from .ssh_profiles import SshProfile
+from .sync import _normalize_exclude_files
 
 
 def build_rsync_push_command(
@@ -104,25 +105,6 @@ def _build_rsync_base_command(
     for candidate in _normalize_exclude_files(exclude_file=exclude_file, exclude_files=exclude_files):
         command.extend(["--exclude-from", candidate])
     return command
-
-
-def _normalize_exclude_files(
-    *,
-    exclude_file: str | Path | None,
-    exclude_files: list[str | Path] | None,
-) -> list[str]:
-    candidates: list[str | Path] = []
-    if exclude_file is not None:
-        candidates.append(exclude_file)
-    candidates.extend(exclude_files or [])
-    normalized: list[str] = []
-    for candidate in candidates:
-        path = Path(candidate)
-        if path.exists():
-            rendered = str(path)
-            if rendered not in normalized:
-                normalized.append(rendered)
-    return normalized
 
 
 def _format_local_path(value: str | Path, *, is_directory: bool) -> str:

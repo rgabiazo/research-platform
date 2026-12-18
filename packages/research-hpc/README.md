@@ -47,6 +47,11 @@ The check is a Core no-op for ordinary entries. The transfer operation returns
 the first failure record or `None` on success. Core owns source selection,
 source identity, temporary Git filters and transfer diagnostics.
 
+The host and profile rsync builders consider `exclude_file` first, then
+`exclude_files` in list order. Each command rendering checks path existence,
+omits missing paths and emits only the first occurrence of each rendered path.
+Callers are responsible for verifying that required exclusion files exist.
+
 ## Staging a remote run
 
 Use `rp hpc stage` for project plans created with `rp run slurm`. Plans
