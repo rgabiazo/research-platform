@@ -1171,7 +1171,12 @@ Check the diagnostics before using q-values.
   to make this an error. A failed source result always counts as an
   error and blocks its family.
 - Check `family_plan_rows`, `qc_rows` and `n_adjusted` in
-  `method_summary_rows`. A warning can leave `valid=True` with corrections
+  `method_summary_rows`. A deferred family plan identifies its first blocker.
+  Missing or disabled corrections take precedence over supplied evidence.
+  For enabled families with supplied rows, resolve family assignments before
+  unsuccessful results and missing or invalid p-values, then missing declared methods
+  and incomplete planned membership. Check `qc_rows` for additional issues.
+  A warning can leave `valid=True` with corrections
   withheld. With `valid=False`, a separate complete family may still
   have q-values. Rebuild older tables corrected over only available p-values.
 

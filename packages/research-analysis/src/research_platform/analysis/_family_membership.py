@@ -20,6 +20,46 @@ class Membership:
         return not self.mixed_scope and self.planned == self.matched == supplied
 
 
+@dataclass(frozen=True)
+class FamilyEligibility:
+    executable: bool
+    code: str
+    reason: str | None = None
+    error: bool = False
+
+
+def family_eligibility(
+    group: Mapping[str, int], members: Membership | None, *,
+    has_spec: bool, correction_method: str | None, supplied: bool,
+    has_supplied_families: bool, unresolved: bool, p_value_policy: str,
+) -> FamilyEligibility:
+    """Choose the producer's family eligibility and highest-priority diagnostic."""
+    if not has_spec:
+        return FamilyEligibility(False, "missing_multiple_testing_spec", "missing_multiple_testing_spec")
+    if correction_method != "benjamini_hochberg":
+        return FamilyEligibility(False, "multiple_testing_method_deferred", "multiple_testing_method_deferred")
+    if supplied and not group:
+        reason = None if has_supplied_families else "no_supplied_rows"
+        return FamilyEligibility(False, "no_supplied_rows", reason)
+    if unresolved:
+        return FamilyEligibility(False, "unresolved_membership", "unresolved_membership")
+    if group and (group["n_ineligible"] or group["n_valid_p"] != group["n_family_total"]):
+        return FamilyEligibility(
+            False, "incomplete_family", "ineligible_or_invalid_results",
+            error=bool(group["n_ineligible"]) or p_value_policy == "error",
+        )
+    if group and members and members.missing_methods:
+        return FamilyEligibility(False, "incomplete_family", "missing_methods", error=p_value_policy == "error")
+    if members and (
+        members.mixed_scope
+        or (members.planned is not None and group and not members.complete(group["n_family_total"]))
+    ):
+        return FamilyEligibility(False, "incomplete_family", "incomplete_membership", error=p_value_policy == "error")
+    if members is None or members.planned is None:
+        return FamilyEligibility(True, "supplied_family_only", "supplied_family_only")
+    return FamilyEligibility(True, "multiple_testing_family_planned")
+
+
 def family_membership(
     workflow: "TabularAssociationWorkflowSpec", rows: Sequence[Mapping[str, Any]], *,
     deferred: frozenset[str], partial: str, unsupported: set[str],

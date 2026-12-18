@@ -810,6 +810,85 @@ def _planned_pairs():
     ]
 
 
+def _mixed_scope_workflow():
+    doc = _workflow_doc()
+    doc["repeated_measures"] = {
+        "source_id": "source-alpha",
+        "subject_id_column": "participant-id",
+        "timepoint_column": "timepoint-label",
+    }
+    doc["methods"].append({
+        "method_id": "method-external", "method": "mixed_model", "family_id": "family-alpha",
+        "outcome_ids": ["outcome-alpha"], "predictor_ids": ["predictor-alpha"],
+    })
+    doc["families"][0]["method_ids"].append("method-external")
+    return doc
+
+
+@pytest.mark.parametrize("policy", ["warn", "error"])
+@pytest.mark.parametrize("blocker", ["unresolved", "invalid", "ineligible", "missing_method", "mixed_scope"])
+def test_competing_family_eligibility_blockers_have_stable_priority(policy, blocker):
+    doc = _mixed_scope_workflow()
+    rows = _planned_pairs()
+    code = "incomplete_family"
+    error = policy == "error"
+    if blocker in {"unresolved", "invalid"}:
+        rows[-1]["p_value"] = -1
+    if blocker == "unresolved":
+        rows.append({"pair_id": "unassigned", "p_value": 0.5})
+        code, error = "unresolved_membership", False
+        message = "unresolved_membership: resolve every supplied family ID before adjusting family 'family-alpha'."
+    elif blocker in {"invalid", "ineligible"}:
+        if blocker == "ineligible":
+            rows[-1]["status"] = "error"
+            error = True
+        message = "incomplete_family: supply successful results and valid p-values for every member of 'family-alpha'."
+    elif blocker == "missing_method":
+        message = "incomplete_family: 'family-alpha' has no identified results for declared methods 'method-external'."
+    else:
+        rows.append(dict(rows[0], pair_id="external", method_id="method-external"))
+        message = (
+            "incomplete_family: 'family-alpha' matched 4 of 4 planned pairs across 5 supplied results. "
+            "Supply each method, outcome, predictor and adjustment exactly once. Separate externally defined families."
+        )
+    for check in (plan_tabular_association_multiplicity, run_tabular_association_multiplicity):
+        output = check(doc, result_rows=rows, p_value_policy=policy)
+        family = output.family_plan_rows[0]
+        assert family["family_id"] == "family-alpha"
+        assert family["code"] == code and family["status"] == ("error" if error else "deferred")
+        assert family["deferred"] and not family["executable"]
+        assert tuple(family["errors"]) == ((message,) if error else ())
+        assert tuple(family["warnings"]) == (() if error else (message,))
+        assert message in (output.errors if error else output.warnings)
+        if check is run_tabular_association_multiplicity:
+            assert all(row["q_value"] is None and row["n_adjusted"] == 0 for row in output.result_rows)
+            assert output.result_rows[0]["p_value"] == 0.01
+            assert output.result_rows[0]["code"] == code
+            if blocker == "ineligible":
+                assert output.result_rows[3]["p_value"] == 0.9
+                assert output.result_rows[3]["code"] == "ineligible_result"
+
+
+@pytest.mark.parametrize("policy", ["warn", "error"])
+def test_mixed_family_preview_distinguishes_omitted_and_empty_evidence(policy):
+    doc = _mixed_scope_workflow()
+    preview = plan_tabular_association_multiplicity(doc, p_value_policy=policy).family_plan_rows[0]
+    message = (
+        "incomplete_family: 'family-alpha' matched 0 of 4 planned pairs across 0 supplied results. "
+        "Supply each method, outcome, predictor and adjustment exactly once. Separate externally defined families."
+    )
+    assert preview["code"] == "incomplete_family" and preview["n_matched"] is None
+    assert preview["status"] == ("error" if policy == "error" else "deferred")
+    assert tuple(preview["errors"]) == ((message,) if policy == "error" else ())
+    assert tuple(preview["warnings"]) == ((message,) if policy == "warn" else ())
+    assert not preview["executable"]
+    for check in (plan_tabular_association_multiplicity, run_tabular_association_multiplicity):
+        empty = check(doc, result_rows=[], p_value_policy=policy).family_plan_rows[0]
+        assert empty["code"] == "no_supplied_rows" and empty["n_matched"] == 0
+        assert empty["status"] == "deferred" and not empty["executable"] and not empty["errors"]
+        assert tuple(empty["warnings"]) == ("no_supplied_rows: supply the intended results for family 'family-alpha'.",)
+
+
 @pytest.mark.parametrize("problem", ["omitted", "duplicate", "missing", "failed", "excluded", "ambiguous", "flag", "ineligible"])
 def test_planned_membership_blocks_only_the_affected_family(problem):
     doc = _workflow_doc()
