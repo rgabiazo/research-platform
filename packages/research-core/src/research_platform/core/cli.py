@@ -13042,10 +13042,11 @@ def _tabular_submission_request(
         raise SystemExit(str(exc)) from exc
     if plan.run_root != root or plan.slurm_script is None:
         raise RunLifecycleError.for_reuse(root.name, "the requested SLURM run changed")
-    plan.manifest["plan_identity"] = build_plan_identity(
-        plan.manifest, execute_script=plan.execute_script, slurm_script=plan.slurm_script,
+    manifest = plan.manifest
+    manifest["plan_identity"] = build_plan_identity(
+        manifest, execute_script=plan.execute_script, slurm_script=plan.slurm_script,
     )
-    return plan.manifest, plan.execute_script, plan.slurm_script, table
+    return manifest, plan.execute_script, plan.slurm_script, table
 
 
 def _resolve_bids_execution_paths(*, context: dict[str, Any], mode: str) -> dict[str, str]:
