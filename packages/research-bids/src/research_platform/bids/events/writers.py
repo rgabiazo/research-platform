@@ -8,6 +8,27 @@ from typing import Any
 
 
 NUMERIC_COLUMNS = ("duration", "response_time")
+EVENTS_BACKENDS = ("polars", "pandas")
+
+
+def validate_events_backend(backend: str, *, require_available: bool = False) -> None:
+    if not isinstance(backend, str) or backend not in EVENTS_BACKENDS:
+        raise ValueError(f"Unknown events backend {backend!r}. Choose 'polars' or 'pandas'.")
+    if require_available and backend == "pandas":
+        _load_pandas()
+
+
+def _load_pandas() -> Any:
+    try:
+        import pandas as pd
+    except ModuleNotFoundError as exc:
+        if exc.name != "pandas":
+            raise
+        raise RuntimeError(
+            "The pandas backend requires pandas to be installed. "
+            "Install research-bids with the pandas extra or provide pandas in the active environment."
+        ) from exc
+    return pd
 
 
 def _serialize_value(value: Any) -> str:
@@ -48,6 +69,7 @@ def _serialize_timing(value: Any) -> str:
 
 
 def _write_events_tsv_polars(path: Path, rows: list[dict[str, Any]], columns: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", lineterminator="\n")
         writer.writeheader()
@@ -55,13 +77,8 @@ def _write_events_tsv_polars(path: Path, rows: list[dict[str, Any]], columns: li
 
 
 def _write_events_tsv_pandas(path: Path, rows: list[dict[str, Any]], columns: list[str]) -> None:
-    try:
-        import pandas as pd
-    except ModuleNotFoundError as exc:
-        raise RuntimeError(
-            "The pandas backend requires pandas to be installed. "
-            "Install research-bids with the pandas extra or provide pandas in the active environment."
-        ) from exc
+    pd = _load_pandas()
+    path.parent.mkdir(parents=True, exist_ok=True)
 
     # Serialize timings from the original row values before pandas infers dtypes.
     numeric_columns = [column for column in NUMERIC_COLUMNS if column in columns]
@@ -76,8 +93,8 @@ def _write_events_tsv_pandas(path: Path, rows: list[dict[str, Any]], columns: li
 
 
 def write_events_tsv(path: str | Path, rows: list[dict[str, Any]], columns: list[str], *, backend: str = "polars") -> None:
+    validate_events_backend(backend)
     output_path = Path(path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     if backend == "pandas":
         _write_events_tsv_pandas(output_path, rows, columns)
         return

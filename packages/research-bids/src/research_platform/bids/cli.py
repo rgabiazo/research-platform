@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from .events.service import build_events, plan_events, publish_events
+from .events.writers import EVENTS_BACKENDS
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -41,12 +42,11 @@ def _build_parser() -> argparse.ArgumentParser:
         )
         command.add_argument(
             "--backend",
-            choices=("polars", "pandas"),
+            choices=EVENTS_BACKENDS,
             default="polars",
             help=(
-                "Tabular backend for numeric parsing and writing. "
-                "Use pandas for pandas-compatible checked fixture output; "
-                "polars remains the default."
+                "Event TSV writer. The default polars backend uses Python's CSV writer. "
+                "Choose pandas for pandas-compatible checked fixture output."
             ),
         )
         if name == "build":
