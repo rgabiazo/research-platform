@@ -353,6 +353,24 @@ def _reject_roster_controls(
             errors.append(f"Unsupported {name}. Set planned_groups or expected_participants on an enabled inference table.")
 
 
+def _validate_publication_declarations(config: Mapping[str, Any], label: str, errors: list[str]) -> None:
+    _reject_roster_controls(config.get("entities"), errors)
+    validate_declarations(config, label, errors)
+
+
+def _validate_publication_selection(
+    config: Mapping[str, Any], label: str, errors: list[str], *, filters_allowed: bool = True,
+    entities_allowed: bool = False, aggregation_fields: tuple[str, ...] = (),
+) -> None:
+    _reject_roster_controls(config.get("entities"), errors)
+    for key in ("input", "input_table", "outputs"):
+        nested = _mapping(config.get(key))
+        _reject_roster_controls(nested, errors)
+        _reject_roster_controls(nested.get("entities"), errors)
+    validate_selection(config, label, errors, filters_allowed=filters_allowed,
+                       entities_allowed=entities_allowed, aggregation_fields=aggregation_fields)
+
+
 def _check_table_rosters(
     config: Mapping[str, Any], columns: Sequence[str],
     groups: Mapping[tuple[str, ...], Sequence[Mapping[str, Any]]], errors: list[str],
@@ -408,6 +426,9 @@ def _validate_fdr(config: Mapping[str, Any], table: str, errors: list[str]) -> N
 
 def _validate_plot_settings(figure: Mapping[str, Any], errors: list[str], *, manuscript: bool = False) -> None:
     _reject_roster_controls(figure, errors, manuscript=manuscript)
+    _reject_roster_controls(figure.get("figure_size"), errors)
+    if manuscript:
+        _reject_roster_controls(figure.get("expected_counts"), errors)
     reject_inference_settings(figure, "publication figure", errors)
     for key in ("output_basename", "output_desc"):
         if key in figure and not safe_stem(figure[key]):
@@ -435,9 +456,9 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
     _reject_roster_controls(payload, errors)
     if payload is not document:
         _reject_roster_controls(document, errors)
-    for section in ("inputs", "outputs", "tables", "figures", "entities", "statistics"):
+    for section in ("inputs", "tables", "figures", "statistics"):
         _reject_roster_controls(payload.get(section), errors)
-    validate_selection(payload, "mvpa_publication_export", errors, filters_allowed=False, entities_allowed=True)
+    _validate_publication_selection(payload, "mvpa_publication_export", errors, filters_allowed=False, entities_allowed=True)
     if payload.get("enabled") is False:
         errors.append("This export is disabled. Skip this command or enable the export.")
     validate_interval(payload, "mvpa_publication_export", errors, fixed=True)
@@ -453,11 +474,11 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
     if not isinstance(inputs, Mapping):
         errors.append("mvpa_publication_export.inputs must be a mapping.")
     else:
-        validate_declarations(inputs, "inputs", errors)
+        _validate_publication_declarations(inputs, "inputs", errors)
         for key in ("subject_level_table", "audit_table"):
             item = _mapping(inputs.get(key))
             _reject_roster_controls(item, errors)
-            validate_declarations(item, f"inputs.{key}", errors)
+            _validate_publication_declarations(item, f"inputs.{key}", errors)
             validate_path_settings(item, f"inputs.{key}", errors, required=True)
             root_ref = _optional_text(item.get("root_ref"))
             if root_ref is not None and not _safe_label(root_ref):
@@ -478,13 +499,13 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
         if not isinstance(settings, Mapping):
             errors.append(f"Publication {section} must be a mapping.")
             continue
-        validate_declarations(settings, section, errors)
+        _validate_publication_declarations(settings, section, errors)
         if "enabled" in settings:
             errors.append(f"Remove {section}.enabled. Enable individual table families or figures instead.")
 
     tables = _mapping(payload.get("tables"))
     for table, config in tables.items():
-        if table not in (*_GROUP_COLUMNS, "rdm_group_summary"):
+        if table not in (*_GROUP_COLUMNS, "rdm_group_summary", "entities"):
             _reject_roster_controls(config, errors)
     reject_inference_settings(tables, "tables", errors)
     for table in ("roi_group_inference", "phase_pooled_group_inference", "rdm_group_summary"):
@@ -497,8 +518,8 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
         for section in ("statistics", "compact_table"):
             _reject_roster_controls(config.get(section), errors)
         phase_fields = ("within_participant_aggregation",) if table == "phase_pooled_group_inference" else ()
-        validate_selection(config, table, errors, filters_allowed=table != "rdm_group_summary",
-                           aggregation_fields=phase_fields)
+        _validate_publication_selection(config, table, errors, filters_allowed=table != "rdm_group_summary",
+                                        aggregation_fields=phase_fields)
         if table != "rdm_group_summary":
             try:
                 _table_rosters(config, _GROUP_COLUMNS[table])
@@ -516,7 +537,8 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
                 _reject_roster_controls(group, errors)
                 if "enabled" in group:
                     errors.append(f"Remove {table}.groups[].enabled. List only intended groups and review FDR families.")
-                validate_selection(group, f"{table}.groups", errors, filters_allowed=False, aggregation_fields=phase_fields)
+                _validate_publication_selection(group, f"{table}.groups", errors, filters_allowed=False,
+                                                aggregation_fields=phase_fields)
                 reject_inference_settings(group, f"{table}.groups", errors)
         for source in _sequence(config.get("sources")):
             if isinstance(source, Mapping):
@@ -524,7 +546,8 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
                 if "enabled" in source:
                     errors.append(f"Remove {table}.sources[].enabled. List only the intended sources.")
                 fields = ("within_participant_aggregation", "aggregation_across") if table == "rdm_group_summary" else ()
-                validate_selection(source, f"{table}.sources", errors, filters_allowed=False, aggregation_fields=fields)
+                _validate_publication_selection(source, f"{table}.sources", errors, filters_allowed=False,
+                                                aggregation_fields=fields)
                 if table == "rdm_group_summary" and config.get("enabled", True):
                     validate_path_settings(source, f"{table}.sources", errors, required=True)
                 if "statistics" in source or "fdr_by" in source:
@@ -539,17 +562,19 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
             if not isinstance(figure, Mapping):
                 errors.append("Each figures.items entry must be a mapping.")
                 continue
-            validate_selection(figure, "publication figure", errors)
+            _validate_publication_selection(figure, "publication figure", errors)
             _validate_plot_settings(figure, errors)
     for key in ("manuscript_primary_main", "manuscript_primary_figures"):
         manuscript = _mapping(figures.get(key))
-        validate_selection(manuscript, key, errors)
+        _validate_publication_selection(manuscript, key, errors)
         _validate_manuscript_orders(manuscript, errors)
         plots = _mapping(manuscript.get("figures"))
         settings = [_mapping(manuscript.get("figure_defaults")), *map(_mapping, plots.values())]
         _reject_roster_controls(plots, errors)
-        for item in (plots, *settings):
-            validate_declarations(item, f"{key} figures", errors)
+        # Each mapping in plots is checked as a plot setting below.
+        validate_declarations(plots, f"{key} figures", errors)
+        for item in settings:
+            _validate_publication_declarations(item, f"{key} figures", errors)
         if any("display_labels" in item for item in (manuscript, plots, *settings)):
             errors.append(f"Remove display_labels from {key}. Set labels.roi_display_labels or labels.phase_display_labels at publication level.")
         _validate_plot_settings(manuscript, errors, manuscript=True)

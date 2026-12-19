@@ -745,8 +745,10 @@ group, set `missing_unit_policy="strict"` and pass a nonempty roster after
 prespecified exclusions. A mismatch withholds the group's raw test and
 leave-one-out results. For new studies that require both the intended
 participants and hypotheses, use `missing_unit_policy="strict"` with
-`expected_subjects` and `planned_groups`. In report mode, losing a
-participant with a contrary result can make the evidence look stronger.
+`expected_subjects` and `planned_groups`. Also supply `fdr_family_columns`
+drawn from `group_columns`, or `()` for a single correction family.
+In report mode, losing a participant with a contrary result can make the
+evidence look stronger.
 Substituting another participant with the same value can leave the count
 and estimate unchanged. Without a hypothesis plan, losing an entire
 group can reduce the number of tests included in the adjustment.
@@ -833,15 +835,17 @@ Prespecify all hypotheses. To detect entirely absent groups, supply one
 as keys. For example, `group_columns=["condition"]`,
 `planned_groups=[{"condition": "A"}, {"condition": "B"}]` and
 `fdr_family_columns=()` declare two tests in one family. With a plan,
-family columns must come from the group columns. Missing and extra tests
-withhold adjustment for the affected families. Extra groups also lose raw
-and leave-one-out results. Without a plan, correction covers observed
-groups only. Reserve `missing_unit_policy`, `planned_group_count`,
+`fdr_family_columns` is required and its fields must come from the group
+columns. Missing and extra tests withhold adjustment for the affected
+families. Extra groups also lose raw and leave-one-out results. Without a
+plan, correction covers observed groups only. Reserve `missing_unit_policy`,
+`planned_group_count`,
 `planned_groups` and `expected_subjects` when supplying provenance.
 
-Omit `fdr_family_columns` for raw results or
-pass `()` for one Benjamini–Hochberg family. Otherwise specify grouping
-fields, constant metadata or `group_label`, `effect_label`, `measure`.
+Without a hypothesis plan, omit `fdr_family_columns` for raw results.
+For adjustment, pass `()` for one Benjamini–Hochberg family or specify
+grouping fields. Without a plan, families can also use constant metadata
+or `group_label`, `effect_label`, `measure`.
 If one of these label names also names a grouping or metadata column,
 use that same column for the label or rename the field.
 Choose families where independence or suitable positive dependence holds.
@@ -885,8 +889,10 @@ Publication checks the selected cells after filtering and pooled cells
 after within-participant averaging. A mismatch prevents the entire export.
 For new studies, declare both the participant roster and the planned hypotheses.
 Publication settings reserve the `expected_` and `planned_` prefixes regardless
-of case. Use the exact setting names above on enabled inference tables.
-Manuscript figure settings also support `expected_counts`. Custom filter
+of case. Set `expected_participants` and `planned_groups` directly on an
+enabled inference table, outside nested settings such as `entities`.
+Set `expected_counts` directly under `manuscript_primary_main` or
+`manuscript_primary_figures`, alongside `figure_defaults`. Custom filter
 column names may use either prefix. The exact names `expected_subjects`,
 `expected_participants`, `planned_groups` and `missing_unit_policy`
 are reserved in table filters.
