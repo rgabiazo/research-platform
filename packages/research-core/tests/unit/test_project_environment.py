@@ -11,7 +11,8 @@ import pytest
 
 import test_cli as cli_fixtures
 
-from research_platform.core import config
+from research_platform.core import config, hpc_projects
+from research_platform.core.config_values import scalar_environment
 from research_platform.core.hpc_projects import build_project_hpc_context, build_workspace_hpc_context
 
 
@@ -127,6 +128,73 @@ def test_standalone_bundle_retains_validation_settings_and_root(tmp_path, monkey
             assert config.resolve_bids_dataset_root(bundle) == tmp_path / "datasets/ds-bids-fixture"
         assert config.resolve_bids_remote_dataset_root(explicit) == "/request/dataset"
         assert config.resolve_bids_remote_input_derivative_root(explicit) == "/request/dataset/derivatives/synthetic"
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("explicit", ("request", "/request")),
+    ("empty", ("fallback", "/fallback")),
+    ("implicit", ("b", "/later")),
+    ("unbound", ("fallback", "/outer")),
+])
+def test_held_adapter_roots_expand_hook_and_destination(workspace, monkeypatch, mode, expected):
+    monkeypatch.setenv("RESEARCH_HPC_TARGETS_CONFIG", "targets.json")
+    monkeypatch.setenv("DEST", "/initial")
+    values = {"LABEL": "request", "DEST": "/request", "UNUSED": "unrelated-marker"}
+    environment = {"explicit": values, "empty": {}, "implicit": None, "unbound": {}}[mode]
+    context = build_project_hpc_context("b", root=workspace, environment=environment)
+    held = dict(context)
+    if mode == "unbound":
+        del held["_project_environment"]
+    adapter = mock.Mock()
+    held["tool_adapter"] = adapter
+
+    def entries(*, workspace_root, context):
+        assert context is held
+        return [{"sync_scope": "data", "label": config.resolve_env_value("${LABEL:-fallback}"),
+                 "source": "inputs", "destination": "${DEST:-/fallback}"}]
+
+    adapter.sync_entries.side_effect = entries
+    values["DEST"] = "/changed"
+    monkeypatch.setenv("LABEL", "ambient")
+    monkeypatch.setenv("DEST", "/later")
+    with scalar_environment({"DEST": "/outer"}):
+        root, = hpc_projects.adapter_data_root_declarations(context=held)
+        assert (root["label"], root["remote_root"]) == expected
+        assert config.resolve_env_value("${DEST}") == "/outer"
+    assert "unrelated-marker" not in repr((root, held["validation_errors"]))
+
+
+def test_adapter_failure_restores_outer_scope(workspace, monkeypatch):
+    held = build_project_hpc_context("a", root=workspace, environment={"DEST": "/request"})
+    adapter = mock.Mock()
+    held["tool_adapter"] = adapter
+    seen = []
+
+    def fail(*args, **kwargs):
+        seen.append(config.resolve_env_value("${DEST}"))
+        raise ValueError("synthetic rejection")
+
+    with scalar_environment({"DEST": "/outer"}):
+        adapter.sync_entries.side_effect = fail
+        assert hpc_projects.adapter_data_root_declarations(context=held) == []
+        assert config.resolve_env_value("${DEST}") == "/outer"
+        adapter.sync_entries.side_effect = None
+        adapter.sync_entries.return_value = [{"sync_scope": "data", "source": "inputs"}]
+        monkeypatch.setattr(hpc_projects, "build_data_root_spec", fail)
+        with pytest.raises(ValueError, match="synthetic rejection"):
+            hpc_projects.adapter_data_root_declarations(context=held)
+        assert config.resolve_env_value("${DEST}") == "/outer"
+    assert seen == ["/request", "/request"]
+
+
+def test_invalid_adapter_binding_is_reported_before_hook(workspace):
+    adapter = mock.Mock()
+    context = {"workspace_root": workspace, "tool_adapter": adapter,
+               "_project_environment": "unrelated-marker"}
+    with pytest.raises(config.ConfigurationParseError, match="Invalid project environment") as exc:
+        hpc_projects.adapter_data_root_declarations(context=context)
+    assert "unrelated-marker" not in str(exc.value)
+    adapter.sync_entries.assert_not_called()
 
 
 def test_workspace_owns_local_defaults_at_load_and_late_expansion(workspace):

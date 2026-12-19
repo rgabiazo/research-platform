@@ -66,16 +66,26 @@ mapping, the loaders use process settings and deliberately initialized local
 defaults from the selected workspace. Workspace selection happens before
 target defaults are applied. The loaders leave the process environment
 unchanged and return an empty `hpc_target.skipped_env` mapping when a target
-is selected. The deliberate process initializer `apply_hpc_target_defaults`
-reports the values it skipped.
+is selected. Callers that relied on loading a project to set process-wide
+target defaults or report skipped values must call
+`apply_hpc_target_defaults` explicitly. Its report can contain caller values.
 
-A loaded bundle retains its workspace root and settings for validation,
-summaries and BIDS path resolution. A held project context retains effective
-target settings for later table and SSH profile expansion. With an implicit
-environment, other variables can still come from the process at planning time. Use explicit mappings when
-requests need different values. Keep the context in memory and treat it as
-sensitive. Ordinary dictionary copies retain its settings. Profile lookup
-uses the selected workspace for its default configuration file.
+A complete loaded bundle retains its workspace root and settings for
+validation, summaries and BIDS path resolution. A complete project context
+retains settings for later adapter data-root, table and SSH profile expansion.
+An explicit mapping keeps the effective request values. With an implicit
+environment, effective values for target keys stay bound and other variables
+come from the current process, subject to workspace-local defaults. Profile
+lookup uses the selected workspace for its default configuration file.
+
+Ordinary dictionary copies preserve the private settings binding. Treat the
+whole bundle or context as sensitive and keep it in memory. The binding
+does not support JSON serialization or pickling. Pass the complete object
+to helpers that accept it. Detached project or analysis mappings, inline
+root declarations and individual root specifications carry no binding.
+Their scalar expansion uses the active scalar scope, then the current
+process environment when that scope expires. Process conventions such as
+the current working directory and home-directory expansion still apply.
 
 The operation supports `plan`, `local` and `slurm` rendering. Supply the
 resolved context with absolute `Path` values for `workspace_root`,

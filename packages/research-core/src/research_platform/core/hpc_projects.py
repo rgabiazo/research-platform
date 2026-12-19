@@ -12,6 +12,7 @@ from . import bids_batches
 from .config import (
     analysis_default_stage,
     _ProjectEnvironment,
+    _project_binding,
     _project_target,
     _project_workspace_root,
     build_data_root_spec,
@@ -607,6 +608,14 @@ def _dedupe_validation_errors(errors: list[str]) -> list[str]:
 
 
 def adapter_data_root_declarations(*, context: dict[str, Any]) -> list[dict[str, Any]]:
+    binding = _project_binding(context)
+    if binding is None:
+        return _adapter_data_root_declarations(context)
+    with scalar_environment(binding.environment()):
+        return _adapter_data_root_declarations(context)
+
+
+def _adapter_data_root_declarations(context: dict[str, Any]) -> list[dict[str, Any]]:
     adapter = context.get("tool_adapter")
     if adapter is None:
         return []
