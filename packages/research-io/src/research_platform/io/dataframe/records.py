@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+import inspect
 import json
 import math
 from typing import Any, Iterator
@@ -29,7 +30,13 @@ _TEMPORAL_PRECISION_ERROR = (
 
 def _check_temporal_precision(source: Any) -> None:
     try:
-        schema = getattr(source, "schema", None)
+        try:
+            schema = source.schema
+        except AttributeError:
+            # A failing declared property is not an absent schema.
+            if inspect.getattr_static(source, "schema", _MISSING) is not _MISSING:
+                raise
+            return
         if not isinstance(schema, Mapping):
             return
         for name, dtype in schema.items():

@@ -8,7 +8,7 @@ from research_platform.io.dataframe.polars_ops import (
     PolarsRecordsAdapter, iter_polars_dataframe_records, polars_dataframe_to_records,
 )
 from research_platform.io.dataframe.records import (
-    DataframeRecordsAdapter, dataframe_to_records, iter_dataframe_records,
+    DataframeRecordsAdapter, DataframeRecordsSourceError, dataframe_to_records, iter_dataframe_records,
 )
 
 
@@ -114,6 +114,92 @@ def test_rendered_nanosecond_schema_refused_before_lossy_proxy_conversion(kind, 
     with pytest.raises(ValueError, match="nanosecond"):
         tuple(iter_dataframe_records(proxy))
     assert proxy.conversions == 0
+
+
+@pytest.mark.parametrize("real_frame", [False, True])
+def test_unreadable_advertised_schema_is_refused_before_conversion(real_frame):
+    if real_frame:
+        pl = pytest.importorskip("polars")
+        frame = pl.Series("clock", [1001, 1002], dtype=pl.Int64).cast(pl.Datetime("ns")).to_frame()
+        assert frame["clock"].to_physical().to_list() == [1001, 1002]
+        convert_rows = frame.to_dicts
+    else:
+        def convert_rows():
+            return []
+
+    class RowProxy:
+        schema_reads = 0
+        conversions = 0
+
+        @property
+        def schema(self):
+            self.schema_reads += 1
+            raise AttributeError("synthetic-schema-error-marker")
+
+        def to_dicts(self):
+            self.conversions += 1
+            return convert_rows()
+
+    for convert in (dataframe_to_records, DataframeRecordsAdapter().to_records):
+        source = RowProxy()
+        result = convert(source)
+        assert not result.valid and result.records == ()
+        assert result.qc_rows[0].code == "temporal_precision_loss"
+        assert "nanosecond" in result.errors[0]
+        assert "synthetic-schema-error-marker" not in str(result.to_dict())
+        assert source.schema_reads == 1 and source.conversions == 0
+
+    for iterate in (iter_dataframe_records, DataframeRecordsAdapter().iter_records):
+        source = RowProxy()
+        with pytest.raises(DataframeRecordsSourceError, match="nanosecond") as error:
+            iterate(source)
+        assert error.value.code == "temporal_precision_loss"
+        assert str(error.value) == result.errors[0]
+        assert source.schema_reads == 1 and source.conversions == 0
+
+
+def test_absent_optional_and_dynamically_resolved_schemas_are_supported():
+    class Rows:
+        schema_reads = 0
+
+        def to_dicts(self):
+            return [{"clock": 1001}, {"clock": 1002}]
+
+    class OptionalSchema(Rows):
+        @property
+        def schema(self):
+            self.schema_reads += 1
+            return None
+
+    class ResolvedSchema(Rows):
+        @property
+        def schema(self):
+            self.schema_reads += 1
+            raise AttributeError("schema supplied dynamically")
+
+        def __getattr__(self, name):
+            if name == "schema":
+                return {"clock": "Int64"}
+            raise AttributeError(name)
+
+    for source, expected_reads in ((Rows(), 0), (OptionalSchema(), 1), (ResolvedSchema(), 1)):
+        result = dataframe_to_records(source)
+        assert result.valid and result.records == ({"clock": 1001}, {"clock": 1002})
+        assert source.schema_reads == expected_reads
+
+
+@pytest.mark.parametrize("failure", [MemoryError, KeyboardInterrupt, SystemExit])
+def test_schema_lookup_does_not_swallow_resource_failure_or_interruption(failure):
+    class Rows:
+        @property
+        def schema(self):
+            raise failure
+
+        def to_dicts(self):
+            pytest.fail("Rows must not be converted after an interrupted schema lookup")
+
+    with pytest.raises(failure):
+        dataframe_to_records(Rows())
 
 
 @pytest.mark.parametrize("rendered,value", [

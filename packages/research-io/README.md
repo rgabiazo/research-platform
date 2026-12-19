@@ -178,6 +178,12 @@ refuses unrepresentable nanoseconds or nested high-resolution temporal
 columns. The affected source has invalid QC and zero records. Its record
 iterator raises an error.
 
+Generic row sources that advertise a schema must allow it to be read. An
+unreadable schema is refused before converting rows. If a custom adapter has
+an optional `schema` property, return `None` when no schema is available.
+When a row-producing callback supplies no schema, its precision cannot be
+checked from the converted rows alone. Preserve exact ticks before conversion.
+
 The generic, pandas and Polars record iterators, including adapter methods,
 raise `DataframeRecordsSourceError` when conversion returns an invalid result
 or errors. Temporal precision errors retain their specific code. Other
