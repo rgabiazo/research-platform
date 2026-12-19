@@ -431,6 +431,20 @@ class OfflineHpcValidationTests(unittest.TestCase):
 
         self.assertTrue(report["configuration_valid"], report["errors"])
 
+    def test_selected_ssh_file_references_must_resolve_offline(self):
+        targets, ssh = self._documents()
+        for field in ("identity_file", "known_hosts_file"):
+            ssh["profiles"]["synthetic"][field] = "${UNSET:-$SITE}/reference"
+            for environment, valid in (
+                ({"SITE": "/private/synthetic"}, True), ({}, False), ({"SITE": "$OTHER"}, False),
+                ({"SITE": "redaction-marker\n"}, False),
+            ):
+                with self.subTest(field=field, valid=valid):
+                    report = self._validate(targets=targets, ssh=ssh, environment=environment)
+                    self.assertEqual(report["configuration_valid"], valid, report["errors"])
+                    self.assertNotIn("redaction-marker", str(report))
+            del ssh["profiles"]["synthetic"][field]
+
     def test_identity_path_is_validated_as_a_reference_without_reading_contents(self) -> None:
         targets, ssh = self._documents()
         ssh["profiles"]["synthetic"]["identity_file"] = (

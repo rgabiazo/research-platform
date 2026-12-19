@@ -7,12 +7,14 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import math
 import os
+from pathlib import Path
 import re
 from typing import Any
 
 
 class _ScalarScope:
-    def __init__(self, values: Mapping[str, str]):
+    def __init__(self, values: Mapping[str, str], reject_home_paths: bool):
+        self.reject_home_paths = reject_home_paths
         self.values: Mapping[str, str] | None = values
 
 
@@ -20,8 +22,8 @@ _SCALARS: ContextVar[_ScalarScope | None] = ContextVar("project_scalars", defaul
 
 
 @contextmanager
-def scalar_environment(values: Mapping[str, str]) -> Iterator[None]:
-    scope = _ScalarScope(values)
+def scalar_environment(values: Mapping[str, str], *, reject_home_paths: bool = False) -> Iterator[None]:
+    scope = _ScalarScope(values, reject_home_paths)
     token = _SCALARS.set(scope)
     try:
         yield
@@ -36,6 +38,20 @@ _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([^}]*))?\}")
 
 class ConfigurationParseError(ValueError):
     """A configuration error that can be reported without exposing source text."""
+
+
+def _reject_home_paths() -> bool:
+    scope = _SCALARS.get()
+    return scope is not None and scope.values is not None and scope.reject_home_paths
+
+
+def _local_config_path(value: str | Path, setting: str, *, reject_home_paths: bool | None = None) -> Path:
+    path = Path(value)
+    if reject_home_paths is None:
+        reject_home_paths = _reject_home_paths()
+    if reject_home_paths and path.parts and path.parts[0].startswith("~"):
+        raise ValueError(f"Use an absolute path for {setting} instead of a home-relative path.")
+    return path.expanduser()
 
 
 def _resolve_env(value: str) -> str:

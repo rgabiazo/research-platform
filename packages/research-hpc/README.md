@@ -311,6 +311,14 @@ reads identity-file or known-hosts-file contents and does not establish path
 existence or regular-file type. Perform those checks privately before an
 SSH-active operation.
 
+In an existing SSH profile, use an absolute path or `${NAME}` for portable
+`identity_file` and `known_hosts_file` references. With an explicit environment
+mapping, these two fields also accept `$NAME` in the selected field template
+and its chosen fallbacks, using values from the supplied mapping. A missing
+variable needs a fallback such as `${KEY:-/site/key}`. A bare variable in a
+supplied replacement value is rejected. Leading `~` continues to use the
+process home. Supply concrete file paths to `rp hpc setup`.
+
 ## Lower-level package interface
 
 For a lower-level provider-neutral SSH starter:

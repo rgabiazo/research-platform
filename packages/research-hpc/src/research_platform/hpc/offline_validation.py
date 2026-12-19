@@ -18,9 +18,9 @@ from typing import Any
 
 from ._yaml import expand_env_placeholders, load_yaml
 from .ssh_profiles import (
+    _expand_profile_payload,
     validate_ssh_host_or_alias,
     validate_ssh_options,
-    validate_ssh_path_reference,
     validate_ssh_port,
     validate_ssh_profile_name,
     validate_ssh_user,
@@ -922,14 +922,10 @@ def _validate_ssh_document(
     profile_defaults = profile_defaults if isinstance(profile_defaults, dict) else {}
     flat = {key: value for key, value in entry.items() if key in _SSH_CONNECTION_KEYS}
     payload = _merge_mappings(defaults, flat, profile_defaults, role_entry)
-    expanded = _expand_environment_for_validation(
-        payload,
-        environment=environment,
-        label=f"SSH profile {profile_name!r}",
-        errors=errors,
-    )
-    if not isinstance(expanded, dict):
-        errors.append(f"Selected SSH profile {profile_name!r} could not be resolved.")
+    try:
+        expanded = _expand_profile_payload(payload, environment)
+    except ValueError as exc:
+        errors.append(f"SSH profile {profile_name!r}: {exc}")
         return
     _validate_effective_ssh_profile(
         expanded,
@@ -1008,18 +1004,6 @@ def _validate_effective_ssh_profile(
             validate_ssh_options(options)
         except ValueError as exc:
             errors.append(f"SSH profile {profile_name!r}: {exc}")
-
-    for field in ("identity_file", "known_hosts_file"):
-        value = _optional_text(payload.get(field))
-        if value is None:
-            continue
-        try:
-            validate_ssh_path_reference(
-                value,
-                label=f"SSH profile {profile_name!r} {field}",
-            )
-        except ValueError as exc:
-            errors.append(str(exc))
 
 
 def _validate_environment_mapping(

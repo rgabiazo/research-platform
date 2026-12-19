@@ -10,7 +10,7 @@ import re
 from typing import Any
 
 from .config import WorkspaceRootNotFoundError, _ProjectEnvironment, _load_project_record, parse_yaml
-from .config_values import scalar_environment
+from .config_values import _local_config_path, _reject_home_paths, scalar_environment
 from .paths import to_workspace_relative
 from ._analysis_inputs import (
     AnalysisInputError,
@@ -105,13 +105,13 @@ def run_mvpa(
         isinstance(workspace_root, str) and not workspace_root.strip()
     ):
         raise ValueError("workspace_root must name a workspace directory.")
-    root = Path(workspace_root).expanduser().resolve()
+    root = _local_config_path(workspace_root, "workspace_root", reject_home_paths=environment is not None).resolve()
     if not root.is_dir() or not (root / "WORKSPACE.yaml").is_file():
         raise WorkspaceRootNotFoundError("workspace_root must name a workspace directory containing WORKSPACE.yaml.")
     request = _ProjectEnvironment(environment, root)
     if request.workspace_root != root:
         raise WorkspaceRootNotFoundError("workspace_root must name the selected workspace directory.")
-    with scalar_environment(request.values):
+    with scalar_environment(request.values, reject_home_paths=request.explicit):
         record = _load_project_record(project, root, request=request)
         context = _analysis_mvpa_project_context(_analysis_roi_project_context(record, project_name=project))
         return _run_mvpa_for_project(
@@ -2022,6 +2022,8 @@ def _render_analysis_mvpa_runtime_path_template(template: str, *, mvpa_name: str
 def _is_absolute_or_parent_relative_path(value: str) -> bool:
     posix = PurePosixPath(value)
     windows = PureWindowsPath(value)
+    if _reject_home_paths() and posix.parts and posix.parts[0].startswith("~"):
+        return True
     return (
         Path(value).expanduser().is_absolute()
         or windows.is_absolute()

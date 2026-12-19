@@ -10,6 +10,7 @@ from typing import Any
 
 from . import manifests
 from .config import ConfigurationParseError, load_yaml, resolve_env_value
+from .config_values import _local_config_path
 from .paths import to_workspace_relative
 
 
@@ -103,6 +104,7 @@ def _analysis_roi_workspace_paths(workspace_root: Path, workspace: dict[str, Any
         if value is not None:
             paths[str(name)] = _resolve_analysis_roi_declared_path(
                 value,
+                setting="paths.artifacts_root" if name == "artifacts_root" else "workspace paths",
                 workspace_root=workspace_root,
                 project_root=workspace_root,
             )
@@ -125,6 +127,7 @@ def _add_analysis_roi_dataset_roots(
             dataset_root_path = (
                 _resolve_analysis_roi_declared_path(
                     configured_value,
+                    setting="workspace dataset path",
                     workspace_root=workspace_root,
                     project_root=workspace_root,
                 )
@@ -136,7 +139,9 @@ def _add_analysis_roi_dataset_roots(
         root_refs["dataset_root"] = dataset_root_path
     bids_root = resolve_env_value(dataset_config.get("bids_root"))
     if bids_root:
-        root_refs["bids_root"] = _resolve_analysis_roi_declared_path(bids_root, workspace_root=workspace_root, project_root=workspace_root)
+        root_refs["bids_root"] = _resolve_analysis_roi_declared_path(
+            bids_root, setting="dataset.bids_root", workspace_root=workspace_root, project_root=workspace_root,
+        )
     elif dataset_root_path is not None:
         root_refs["bids_root"] = dataset_root_path
     bids_root_path = root_refs.get("bids_root")
@@ -149,6 +154,7 @@ def _add_analysis_roi_dataset_roots(
     if derivatives_root:
         resolved_derivatives_root = _resolve_analysis_roi_declared_path(
             derivatives_root,
+            setting="dataset derivatives root",
             workspace_root=workspace_root,
             project_root=workspace_root,
         )
@@ -165,6 +171,7 @@ def _add_analysis_roi_dataset_roots(
     if derivative_root:
         resolved_derivative_root = _resolve_analysis_roi_declared_path(
             derivative_root,
+            setting="dataset.input_derivative_root",
             workspace_root=workspace_root,
             project_root=workspace_root,
         )
@@ -193,13 +200,16 @@ def _add_analysis_roi_external_roots(
             if local_root:
                 root_refs[str(name)] = _resolve_analysis_roi_declared_path(
                     local_root,
+                    setting="external_input_roots local_root",
                     workspace_root=workspace_root,
                     project_root=project_root,
                 )
 
 
-def _resolve_analysis_roi_declared_path(value: str, *, workspace_root: Path, project_root: Path) -> Path:
-    candidate = Path(value).expanduser()
+def _resolve_analysis_roi_declared_path(
+    value: str, *, workspace_root: Path, project_root: Path, setting: str = "analysis root",
+) -> Path:
+    candidate = _local_config_path(value, setting)
     if candidate.is_absolute():
         return _analysis_roi_lexical_absolute_path(candidate)
     workspace_candidate = _analysis_roi_lexical_absolute_path(workspace_root / candidate)

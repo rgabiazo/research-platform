@@ -117,10 +117,14 @@ intentionally using `pool_rows: true` as described below.
 `environment=None` starts from the process environment, with workspace-aware
 handling of managed defaults. An explicit mapping, including `{}`, supplies
 request-local environment values independently of the process environment.
-Configured target defaults can still fill missing values. CLI startup loads
-local HPC environment defaults into the process. Python callers supply any
-needed local settings themselves. Always direct a test execution to a fresh
-disposable `ARTIFACTS_ROOT`.
+In this case, local workspace, project, target configuration and analysis
+root paths starting with `~` are refused. MVPA resolves every entry under
+`paths` in `WORKSPACE.yaml`, including roots the selected analysis does not
+use. Supply absolute paths for these home-relative settings. Configured target defaults
+can still fill missing values. CLI startup loads local HPC environment
+defaults into the process. Python callers supply any needed local settings
+themselves. Always direct a test execution to a fresh disposable
+`ARTIFACTS_ROOT`.
 
 Selection failures and missing package dependencies, including those detected
 during execution, can raise `AnalysisInputError` from the `mvpa_run` module,

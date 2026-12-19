@@ -1192,6 +1192,52 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
             self.assertEqual(error.exception.payload["observed_mvpa_set"], "different-mvpa")
             self.assertEqual(before, self._tree_digest(root))
 
+    def test_explicit_run_refuses_home_relative_local_roots_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir).resolve()
+            project, _ = self._write_ready_workspace(root)
+            arguments = {
+                "workspace_root": root, "project": PROJECT_NAME, "name": MVPA_SET,
+                "bundle": BUNDLE_NAME, "environment": {}, "execute": True, "require_explicit_grouping": False,
+            }
+            with mock.patch.dict(os.environ, {"HOME": str(root)}, clear=True):
+                for workspace in ("~", "~redaction-marker/workspace"):
+                    with self.subTest(workspace=workspace), self.assertRaisesRegex(ValueError, "absolute path for workspace_root") as error:
+                        mvpa_run.run_mvpa(**{**arguments, "workspace_root": workspace})
+                    self.assertNotIn("redaction-marker", str(error.exception))
+
+                workspace_config = load_yaml(root / "WORKSPACE.yaml")
+                for section, key in (("repos", "project_root"), ("paths", "artifacts_root")):
+                    original = workspace_config[section][key]
+                    workspace_config[section][key] = "${TEST_ROOT}"
+                    write_yaml(root / "WORKSPACE.yaml", workspace_config)
+                    before = self._tree_digest(root)
+                    with self.subTest(key=key), self.assertRaisesRegex(ValueError, "absolute path") as error:
+                        mvpa_run.run_mvpa(**{**arguments, "environment": {"TEST_ROOT": "~/redaction-marker"}})
+                    self.assertIn(key, str(error.exception))
+                    self.assertNotIn("redaction-marker", str(error.exception))
+                    self.assertEqual(before, self._tree_digest(root))
+                    workspace_config[section][key] = original
+                write_yaml(root / "WORKSPACE.yaml", workspace_config)
+
+                for targets in ("~redaction-marker/config", "~/config"):
+                    with self.subTest(targets=targets), self.assertRaisesRegex(ValueError, "absolute path for HPC targets config"):
+                        mvpa_run.run_mvpa(**{**arguments, "environment": {"RP_HPC_TARGETS_CONFIG": targets}})
+                write_yaml(root / "targets.yaml", {
+                    "default": "site", "targets": {"site": {"ssh_profile": "site", "ssh_config": "~/profiles.yaml"}},
+                })
+                with self.assertRaisesRegex(ValueError, "absolute path for target ssh_config"):
+                    mvpa_run.run_mvpa(**{**arguments, "environment": {"RP_HPC_TARGETS_CONFIG": "targets.yaml"}})
+                write_yaml(project / "config" / "analysis.yaml", {
+                    "analysis": {"external_input_roots": {"mvpa_inputs": {"local_root": "~/inputs/mvpa"}}},
+                })
+                before = self._tree_digest(root)
+                with self.assertRaisesRegex(ValueError, "absolute path for external_input_roots"):
+                    mvpa_run.run_mvpa(**arguments)
+                preview = mvpa_run.run_mvpa(**{**arguments, "workspace_root": "~", "environment": None, "execute": False})
+                self.assertTrue(preview["valid"], preview)
+                self.assertEqual(before, self._tree_digest(root))
+
     def test_run_api_environment_is_request_local_through_late_roots(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
