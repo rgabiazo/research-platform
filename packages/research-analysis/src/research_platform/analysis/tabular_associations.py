@@ -13749,8 +13749,20 @@ def _coerce_row_source_records(
     result_observed_columns: tuple[str, ...] = ()
     collision = False
     try:
-        columns = _row_source_columns(row_source)
-        row_source_kind, row_values, errors = _row_source_values(row_source)
+        if row_source is None:
+            errors = ("Row source is required.",)
+        elif isinstance(row_source, (str, bytes)):
+            errors = ("Row source must not be a string or bytes value.",)
+        elif isinstance(row_source, Mapping):
+            errors = ("Row source must be a sequence of records, not a single mapping.",)
+        elif _requires_temporal_check(row_source):
+            errors = (_TEMPORAL_PRECISION_ERROR,)
+        else:
+            columns = _row_source_columns(row_source)
+            row_source_kind, row_values, errors = _row_source_values(row_source)
+            if (not errors and row_values is not row_source and row_values is not None
+                    and not isinstance(row_values, (str, bytes, Mapping)) and _requires_temporal_check(row_values)):
+                errors = (_TEMPORAL_PRECISION_ERROR,)
         if not errors:
             records = _records_from_row_values(row_values, columns, key_columns, factor_types)
             if spec.include_input_row_index:
@@ -13940,17 +13952,8 @@ def _requires_temporal_check(row_source: Any) -> bool:
 
 
 def _row_source_values(row_source: Any) -> tuple[str, Any, tuple[str, ...]]:
-    if row_source is None:
-        return SOURCE_KIND_UNSUPPORTED, (), ("Row source is required.",)
-    if isinstance(row_source, (str, bytes)):
-        return SOURCE_KIND_UNSUPPORTED, (), ("Row source must not be a string or bytes value.",)
-    if isinstance(row_source, Mapping):
-        return SOURCE_KIND_UNSUPPORTED, (), ("Row source must be a sequence of records, not a single mapping.",)
     if isinstance(row_source, Sequence):
         return "mapping_sequence", row_source, ()
-
-    if _requires_temporal_check(row_source):
-        return SOURCE_KIND_UNSUPPORTED, (), (_TEMPORAL_PRECISION_ERROR,)
 
     for method_name in ("to_dicts", "to_records"):
         method = _row_source_attribute(row_source, method_name)

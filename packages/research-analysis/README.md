@@ -1109,8 +1109,10 @@ allow null (empty in TSV) when the coefficient is withheld. The nominal
 
 For tabular associations with high-resolution clock data, supply checked
 records or exact integer ticks and retain their units, timezone and clock
-reference. The generic association reader checks for nanosecond temporal
-schemas before converting rows to Python values. A precision refusal produces
+reference. The generic association reader checks source schemas before reading
+columns or rows and checks schemas on row-provider results, including sequences
+and iterators, before iterating them. Nanosecond temporal schemas and unreadable
+schemas are refused even for empty sources. A precision refusal produces
 invalid QC and zero records for that source, and its record iterator raises.
 `iter_tabular_association_records` and the adapter's `iter_records` method
 raise `ValueError` when conversion returns an invalid result or errors. Use

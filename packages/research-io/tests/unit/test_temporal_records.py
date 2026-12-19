@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
 import pytest
 
 from research_platform.io import merge_tabular, read_tabular
@@ -9,6 +13,7 @@ from research_platform.io.dataframe.polars_ops import (
 )
 from research_platform.io.dataframe.records import (
     DataframeRecordsAdapter, DataframeRecordsSourceError, dataframe_to_records, iter_dataframe_records,
+    plan_dataframe_records_adapter,
 )
 
 
@@ -216,3 +221,171 @@ def test_rendered_nested_schema_preserves_ordinary_field_names(rendered, value):
 
     result = dataframe_to_records(RowProxy())
     assert result.valid and result.records == ({"sample": value},)
+
+
+class _ClockSequence(Sequence):
+    def __init__(self, ticks, dtype="Datetime('ns')"):
+        self.ticks = ticks
+        self.dtype = dtype
+        self.accesses = []
+        self.schema_reads = 0
+
+    @property
+    def schema(self):
+        self.schema_reads += 1
+        if self.dtype is None:
+            raise AttributeError("synthetic-schema-error-marker")
+        return {"clock": self.dtype}
+
+    def __len__(self):
+        self.accesses.append("length")
+        return len(self.ticks)
+
+    def __getitem__(self, index):
+        self.accesses.append(index)
+        tick = self.ticks[index]
+        clock = tick if self.dtype == "Int64" else datetime(1970, 1, 1) + timedelta(microseconds=tick // 1000)
+        return {"clock": clock}
+
+
+class _ProjectingClockSequence(_ClockSequence):
+    @property
+    def rows(self):
+        self.accesses.append("rows")
+        return list(self)
+
+
+@pytest.mark.parametrize("returned", [False, True])
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_temporal_sequence_refused_before_projection_or_iteration(returned, unreadable):
+    sequence_type = _ClockSequence if returned else _ProjectingClockSequence
+    sequence = sequence_type((), None) if unreadable else sequence_type((1001, 1002))
+
+    class RowProvider:
+        def rows(self):
+            return sequence
+
+    source = RowProvider() if returned else sequence
+    result = dataframe_to_records(source)
+    assert not result.valid and not result.records
+    assert result.qc_rows[0].code == "temporal_precision_loss"
+    assert "nanosecond" in result.errors[0]
+    assert "synthetic-schema-error-marker" not in str(result.to_dict())
+    assert sequence.accesses == []
+    assert sequence.schema_reads == 1
+    with pytest.raises(DataframeRecordsSourceError, match="nanosecond") as error:
+        tuple(iter_dataframe_records(source))
+    assert error.value.code == "temporal_precision_loss"
+    assert str(error.value) == result.errors[0]
+    assert sequence.accesses == []
+    assert sequence.schema_reads == 2
+
+
+def test_exact_integer_and_empty_sequences_remain_supported():
+    ticks = _ProjectingClockSequence((1001, 1002), "Int64")
+    result = dataframe_to_records(ticks)
+    assert result.valid and result.records == ({"clock": 1001}, {"clock": 1002})
+    for empty in ([], _ProjectingClockSequence((), "Int64")):
+        result = dataframe_to_records(empty)
+        assert result.valid and not result.records
+
+
+@pytest.mark.parametrize("dtype,ticks,valid", [
+    (SimpleNamespace(time_unit="ns"), (1001, 1002), False),
+    (None, (), False),
+    ("Int64", (1001, 1002), True),
+    ("Int64", (), True),
+])
+def test_returned_clock_iterator_checked_before_iteration(dtype, ticks, valid):
+    sequence = _ClockSequence(ticks, dtype)
+
+    class ClockIterator:
+        index = 0
+
+        @property
+        def schema(self):
+            return sequence.schema
+
+        def __getitem__(self, key):
+            sequence.accesses.append(("lookup", key))
+            raise AssertionError("Unexpected column lookup on a returned iterator")
+
+        def __iter__(self):
+            sequence.accesses.append("iter")
+            return self
+
+        def __next__(self):
+            sequence.accesses.append("next")
+            try:
+                row = sequence[self.index]
+            except IndexError:
+                raise StopIteration from None
+            self.index += 1
+            return row
+
+    class RowProvider:
+        def iter_rows(self, named=False):
+            assert named
+            return ClockIterator()
+
+    source = RowProvider()
+    result = dataframe_to_records(source)
+    assert result.valid == valid and sequence.schema_reads == 1
+    if valid:
+        assert tuple(row["clock"] for row in result.records) == ticks
+        assert tuple(row["clock"] for row in iter_dataframe_records(source)) == ticks
+        assert [index for index in sequence.accesses if isinstance(index, int)] == list(range(len(ticks) + 1)) * 2
+    else:
+        assert not result.records and result.qc_rows[0].code == "temporal_precision_loss"
+        assert "nanosecond" in result.errors[0]
+        assert "synthetic-schema-error-marker" not in str(result.to_dict())
+        assert sequence.accesses == []
+        with pytest.raises(DataframeRecordsSourceError, match="nanosecond") as error:
+            tuple(iter_dataframe_records(source))
+        assert error.value.code == "temporal_precision_loss"
+        assert str(error.value) == result.errors[0] and sequence.accesses == []
+    assert sequence.schema_reads == 2
+
+
+def test_protocol_planning_does_not_project_rows_on_generic_source():
+    class RowProvider:
+        schema = {"clock": "Datetime('ns')"}
+        projections = 0
+
+        @property
+        def rows(self):
+            self.projections += 1
+            return list(_ClockSequence((1001, 1002)))
+
+    source = RowProvider()
+    assert plan_dataframe_records_adapter(source).row_source_kind == "rows_attribute"
+    assert source.projections == 0
+    result = dataframe_to_records(source)
+    assert not result.valid and result.qc_rows[0].code == "temporal_precision_loss"
+    assert source.projections == 0
+
+
+def test_passive_protocol_planning_preserves_dynamic_conversion_and_method_labels():
+    class ClassRows:
+        @classmethod
+        def rows(cls):
+            return [{"clock": 1001}]
+
+    class StaticRows:
+        @staticmethod
+        def to_dicts():
+            return [{"clock": 1001}]
+
+    class DynamicRows:
+        def __getattr__(self, name):
+            if name == "to_dicts":
+                return lambda: [{"clock": 1001}]
+            raise AttributeError(name)
+
+    for source, planned, actual in ((ClassRows(), "rows_method", "rows_method"),
+                                    (StaticRows(), "to_dicts", "to_dicts"),
+                                    (DynamicRows(), "unsupported", "to_dicts")):
+        assert plan_dataframe_records_adapter(source).row_source_kind == planned
+        result = dataframe_to_records(source)
+        assert result.valid and result.records == ({"clock": 1001},)
+        assert result.row_source_kind == actual

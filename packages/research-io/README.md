@@ -179,10 +179,18 @@ columns. The affected source has invalid QC and zero records. Its record
 iterator raises an error.
 
 Generic row sources that advertise a schema must allow it to be read. An
-unreadable schema is refused before converting rows. If a custom adapter has
-an optional `schema` property, return `None` when no schema is available.
+unreadable schema is refused before converting rows, even for an empty source.
+Generic row sequences and row-provider results, including iterators, cannot
+certify nanosecond precision from a temporal schema. Supply exact integer
+ticks instead.
+Valid integer-tick sequences and valid empty sources convert normally.
+If a custom adapter has an optional `schema` property, return `None` when no
+schema is available.
 When a row-producing callback supplies no schema, its precision cannot be
 checked from the converted rows alone. Preserve exact ticks before conversion.
+Protocol planning does not evaluate row-producing descriptors. Its protocol
+label can be conservative for properties or dynamically provided methods.
+Successful conversion reports the protocol actually used.
 
 The generic, pandas and Polars record iterators, including adapter methods,
 raise `DataframeRecordsSourceError` when conversion returns an invalid result

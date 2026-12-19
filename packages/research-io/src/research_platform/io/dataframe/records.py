@@ -28,7 +28,7 @@ _TEMPORAL_PRECISION_ERROR = (
 )
 
 
-def _check_temporal_precision(source: Any) -> None:
+def _check_temporal_precision(source: Any, *, row_result: bool = False) -> None:
     try:
         try:
             schema = source.schema
@@ -42,7 +42,8 @@ def _check_temporal_precision(source: Any) -> None:
         for name, dtype in schema.items():
             if not _has_nanosecond_time(dtype):
                 continue
-            if isinstance(dtype, str) or getattr(dtype, "inner", None) is not None or getattr(dtype, "fields", None) is not None:
+            if (row_result or isinstance(source, Sequence) or isinstance(dtype, str)
+                    or getattr(dtype, "inner", None) is not None or getattr(dtype, "fields", None) is not None):
                 raise ValueError
             ticks = source[name].to_physical()
             if ((ticks % 1000) != 0).any():
@@ -452,20 +453,17 @@ def detect_dataframe_like_protocol(source: Any) -> str:
         return "bytes"
     if isinstance(source, Mapping):
         return "single_mapping"
-    if callable(getattr(source, "to_dicts", None)):
-        return "to_dicts"
-    if callable(getattr(source, "to_records", None)):
-        return "to_records"
-    if callable(getattr(source, "iter_rows", None)):
-        return "iter_rows"
+    # Planning must not evaluate properties that can project row values.
+    for name in ("to_dicts", "to_records", "iter_rows"):
+        value = inspect.getattr_static(source, name, _MISSING)
+        if callable(value) or isinstance(value, (classmethod, staticmethod)):
+            return name
 
-    rows = getattr(source, "rows", _MISSING)
-    if rows is not _MISSING:
-        return "rows_method" if callable(rows) else "rows_attribute"
-
-    records = getattr(source, "records", _MISSING)
-    if records is not _MISSING:
-        return "records_method" if callable(records) else "records_attribute"
+    for name in ("rows", "records"):
+        value = inspect.getattr_static(source, name, _MISSING)
+        if value is not _MISSING:
+            is_method = callable(value) or isinstance(value, (classmethod, staticmethod))
+            return f"{name}_method" if is_method else f"{name}_attribute"
 
     if isinstance(source, Sequence) and not isinstance(source, str | bytes | bytearray):
         return "mapping_sequence"
@@ -522,6 +520,9 @@ def dataframe_to_records(
     try:
         _check_temporal_precision(source)
         raw_rows, row_source_kind = _extract_row_source(source)
+        if (raw_rows is not source and raw_rows is not None
+                and not isinstance(raw_rows, (str, bytes, bytearray, Mapping))):
+            _check_temporal_precision(raw_rows, row_result=True)
         records = _coerce_mapping_rows(raw_rows)
         observed_columns = _observed_columns(source, records)
         if include_input_row_index:
