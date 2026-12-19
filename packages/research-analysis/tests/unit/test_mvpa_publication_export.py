@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 import csv
 from decimal import FloatOperation, ROUND_DOWN, localcontext
 from fractions import Fraction
@@ -2204,6 +2205,91 @@ def _declared_table(pooled):
         selected["planned_groups"] = [{**base, "roi_label": roi} for roi in ("RoiA", "RoiB")]
     selected["expected_participants"] = ["001", "sub-002", "003"]
     return config, selected
+
+
+def _deny_scipy_stats(monkeypatch):
+    original_import = builtins.__import__
+    attempted = []
+
+    def import_module(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "scipy" and "stats" in (fromlist or ()):
+            attempted.append(name)
+            raise ImportError("Synthetic unavailable SciPy")
+        return original_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", import_module)
+    return attempted
+
+
+def _write_declared_roi_values(tmp_path, config, values_by_roi):
+    _write_sources(tmp_path)
+    path = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    rows = _read_tsv(path)
+    for row in rows:
+        if row["analysis_variant"] == "main" and row["phase_id"] == "encoding":
+            index = int(row["participant_id"].removeprefix("sub-")) - 1
+            row["crossnobis"] = str(values_by_roi[row["roi_label"]][index])
+    _write_tsv(path, rows)
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_publication_requires_student_inference_for_varying_values(tmp_path, monkeypatch, pooled):
+    config, _ = _declared_table(pooled)
+    _write_sources(tmp_path)
+    attempted = _deny_scipy_stats(monkeypatch)
+    _assert_rejected_before_output(tmp_path, config, "Student t")
+    assert attempted
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("constant, probability", [(1, .25), (0, 1)])
+def test_constant_publication_keeps_signflip_without_scipy(tmp_path, monkeypatch, pooled, constant, probability):
+    config, settings = _declared_table(pooled)
+    _write_declared_roi_values(tmp_path, config, {"RoiA": [constant] * 3, "RoiB": [constant] * 3})
+    attempted = _deny_scipy_stats(monkeypatch)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"] and result["executed"], result["errors"]
+    assert bool(attempted) == bool(constant)
+    if constant == 0:
+        assert not result["warnings"]
+    family = "SubjectLevelPhasePooledGroupInference" if pooled else "SubjectLevelROIGroupInference"
+    rows = _read_tsv(Path(result["table_families"][family]["outputs"]["stats_tsv"]["path"]))
+    assert len(rows) == len(settings["planned_groups"])
+    for row in rows:
+        assert float(row["p_signflip"]) == float(row["q_FDR"]) == probability
+        assert int(row["fdr_family_size"]) == len(rows)
+        assert row["p_wilcoxon"] == ""
+
+
+def test_publication_keeps_unequal_signflip_probabilities_after_supplementary_failure(tmp_path, monkeypatch):
+    stats = pytest.importorskip("scipy.stats")
+    config, _ = _declared_table(False)
+    _write_declared_roi_values(tmp_path, config, {"RoiA": [1, 1, 1], "RoiB": [1, 1, -1]})
+    original_wilcoxon = stats.wilcoxon
+
+    def fail_positive_cell(values, **kwargs):
+        if all(value > 0 for value in values):
+            raise ValueError("Synthetic calculation failure")
+        return original_wilcoxon(values, **kwargs)
+
+    wilcoxon = MagicMock(side_effect=fail_positive_cell)
+    monkeypatch.setattr(stats, "wilcoxon", wilcoxon)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"] and result["executed"], result["errors"]
+    assert wilcoxon.call_count == 2
+    outputs = result["table_families"]["SubjectLevelROIGroupInference"]["outputs"]
+    rows = {row["roi_label"]: row for row in _read_tsv(Path(outputs["stats_tsv"]["path"]))}
+    assert set(rows) == {"RoiA", "RoiB"}
+    assert all(int(row["fdr_family_size"]) == 2 for row in rows.values())
+    assert float(rows["RoiA"]["p_signflip"]) == .25
+    assert float(rows["RoiA"]["q_FDR"]) == .5
+    assert rows["RoiA"]["p_wilcoxon"] == ""
+    assert float(rows["RoiB"]["p_signflip"]) == float(rows["RoiB"]["q_FDR"]) == 1
+    assert 0 < float(rows["RoiB"]["p_wilcoxon"]) <= 1
 
 
 @pytest.mark.parametrize("pooled", [False, True])
