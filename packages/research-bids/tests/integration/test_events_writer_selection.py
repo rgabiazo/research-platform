@@ -168,6 +168,53 @@ class EventsWriterSelectionTests(unittest.TestCase):
                 with self.subTest(options=options):
                     self._assert_build_writer(root / selection, "polars", **options)
 
+    def test_default_writer_formatting_errors_preserve_destination(self) -> None:
+        class UnserializableValue:
+            def __str__(self) -> str:
+                raise ValueError("cannot serialize event value")
+
+        failures = (
+            ({"duration": "3.000"}, KeyError),
+            ({"duration": "3.000", "response_time": UnserializableValue()}, ValueError),
+            ({"duration": "3.000", "response_time": "\ud800"}, UnicodeEncodeError),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            existing = root / "events.tsv"
+            for options in ({}, {"backend": "polars"}):
+                for malformed_row, exception_type in failures:
+                    with self.subTest(options=options, exception_type=exception_type, destination="existing"):
+                        existing.write_bytes(b"existing\n")
+                        with self.assertRaises(exception_type):
+                            writers.write_events_tsv(existing, [*ROWS, malformed_row], COLUMNS, **options)
+                        self.assertEqual(existing.read_bytes(), b"existing\n")
+                    with self.subTest(options=options, exception_type=exception_type, destination="new"):
+                        new_path = root / f"new-{exception_type.__name__}-{len(options)}" / "events.tsv"
+                        with self.assertRaises(exception_type):
+                            writers.write_events_tsv(new_path, [*ROWS, malformed_row], COLUMNS, **options)
+                        self.assertFalse(new_path.parent.exists())
+
+    def test_default_writer_preserves_utf8_quoting_and_newline_bytes(self) -> None:
+        columns = ["duration", "response_time", "label", "notes"]
+        rows = [
+            {"duration": -0.0, "response_time": 1e-5, "label": 'café\t"cue"', "notes": "first\r\nsecond\nthird"},
+            {"duration": 2.5, "response_time": 1.0, "label": "plain", "notes": "last"},
+        ]
+        expected = (
+            b"duration\tresponse_time\tlabel\tnotes\n"
+            b'-0.0\t1e-05\t"caf\xc3\xa9\t""cue"""\t"first\r\nsecond\nthird"\n'
+            b"2.5\t1.0\tplain\tlast\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            existing = root / "default.tsv"
+            existing.write_bytes(b"old content")
+            new_path = root / "new" / "explicit.tsv"
+            writers.write_events_tsv(existing, rows, columns)
+            writers.write_events_tsv(new_path, rows, columns, backend="polars")
+            self.assertEqual(existing.read_bytes(), expected)
+            self.assertEqual(new_path.read_bytes(), expected)
+
     @unittest.skipUnless(importlib.util.find_spec("pandas") is not None, "pandas backend extra is not installed")
     def test_pandas_preserves_compatibility_writer_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

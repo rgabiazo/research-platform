@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 from decimal import Decimal, InvalidOperation, localcontext
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -69,11 +70,14 @@ def _serialize_timing(value: Any) -> str:
 
 
 def _write_events_tsv_polars(path: Path, rows: list[dict[str, Any]], columns: list[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8") as handle:
+    with StringIO(newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t", lineterminator="\n")
         writer.writeheader()
-        writer.writerows([{column: _serialize_value(row[column]) for column in columns} for row in rows])
+        writer.writerows({column: _serialize_value(row[column]) for column in columns} for row in rows)
+        payload = handle.getvalue().encode("utf-8")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
 
 
 def _write_events_tsv_pandas(path: Path, rows: list[dict[str, Any]], columns: list[str]) -> None:

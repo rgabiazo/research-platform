@@ -119,6 +119,9 @@ The build manifest records this selection in `options.backend`. The
 encoding/recognition output. Both names are accepted during planning without
 importing pandas. Builds using `pandas` require a working pandas installation
 before staging any files.
+The default TSV writer completes formatting and UTF-8 encoding before creating
+output directories or overwriting the destination. This protects that TSV from
+formatting errors. Filesystem write failures can still leave partial output.
 The pandas writer preserves the decimal precision supplied in `duration` and
 `response_time`, using `n/a` for missing or invalid values. High-precision input
 may produce different TSV bytes from the legacy pandas numeric conversion,
