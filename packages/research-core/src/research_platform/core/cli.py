@@ -1354,6 +1354,29 @@ class _RunSelector(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+class _HpcSetupAlias(argparse.Action):
+    _aliases = {
+        "--target": "--cluster",
+        "--cluster": "--target",
+        "--user": "--alliance-user",
+        "--alliance-user": "--user",
+    }
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        normalized = values.strip()
+        if normalized:
+            # Retain explicit nonblank values even when a later occurrence is blank.
+            seen = getattr(namespace, "_hpc_setup_alias_values", None)
+            if seen is None:
+                seen = {}
+                namespace._hpc_setup_alias_values = seen
+            alias = self._aliases[option_string]
+            if seen.get(alias, set()) - {normalized}:
+                raise argparse.ArgumentError(self, f"{option_string} and {alias} must agree when both are nonblank")
+            seen.setdefault(option_string, set()).add(normalized)
+        setattr(namespace, self.dest, values)
+
+
 def _add_run_common_args(
     parser: argparse.ArgumentParser, *, mode: str, bids: bool = False, batch: bool = True,
 ) -> None:
@@ -6824,11 +6847,11 @@ def _add_hpc_setup_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Provider-neutral generic starter (default), or explicit Alliance/MFA integration requiring site review.",
     )
-    parser.add_argument("--target", "--cluster", dest="target", default=None, help="Named HPC target to create or update; --cluster is a backward-compatible alias.")
+    parser.add_argument("--target", "--cluster", dest="target", default=None, action=_HpcSetupAlias, help="Named HPC target to create or update; --cluster is a backward-compatible alias.")
     parser.add_argument("--profile", default=None, help="SSH profile name. Defaults to the selected target.")
     parser.add_argument("--role", choices=("login", "robot"), default=None, help="SSH profile role. Defaults to login.")
-    parser.add_argument("--user", dest="cluster_user", default=None, help="Explicit SSH username stored only in the selected private profile.")
-    parser.add_argument("--alliance-user", default=None, help="Backward-compatible Alliance username alias; generic setup does not write ALLIANCE_USER.")
+    parser.add_argument("--user", dest="cluster_user", default=None, action=_HpcSetupAlias, help="Explicit SSH username stored only in the selected private profile.")
+    parser.add_argument("--alliance-user", default=None, action=_HpcSetupAlias, help="Backward-compatible Alliance username alias; generic setup does not write ALLIANCE_USER.")
     parser.add_argument("--host", default=None, help="Explicit SSH login host. Generic setup never invents a hostname.")
     parser.add_argument("--port", type=int, default=None, help="Optional SSH port from 1 through 65535.")
     parser.add_argument("--identity-file", default=None, help="Optional SSH private-key path reference; key contents are never read.")
