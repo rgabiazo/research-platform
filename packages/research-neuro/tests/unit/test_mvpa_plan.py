@@ -47,6 +47,48 @@ class MvpaPlanTests(unittest.TestCase):
         self.assertTrue(any("ev_title" in error for error in plan.errors))
         self.assertEqual(plan.pattern_sources, ())
 
+    def test_grouping_declarations_must_be_nonempty_in_every_supported_location(self) -> None:
+        locations = (
+            ("grouping_columns",), ("group_by",), ("distance", "grouping_columns"),
+            ("distance", "cross_validation", "grouping_columns"), ("distance", "cross_validation", "group_by"),
+            ("distance", "cv", "grouping_columns"), ("distance", "cv", "group_by"),
+        )
+        for location in locations:
+            for value in (None, [], "", ["subject_id", "subject_id"], "subject_id", ["participant_id", "task_id"]):
+                with self.subTest(location=location, value=value):
+                    document = _valid_config()
+                    payload = document["mvpa_set"]
+                    payload["distance"]["cross_validation"].pop("grouping_columns")
+                    parent = payload
+                    for key in location[:-1]:
+                        parent = parent.setdefault(key, {})
+                    parent[location[-1]] = value
+                    plan = plan_mvpa_discovery(document, enable_backend_discovery=False)
+                    if value in ("subject_id", ["participant_id", "task_id"]):
+                        self.assertTrue(plan.schema_valid, plan.errors)
+                        columns = [value] if isinstance(value, str) else value
+                        self.assertEqual(plan.to_dict()["grouping_columns"], columns)
+                    else:
+                        self.assertFalse(plan.schema_valid)
+                        self.assertFalse(plan.valid)
+                        self.assertTrue(any("group" in error for error in plan.errors))
+                        self.assertEqual(plan.distances, ())
+
+    def test_omitted_and_conflicting_grouping_declarations(self) -> None:
+        document = _valid_config()
+        payload = document["mvpa_set"]
+        payload["distance"]["cross_validation"].pop("grouping_columns")
+        plan = plan_mvpa_discovery(document, enable_backend_discovery=False)
+        self.assertTrue(plan.schema_valid, plan.errors)
+        self.assertEqual(plan.to_dict()["grouping_columns"], [])
+
+        payload["group_by"] = ["participant_id"]
+        payload["distance"]["cross_validation"]["grouping_columns"] = ["subject_id"]
+        plan = plan_mvpa_discovery(document, enable_backend_discovery=False)
+        self.assertFalse(plan.schema_valid)
+        self.assertTrue(any("grouping_columns" in error for error in plan.errors))
+        self.assertEqual(plan.distances, ())
+
     def test_equivalent_declarations_resolve_to_one_plan(self) -> None:
         document = _valid_config()
         payload = document["mvpa_set"]

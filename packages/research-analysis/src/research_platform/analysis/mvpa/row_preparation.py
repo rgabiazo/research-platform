@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 from typing import Any
+from warnings import warn
 
 from ._identifiers import SUPPORTED_MVPA_ROW_PREPARATION_CV_UNITS, cv_identities, validated_cv_unit
 from .contracts import _count, _float_tuple, _non_empty_label, _ordered_tuple, _unique_labels
@@ -185,6 +186,7 @@ def prepare_mvpa_pattern_row_groups(
     rows: Iterable[Mapping[str, Any]],
     *,
     group_by: Sequence[str] | None = None,
+    require_explicit_grouping: bool = False,
     cv_unit: str = "run",
     cv_label_column: str | None = None,
     condition_column: str = "condition_id",
@@ -199,7 +201,14 @@ def prepare_mvpa_pattern_row_groups(
     ``cv_unit`` mode. Callers with a backend-neutral canonical label may opt
     into another input column with ``cv_label_column``; omitting it preserves
     the historical column selected by ``cv_unit``.
+    Set ``require_explicit_grouping=True`` to require an explicit grouping
+    declaration (including an empty sequence for deliberate pooling).
     """
+
+    if not isinstance(require_explicit_grouping, bool):
+        raise ValueError("require_explicit_grouping must be a boolean.")
+    if require_explicit_grouping and group_by is None:
+        raise ValueError("Explicit grouping is required. Supply group_by columns or an empty sequence for deliberate pooling.")
 
     resolved_cv_unit = validated_cv_unit(cv_unit)
     resolved_cv_label_column = (
@@ -250,6 +259,14 @@ def prepare_mvpa_pattern_row_groups(
     qc_rows.extend(group_qc_rows)
 
     warnings, errors = _messages_from_qc(qc_rows)
+    if group_by is None:
+        effective_grouping = _joined(group_columns) if group_columns else "no columns (pooling usable rows)"
+        grouping_warning = (
+            f"Inferred MVPA grouping uses {effective_grouping} and may combine independent units. "
+            "Supply explicit group_by for the intended analysis."
+        )
+        warn(grouping_warning, UserWarning, stacklevel=2)
+        warnings = (*warnings, grouping_warning)
     provenance = _provenance_rows(
         input_row_count=len(raw_rows),
         prepared_row_count=sum(len(group.rows) for group in groups),
@@ -261,6 +278,7 @@ def prepare_mvpa_pattern_row_groups(
         condition_column=condition_column,
         feature_values_column=feature_values_column,
         group_by=group_columns,
+        declared_group_by=None if group_by is None else group_columns,
         threshold_sweeps=thresholds,
         threshold_failure_count=sum(1 for row in qc_rows if row.code == "threshold_failure"),
     )
@@ -895,6 +913,7 @@ def _provenance_rows(
     condition_column: str,
     feature_values_column: str,
     group_by: Sequence[str],
+    declared_group_by: tuple[str, ...] | None,
     threshold_sweeps: Sequence[_ThresholdSweep],
     threshold_failure_count: int,
 ) -> tuple[MvpaPatternRowPreparationProvenanceRow, ...]:
@@ -911,6 +930,8 @@ def _provenance_rows(
         MvpaPatternRowPreparationProvenanceRow("condition_column", condition_column),
         MvpaPatternRowPreparationProvenanceRow("feature_values_column", feature_values_column),
         MvpaPatternRowPreparationProvenanceRow("group_by", tuple(group_by)),
+        MvpaPatternRowPreparationProvenanceRow("grouping_source", "inferred" if declared_group_by is None else "explicit"),
+        MvpaPatternRowPreparationProvenanceRow("declared_group_by", declared_group_by),
         MvpaPatternRowPreparationProvenanceRow(
             "threshold_sweeps",
             tuple(

@@ -598,6 +598,57 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
             [row["run_id"] for row in plan_rows],
         )
 
+    def test_execute_rejects_empty_cross_validation_grouping_before_materialization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            invalid_root = Path(tmp_dir) / "invalid"
+            valid_root = Path(tmp_dir) / "valid"
+            for workspace_root, group_by in (
+                (invalid_root, []),
+                (valid_root, ["subject_id", "session_id"]),
+            ):
+                project_root, _table = self._write_ready_workspace(workspace_root)
+                config_path = project_root / "config" / "analysis" / "mvpa" / f"{MVPA_SET}.yaml"
+                document = load_yaml(config_path)
+                document["mvpa_set"]["distance"]["cross_validation"]["group_by"] = group_by
+                write_yaml(config_path, document)
+
+            before = self._tree_digest(invalid_root)
+            with mock.patch.object(
+                core_cli,
+                "_mvpa_pattern_extraction_runtime_functions",
+                wraps=core_cli._mvpa_pattern_extraction_runtime_functions,
+            ) as runtime_functions:
+                invalid_code, invalid_payload = self._run_cli(
+                    self._canonical_args("run", execute=True),
+                    workspace_root=invalid_root,
+                )
+                runtime_functions.assert_not_called()
+                self.assertEqual(invalid_code, 1)
+                self.assertEqual(invalid_payload["failure_stage"], "readiness")
+                self.assertFalse(invalid_payload["schema_valid"])
+                self.assertTrue(invalid_payload["bundle_valid"])
+                self.assertFalse(invalid_payload["plan_valid"])
+                self.assertFalse(invalid_payload["ready_for_materialization"])
+                self.assertFalse(invalid_payload["ready_for_execution"])
+                self.assertFalse(invalid_payload["executed"])
+                self.assertIn(
+                    "mvpa_set.distance.cross_validation.group_by must define one or more nonempty strings.",
+                    invalid_payload["errors"],
+                )
+                self.assertFalse(self._runtime_root(invalid_root).exists())
+                self.assertEqual(self._tree_digest(invalid_root), before)
+
+                valid_code, valid_payload = self._run_cli(
+                    self._canonical_args("run", execute=True),
+                    workspace_root=valid_root,
+                )
+                runtime_functions.assert_called_once_with()
+                self.assertEqual(valid_code, 0)
+                self.assertTrue(valid_payload["ready_for_materialization"])
+                self.assertTrue(valid_payload["ready_for_execution"])
+                self.assertTrue(valid_payload["executed"])
+                self.assertTrue((self._runtime_root(valid_root) / MANIFEST_RELATIVE_PATH).is_file())
+
     def test_real_execute_is_atomic_deterministic_and_refuses_same_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             parent = Path(tmp_dir)

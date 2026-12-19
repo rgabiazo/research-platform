@@ -2334,6 +2334,45 @@ class MvpaCliTests(unittest.TestCase):
             ),
         )
 
+    def test_mvpa_runtime_resolves_grouping_from_validated_discovery_plans(self) -> None:
+        from research_platform.analysis.mvpa import prepare_mvpa_pattern_row_groups
+        from research_platform.core import cli
+        from research_platform.neuro.mvpa import plan_mvpa_discovery
+
+        rows = [
+            {"participant_id": participant, "task_id": task, "run_id": "1",
+             "condition_id": "a", "feature_values": [1.0]}
+            for participant in ("01", "02") for task in ("task-a", "task-b")
+        ]
+        cases = (
+            ({}, None),
+            ({"grouping_columns": "participant_id"}, ("participant_id",)),
+            ({"group_by": ["participant_id", "task_id"]}, ("participant_id", "task_id")),
+        )
+        for declaration, expected in cases:
+            with self.subTest(declaration=declaration):
+                document = self._mvpa_document()
+                document["mvpa_set"]["distance"]["cross_validation"].update(declaration)
+                plan = plan_mvpa_discovery(document, enable_backend_discovery=False)
+                self.assertTrue(plan.valid, plan.errors)
+                plan_payload = plan.to_dict()
+                self.assertEqual(plan_payload["grouping_columns"], list(expected or ()))
+                resolved = cli._analysis_mvpa_distance_group_by(document, plan_payload=plan_payload)
+                self.assertEqual(resolved, expected)
+                if expected is None:
+                    with self.assertWarnsRegex(UserWarning, "Inferred MVPA grouping"):
+                        prepared = prepare_mvpa_pattern_row_groups(rows, group_by=resolved)
+                    self.assertEqual(len(prepared.groups), 2)
+                    with self.assertRaisesRegex(ValueError, "Explicit grouping is required"):
+                        prepare_mvpa_pattern_row_groups(rows, group_by=resolved, require_explicit_grouping=True)
+                else:
+                    prepared = prepare_mvpa_pattern_row_groups(rows, group_by=resolved)
+                    self.assertEqual(prepared.warnings, ())
+                    self.assertEqual(len(prepared.groups), 2 if len(expected) == 1 else 4)
+                self.assertEqual(prepared.errors, ())
+                source = {row.key: row.value for row in prepared.provenance}
+                self.assertEqual(source["declared_group_by"], expected)
+
     def test_mvpa_run_execute_requires_usable_pattern_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir)

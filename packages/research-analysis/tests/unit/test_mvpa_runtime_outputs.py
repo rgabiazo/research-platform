@@ -332,6 +332,28 @@ def test_prepared_pattern_outputs_write_rows_qc_and_deterministic_columns(tmp_pa
     assert qc_rows[0]["group_key"] == '{"subject_id":"sub-01","task_id":"localizer"}'
 
 
+def test_written_pattern_provenance_distinguishes_inferred_pooling_from_explicit_pooling(tmp_path: Path) -> None:
+    rows = [{"specimen_id": "sample-a", "run_id": "1", "condition_id": "a", "feature_values": [1.0]}]
+    with pytest.warns(UserWarning, match="pooling usable rows") as caught:
+        inferred = mvpa.prepare_mvpa_pattern_row_groups(rows)
+    explicit = mvpa.prepare_mvpa_pattern_row_groups(rows, group_by=[], require_explicit_grouping=True)
+    for name, result, declared, expected_warnings in (
+        ("inferred", inferred, None, [str(caught[0].message)]),
+        ("explicit", explicit, [], []),
+    ):
+        write_prepared_mvpa_pattern_outputs(
+            result, output_root=tmp_path, rows_path=f"{name}/rows.tsv",
+            qc_path=f"{name}/qc.tsv", provenance_path=f"{name}/provenance.json",
+        )
+        provenance = json.loads((tmp_path / name / "provenance.json").read_text(encoding="utf-8"))
+        assert provenance["input_provenance"]["grouping_source"] == name
+        assert provenance["input_provenance"]["declared_group_by"] == declared
+        assert provenance["input_provenance"]["group_by"] == []
+        assert provenance["warnings"] == expected_warnings
+        assert provenance["input_provenance"]["cv_unit"] == "run"
+    assert _read_tsv(tmp_path / "inferred/rows.tsv") == _read_tsv(tmp_path / "explicit/rows.tsv")
+
+
 def test_prepared_distance_outputs_write_distances_qc_and_compact_context(tmp_path: Path) -> None:
     output_root = tmp_path / "cache"
     distances_path = "mvpa/distances.tsv"

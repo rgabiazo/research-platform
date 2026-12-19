@@ -8,6 +8,7 @@ import io
 import json
 import math
 from pathlib import Path
+import warnings
 
 import pytest
 
@@ -63,6 +64,92 @@ def test_valid_extraction_like_rows_are_grouped_deterministically() -> None:
     assert result.groups[1].condition_ids == ("face", "house")
     assert result.groups[1].cv_labels == ("run-2", "run-1")
     assert result.errors == ()
+
+
+@pytest.mark.parametrize("identity_column", ["subject_id", "participant_id", "specimen_id"])
+def test_inferred_and_explicit_grouping_preserve_distances_and_cv(identity_column: str) -> None:
+    rows = [
+        {identity_column: identity, "run_id": run, "condition_id": condition,
+         "feature_values": [sign if condition == "a" else 0.0]}
+        for identity, sign in (("unit-alpha", 1.0), ("unit-beta", -1.0))
+        for run in ("run-1", "run-2")
+        for condition in ("a", "b")
+    ]
+    with pytest.warns(UserWarning, match="may combine independent units") as caught:
+        inferred = prepare_mvpa_pattern_row_groups(rows)
+    with pytest.warns(UserWarning) as explicit_none_warning:
+        explicit_none = prepare_mvpa_pattern_row_groups(rows, group_by=None)
+    assert explicit_none == inferred
+    assert len(caught) == len(explicit_none_warning) == 1
+    assert caught[0].filename == __file__
+    assert str(caught[0].message) in inferred.warnings
+    inferred_columns = ("subject_id",) if identity_column == "subject_id" else ()
+    assert _provenance(inferred)["group_by"] == inferred_columns
+    assert _provenance(inferred)["grouping_source"] == "inferred"
+    assert _provenance(inferred)["declared_group_by"] is None
+    assert ("subject_id" if inferred_columns else "pooling") in str(caught[0].message)
+    assert all(identity not in str(caught[0].message) for identity in ("unit-alpha", "unit-beta"))
+
+    with warnings.catch_warnings(record=True) as caught_explicit:
+        warnings.simplefilter("always")
+        explicit = prepare_mvpa_pattern_row_groups(rows, group_by=(identity_column,), require_explicit_grouping=True)
+        pool = prepare_mvpa_pattern_row_groups(rows, group_by=(), require_explicit_grouping=True)
+        list_pool = prepare_mvpa_pattern_row_groups(rows, group_by=[])
+    assert not caught_explicit
+    assert pool == list_pool
+    assert explicit.warnings == pool.warnings == ()
+    assert _provenance(explicit)["grouping_source"] == _provenance(pool)["grouping_source"] == "explicit"
+    assert _provenance(explicit)["declared_group_by"] == (identity_column,)
+    assert _provenance(pool)["declared_group_by"] == ()
+    assert _provenance(pool)["group_by"] == ()
+
+    for preparation, expected in ((explicit, [1.0, 1.0]), (pool, [0.0]),
+                                  (inferred, [1.0, 1.0] if inferred_columns else [0.0])):
+        assert not preparation.errors
+        assert all(group.cv_labels == ("run-1", "run-2") for group in preparation.groups)
+        distances = compute_mvpa_distances_from_prepared_groups(preparation.groups)
+        assert not distances.errors
+        assert [row.distance for row in distances.distances] == expected
+
+
+def test_grouping_reports_missing_values_and_resolves_one_shot_multi_axis_declaration() -> None:
+    rows = [
+        {"subject_id": "01", "task_id": "task-a", "run_id": "1", "condition_id": "a", "feature_values": [1.0]},
+        {"subject_id": "01", "task_id": "task-b", "run_id": "1", "condition_id": "a", "feature_values": [1.0]},
+        {"participant_id": "02", "task_id": "task-a", "run_id": "1", "condition_id": "a", "feature_values": [1.0]},
+    ]
+    with pytest.warns(UserWarning, match="subject_id, task_id"):
+        inferred = prepare_mvpa_pattern_row_groups(rows)
+    explicit = prepare_mvpa_pattern_row_groups(rows, group_by=iter(("subject_id", "task_id")))
+    assert explicit.groups == inferred.groups
+    assert explicit.errors == inferred.errors
+    assert explicit.qc_rows == inferred.qc_rows
+    assert _codes(inferred) == {"missing_group_value"}
+    assert len(explicit.groups) == 2
+    assert _provenance(explicit)["declared_group_by"] == ("subject_id", "task_id")
+
+
+@pytest.mark.parametrize("strict", [True, None, 0, 1, "true", {"approved": True}])
+def test_strict_grouping_refuses_before_iterating_rows(strict) -> None:
+    def rows():
+        pytest.fail("Grouping must be validated before iterating rows")
+        yield {"grouping_source": "explicit", "declared_group_by": []}
+
+    message = "Explicit grouping is required" if strict is True else "must be a boolean"
+    with pytest.raises(ValueError, match=message):
+        prepare_mvpa_pattern_row_groups(rows(), require_explicit_grouping=strict)
+
+
+def test_stale_grouping_metadata_cannot_satisfy_strict_grouping() -> None:
+    row = _row(grouping_source="explicit", declared_group_by=[], grouping_approved=True)
+    with pytest.raises(ValueError, match="Explicit grouping is required"):
+        prepare_mvpa_pattern_row_groups([row], group_by=None, require_explicit_grouping=True)
+
+
+@pytest.mark.parametrize("columns", ["subject_id", [""], ["subject_id", "subject_id"], {"subject_id"}])
+def test_strict_grouping_preserves_declaration_validation(columns) -> None:
+    with pytest.raises(ValueError, match="group_by"):
+        prepare_mvpa_pattern_row_groups([_row()], group_by=columns, require_explicit_grouping=True)
 
 
 def test_cv_unit_run_derives_fold_labels_from_run_id() -> None:
@@ -481,6 +568,7 @@ def test_min_events_threshold_failure_records_json_safe_context() -> None:
     assert result.warnings
     assert _codes(result) == {"threshold_failure"}
     qc = result.qc_rows[0]
+    assert qc.message in result.warnings
     assert qc.context == {
         "threshold_id": "threshold-events-high",
         "threshold_type": "min_events",
@@ -509,6 +597,7 @@ def test_invalid_or_missing_noise_is_recorded_without_blocking_preparation() -> 
     assert {"invalid_noise_values", "missing_noise_values"} <= _codes(result)
     assert result.errors == ()
     assert result.warnings
+    assert all(row.message in result.warnings for row in result.qc_rows if row.level == "noise")
 
 
 def test_result_to_dict_is_json_safe_with_strict_nan_policy() -> None:

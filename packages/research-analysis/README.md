@@ -588,8 +588,28 @@ the contributing labels in `cv_labels`.
 Omitting `usable` includes the row. Supply a boolean or case-insensitive
 text (`true`/`false`, `yes`/`no`, `y`/`n` or `1`/`0`). False excludes
 the row before feature validation. Invalid flags fail QC. Only rows with
-a true or omitted flag determine the default grouping columns. Explicit
-`group_by` columns still apply. The same boolean forms work for
+a true or omitted flag determine the default grouping columns. Omitting
+`group_by` or passing `None` retains historical inference from the known
+column names, such as `subject_id` and `session_id`. It emits a Python
+warning and records the same warning in the result. Inference can pool
+independent units when identifiers change, for example from `subject_id`
+to `participant_id`. Specify the intended grouping columns explicitly.
+Pass `group_by=()` or `[]` for deliberate pooling. Provenance records
+`grouping_source`, `declared_group_by` (`None` for inference), and the
+effective `group_by`.
+
+For new unattended Python analyses, enable `require_explicit_grouping=True`.
+Supply the researcher's fresh explicit scientific choice of grouping fields
+or deliberate pooling. Reuse an independently approved declaration only after
+fully revalidating the current inputs and study design upstream. Strict mode
+checks that an explicit declaration is supplied. Scientific intent still
+requires the researcher's judgment or that independent approval and revalidation.
+Prior approval or saved results alone do not establish current intent. In managed
+configuration, specify nonempty grouping columns validated by the MVPA
+plan. An empty plan grouping list represents omission and supplies no
+authority for pooling.
+
+The same boolean forms for row flags work for
 `mean_centering_applied`. Supply ordered finite real features
 or numeric text. Optional counts accept nonnegative integers or decimal
 digit strings. Blank count cells mean missing. If both `event_count`
