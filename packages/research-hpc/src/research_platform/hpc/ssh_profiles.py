@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 import os
@@ -83,8 +84,10 @@ class SshProfile:
         }
 
 
-def load_ssh_profile(config_path: str | Path, profile_name: str, role: str = "login") -> SshProfile:
-    config = _load_ssh_profile_config(config_path)
+def load_ssh_profile(
+    config_path: str | Path, profile_name: str, role: str = "login", *, environment: Mapping[str, str] | None = None,
+) -> SshProfile:
+    config = _load_ssh_profile_config(config_path, environment=environment)
     profiles = _require_mapping(config.get("profiles"), message="SSH profile config must define profiles.")
     entry = profiles.get(profile_name)
     if not isinstance(entry, dict):
@@ -494,11 +497,13 @@ def resolve_ssh_profile_config_path(
     config_path: str | Path | None,
     *,
     workspace_root: str | Path | None = None,
+    environment: Mapping[str, str] | None = None,
 ) -> Path:
-    candidate = config_path or os.environ.get("RESEARCH_HPC_SSH_CONFIG") or os.environ.get("RP_SSH_CONFIG")
+    values = os.environ if environment is None else environment
+    candidate = config_path or values.get("RESEARCH_HPC_SSH_CONFIG") or values.get("RP_SSH_CONFIG")
     if candidate:
-        return _resolve_config_candidate(candidate, workspace_root=workspace_root)
-    fallback_path = _find_default_ssh_config_path(workspace_root=workspace_root)
+        return _resolve_config_candidate(candidate, workspace_root=workspace_root, environment=environment)
+    fallback_path = _find_default_ssh_config_path(workspace_root=workspace_root, environment=environment)
     if fallback_path is not None:
         return fallback_path
     raise ValueError(
@@ -506,32 +511,37 @@ def resolve_ssh_profile_config_path(
     )
 
 
-def _load_ssh_profile_config(config_path: str | Path) -> dict[str, Any]:
+def _load_ssh_profile_config(config_path: str | Path, *, environment: Mapping[str, str] | None = None) -> dict[str, Any]:
     resolved_config_path = Path(config_path).expanduser().resolve()
     try:
         raw = load_yaml(resolved_config_path)
     except FileNotFoundError as exc:
         raise ValueError(f"SSH profile config was not found: {resolved_config_path}") from exc
-    expanded = expand_env_placeholders(raw)
+    expanded = expand_env_placeholders(raw, env=environment)
     return _require_mapping(expanded, message="SSH profile config must contain a top-level mapping.")
 
 
-def _resolve_config_candidate(candidate: str | Path, *, workspace_root: str | Path | None) -> Path:
+def _resolve_config_candidate(
+    candidate: str | Path, *, workspace_root: str | Path | None, environment: Mapping[str, str] | None,
+) -> Path:
     path = Path(candidate).expanduser()
     if path.is_absolute():
         return path.resolve()
-    anchor = _discover_workspace_root(workspace_root)
+    anchor = _discover_workspace_root(workspace_root, environment)
     if anchor is not None:
         return (anchor / path).resolve()
     return path.resolve()
 
 
-def _find_default_ssh_config_path(*, workspace_root: str | Path | None = None) -> Path | None:
+def _find_default_ssh_config_path(
+    *, workspace_root: str | Path | None, environment: Mapping[str, str] | None,
+) -> Path | None:
     candidate_roots: list[Path] = []
-    discovered_workspace_root = _discover_workspace_root(workspace_root)
+    discovered_workspace_root = _discover_workspace_root(workspace_root, environment)
     if discovered_workspace_root is not None:
         candidate_roots.append(discovered_workspace_root)
-    candidate_roots.extend((Path.cwd(), *Path.cwd().parents))
+    if environment is None or discovered_workspace_root is None:
+        candidate_roots.extend((Path.cwd(), *Path.cwd().parents))
 
     seen: set[Path] = set()
     for root in candidate_roots:
@@ -545,11 +555,12 @@ def _find_default_ssh_config_path(*, workspace_root: str | Path | None = None) -
     return None
 
 
-def _discover_workspace_root(workspace_root: str | Path | None) -> Path | None:
+def _discover_workspace_root(workspace_root: str | Path | None, environment: Mapping[str, str] | None) -> Path | None:
     if workspace_root is not None:
         return Path(workspace_root).expanduser().resolve()
 
-    env_root = os.environ.get("RESEARCH_PLATFORM_ROOT")
+    values = os.environ if environment is None else environment
+    env_root = values.get("RESEARCH_PLATFORM_ROOT")
     if env_root:
         return Path(env_root).expanduser().resolve()
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import os
 import stat
 from pathlib import Path, PurePosixPath
@@ -10,13 +11,16 @@ from typing import Any
 from . import bids_batches
 from .config import (
     analysis_default_stage,
-    apply_hpc_target_defaults,
+    _ProjectEnvironment,
+    _project_binding,
+    _project_target,
+    _project_workspace_root,
     build_data_root_spec,
     default_project_name,
     merge_hpc_target_compute_defaults,
     load_yaml,
-    load_project_bundle,
-    load_project_record,
+    _load_project_bundle,
+    _load_project_record,
     load_workspace_config,
     merge_declared_data_roots,
     merge_workspace_hpc_runtime_compute_defaults,
@@ -34,8 +38,8 @@ from .config import (
     resolve_project_overlay_data_roots,
     resolve_workspace_hpc_runtime_default,
     validate_project_bundle,
-    workspace_root,
 )
+from .config_values import scalar_environment
 from .paths import dataset_path, pipeline_path, to_workspace_relative, workspace_paths
 from .tool_adapters import (
     input_root_specs,
@@ -46,15 +50,25 @@ from .tool_adapters import (
 )
 
 
-def build_workspace_hpc_context(project_name: str | None = None) -> dict[str, Any]:
-    resolved_root = workspace_root()
-    hpc_target = apply_hpc_target_defaults(project_name=None, root=resolved_root)
+def build_workspace_hpc_context(
+    project_name: str | None = None, *, root: str | Path | None = None, environment: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    request = _ProjectEnvironment(environment, root)
+    with scalar_environment(request.values):
+        return _build_workspace_hpc_context(project_name, root=root, request=request)
+
+
+def _build_workspace_hpc_context(
+    project_name: str | None = None, *, root: str | Path | None = None, request: _ProjectEnvironment | None,
+) -> dict[str, Any]:
+    resolved_root = _project_workspace_root(root, request)
+    hpc_target = _project_target(None, resolved_root, request)
     workspace = load_workspace_config(resolved_root)
     resolved_project_name = project_name or default_project_name(workspace)
-    hpc_target = apply_hpc_target_defaults(project_name=resolved_project_name, root=resolved_root) or hpc_target
-    remote_workspace_root = _env_value("RP_REMOTE_WORKSPACE_ROOT")
+    hpc_target = _project_target(resolved_project_name, resolved_root, request) or hpc_target
+    remote_workspace_root = _env_value("RP_REMOTE_WORKSPACE_ROOT", request)
     if remote_workspace_root is None:
-        project_context = build_project_hpc_context(resolved_project_name)
+        project_context = _build_project_hpc_context(resolved_project_name, root=root, request=request)
         remote_workspace_root = project_context.get("remote_workspace_root")
     return {
         "workspace_root": resolved_root,
@@ -106,11 +120,23 @@ def _batch_workflow(bundle: dict[str, Any], requested: str, batch: str | None) -
 
 
 def build_project_hpc_context(
-    project_name: str, *, workflow: str | None = None, batch_name: str | None = None
+    project_name: str, *, workflow: str | None = None, batch_name: str | None = None,
+    root: str | Path | None = None, environment: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Use workflow="auto" for batch operations. Unscoped calls retain all project roots."""
-    hpc_target = apply_hpc_target_defaults(project_name=project_name)
-    record = load_project_record(project_name)
+    request = _ProjectEnvironment(environment, root)
+    with scalar_environment(request.values):
+        context = _build_project_hpc_context(project_name, workflow=workflow, batch_name=batch_name, root=root, request=request)
+    request.bind(context)
+    return context
+
+
+def _build_project_hpc_context(
+    project_name: str, *, workflow: str | None = None, batch_name: str | None = None,
+    root: str | Path | None = None, request: _ProjectEnvironment | None,
+) -> dict[str, Any]:
+    hpc_target = _project_target(project_name, _project_workspace_root(root, request), request)
+    record = _load_project_record(project_name, root, request=request)
     hpc_target = record.get("hpc_target") or hpc_target
     workspace_root = Path(record["workspace_root"]).resolve()
     workspace = record["workspace"]
@@ -143,7 +169,7 @@ def build_project_hpc_context(
     }
 
     if project_has_structured_config(project_root):
-        bundle = load_project_bundle(project_name, workspace_root)
+        bundle = _load_project_bundle(project_name, workspace_root, request=request)
         for key in ("preprocessing", "analysis"):
             document = bundle.get(key, {})
             if not isinstance(document, dict) or not isinstance(document.get(key, {}), dict):
@@ -332,10 +358,10 @@ def build_project_hpc_context(
     )
 
     remote_workspace_root = _resolve_remote_setting(context.get("compute", {}), "remote_workspace_root") or _env_value(
-        "RP_REMOTE_WORKSPACE_ROOT"
+        "RP_REMOTE_WORKSPACE_ROOT", request
     )
     remote_artifacts_root = _resolve_remote_setting(context.get("compute", {}), "remote_artifacts_root") or _env_value(
-        "RP_REMOTE_ARTIFACTS_ROOT"
+        "RP_REMOTE_ARTIFACTS_ROOT", request
     )
     context["remote_workspace_root"] = remote_workspace_root
     context["remote_artifacts_root"] = remote_artifacts_root
@@ -537,8 +563,9 @@ def _resolve_remote_setting(compute_config: dict[str, Any], key: str) -> str | N
     return resolve_env_value(slurm_config.get(key))
 
 
-def _env_value(name: str) -> str | None:
-    return resolve_env_value(os.environ.get(name))
+def _env_value(name: str, request: _ProjectEnvironment | None) -> str | None:
+    values = os.environ if request is None else request.values
+    return resolve_env_value(values.get(name))
 
 
 def _resolve_remote_path(
@@ -581,6 +608,14 @@ def _dedupe_validation_errors(errors: list[str]) -> list[str]:
 
 
 def adapter_data_root_declarations(*, context: dict[str, Any]) -> list[dict[str, Any]]:
+    binding = _project_binding(context)
+    if binding is None:
+        return _adapter_data_root_declarations(context)
+    with scalar_environment(binding.environment()):
+        return _adapter_data_root_declarations(context)
+
+
+def _adapter_data_root_declarations(context: dict[str, Any]) -> list[dict[str, Any]]:
     adapter = context.get("tool_adapter")
     if adapter is None:
         return []

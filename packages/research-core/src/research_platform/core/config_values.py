@@ -2,10 +2,33 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 import math
 import os
 import re
 from typing import Any
+
+
+class _ScalarScope:
+    def __init__(self, values: Mapping[str, str]):
+        self.values: Mapping[str, str] | None = values
+
+
+_SCALARS: ContextVar[_ScalarScope | None] = ContextVar("project_scalars", default=None)
+
+
+@contextmanager
+def scalar_environment(values: Mapping[str, str]) -> Iterator[None]:
+    scope = _ScalarScope(values)
+    token = _SCALARS.set(scope)
+    try:
+        yield
+    finally:
+        # Copied contexts may outlive the synchronous load.
+        scope.values = None
+        _SCALARS.reset(token)
 
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([^}]*))?\}")
@@ -16,10 +39,13 @@ class ConfigurationParseError(ValueError):
 
 
 def _resolve_env(value: str) -> str:
+    scope = _SCALARS.get()
+    environment = os.environ if scope is None or scope.values is None else scope.values
+
     def replace(match: re.Match[str]) -> str:
         variable = match.group(1)
         default = match.group(3) or ""
-        return os.environ.get(variable, default)
+        return environment.get(variable, default)
 
     return _ENV_PATTERN.sub(replace, value)
 

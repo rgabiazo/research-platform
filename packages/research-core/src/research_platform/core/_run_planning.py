@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path, PurePosixPath
@@ -42,9 +43,9 @@ _TABULAR_OUTPUT_ROOT_TOKEN = "${RP_TABULAR_OUTPUT_ROOT}"
 
 
 def _resolve_manifest_hpc_connection_hint(
-    *, profile: str | None, role: str | None, config: str | None,
+    *, profile: str | None, role: str | None, config: str | None, environment: Mapping[str, str] | None = None,
 ) -> dict[str, str] | None:
-    connection = build_manifest_hpc_connection_hint(profile_name=profile, role=role, config_path=config)
+    connection = build_manifest_hpc_connection_hint(profile_name=profile, role=role, config_path=config, environment=environment)
     if connection is None and (role is not None or config is not None):
         raise RunLifecycleError("--role and --config require --profile or a configured SSH profile.")
     return connection
@@ -177,6 +178,7 @@ def _complete_run_manifest(
     mode: str,
     job_name: str,
     hpc_connection: dict[str, str] | None = None,
+    environment: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], bytes | None]:
     completed_manifest = dict(manifest)
     slurm_script_bytes: bytes | None = None
@@ -234,7 +236,8 @@ def _complete_run_manifest(
         if bootstrap is not None:
             completed_manifest["bootstrap"] = bootstrap
         try:
-            remote_run.bind_commands(context["workspace_root"], run_root_path, completed_manifest)
+            options = {} if environment is None else {"environment": environment}
+            remote_run.bind_commands(context["workspace_root"], run_root_path, completed_manifest, **options)
         except (OSError, ValueError) as exc:
             raise RunLifecycleError(f"Cannot review the SLURM connection. {exc}") from exc
 

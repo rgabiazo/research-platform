@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import Any
 import json
 import os
@@ -15,7 +19,7 @@ from research_platform.utils.yaml_writer import dump_yaml, write_yaml
 from . import bids_batches
 from .config_values import (
     ConfigurationParseError, _ENV_PATTERN, _configuration_float, _resolve_env,
-    _unique_json_mapping, resolve_env_value,
+    _unique_json_mapping, resolve_env_value, scalar_environment,
 )
 from .paths import dataset_path, pipeline_path, project_path, resolve_path, workspace_paths
 from .tool_adapters import (
@@ -50,7 +54,15 @@ _LOCAL_HPC_INIT_KEYS = (
     "RESEARCH_HPC_PROFILE",
     "RESEARCH_HPC_ROLE",
 )
-_LOCAL_HPC_ENV_DEFAULT_VALUES: dict[str, str] = {}
+
+
+@dataclass(frozen=True)
+class _LocalDefault:
+    workspace_root: Path
+    value: str
+
+
+_LOCAL_HPC_ENV_DEFAULT_VALUES: dict[str, _LocalDefault] = {}
 _HPC_TARGET_ENV_DEFAULT_VALUES: dict[str, str] = {}
 _HPC_TARGET_CONFIG_ENV_KEYS = ("RESEARCH_HPC_TARGETS_CONFIG", "RP_HPC_TARGETS_CONFIG")
 _HPC_TARGET_ENV_KEYS = ("RESEARCH_HPC_TARGET", "RP_HPC_TARGET")
@@ -157,7 +169,11 @@ def _resolve_workspace_root(root: str | Path | None = None) -> Path:
         return _workspace_anchor(root)
 
 
-def _resolve_local_hpc_root(root: str | Path | None = None) -> Path:
+def _resolve_local_hpc_root(
+    root: str | Path | None = None, environment: Mapping[str, str] | None = None,
+) -> Path:
+    if root is None and environment is not None:
+        root = environment.get("RESEARCH_PLATFORM_ROOT") or Path.cwd()
     try:
         return _resolve_workspace_root(root)
     except WorkspaceRootNotFoundError:
@@ -180,12 +196,12 @@ def load_local_hpc_env_defaults(root: str | Path | None = None) -> dict[str, str
             continue
         normalized_key = key.strip()
         if normalized_key not in _LOCAL_HPC_DEFAULT_KEYS or normalized_key in os.environ:
-            if normalized_key in os.environ and _LOCAL_HPC_ENV_DEFAULT_VALUES.get(normalized_key) != os.environ.get(normalized_key):
+            if normalized_key in os.environ and not _is_managed_hpc_default(normalized_key, os.environ[normalized_key]):
                 _LOCAL_HPC_ENV_DEFAULT_VALUES.pop(normalized_key, None)
             continue
         normalized_value = value.strip()
         os.environ[normalized_key] = normalized_value
-        _LOCAL_HPC_ENV_DEFAULT_VALUES[normalized_key] = normalized_value
+        _LOCAL_HPC_ENV_DEFAULT_VALUES[normalized_key] = _LocalDefault(resolved_root, normalized_value)
         loaded[normalized_key] = normalized_value
     return loaded
 
@@ -241,9 +257,10 @@ def resolve_hpc_targets_config_path(
     config_path: str | Path | None = None,
     *,
     root: str | Path | None = None,
+    environment: Mapping[str, str] | None = None,
 ) -> Path:
-    resolved_root = _resolve_local_hpc_root(root)
-    raw_path = _optional_text(config_path) or _first_env_value(_HPC_TARGET_CONFIG_ENV_KEYS)
+    resolved_root = _resolve_local_hpc_root(root, environment)
+    raw_path = _optional_text(config_path) or _first_env_value(_HPC_TARGET_CONFIG_ENV_KEYS, environment)
     candidate = Path(raw_path).expanduser() if raw_path else _HPC_TARGET_DEFAULT_CONFIG
     if not candidate.is_absolute():
         candidate = resolved_root / candidate
@@ -255,15 +272,17 @@ def load_hpc_targets_config(
     *,
     root: str | Path | None = None,
     require: bool = False,
+    environment: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    resolved_path = resolve_hpc_targets_config_path(config_path, root=root)
-    explicit_path = _optional_text(config_path) or _first_env_value(_HPC_TARGET_CONFIG_ENV_KEYS)
+    resolved_path = resolve_hpc_targets_config_path(config_path, root=root, environment=environment)
+    explicit_path = _optional_text(config_path) or _first_env_value(_HPC_TARGET_CONFIG_ENV_KEYS, environment)
     if not resolved_path.exists():
         if require or explicit_path:
             raise FileNotFoundError(f"HPC targets config not found: {resolved_path}")
         return {}
 
-    document = load_yaml(resolved_path)
+    with scalar_environment(os.environ if environment is None else environment):
+        document = load_yaml(resolved_path)
     if not isinstance(document, dict):
         raise ValueError(f"{resolved_path} must contain a mapping.")
     targets = document.get("targets", {})
@@ -293,11 +312,13 @@ def list_hpc_targets(
     ]
 
 
-def resolve_hpc_target_name(document: dict[str, Any], *, target_name: str | None = None) -> str | None:
+def resolve_hpc_target_name(
+    document: dict[str, Any], *, target_name: str | None = None, environment: Mapping[str, str] | None = None,
+) -> str | None:
     explicit_name = _optional_text(target_name)
     if explicit_name is not None:
         return explicit_name
-    env_name = _first_env_value(_HPC_TARGET_ENV_KEYS)
+    env_name = _first_env_value(_HPC_TARGET_ENV_KEYS, environment)
     if env_name is not None:
         return env_name
     return _optional_text(document.get("default"))
@@ -309,14 +330,15 @@ def resolve_hpc_target(
     project_name: str | None = None,
     config_path: str | Path | None = None,
     root: str | Path | None = None,
+    environment: Mapping[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    resolved_root = _resolve_local_hpc_root(root)
-    resolved_config_path = resolve_hpc_targets_config_path(config_path, root=resolved_root)
-    document = load_hpc_targets_config(config_path, root=resolved_root, require=False)
+    resolved_root = _resolve_local_hpc_root(root, environment)
+    resolved_config_path = resolve_hpc_targets_config_path(config_path, root=resolved_root, environment=environment)
+    document = load_hpc_targets_config(config_path, root=resolved_root, require=False, environment=environment)
     if not document:
         return None
 
-    selected_name = resolve_hpc_target_name(document, target_name=target_name)
+    selected_name = resolve_hpc_target_name(document, target_name=target_name, environment=environment)
     if selected_name is None:
         return None
     targets = document.get("targets", {})
@@ -354,7 +376,8 @@ def resolve_hpc_target(
         "projects": sorted(str(name) for name in projects.keys()),
         "slurm": slurm,
     }
-    target["warnings"] = _hpc_target_warnings(target, workspace_root=resolved_root)
+    with scalar_environment(os.environ if environment is None else environment):
+        target["warnings"] = _hpc_target_warnings(target, workspace_root=resolved_root)
     return target
 
 
@@ -374,16 +397,7 @@ def apply_hpc_target_defaults(
     if target is None:
         return None
 
-    defaults: dict[str, str] = {}
-    if target.get("ssh_profile"):
-        defaults["RESEARCH_HPC_PROFILE"] = str(target["ssh_profile"])
-    if target.get("role"):
-        defaults["RESEARCH_HPC_ROLE"] = str(target["role"])
-    if target.get("ssh_config"):
-        defaults["RESEARCH_HPC_SSH_CONFIG"] = str(target["ssh_config"])
-    defaults.update(target.get("env", {}))
-    defaults.update(target.get("project_env", {}))
-
+    defaults = _target_environment_defaults(target)
     applied: dict[str, str] = {}
     skipped: dict[str, str] = {}
     for key, value in defaults.items():
@@ -396,6 +410,127 @@ def apply_hpc_target_defaults(
     resolved["applied_env"] = applied
     resolved["skipped_env"] = skipped
     return resolved
+
+
+def _target_environment_defaults(target: dict[str, Any]) -> dict[str, str]:
+    defaults: dict[str, str] = {}
+    if target.get("ssh_profile"):
+        defaults["RESEARCH_HPC_PROFILE"] = str(target["ssh_profile"])
+    if target.get("role"):
+        defaults["RESEARCH_HPC_ROLE"] = str(target["role"])
+    if target.get("ssh_config"):
+        defaults["RESEARCH_HPC_SSH_CONFIG"] = str(target["ssh_config"])
+    defaults.update(target.get("env", {}))
+    defaults.update(target.get("project_env", {}))
+    return defaults
+
+
+def _process_value(key: str, current: str | None, workspace_root: Path | None) -> str | None:
+    if current is None:
+        return None
+    local = _LOCAL_HPC_ENV_DEFAULT_VALUES.get(key)
+    if _HPC_TARGET_ENV_DEFAULT_VALUES.get(key) == current:
+        return local.value if local is not None and local.workspace_root == workspace_root else None
+    if local is not None and local.value == current and local.workspace_root != workspace_root:
+        return None
+    return current
+
+
+def _workspace_process_values(values: dict[str, str], workspace_root: Path) -> dict[str, str]:
+    for key in _LOCAL_HPC_ENV_DEFAULT_VALUES.keys() | _HPC_TARGET_ENV_DEFAULT_VALUES.keys():
+        value = _process_value(key, values.get(key), workspace_root)
+        if value is None:
+            values.pop(key, None)
+        else:
+            values[key] = value
+    return values
+
+
+_BINDING_KEY = "_project_environment"
+
+
+@dataclass(frozen=True, eq=False, repr=False, slots=True)
+class _ProjectBinding:
+    values: Mapping[str, str]
+    explicit: bool
+    workspace_root: Path
+
+    def environment(self) -> Mapping[str, str]:
+        if self.explicit:
+            return self.values
+        return {**_workspace_process_values(dict(os.environ), self.workspace_root), **self.values}
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce__(self):
+        raise TypeError("Project settings cannot be serialized.")
+
+
+def _project_binding(context: dict) -> _ProjectBinding | None:
+    if _BINDING_KEY not in context:
+        return None
+    binding = context[_BINDING_KEY]
+    if type(binding) is not _ProjectBinding:
+        raise ConfigurationParseError("Invalid project environment in the resolved context.")
+    return binding
+
+
+class _ProjectEnvironment:
+    """Request-local values and the keys explicitly protected from target defaults."""
+
+    def __init__(self, environment: Mapping[str, str] | None, root: str | Path | None):
+        self.explicit = environment is not None
+        self.values = dict(os.environ if environment is None else environment)
+        if any(not isinstance(k, str) or not isinstance(v, str) for k, v in self.values.items()):
+            raise ValueError("Project environment keys and values must be strings.")
+        if root is None:
+            anchor = self.values.get("RESEARCH_PLATFORM_ROOT")
+            if not self.explicit:
+                anchor = _process_value("RESEARCH_PLATFORM_ROOT", anchor, None)
+            self.workspace_root = discover_workspace_root(anchor or Path.cwd())
+        else:
+            self.workspace_root = _resolve_workspace_root(root)
+        if not self.explicit:
+            _workspace_process_values(self.values, self.workspace_root)
+        self.overrides = set(self.values)
+        if not self.explicit:
+            for key, local in _LOCAL_HPC_ENV_DEFAULT_VALUES.items():
+                if self.workspace_root == local.workspace_root and self.values.get(key) == local.value:
+                    self.overrides.discard(key)
+        self.target_keys: set[str] = set()
+
+    def bind(self, context: dict) -> None:
+        keys = self.values if self.explicit else self.target_keys
+        captured = MappingProxyType({key: self.values[key] for key in keys})
+        context[_BINDING_KEY] = _ProjectBinding(captured, self.explicit, self.workspace_root)
+
+    def apply(self, defaults: Mapping[str, str]) -> dict[str, str]:
+        applied = {}
+        for key, value in defaults.items():
+            self.target_keys.add(key)
+            if key not in self.overrides:
+                self.values[key] = applied[key] = value
+        return applied
+
+
+def _project_target(
+    project_name: str | None, root: Path, request: _ProjectEnvironment | None,
+) -> dict[str, Any] | None:
+    if request is None:
+        return apply_hpc_target_defaults(project_name=project_name, root=root)
+    target = resolve_hpc_target(project_name=project_name, root=root, environment=request.values)
+    if target is not None:
+        applied = request.apply(_target_environment_defaults(target))
+        target.update(applied_env=applied, skipped_env={})
+    return target
+
+
+def _project_workspace_root(root: str | Path | None, request: _ProjectEnvironment | None) -> Path:
+    return _resolve_workspace_root(root) if request is None else request.workspace_root
 
 
 def merge_hpc_target_compute_defaults(
@@ -451,7 +586,9 @@ def _set_managed_hpc_default(key: str, value: str) -> bool:
         raise ValueError(f"Invalid environment variable name in HPC target: {key}")
     normalized_value = str(value).strip()
     current = os.environ.get(normalized_key)
-    if current is not None and not _is_managed_hpc_default(normalized_key, current):
+    if current is None:
+        _LOCAL_HPC_ENV_DEFAULT_VALUES.pop(normalized_key, None)
+    elif not _is_managed_hpc_default(normalized_key, current):
         return False
     os.environ[normalized_key] = normalized_value
     _HPC_TARGET_ENV_DEFAULT_VALUES[normalized_key] = normalized_value
@@ -459,8 +596,9 @@ def _set_managed_hpc_default(key: str, value: str) -> bool:
 
 
 def _is_managed_hpc_default(key: str, current_value: str) -> bool:
+    local = _LOCAL_HPC_ENV_DEFAULT_VALUES.get(key)
     return (
-        _LOCAL_HPC_ENV_DEFAULT_VALUES.get(key) == current_value
+        (local is not None and local.value == current_value)
         or _HPC_TARGET_ENV_DEFAULT_VALUES.get(key) == current_value
     )
 
@@ -670,8 +808,28 @@ def default_project_name(workspace_config: dict[str, Any]) -> str:
     return str(project_name)
 
 
+def _with_bundle_environment(resolver):
+    @wraps(resolver)
+    def resolve(bundle, **kwargs):
+        binding = _project_binding(bundle)
+        if binding is None:
+            return resolver(bundle, **kwargs)
+        with scalar_environment(binding.environment()):
+            return resolver(bundle, **kwargs)
+
+    return resolve
+
+
+def _bundle_workspace_root(bundle: dict, root: str | Path | None) -> Path:
+    binding = _project_binding(bundle)
+    if root is None and binding is not None:
+        return binding.workspace_root
+    return _resolve_workspace_root(root)
+
+
+@_with_bundle_environment
 def resolve_bids_dataset_root(bundle: dict[str, Any], *, root: str | Path | None = None) -> Path:
-    resolved_root = _resolve_workspace_root(root)
+    resolved_root = _bundle_workspace_root(bundle, root)
     workspace = bundle["workspace"]
     dataset = bundle["dataset"]["dataset"]
     explicit_root = resolve_env_value(dataset.get("bids_root"))
@@ -680,6 +838,7 @@ def resolve_bids_dataset_root(bundle: dict[str, Any], *, root: str | Path | None
     return dataset_path(resolved_root, workspace, str(dataset["primary"]))
 
 
+@_with_bundle_environment
 def resolve_bids_input_derivative_root(bundle: dict[str, Any], *, root: str | Path | None = None) -> Path:
     dataset = bundle["dataset"]["dataset"]
     explicit_root = resolve_env_value(dataset.get("input_derivative_root"))
@@ -688,6 +847,7 @@ def resolve_bids_input_derivative_root(bundle: dict[str, Any], *, root: str | Pa
     return resolve_bids_dataset_root(bundle, root=root) / "derivatives" / str(dataset["input_derivative"])
 
 
+@_with_bundle_environment
 def resolve_bids_remote_dataset_root(bundle: dict[str, Any]) -> str | None:
     dataset = bundle["dataset"]["dataset"]
     explicit_root = resolve_env_value(dataset.get("remote_bids_root"))
@@ -696,6 +856,7 @@ def resolve_bids_remote_dataset_root(bundle: dict[str, Any]) -> str | None:
     return None
 
 
+@_with_bundle_environment
 def resolve_bids_remote_input_derivative_root(bundle: dict[str, Any]) -> str | None:
     dataset = bundle["dataset"]["dataset"]
     explicit_root = resolve_env_value(dataset.get("remote_input_derivative_root"))
@@ -707,12 +868,31 @@ def resolve_bids_remote_input_derivative_root(bundle: dict[str, Any]) -> str | N
     return None
 
 
-def load_project_bundle(project_name: str | None = None, root: str | Path | None = None) -> dict[str, Any]:
-    resolved_root = _resolve_workspace_root(root)
-    target_default = apply_hpc_target_defaults(project_name=None, root=resolved_root)
+def _select_project(
+    project_name: str | None, root: str | Path | None, request: _ProjectEnvironment | None,
+) -> tuple[Path, dict[str, Any], str, dict[str, Any] | None]:
+    resolved_root = _project_workspace_root(root, request)
+    target_default = _project_target(None, resolved_root, request)
     workspace = load_workspace_config(resolved_root)
     selected_project = project_name or default_project_name(workspace)
-    target_default = apply_hpc_target_defaults(project_name=selected_project, root=resolved_root) or target_default
+    target_default = _project_target(selected_project, resolved_root, request) or target_default
+    return resolved_root, workspace, selected_project, target_default
+
+
+def load_project_bundle(
+    project_name: str | None = None, root: str | Path | None = None, *, environment: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    request = _ProjectEnvironment(environment, root)
+    with scalar_environment(request.values):
+        bundle = _load_project_bundle(project_name, root, request=request)
+    request.bind(bundle)
+    return bundle
+
+
+def _load_project_bundle(
+    project_name: str | None = None, root: str | Path | None = None, *, request: _ProjectEnvironment | None,
+) -> dict[str, Any]:
+    resolved_root, workspace, selected_project, target_default = _select_project(project_name, root, request)
     runtime_default = resolve_workspace_hpc_runtime_default(workspace)
     project_root_path = project_path(resolved_root, workspace, selected_project)
     _require_project_overlay(selected_project, project_root_path, workspace_root=resolved_root)
@@ -737,12 +917,18 @@ def load_project_bundle(project_name: str | None = None, root: str | Path | None
     return bundle
 
 
-def load_project_record(project_name: str | None = None, root: str | Path | None = None) -> dict[str, Any]:
-    resolved_root = _resolve_workspace_root(root)
-    target_default = apply_hpc_target_defaults(project_name=None, root=resolved_root)
-    workspace = load_workspace_config(resolved_root)
-    selected_project = project_name or default_project_name(workspace)
-    target_default = apply_hpc_target_defaults(project_name=selected_project, root=resolved_root) or target_default
+def load_project_record(
+    project_name: str | None = None, root: str | Path | None = None, *, environment: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    request = _ProjectEnvironment(environment, root)
+    with scalar_environment(request.values):
+        return _load_project_record(project_name, root, request=request)
+
+
+def _load_project_record(
+    project_name: str | None = None, root: str | Path | None = None, *, request: _ProjectEnvironment | None,
+) -> dict[str, Any]:
+    resolved_root, workspace, selected_project, target_default = _select_project(project_name, root, request)
     project_root_path = project_path(resolved_root, workspace, selected_project)
     _require_project_overlay(selected_project, project_root_path, workspace_root=resolved_root)
     return {
@@ -1260,6 +1446,7 @@ def resolve_analysis_setup(
     }
 
 
+@_with_bundle_environment
 def validate_project_bundle(
     bundle: dict[str, Any],
     *,
@@ -1267,7 +1454,7 @@ def validate_project_bundle(
     require_default_batch: bool = True,
     check_analysis_selection: bool = True,
 ) -> list[str]:
-    resolved_root = _resolve_workspace_root(root)
+    resolved_root = _bundle_workspace_root(bundle, root)
     workspace = bundle["workspace"]
     project_root_path = Path(bundle["project_root"])
     errors: list[str] = []
@@ -1606,8 +1793,9 @@ def validate_project_bundle(
     return errors
 
 
+@_with_bundle_environment
 def summarize_bundle(bundle: dict[str, Any], *, root: str | Path | None = None) -> dict[str, Any]:
-    resolved_root = _resolve_workspace_root(root)
+    resolved_root = _bundle_workspace_root(bundle, root)
     workspace = bundle["workspace"]
     paths_config = workspace_paths(resolved_root, workspace)
     project_root_path = Path(bundle["project_root"])
@@ -1838,9 +2026,10 @@ def resolve_model_templates(value: Any) -> Any:
     return value
 
 
-def _first_env_value(keys: tuple[str, ...]) -> str | None:
+def _first_env_value(keys: tuple[str, ...], environment: Mapping[str, str] | None) -> str | None:
+    values = os.environ if environment is None else environment
     for key in keys:
-        value = _optional_text(os.environ.get(key))
+        value = _optional_text(values.get(key))
         if value is not None:
             return value
     return None

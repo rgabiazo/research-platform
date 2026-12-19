@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import os
@@ -58,15 +59,20 @@ def stage_options(workspace: Path, root: Path, manifest: dict) -> dict:
     }
 
 
-def planned_command_digest(workspace: Path, root: Path, manifest: dict) -> str | None:
+def planned_command_digest(
+    workspace: Path, root: Path, manifest: dict, *, environment: Mapping[str, str] | None = None,
+) -> str | None:
     hpc = manifest["hpc"]
     if not (hpc.get("connection") or hpc.get("ssh_host")):
         return None
-    return staging.command_digest(render_stage_commands(manifest=manifest, **stage_options(workspace, root, manifest)))
+    commands = render_stage_commands(manifest=manifest, environment=environment, **stage_options(workspace, root, manifest))
+    return staging.command_digest(commands)
 
 
-def bind_commands(workspace: Path, root: Path, manifest: dict) -> None:
-    digest = planned_command_digest(workspace, root, manifest)
+def bind_commands(
+    workspace: Path, root: Path, manifest: dict, *, environment: Mapping[str, str] | None = None,
+) -> None:
+    digest = planned_command_digest(workspace, root, manifest, environment=environment)
     if digest is not None:
         manifest["hpc"]["commands_sha256"] = digest
 

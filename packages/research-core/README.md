@@ -53,9 +53,39 @@ example requires `research-analysis`, a project with
 from research_platform.core.hpc_projects import build_project_hpc_context
 from research_platform.core.statistics_planning import StatisticsRequest, plan_configured_statistics
 
-context = build_project_hpc_context("my-study")
+context = build_project_hpc_context("my-study", root=".", environment={"TABLE_PATH": "data/summary.tsv"})
 plan = plan_configured_statistics(StatisticsRequest("summary", "plan", "review"), context=context)
 ```
+
+The project record and bundle loaders and the project and workspace HPC
+context builders accept `root` and a keyword `environment`. The root takes
+precedence over `RESEARCH_PLATFORM_ROOT`. A supplied mapping replaces process
+settings, including when empty. Its values take precedence over project and
+target defaults. Pass only the variables needed by the request. Without a
+mapping, the loaders use process settings and deliberately initialized local
+defaults from the selected workspace. Workspace selection happens before
+target defaults are applied. The loaders leave the process environment
+unchanged and return an empty `hpc_target.skipped_env` mapping when a target
+is selected. Callers that relied on loading a project to set process-wide
+target defaults or report skipped values must call
+`apply_hpc_target_defaults` explicitly. Its report can contain caller values.
+
+A complete loaded bundle retains its workspace root and settings for
+validation, summaries and BIDS path resolution. A complete project context
+retains settings for later adapter data-root, table and SSH profile expansion.
+An explicit mapping keeps the effective request values. With an implicit
+environment, effective values for target keys stay bound and other variables
+come from the current process, subject to workspace-local defaults. Profile
+lookup uses the selected workspace for its default configuration file.
+
+Ordinary dictionary copies preserve the private settings binding. Treat the
+whole bundle or context as sensitive and keep it in memory. The binding
+does not support JSON serialization or pickling. Pass the complete object
+to helpers that accept it. Detached project or analysis mappings, inline
+root declarations and individual root specifications carry no binding.
+Their scalar expansion uses the active scalar scope, then the current
+process environment when that scope expires. Process conventions such as
+the current working directory and home-directory expansion still apply.
 
 The operation supports `plan`, `local` and `slurm` rendering. Supply the
 resolved context with absolute `Path` values for `workspace_root`,
