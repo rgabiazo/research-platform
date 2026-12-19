@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -131,6 +132,46 @@ class PandasBackend(BackendProtocol):
 
         raise ValueError(f"Unsupported format '{format}'.")
 
+    def read_literal_csv(self, data, separator, strings, identifiers):
+        # C-engine converters receive the raw field, including literal NA.
+        # Other columns retain the caller's ordinary missing-value semantics.
+        return _load_pandas().read_csv(
+            BytesIO(data), sep=separator,
+            converters={name: str for name in identifiers},
+            dtype={name: str for name in strings if name not in identifiers},
+        )
+
+    def read_literal_binary(self, data, format_name):
+        pd = _load_pandas()
+        return (pd.read_parquet if format_name == "parquet" else pd.read_feather)(BytesIO(data))
+
+    def key_types(self, frame, names):
+        types = []
+        for name in names:
+            values = frame[name]
+            dtype = values.dtype
+            if dtype == object:
+                # Object columns can contain unrelated scalar types that
+                # pandas compares as equal (for example True and 1).
+                kinds = {type(value) for value in values.dropna()}
+                if len(kinds) > 1:
+                    raise ValueError("An object join key has mixed scalar types.")
+                types.append((dtype, kinds))
+            else:
+                types.append(dtype)
+        return tuple(types)
+
+    def check_identifiers(self, frame, names, join_keys=()):
+        if any(frame[key].isna().any() for key in join_keys):
+            raise ValueError("Protected join keys must have present values.")
+        for name in names:
+            values = frame[name]
+            if not _load_pandas_api_types().is_string_dtype(values.dtype) or any(
+                not isinstance(value, str) or not value.strip() for value in values
+            ):
+                raise ValueError("Declared identifiers require nonblank stored text.")
+        return frame
+
     def collect(self, table: FrameLike) -> FrameLike:
         return table
 
@@ -157,10 +198,12 @@ class PandasBackend(BackendProtocol):
         left: FrameLike,
         right: FrameLike,
         *,
-        on: str | None,
-        left_on: str | None,
-        right_on: str | None,
+        on: str | Sequence[str] | None,
+        left_on: str | Sequence[str] | None,
+        right_on: str | Sequence[str] | None,
         how: MergeHow,
+        validate: str | None = None,
+        coalesce_keys: bool | None = None,
     ) -> FrameLike:
         if how not in {"inner", "left", "right", "outer", "full", "cross"}:
             raise ValueError(f"Unsupported how '{how}' for pandas backend.")
@@ -169,6 +212,7 @@ class PandasBackend(BackendProtocol):
         return left.merge(
             right,
             how=pandas_how,
+            validate=validate,
             on=on,
             left_on=left_on,
             right_on=right_on,

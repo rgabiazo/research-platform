@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -12,6 +13,9 @@ from .records import (
     DEFAULT_INPUT_ROW_INDEX_FIELD,
     DataframeRecordsAdapterSpec,
     DataframeRecordsResult,
+    DataframeRecordsSourceError,
+    _check_temporal_precision,
+    _iter_checked_records,
     _add_input_row_index,
     _error_result,
     _json_safe_key,
@@ -175,6 +179,39 @@ class PolarsBackend(BackendProtocol):
 
         raise ValueError(f"Unsupported format '{format}'.")
 
+    def read_literal_csv(self, data, separator, strings, identifiers):
+        pl = _load_polars()
+        return pl.read_csv(data, separator=separator, schema_overrides={name: pl.String for name in strings})
+
+    def read_literal_binary(self, data, format_name):
+        pl = _load_polars()
+        return (pl.read_parquet if format_name == "parquet" else pl.read_ipc)(BytesIO(data))
+
+    def key_types(self, frame, names):
+        schema = frame.collect_schema()
+        return tuple(schema[name] for name in names)
+
+    def check_identifiers(self, frame, names, join_keys=()):
+        pl = _load_polars()
+        if any(dtype != pl.String for dtype in self.key_types(frame, names)):
+            raise ValueError("Declared identifiers require stored text.")
+
+        def check_batch(batch):
+            for key in join_keys:
+                values = batch[key]
+                if values.null_count() or (values.dtype.is_float() and values.is_nan().any()):
+                    raise ValueError("Protected join keys must have present values.")
+            for name in names:
+                values = batch[name]
+                if values.dtype != pl.String or values.null_count() or (values.str.strip_chars() == "").any():
+                    raise ValueError("Declared identifiers must be nonblank text.")
+            return batch
+
+        if self.is_lazy(frame):
+            return frame.map_batches(check_batch, predicate_pushdown=False,
+                                     projection_pushdown=False, slice_pushdown=False)
+        return check_batch(frame)
+
     def collect(self, table: FrameLike) -> FrameLike:
         if not self.is_lazy(table):
             return table
@@ -203,20 +240,22 @@ class PolarsBackend(BackendProtocol):
         left: FrameLike,
         right: FrameLike,
         *,
-        on: str | None,
-        left_on: str | None,
-        right_on: str | None,
+        on: str | Sequence[str] | None,
+        left_on: str | Sequence[str] | None,
+        right_on: str | Sequence[str] | None,
         how: MergeHow,
+        validate: str | None = None,
+        coalesce_keys: bool | None = None,
     ) -> FrameLike:
         if how == "cross":
             if on is not None or left_on is not None or right_on is not None:
                 raise ValueError("Cross joins do not use join keys. Omit --on and --left-on/--right-on.")
             return left.join(right, how=how)
         if on is not None:
-            return left.join(right, on=on, how=how)
+            return left.join(right, on=on, how=how, validate=validate or "m:m", coalesce=coalesce_keys)
         if left_on is None or right_on is None:
             raise ValueError("Both --left-on and --right-on are required when --on is not provided.")
-        return left.join(right, left_on=left_on, right_on=right_on, how=how)
+        return left.join(right, left_on=left_on, right_on=right_on, how=how, validate=validate or "m:m")
 
     def dtypes(self, table: FrameLike) -> dict[str, str]:
         if self.is_lazy(table):
@@ -433,7 +472,7 @@ class PolarsRecordsAdapter:
         )
 
     def iter_records(self, source: Any) -> Iterator[dict[str, Any]]:
-        return iter(self.to_records(source).records)
+        return _iter_checked_records(self.to_records(source))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -562,6 +601,10 @@ def polars_dataframe_to_records(
             metadata=adapter_metadata,
         )
 
+    try:
+        _check_temporal_precision(source)
+    except DataframeRecordsSourceError as exc:
+        return _error_result(spec, code=exc.code, message=str(exc), metadata=adapter_metadata)
     records = _polars_dataframe_records(source, safe_columns=safe_columns)
     if include_input_row_index:
         records = _add_input_row_index(records, input_row_index_field)
@@ -596,7 +639,7 @@ def iter_polars_dataframe_records(
         metadata=metadata,
         adapter_id=adapter_id,
     )
-    return iter(result.records)
+    return _iter_checked_records(result)
 
 
 def _safe_polars_columns(columns: Any) -> tuple[str, ...]:

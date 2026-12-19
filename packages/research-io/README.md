@@ -53,9 +53,41 @@ backend-specific behaviour to these adapters. Preview formatting restores
 temporary Polars display settings after use.
 
 Two-input merges accept a shared key or explicit left and right keys. Merges of
-three or more tables require one shared key and join mode. Non-key name
+three or more tables require shared keys and one join mode. Non-key name
 collisions are resolved deterministically with source-position suffixes.
 Pandas-index-based joins are not supported.
+
+The merge command infers delimited column types by default. Numeric inference
+can match both `01` and `1` to either spelling. For literal identifiers, add
+`--literal-keys` to a merge with `--on` or both `--left-on` and `--right-on`.
+Naming both sides’ keys in `--string-columns` also protects them, including a shared key named once. An unprotected
+delimited join prints an inference warning.
+
+In Python, pass `identifier_columns` to `read_tabular` or `read_tabulars` to
+read exact identifiers, then pass it to `merge_tabular` or `merge_tabulars`
+to check the keys. For a composite such as `left_on=["station", "visit"]`
+and `right_on=["code", "occasion"]`, use `identifier_columns=["station"]`
+to protect the spelling of station and code while retaining numeric visits.
+Corresponding key types must match. Every component of a protected join key
+must be present. Literal identifiers must contain nonblank text. Padding and
+the text `NA` are significant. Missing outcomes retain their ordinary
+backend representation.
+
+Checked reads snapshot each file in memory, including with `lazy=True`, so
+the header and fields come from the same bytes. Subsequent Polars operations
+can remain lazy. Pretyped lazy-frame join checks run on materialization.
+Checked CSV, TSV and text inputs require UTF-8, unique nonblank headers and
+consistent field counts. The supported options are extra `string_columns`
+and a comma, tab, semicolon or pipe separator (tab for TSV). Parquet and
+Feather identifiers must already contain text. A prior numeric conversion
+can permanently erase original spellings.
+
+Binary merges accept `validate="1:1"`, `"1:m"`, `"m:1"` or `"m:m"`.
+For example, `"m:1"` permits repeated readings and requires a unique
+calibration key. Check unmatched readings separately. The default retains
+every matching pair, so duplicate keys can multiply rows and change summary
+denominators. In protected N-way full joins, shared keys from either side
+remain available to subsequent tables.
 
 ## Source-checkout use
 
@@ -110,6 +142,14 @@ unless a separate publication policy says otherwise.
 
 The generic record adapters perform no writes. Real pandas and Polars objects
 must use their explicit adapters rather than relying on hidden auto-detection.
+
+Automatic date parsing can discard submicrosecond differences. Keep exact text
+or read a precise stored type and project integer ticks before converting to
+Python records. Retain units, timezone and clock reference with the ticks.
+Polars record conversion accepts microsecond-aligned temporal values and
+refuses unrepresentable nanoseconds or nested high-resolution temporal
+columns. The affected source has invalid QC and zero records. Its record
+iterator raises an error.
 
 ## Evidence
 

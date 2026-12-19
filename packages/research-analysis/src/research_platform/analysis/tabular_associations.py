@@ -12,6 +12,7 @@ backends.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import inspect
 import json
@@ -1680,7 +1681,7 @@ class TabularAssociationRecordsAdapter:
         return self.inspect(row_source)
 
     def iter_records(self, row_source: Any) -> Iterable[Mapping[str, Any]]:
-        return iter(self.inspect(row_source).records)
+        return _iter_checked_association_records(self.inspect(row_source))
 
 
 @dataclass(frozen=True)
@@ -5123,15 +5124,18 @@ def iter_tabular_association_records(
 ) -> Iterable[Mapping[str, Any]]:
     """Yield copied records from a supported standard-library row source."""
 
-    return iter(
-        coerce_tabular_association_records(
-            row_source,
-            requested_backend=requested_backend,
-            include_input_row_index=include_input_row_index,
-            input_row_index_field=input_row_index_field,
-            metadata=metadata,
-        ).records
+    result = coerce_tabular_association_records(
+        row_source, requested_backend=requested_backend,
+        include_input_row_index=include_input_row_index,
+        input_row_index_field=input_row_index_field, metadata=metadata,
     )
+    return _iter_checked_association_records(result)
+
+
+def _iter_checked_association_records(result):
+    if _TEMPORAL_PRECISION_ERROR in result.errors:
+        raise ValueError(_TEMPORAL_PRECISION_ERROR)
+    return iter(result.records)
 
 
 def plan_tabular_association_qc(
@@ -13758,6 +13762,8 @@ def _coerce_row_source_records(
             result_observed_columns = tuple(columns)
             _check_inventory_names(result_observed_columns)
             result_records = records
+    except MemoryError:
+        raise
     except Exception as exc:
         # User-supplied properties, iterators and conversions may raise arbitrary exceptions.
         result_observed_columns = ()
@@ -13893,6 +13899,44 @@ def _row_source_attribute(row_source: Any, name: str) -> Any:
         return None
 
 
+_TEMPORAL_PRECISION_ERROR = (
+    "Generic record conversion can lose nanosecond precision. Supply checked records "
+    "or exact integer ticks with their units, timezone and clock reference."
+)
+
+
+def _high_resolution_dtype(dtype: Any) -> bool:
+    if str(dtype) == "Time" or getattr(dtype, "time_unit", None) == "ns":
+        return True
+    inner = getattr(dtype, "inner", None)
+    if inner is not None:
+        return _high_resolution_dtype(inner)
+    fields = getattr(dtype, "fields", None)
+    if fields is not None:
+        return any(_high_resolution_dtype(field.dtype) for field in fields)
+    if isinstance(dtype, str) and dtype.startswith(("Datetime(", "Duration(", "List(", "Array(", "Struct(")):
+        # Some generic protocols supply rendered schemas. Inspect type nodes
+        # without interpreting field labels or timezone strings as types.
+        for node in ast.walk(ast.parse(dtype, mode="eval")):
+            if isinstance(node, ast.Name) and node.id == "Time":
+                return True
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"Datetime", "Duration"}:
+                units = node.args[:1] + [kw.value for kw in node.keywords if kw.arg == "time_unit"]
+                if any(isinstance(unit, ast.Constant) and unit.value == "ns" for unit in units):
+                    return True
+    return False
+
+
+def _requires_temporal_check(row_source: Any) -> bool:
+    try:
+        schema = _row_source_attribute(row_source, "schema")
+        return isinstance(schema, Mapping) and any(_high_resolution_dtype(dtype) for dtype in schema.values())
+    except MemoryError:
+        raise
+    except Exception:
+        return True
+
+
 def _row_source_values(row_source: Any) -> tuple[str, Any, tuple[str, ...]]:
     if row_source is None:
         return SOURCE_KIND_UNSUPPORTED, (), ("Row source is required.",)
@@ -13902,6 +13946,9 @@ def _row_source_values(row_source: Any) -> tuple[str, Any, tuple[str, ...]]:
         return SOURCE_KIND_UNSUPPORTED, (), ("Row source must be a sequence of records, not a single mapping.",)
     if isinstance(row_source, Sequence):
         return "mapping_sequence", row_source, ()
+
+    if _requires_temporal_check(row_source):
+        return SOURCE_KIND_UNSUPPORTED, (), (_TEMPORAL_PRECISION_ERROR,)
 
     for method_name in ("to_dicts", "to_records"):
         method = _row_source_attribute(row_source, method_name)

@@ -6,7 +6,9 @@ import sys
 from typing import Any
 
 from research_platform.io.dataframe._backend_protocol import LazyBackendUnsupportedError, UnsupportedBackendError
+from research_platform.io.dataframe._identifiers import DELIMITED
 from research_platform.io.dataframe.ops import (
+    _table_columns,
     collect_tabular,
     concat_tabular,
     drop_rows_by_id_values,
@@ -17,12 +19,11 @@ from research_platform.io.dataframe.ops import (
     inspect_describe,
     inspect_dtypes,
     inspect_nulls,
-    merge_tabular,
     merge_tabulars,
     preview_tabular,
     replace_invalid_values,
 )
-from research_platform.io.readers.tabular import read_tabular, read_tabulars
+from research_platform.io.readers.tabular import _read_checked_table, _read_inferred, read_tabular, read_tabulars
 from research_platform.io.writers import write_tabular
 
 _SUPPORTED_HOW = ("inner", "left", "right", "outer", "full", "cross")
@@ -141,8 +142,8 @@ def _table_col_count(table) -> int:
 
 
 def _inferred_merge_key(left, right) -> str:
-    left_columns = list(getattr(left, "columns", []))
-    right_columns = list(getattr(right, "columns", []))
+    left_columns = _table_columns(left)
+    right_columns = _table_columns(right)
 
     if len(left_columns) == 0 or len(right_columns) == 0:
         raise ValueError(
@@ -252,30 +253,8 @@ def _run_merge(args: argparse.Namespace) -> int:
         if len(args.paths) < 2:
             raise ValueError("Merge requires at least two input paths.")
 
-        if len(args.paths) == 2:
-            left_format = args.left_format if args.left_format is not None else args.format
-            right_format = args.right_format if args.right_format is not None else args.format
-
-            left = _read_tabular_from_args(args, args.paths[0], format_name=left_format)
-            right = _read_tabular_from_args(args, args.paths[1], format_name=right_format)
-
-            if how == "cross":
-                if on is not None or left_on is not None or right_on is not None:
-                    raise ValueError("Cross joins do not use join keys. Omit --on and --left-on/--right-on.")
-            elif on is None and left_on is None and right_on is None:
-                on = _inferred_merge_key(left, right)
-                print(f"note: inferred merge key from first column: {on!r}")
-
-            merged = merge_tabular(
-                left,
-                right,
-                on=on,
-                left_on=left_on,
-                right_on=right_on,
-                how=how,
-                backend=args.backend,
-            )
-        else:
+        binary = len(args.paths) == 2
+        if not binary:
             if how == "cross":
                 raise ValueError("Cross joins are only supported when merging exactly two inputs.")
             if left_on is not None or right_on is not None:
@@ -284,17 +263,47 @@ def _run_merge(args: argparse.Namespace) -> int:
                 raise ValueError("--on is required when merging more than two inputs.")
             if args.left_format is not None or args.right_format is not None:
                 raise ValueError("--left-format/--right-format are only supported when merging exactly two inputs.")
+        elif how == "cross" and any(key is not None for key in (on, left_on, right_on)):
+            raise ValueError("Cross joins do not use join keys. Omit --on and --left-on/--right-on.")
+        elif on is not None and (left_on is not None or right_on is not None):
+            raise ValueError("Cannot provide --on and --left-on/--right-on together.")
+        elif (left_on is None) != (right_on is None):
+            raise ValueError("Merge requires either --on or both --left-on and --right-on.")
 
-            tables = [
-                _read_tabular_from_args(args, path)
-                for path in args.paths
-            ]
-            merged = merge_tabulars(
-                tables,
-                on=on,
-                how=how,
-                backend=args.backend,
-            )
+        if args.literal_keys and on is None and left_on is None:
+            raise ValueError("--literal-keys requires named join keys.")
+        if any(name is not None and not name.strip() for name in (on, left_on, right_on)):
+            raise ValueError("Join key names must be nonblank.")
+        keys = ([on] * len(args.paths)) if on is not None else [left_on, right_on]
+        string_columns = tuple(dict.fromkeys(args.string_columns or ()))
+        literal = args.literal_keys or all(key in string_columns for key in keys)
+        formats = [args.left_format or args.format, args.right_format or args.format] if binary else [args.format] * len(keys)
+        inferred_delimited = False
+        tables = []
+        for path, key, format_name in zip(args.paths, keys, formats, strict=True):
+            if literal:
+                # The other side's key can also be an ordinary column here.
+                optional = tuple(name for name in string_columns if name in keys and name != key)
+                strings = [name for name in string_columns if name not in optional]
+                table = _read_checked_table(
+                    path, format_name, args.backend, args.lazy,
+                    {"string_columns": strings} if strings else None, key, optional_strings=optional,
+                )
+            else:
+                table, resolved = _read_inferred(path, format_name, args.backend, args.lazy, _read_kwargs_from_args(args))
+                inferred_delimited |= resolved in DELIMITED
+            tables.append(table)
+
+        if how != "cross" and inferred_delimited:
+            print("warning: join keys use inferred delimited types. Use named keys with "
+                  "--literal-keys to preserve identifier spellings.", file=sys.stderr)
+        if binary and how != "cross" and on is None and left_on is None:
+            on = _inferred_merge_key(*tables)
+            print(f"note: inferred merge key from first column: {on!r}")
+        merged = merge_tabulars(
+            tables, on=on, left_on=left_on, right_on=right_on, how=how, backend=args.backend,
+            identifier_columns=(on or left_on) if literal else None,
+        )
 
         return _write_or_print_output(merged, args, args.backend, f"merge ({args.backend})")
     except (UnsupportedBackendError, LazyBackendUnsupportedError, ValueError, FileNotFoundError) as exc:
@@ -424,6 +433,7 @@ def _build_parser() -> argparse.ArgumentParser:
     merge = subparsers.add_parser("merge", help="Merge tabular inputs")
     merge.add_argument("paths", nargs="+", help="Input paths (two or more)")
     _add_common(merge)
+    merge.add_argument("--literal-keys", action="store_true", help="Require named join keys to contain exact, nonblank text")
     merge.add_argument("--on", help="Join key shared by both tables")
     merge.add_argument("--left-on", dest="left_on", help="Left join key when keys are different")
     merge.add_argument("--right-on", dest="right_on", help="Right join key when keys are different")

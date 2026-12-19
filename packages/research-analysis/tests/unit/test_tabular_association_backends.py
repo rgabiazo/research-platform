@@ -487,3 +487,42 @@ def test_records_adapter_object_exposes_plan_coerce_and_iter_helpers() -> None:
     assert adapter.plan().runtime_backend == "records"
     assert adapter.coerce(_clean_rows()).records == tuple(_clean_rows())
     assert tuple(adapter.iter_records(_clean_rows())) == tuple(_clean_rows())
+
+
+@pytest.mark.parametrize("dtype", [
+    "Time", "Datetime(time_unit='ns', time_zone='UTC')", "Duration(time_unit='ns')",
+    "Struct({'clock': List(Datetime(time_unit='ns', time_zone=None))})",
+    "Array(Time, shape=(2,))",
+])
+def test_temporal_schema_refused_before_materializing_generic_rows(dtype):
+    class ClockRows:
+        schema = {"clock": dtype}
+
+        def to_dicts(self):
+            pytest.fail("Conversion would discard exact clock ticks")
+
+    source = ClockRows()
+    result = coerce_tabular_association_records(source)
+    assert not result.valid and not result.records and result.qc_rows[0]["errors"]
+    assert "nanosecond" in result.errors[0]
+    for iterate in (iter_tabular_association_records, TabularAssociationRecordsAdapter().iter_records):
+        with pytest.raises(ValueError, match="nanosecond"):
+            tuple(iterate(source))
+    ticks = coerce_tabular_association_records([{"ticks": 1001}, {"ticks": 1002}])
+    assert ticks.valid and [row["ticks"] for row in ticks.records] == [1001, 1002]
+
+
+def test_temporal_field_names_in_ordinary_struct_are_preserved():
+    fields = {"Timepoint": 1, "ns": 2, "Time": 3}
+    source = FakeToDicts([{"sample": fields}])
+    source.columns = ("sample",)
+    source.schema = {"sample": "Struct({'Timepoint': Int64, 'ns': Int64, 'Time': Int64})"}
+    result = coerce_tabular_association_records(source)
+    assert result.valid and result.records == ({"sample": fields},)
+
+
+def test_real_struct_of_integers_with_temporal_field_names():
+    pl = pytest.importorskip("polars")
+    frame = pl.DataFrame({"Timepoint": [1], "ns": [2], "Time": [3]}).select(pl.struct(pl.all()).alias("sample"))
+    result = coerce_tabular_association_records(frame)
+    assert result.valid and result.records == ({"sample": {"Timepoint": 1, "ns": 2, "Time": 3}},)

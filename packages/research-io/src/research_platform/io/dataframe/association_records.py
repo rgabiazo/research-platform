@@ -11,9 +11,11 @@ from .records import (
     DataframeRecordsProvenanceRow,
     DataframeRecordsQcRow,
     DataframeRecordsResult,
+    _TEMPORAL_PRECISION_ERROR,
     _copy_record,
     _error_result,
     _json_safe_value,
+    _json_safe_key,
     _tuple_of_strings,
     dataframe_to_records,
     plan_dataframe_records_adapter,
@@ -121,6 +123,15 @@ def prepare_tabular_association_source_rows(
     if metadata_by_source_id is not None and not isinstance(metadata_by_source_id, Mapping):
         return _aggregate_input_error("metadata_by_source_id must be a mapping when supplied.")
 
+    for mapping in (sources_by_id, backend_by_source_id, metadata_by_source_id):
+        if mapping is not None and len({str(key) for key in mapping}) != len(mapping):
+            return _aggregate_input_error("Source labels collide after text normalization.")
+    if metadata_by_source_id is not None:
+        for metadata in metadata_by_source_id.values():
+            if not isinstance(metadata, Mapping) or _metadata_collides(metadata):
+                return _aggregate_input_error("Source metadata must have unambiguous field names.")
+        metadata_by_source_id = {str(key): value for key, value in metadata_by_source_id.items()}
+
     normalized_sources = {str(source_id): source for source_id, source in sources_by_id.items()}
     backend_overrides = {} if backend_by_source_id is None else {str(source_id): str(backend) for source_id, backend in backend_by_source_id.items()}
 
@@ -166,7 +177,8 @@ def prepare_tabular_association_source_rows(
         if result.valid:
             source_rows_by_id[source_id] = tuple(_copy_record(record) for record in result.records)
         else:
-            errors.extend(f"{source_id}: {error}" for error in result.errors)
+            for error in result.errors:
+                errors.append(error if error == _TEMPORAL_PRECISION_ERROR else f"{source_id}: {error}")
             if not result.errors:
                 errors.append(f"{source_id}: source conversion failed with status {result.status!r}.")
 
@@ -259,6 +271,7 @@ def _aggregate_input_error(message: str) -> TabularAssociationSourceRowsResult:
         valid=False,
         status="error",
         errors=(safe_message,),
+        qc_rows=(DataframeRecordsQcRow(status="error", code="invalid_source_mapping", message=safe_message),),
         source_count=0,
         converted_source_count=0,
         failed_source_count=0,
@@ -267,6 +280,15 @@ def _aggregate_input_error(message: str) -> TabularAssociationSourceRowsResult:
 
 def _normalize_backend(value: Any) -> str:
     return str(value).strip().lower()
+
+
+def _metadata_collides(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        keys = {_json_safe_key(key) for key in value}
+        return len(keys) != len(value) or any(_metadata_collides(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_metadata_collides(item) for item in value)
+    return False
 
 
 def _metadata_for_source(
@@ -279,7 +301,7 @@ def _metadata_for_source(
     source_metadata = metadata_by_source_id.get(source_id)
     if source_metadata is None:
         return metadata
-    metadata.update({str(key): _json_safe_value(value) for key, value in source_metadata.items()})
+    metadata.update({_json_safe_key(key): _json_safe_value(value) for key, value in source_metadata.items()})
     metadata["source_id"] = source_id
     return metadata
 

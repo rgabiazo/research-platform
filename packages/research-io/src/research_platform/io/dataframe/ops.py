@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Sequence
 
 from research_platform.io.dataframe._backend_protocol import MergeHow
+from research_platform.io.dataframe._identifiers import column_names
 from research_platform.io.dataframe._preview import format_preview
 from research_platform.io.dataframe.adapters import resolve_backend
 
@@ -41,6 +42,11 @@ def _select_first_columns(table: Any, cols: int | None) -> Any:
 
 
 def _table_columns(table: Any) -> list[str]:
+    collect_schema = getattr(table, "collect_schema", None)
+    if callable(collect_schema):
+        names = getattr(collect_schema(), "names", None)
+        if callable(names):
+            return list(names())
     columns = getattr(table, "columns", None)
     if columns is None:
         raise ValueError("Merge inputs must expose a 'columns' attribute.")
@@ -50,6 +56,8 @@ def _table_columns(table: Any) -> list[str]:
 def _rename_columns(table: Any, rename_map: dict[str, str]) -> Any:
     if not rename_map:
         return table
+    if hasattr(table, "iloc"):
+        return table.rename(columns=rename_map)
     if hasattr(table, "rename"):
         return table.rename(rename_map)
     raise ValueError("Merge input does not implement column renaming.")
@@ -70,14 +78,14 @@ def _rename_collisions(
     table: Any,
     *,
     existing_columns: set[str],
-    key: str,
+    keys: Sequence[str],
     source_suffix: str,
 ) -> Any:
     current_columns = _table_columns(table)
     rename_map: dict[str, str] = {}
-    reserved = set(existing_columns)
+    reserved = existing_columns.union(current_columns)
     for column in current_columns:
-        if column == key or column not in reserved:
+        if column in keys or column not in existing_columns:
             continue
         renamed = f"{column}_{source_suffix}"
         renamed = _dedupe_name(renamed, reserved)
@@ -140,14 +148,39 @@ def concat_tabular(
     return backend_api.concat(tables)
 
 
+def _checked_join_inputs(backend_api, tables, key_groups, identifier_columns):
+    left_keys = key_groups[0]
+    declared = () if identifier_columns is None else column_names(identifier_columns)
+    if any(len(keys) != len(left_keys) for keys in key_groups) or not set(declared).issubset(left_keys):
+        raise ValueError("Declared columns must identify corresponding join keys.")
+    positions = tuple(left_keys.index(name) for name in declared)
+    try:
+        types = [backend_api.key_types(table, keys) for table, keys in zip(tables, key_groups, strict=True)]
+        if any(other != types[0] for other in types[1:]):
+            raise ValueError("Incompatible key types.")
+        if positions:
+            return [
+                backend_api.check_identifiers(table, tuple(keys[i] for i in positions), keys)
+                for table, keys in zip(tables, key_groups, strict=True)
+            ]
+        return tables
+    except MemoryError:
+        raise
+    except Exception:
+        raise ValueError("Join keys must exist and have matching types. Protected keys require "
+                         "present values and declared identifiers require nonblank text.") from None
+
+
 def merge_tabular(
     left,
     right,
     *,
-    on: str | None = None,
-    left_on: str | None = None,
-    right_on: str | None = None,
+    on: str | Sequence[str] | None = None,
+    left_on: str | Sequence[str] | None = None,
+    right_on: str | Sequence[str] | None = None,
     how: MergeHow = "inner",
+    identifier_columns: str | Sequence[str] | None = None,
+    validate: str | None = None,
     backend: str = "polars",
 ):
     """Merge two tables with backend-specific behavior."""
@@ -161,23 +194,42 @@ def merge_tabular(
             raise ValueError("Cannot provide --on and --left-on/--right-on together.")
 
     backend_api = resolve_backend(backend)
-    return backend_api.merge(
-        left,
-        right,
-        on=on,
-        left_on=left_on,
-        right_on=right_on,
-        how=how,
-    )
+    if validate is not None and validate not in ("1:1", "1:m", "m:1", "m:m"):
+        raise ValueError("Unknown join cardinality. Use 1:1, 1:m, m:1 or m:m.")
+    if how == "cross":
+        if identifier_columns is not None or validate is not None:
+            raise ValueError("Cross joins do not accept key declarations.")
+    else:
+        left_keys = column_names(on if on is not None else left_on)
+        right_keys = column_names(on if on is not None else right_on)
+        left, right = _checked_join_inputs(backend_api, (left, right), (left_keys, right_keys), identifier_columns)
+        if on is not None:
+            on = list(left_keys)
+        else:
+            left_on, right_on = list(left_keys), list(right_keys)
+
+    try:
+        return backend_api.merge(
+            left, right, on=on, left_on=left_on, right_on=right_on,
+            how=how, validate=validate,
+        )
+    except MemoryError:
+        raise
+    except Exception:
+        if validate is None and identifier_columns is None:
+            raise
+        raise ValueError("Cannot merge the inputs with the declared keys and cardinality.") from None
 
 
 def merge_tabulars(
     tables: Sequence[Any],
     *,
-    on: str | None = None,
-    left_on: str | None = None,
-    right_on: str | None = None,
+    on: str | Sequence[str] | None = None,
+    left_on: str | Sequence[str] | None = None,
+    right_on: str | Sequence[str] | None = None,
     how: MergeHow = "inner",
+    identifier_columns: str | Sequence[str] | None = None,
+    validate: str | None = None,
     backend: str = "polars",
     source_labels: Sequence[str] | None = None,
 ) -> Any:
@@ -186,24 +238,10 @@ def merge_tabulars(
     if source_labels is not None and len(source_labels) != len(tables):
         raise ValueError("The number of source_labels must match the number of tables.")
 
-    if len(tables) == 2 and (left_on is not None or right_on is not None or on is not None):
-        return merge_tabular(
-            tables[0],
-            tables[1],
-            on=on,
-            left_on=left_on,
-            right_on=right_on,
-            how=how,
-            backend=backend,
-        )
-
     if len(tables) == 2:
         return merge_tabular(
-            tables[0],
-            tables[1],
-            on=on,
-            how=how,
-            backend=backend,
+            tables[0], tables[1], on=on, left_on=left_on, right_on=right_on, how=how,
+            backend=backend, identifier_columns=identifier_columns, validate=validate,
         )
 
     if how == "cross":
@@ -215,34 +253,25 @@ def merge_tabulars(
     if on is None:
         raise ValueError("N-way merge requires --on to be provided.")
 
-    if not all(isinstance(table, object) for table in tables):
-        raise ValueError("All merge inputs must be table objects.")
-
+    if validate is not None:
+        raise ValueError("Join cardinality validation requires exactly two tables.")
+    keys = column_names(on)
     backend_api = resolve_backend(backend)
+    tables = _checked_join_inputs(backend_api, tables, [keys] * len(tables), identifier_columns)
+    coalesce = True if identifier_columns is not None and how in {"outer", "full"} else None
     merged = tables[0]
     used_columns = set(_table_columns(merged))
-    if on not in used_columns:
-        raise ValueError(f"Cannot merge: first input is missing merge key {on!r}.")
 
     for index, table in enumerate(tables[1:], start=2):
-        table_columns = _table_columns(table)
-        if on not in table_columns:
-            raise ValueError(f"Cannot merge table at position {index}; merge key {on!r} is missing.")
-
         suffix_source = source_labels[index - 2] if source_labels is not None else f"src{index}"
         table = _rename_collisions(
             table,
             existing_columns=used_columns,
-            key=on,
+            keys=keys,
             source_suffix=suffix_source,
         )
         merged = backend_api.merge(
-            merged,
-            table,
-            on=on,
-            left_on=None,
-            right_on=None,
-            how=how,
+            merged, table, on=list(keys), left_on=None, right_on=None, how=how, coalesce_keys=coalesce,
         )
         used_columns = set(_table_columns(merged))
 

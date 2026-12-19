@@ -1106,6 +1106,13 @@ variance cannot be estimated. Consumers of result and QC rows should now
 allow null (empty in TSV) when the coefficient is withheld. The nominal
 `model_parameter_count` remains available.
 
+For tabular associations with high-resolution clock data, supply checked
+records or exact integer ticks and retain their units, timezone and clock
+reference. The generic association reader checks for nanosecond temporal
+schemas before converting rows to Python values. A precision refusal produces
+invalid QC and zero records for that source, and its record iterator raises.
+See the [IO record conversion guidance](../research-io/README.md#inputs-and-outputs).
+
 Partial correlation fits the outcome and predictor against the same
 intercept and covariates. Pearson measures correlation between the
 two sets of residuals in the scaled coordinates. Both adjusted methods
