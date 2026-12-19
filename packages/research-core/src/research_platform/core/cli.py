@@ -841,6 +841,7 @@ def _build_parser() -> argparse.ArgumentParser:
     analysis_mvpa_doctor.add_argument("name", help="MVPA set name without .yaml.")
     analysis_mvpa_doctor.add_argument("--project", default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
     analysis_mvpa_doctor.add_argument("--bundle", default=None, help="Analysis bundle supplying exact ordered units.")
+    analysis_mvpa_doctor.add_argument("--require-explicit-grouping", action="store_true", help="Require declared grouping columns or deliberate pooling.")
     analysis_mvpa_doctor.set_defaults(handler=_handle_analysis_mvpa_doctor)
 
     analysis_mvpa_plan_help = "Resolve MVPA pattern sources and render a no-write planning preview."
@@ -852,6 +853,7 @@ def _build_parser() -> argparse.ArgumentParser:
     analysis_mvpa_plan.add_argument("name", help="MVPA set name without .yaml.")
     analysis_mvpa_plan.add_argument("--project", default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
     analysis_mvpa_plan.add_argument("--bundle", default=None, help="Analysis bundle supplying exact ordered units.")
+    analysis_mvpa_plan.add_argument("--require-explicit-grouping", action="store_true", help="Require declared grouping columns or deliberate pooling.")
     analysis_mvpa_plan.set_defaults(handler=_handle_analysis_mvpa_plan)
 
     analysis_mvpa_smoke = analysis_mvpa_subparsers.add_parser(
@@ -897,6 +899,7 @@ def _build_parser() -> argparse.ArgumentParser:
     analysis_mvpa_run.add_argument("--project", default=None, help="Project overlay name. Defaults to WORKSPACE.yaml projects.default.")
     analysis_mvpa_run.add_argument("--bundle", default=None, help="Analysis bundle supplying exact ordered units.")
     analysis_mvpa_run.add_argument("--execute", action="store_true", help="Authorize local MVPA output creation after readiness checks.")
+    analysis_mvpa_run.add_argument("--require-explicit-grouping", action="store_true", help="Require declared grouping columns or deliberate pooling.")
     analysis_mvpa_run.set_defaults(handler=_handle_analysis_mvpa_run)
 
     analysis_mvpa_export_tables = analysis_mvpa_subparsers.add_parser(
@@ -3119,6 +3122,7 @@ def _handle_analysis_mvpa_doctor(args: argparse.Namespace) -> int:
         document=document,
         bundle_name=getattr(args, "bundle", None),
         mvpa_config_sha256=mvpa_config_sha256,
+        require_explicit_grouping=getattr(args, "require_explicit_grouping", False),
     )
     payload = {
         "valid": state["ready_for_execution"],
@@ -3136,6 +3140,7 @@ def _handle_analysis_mvpa_doctor(args: argparse.Namespace) -> int:
         ),
         "discovery_status": state["plan_payload"].get("status"),
         "representation_kind": state["representation_kind"],
+        "grouping": state["grouping"],
         "checks": state["checks"],
         "bundle": state["bundle_payload"],
         "runtime": state["runtime_payload"],
@@ -3166,6 +3171,7 @@ def _handle_analysis_mvpa_plan(args: argparse.Namespace) -> int:
         document=document,
         bundle_name=getattr(args, "bundle", None),
         mvpa_config_sha256=mvpa_config_sha256,
+        require_explicit_grouping=getattr(args, "require_explicit_grouping", False),
     )
     plan_payload = state["plan_payload"]
     payload = {
@@ -3191,6 +3197,7 @@ def _handle_analysis_mvpa_plan(args: argparse.Namespace) -> int:
     payload["mvpa_config_sha256"] = state["mvpa_config_sha256"]
     payload["counts"] = state["plan_counts"]
     payload["cv_contract"] = state["cv_contract"]
+    payload["grouping"] = state["grouping"]
     payload["checks"] = state["checks"]
     payload["adapter_availability"] = plan_payload.get("adapter_availability", [])
     payload["backend_summary"] = plan_payload.get("backend_summary", {})
@@ -3282,6 +3289,7 @@ def _handle_analysis_mvpa_run(args: argparse.Namespace) -> int:
         document=document,
         bundle_name=getattr(args, "bundle", None),
         mvpa_config_sha256=mvpa_config_sha256,
+        require_explicit_grouping=getattr(args, "require_explicit_grouping", False),
     )
     if bool(getattr(args, "execute", False)):
         return _execute_analysis_mvpa_run(
@@ -3313,6 +3321,7 @@ def _handle_analysis_mvpa_run(args: argparse.Namespace) -> int:
         "mvpa_config_sha256": state["mvpa_config_sha256"],
         "counts": state["plan_counts"],
         "cv_contract": state["cv_contract"],
+        "grouping": state["grouping"],
         "runtime_root": state["runtime_root"],
         "runtime": state["runtime_payload"],
         "planned_outputs": _analysis_mvpa_runtime_output_previews(
@@ -3670,6 +3679,22 @@ def _execute_analysis_mvpa_run(
             ],
         )
 
+    from research_platform.neuro.mvpa.plan import checked_managed_grouping
+
+    try:
+        group_by, require_explicit_grouping = checked_managed_grouping(
+            document, plan_payload, plan=plan,
+            require_explicit_grouping=state.get("require_explicit_grouping", False),
+        )
+    except ValueError as exc:
+        return fail("readiness", [str(exc)])
+
+    state["grouping"] = {
+        "grouping_intent": "omitted" if group_by is None else "named" if group_by else "pool",
+        "grouping_columns": list(group_by or ()),
+        "require_explicit_grouping": require_explicit_grouping,
+        "effective_grouping_columns": None,
+    }
     distance_requests = _analysis_mvpa_distance_requests(plan_payload)
     if not distance_requests:
         return fail(
@@ -3721,10 +3746,12 @@ def _execute_analysis_mvpa_run(
     ) = _mvpa_analysis_runtime_functions()
     try:
         preparation_options: dict[str, Any] = {
-            "group_by": _analysis_mvpa_distance_group_by(document, plan_payload=plan_payload),
+            "group_by": group_by,
             "cv_unit": str(distance_requests[0]["cv_unit"]),
             "threshold_sweeps": _analysis_mvpa_threshold_sweeps(plan_payload),
         }
+        if require_explicit_grouping:
+            preparation_options["require_explicit_grouping"] = True
         if representation_kind == "prepared_features":
             preparation_options["cv_label_column"] = "cross_validation_label"
         prepared = prepare_pattern_rows(
@@ -3740,6 +3767,23 @@ def _execute_analysis_mvpa_run(
 
     prepared_counts = _analysis_mvpa_prepared_counts(prepared)
     preparation_errors = list(prepared_counts["errors"])
+    groups = _analysis_mvpa_result_sequence(prepared, "groups")
+    effective_columns = [
+        _analysis_mvpa_object_value(group, "group_by") for group in groups
+    ]
+    if effective_columns and all(
+        isinstance(value, (tuple, list)) and all(isinstance(column, str) for column in value)
+        for value in effective_columns
+    ):
+        effective = tuple(effective_columns[0])
+        if any(tuple(value) != effective for value in effective_columns) or (
+            group_by is not None and effective != group_by
+        ):
+            preparation_errors.append("MVPA prepared groups differ from the planned grouping.")
+        else:
+            state["grouping"]["effective_grouping_columns"] = list(effective)
+    elif group_by is not None:
+        preparation_errors.append("MVPA preparation returned no effective grouping evidence.")
     if (
         prepared_counts["group_count"] < 1
         or prepared_counts["prepared_row_count"] < 1
@@ -3795,7 +3839,7 @@ def _execute_analysis_mvpa_run(
     try:
         summaries = summarize_distances(
             distances,
-            group_by=_analysis_mvpa_summary_group_by(document, plan_payload=plan_payload),
+            group_by=_analysis_mvpa_summary_group_by(group_by, plan_payload=plan_payload),
         )
     except BaseException as exc:
         return fail(
@@ -3977,6 +4021,7 @@ def _analysis_mvpa_execute_payload(
         "bundle": state["bundle_payload"],
         "runtime_root": runtime_root,
         "runtime": state["runtime_payload"],
+        "grouping": state.get("grouping"),
         "load_noise": load_noise,
         "planned_outputs": _analysis_mvpa_runtime_output_previews(
             runtime_root,
@@ -4110,6 +4155,7 @@ def _analysis_mvpa_success_manifest_payload(
         },
         "selected_unit_count": len(selected_units),
         "excluded_unit_count": len(excluded_units),
+        "grouping": state.get("grouping"),
         "cross_validation": {
             "unit": distance_requests[0]["cv_unit"],
             "label_column": (
@@ -4463,21 +4509,12 @@ def _analysis_mvpa_distance_group_by(
     *,
     plan_payload: dict[str, Any] | None = None,
 ) -> tuple[str, ...] | None:
-    if plan_payload is not None:
-        plan_grouping = _analysis_mvpa_sequence_of_text(plan_payload.get("grouping_columns"))
-        if plan_grouping:
-            return plan_grouping
-    payload = _analysis_mvpa_payload(document)
-    distance = payload.get("distance") if isinstance(payload, dict) else None
-    if not isinstance(distance, dict):
-        return _analysis_mvpa_sequence_of_text(payload.get("grouping_columns")) if isinstance(payload, dict) else None
-    raw_group_by = distance.get("grouping_columns")
-    cross_validation = distance.get("cross_validation", distance.get("cv"))
-    if raw_group_by is None and isinstance(cross_validation, dict):
-        raw_group_by = cross_validation.get("grouping_columns") or cross_validation.get("group_by")
-    if raw_group_by is None and isinstance(payload, dict):
-        raw_group_by = payload.get("grouping_columns") or payload.get("group_by")
-    return _analysis_mvpa_sequence_of_text(raw_group_by)
+    from research_platform.neuro.mvpa.config import resolve_managed_grouping
+    from research_platform.neuro.mvpa.plan import checked_managed_grouping
+
+    if plan_payload is None:
+        return resolve_managed_grouping(document)[0]
+    return checked_managed_grouping(document, plan_payload)[0]
 
 
 def _analysis_mvpa_condition_pairs(plan_payload: dict[str, Any]) -> tuple[dict[str, str], ...] | None:
@@ -4516,11 +4553,11 @@ def _analysis_mvpa_threshold_sweeps(plan_payload: dict[str, Any]) -> tuple[dict[
 
 
 def _analysis_mvpa_summary_group_by(
-    document: dict[str, Any],
+    declared_grouping: tuple[str, ...] | None,
     *,
     plan_payload: dict[str, Any],
 ) -> tuple[str, ...] | None:
-    grouping_columns = _analysis_mvpa_distance_group_by(document, plan_payload=plan_payload) or ()
+    grouping_columns = declared_grouping or ()
     condition_pairs = _analysis_mvpa_condition_pairs(plan_payload)
     if not grouping_columns and not condition_pairs:
         return None
@@ -4534,16 +4571,6 @@ def _analysis_mvpa_summary_group_by(
         fields.append("condition_pair_id")
     fields.extend(["metric", "engine_name", "normalization_method"])
     return tuple(_unique_messages(fields))
-
-
-def _analysis_mvpa_sequence_of_text(value: Any) -> tuple[str, ...] | None:
-    if value is None or isinstance(value, (str, bytes)):
-        return None
-    try:
-        values = tuple(str(column) for column in value)
-    except TypeError:
-        return None
-    return tuple(column for column in values if column)
 
 
 def _analysis_mvpa_distance_requests(plan_payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -7286,6 +7313,7 @@ def _analysis_mvpa_lifecycle_state(
     document: dict[str, Any],
     bundle_name: str | None,
     mvpa_config_sha256: str,
+    require_explicit_grouping: bool = False,
 ) -> dict[str, Any]:
     """Resolve one read-only, exact MVPA lifecycle state for doctor/plan/run."""
 
@@ -7326,9 +7354,26 @@ def _analysis_mvpa_lifecycle_state(
         enable_backend_discovery=True,
         exact_units=handoff.get("exact_units") if handoff is not None else None,
         unit_key_columns=handoff.get("unit_key_columns") if handoff is not None else None,
+        **({"require_explicit_grouping": True} if require_explicit_grouping else {}),
     )
     plan_payload = plan.to_dict()
     plan_errors = _unique_messages(list(plan_payload.get("errors", [])))
+    if not schema_errors and not plan_errors:
+        from research_platform.neuro.mvpa.plan import checked_managed_grouping
+
+        try:
+            checked_managed_grouping(
+                document, plan_payload, plan=plan,
+                require_explicit_grouping=require_explicit_grouping,
+            )
+        except ValueError as exc:
+            plan_errors.append(str(exc))
+    grouping = {
+        "grouping_intent": plan_payload.get("grouping_intent", "omitted"),
+        "grouping_columns": plan_payload.get("grouping_columns", []),
+        "require_explicit_grouping": plan_payload.get("require_explicit_grouping", require_explicit_grouping),
+        "effective_grouping_columns": None,
+    }
     schema_valid = not schema_errors and bool(plan_payload.get("schema_valid", False))
     filename_valid = not filename_errors
     source_plan_valid = (
@@ -7443,6 +7488,8 @@ def _analysis_mvpa_lifecycle_state(
     return {
         "plan": plan,
         "plan_payload": plan_payload,
+        "grouping": grouping,
+        "require_explicit_grouping": require_explicit_grouping,
         "schema_valid": schema_valid,
         "bundle_valid": bundle_valid,
         "plan_valid": plan_valid,

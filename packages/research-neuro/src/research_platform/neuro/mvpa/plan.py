@@ -9,7 +9,8 @@ commands, generate reports, orchestrate pipelines, or write outputs.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, is_dataclass, fields
+from dataclasses import dataclass, field, is_dataclass, fields, replace
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ from .config import (
     MvpaSetConfig,
     ThresholdSweepConfig,
     parse_mvpa_set_document,
+    resolve_managed_grouping,
     validate_mvpa_set_document,
 )
 from .pattern_source_adapters import (
@@ -214,6 +216,8 @@ class MvpaDiscoveryPlan:
         compare=False,
     )
     executed: bool = False
+    grouping_intent: str = "omitted"
+    require_explicit_grouping: bool = False
 
     @property
     def plan_valid(self) -> bool:
@@ -244,6 +248,7 @@ def plan_mvpa_discovery(
     exact_units: Sequence[Mapping[str, Any]] | None = None,
     unit_key_columns: Sequence[str] | None = None,
     adapter_registry: PatternSourceAdapterRegistry | None = None,
+    require_explicit_grouping: bool = False,
 ) -> MvpaDiscoveryPlan:
     """Return a plan-only MVPA discovery preview or integration plan.
 
@@ -261,6 +266,7 @@ def plan_mvpa_discovery(
             status="invalid",
             schema_valid=False,
             ready_for_execution=False,
+            require_explicit_grouping=require_explicit_grouping is True,
             errors=tuple(errors),
             context=dict(context or {}),
             backend_summary={"integration_attempted": False},
@@ -269,6 +275,20 @@ def plan_mvpa_discovery(
         )
 
     config = parse_mvpa_set_document(document, adapter_registry=registry)
+    try:
+        _, required = resolve_managed_grouping(
+            document, require_explicit_grouping=require_explicit_grouping
+        )
+    except ValueError as exc:
+        return MvpaDiscoveryPlan(
+            mvpa_set_name=config.name, mvpa_set=config.name, status="error",
+            unit_selection_mode=config.unit_selection.mode, errors=(str(exc),),
+            grouping_columns=config.distance.grouping_columns,
+            grouping_intent=config.distance.grouping_intent,
+            require_explicit_grouping=config.distance.require_explicit_grouping or require_explicit_grouping is True,
+            context=dict(context or {}), backend_summary={"integration_attempted": False},
+        )
+    config = replace(config, distance=replace(config.distance, require_explicit_grouping=required))
     unit_resolution = resolve_analysis_units(
         config,
         exact_units=exact_units,
@@ -281,6 +301,9 @@ def plan_mvpa_discovery(
             schema_valid=True,
             ready_for_execution=False,
             unit_selection_mode=unit_resolution.mode,
+            grouping_columns=config.distance.grouping_columns,
+            grouping_intent=config.distance.grouping_intent,
+            require_explicit_grouping=required,
             errors=unit_resolution.errors,
             context=dict(context or {}),
             backend_summary={"integration_attempted": False},
@@ -309,6 +332,44 @@ def plan_mvpa_discovery(
         unit_resolution=unit_resolution,
         registry=registry,
     )
+
+
+def checked_managed_grouping(
+    document: Mapping[str, Any],
+    projection: Mapping[str, Any],
+    *,
+    plan: Any = None,
+    require_explicit_grouping: bool = False,
+) -> tuple[tuple[str, ...] | None, bool]:
+    columns, required = resolve_managed_grouping(
+        document, require_explicit_grouping=require_explicit_grouping
+    )
+    intent = "omitted" if columns is None else "named" if columns else "pool"
+    expected_columns = list(columns or ())
+    evidence_keys = ("grouping_intent", "require_explicit_grouping")
+    legacy = not any(key in projection for key in evidence_keys)
+    if legacy:
+        # Older callers can still use the historical omitted route; an old
+        # empty projection can never establish explicit pooling.
+        if columns is not None or required or projection.get("grouping_columns", []) != []:
+            raise ValueError("MVPA discovery omits required grouping evidence.")
+    elif (
+        projection.get("grouping_intent") != intent
+        or projection.get("require_explicit_grouping") is not required
+        or projection.get("grouping_columns") != expected_columns
+    ):
+        raise ValueError("MVPA discovery grouping differs from the current declaration.")
+    if plan is not None:
+        if legacy and not any(hasattr(plan, key) for key in evidence_keys):
+            return columns, required
+        if (
+            getattr(plan, "grouping_intent", None) != intent
+            or getattr(plan, "require_explicit_grouping", None) is not required
+            or getattr(plan, "grouping_columns", None) != tuple(expected_columns)
+            or legacy
+        ):
+            raise ValueError("MVPA discovery grouping differs from the private plan.")
+    return columns, required
 
 
 def _deferred_plan(
@@ -344,6 +405,8 @@ def _deferred_plan(
         event_thresholds=dict(config.event_thresholds.fields) if config.event_thresholds is not None else None,
         mean_centering=_mean_centering_payload(config.mean_centering),
         grouping_columns=config.distance.grouping_columns,
+        grouping_intent=config.distance.grouping_intent,
+        require_explicit_grouping=config.distance.require_explicit_grouping,
         context=dict(context or {}),
         backend_summary=_backend_summary(
             config=config,
@@ -580,6 +643,12 @@ def _integrated_plan(
         warnings.extend(_prefix_messages(source_plan.warnings, source_type="ROI source", source_name=source.name))
         errors.extend(_prefix_messages(source_plan.errors, source_type="ROI source", source_name=source.name))
 
+    if (
+        config.distance.require_explicit_grouping and not errors
+        and len(execution_handles) == len(config.pattern_sources)
+        and all(materialization_readiness.values())
+    ):
+        errors.extend(_strict_grouping_support_errors(config, execution_handles))
     warnings = _unique_text(warnings)
     errors = _unique_text(errors)
     status = _aggregate_status(
@@ -648,6 +717,8 @@ def _integrated_plan(
         event_thresholds=dict(config.event_thresholds.fields) if config.event_thresholds is not None else None,
         mean_centering=_mean_centering_payload(config.mean_centering),
         grouping_columns=config.distance.grouping_columns,
+        grouping_intent=config.distance.grouping_intent,
+        require_explicit_grouping=config.distance.require_explicit_grouping,
         context=dict(context or {}),
         warnings=tuple(warnings),
         backend_summary=_backend_summary(
@@ -677,7 +748,7 @@ def _integrated_plan(
             if event_threshold_rows
             else _event_threshold_rows(config)
         ),
-        _execution_handles=tuple(execution_handles),
+        _execution_handles=tuple(execution_handles) if not errors else (),
         executed=False,
     )
 
@@ -1035,6 +1106,37 @@ def _prepared_features_only(
         and representation_kinds == {"prepared_features"}
         and all(capability.materialization_supported for capability in capabilities)
     )
+
+
+def _strict_grouping_support_errors(
+    config: MvpaSetConfig, handles: Sequence[PatternSourceExecutionHandle]
+) -> tuple[str, ...]:
+    from .materialized_pattern_table import MaterializedPatternTablePlan
+
+    if not handles or not all(isinstance(handle.payload, MaterializedPatternTablePlan) for handle in handles):
+        return ()
+    minimum = max(
+        (sweep.min_events for sweep in config.threshold_sweeps if sweep.min_events is not None),
+        default=None,
+    )
+    groups: dict[tuple[str, ...], dict[str, set[str]]] = {}
+    for handle in handles:
+        for row in handle.payload.scalar_rows:
+            if not row.usable:
+                continue
+            conditions = groups.setdefault(row._grouping_key, {})
+            count = row._grouping_event_count
+            if minimum is None or (count is not None and count >= minimum):
+                conditions.setdefault(row.condition_id, set()).add(row.cross_validation_label)
+    declared_pairs = tuple((pair.condition_id_a, pair.condition_id_b) for pair in config.condition_pairs)
+    for conditions in groups.values():
+        pairs = declared_pairs or combinations(conditions, 2)
+        if (not declared_pairs and len(conditions) < 2) or any(
+            len(conditions.get(left, set()) & conditions.get(right, set())) < 2
+            for left, right in pairs
+        ):
+            return ("Declared grouping lacks at least two shared distinct CV labels for a required condition pair.",)
+    return ()
 
 
 def _ready_for_materialization(

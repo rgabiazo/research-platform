@@ -10,7 +10,7 @@ importing ``research-analysis`` or writing outputs.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -155,6 +155,8 @@ class MaterializedPatternScalarRow:
     holdout_id: str | None
     unit_metadata: Mapping[str, Any] = field(default_factory=dict)
     extras: Mapping[str, str] = field(default_factory=dict)
+    _grouping_key: tuple[str, ...] = field(default=(), repr=False, compare=False)
+    _grouping_event_count: int | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -622,6 +624,9 @@ def plan_materialized_pattern_table(
     if not errors:
         for unit, row, data_row in selected:
             scalar = _scalar_row(config, row, unit=unit, data_row=data_row, fixed_columns=columns)
+            if scalar.usable:
+                scalar, grouping_errors = _validated_grouping_scalar(config, scalar, row)
+                errors.extend(grouping_errors)
             scalar_rows.append(scalar)
             row_reference = f"{portable_reference}#row={data_row}"
             pattern_rows.append(
@@ -665,6 +670,9 @@ def plan_materialized_pattern_table(
                 )
             )
 
+    if errors:
+        scalar_rows.clear()
+        pattern_rows.clear()
     if unselected_ids:
         warnings.append(
             f"Materialized table contains {len(unselected_ids)} row(s) outside the selected exact units."
@@ -780,46 +788,9 @@ def load_materialized_pattern_table(
             )
             continue
         assert feature_values is not None
-        output: dict[str, Any] = {
-            "pattern_id": scalar.pattern_id,
-            "unit_id": scalar.unit_id,
-            "condition_id": scalar.condition_id,
-            "cross_validation_label": scalar.cross_validation_label,
-            "subject_id": scalar.subject_id,
-            "session_id": scalar.session_id,
-            "task_id": scalar.task_id,
-            "run_id": scalar.run_id,
-            "pattern_source_name": scalar.pattern_source_name,
-            "roi_source_name": scalar.roi_source_name,
-            "roi_label": scalar.roi_label,
-            "feature_values": feature_values,
-            "feature_count": scalar.feature_count,
-            "voxel_order": scalar.voxel_order,
-            "voxel_index_hash": scalar.voxel_index_hash,
-            "feature_space_id": scalar.feature_space_id,
-            "roi_definition_id": scalar.roi_definition_id,
-            "usable": scalar.usable,
-            "status": scalar.status,
-            "mean_centering_applied": scalar.mean_centering_applied,
-            "mean_centering_scope": scalar.mean_centering_scope,
-            "event_count": scalar.event_count,
-            "qc_status": scalar.qc_status,
-            "qc_reason": scalar.qc_reason,
-            "exclusion_id": scalar.exclusion_id,
-            "exclusion_reason": scalar.exclusion_reason,
-            "roi_reference": scalar.roi_reference,
-            "generator_version": scalar.generator_version,
-            "software_version": scalar.software_version,
-            "derivation_id": scalar.derivation_id,
-            "holdout_id": scalar.holdout_id,
-            "unit_metadata": dict(scalar.unit_metadata),
-            "grouping_values": grouping_values,
-            "warnings": warning_values,
-            "errors": error_values,
-            **_unit_metadata_columns(scalar.unit_metadata),
-            **dict(scalar.extras),
-            **noise_payload,
-        }
+        output = _runtime_pattern_row(
+            scalar, feature_values, grouping_values, warning_values, error_values, noise_payload
+        )
         loaded_rows.append(output)
         qc_rows.append(
             {
@@ -1530,6 +1501,104 @@ def _scalar_row(
     )
 
 
+def _validated_grouping_scalar(
+    config: Any, scalar: MaterializedPatternScalarRow, row: Mapping[str, str]
+) -> tuple[MaterializedPatternScalarRow, list[str]]:
+    distance = getattr(config, "distance", None)
+    columns = tuple(getattr(distance, "grouping_columns", ()))
+    if not columns and not getattr(distance, "require_explicit_grouping", False):
+        return scalar, []
+    errors: list[str] = []
+    nested = _json_scalar_mapping(
+        row.get("grouping_values", ""), label="grouping_values",
+        data_row=scalar.data_row, errors=errors,
+    )
+    diagonal = _noise_method(config) == "diagonal"
+    noise = _runtime_noise_columns(
+        row, scalar, diagonal=diagonal,
+        count=int(row["noise_feature_count"]) if diagonal else None,
+    )
+    projected = _runtime_pattern_row(scalar, (), nested, (), (), noise)
+    key: list[str] = []
+    for column in columns:
+        if column in projected and any(
+            column in alternate and projected[column] != alternate[column]
+            for alternate in (nested, scalar.unit_metadata)
+        ):
+            errors.append(
+                f"Materialized table data row {scalar.data_row} has conflicting grouping column {column!r}."
+            )
+        value = projected.get(column, nested.get(column))
+        if not isinstance(value, str) or not value or value != value.strip():
+            errors.append(
+                f"Materialized table data row {scalar.data_row} requires nonblank unpadded text "
+                f"in grouping column {column!r}."
+            )
+        else:
+            key.append(value)
+    count = scalar.event_count
+    if count is None:
+        alias = projected.get("n_events", nested.get("n_events"))
+        if isinstance(alias, str) and alias.strip().isdecimal():
+            try:
+                count = int(alias.strip())
+            except ValueError:
+                errors.append(f"Materialized table data row {scalar.data_row} has an invalid n_events count.")
+        elif type(alias) is int and alias >= 0:
+            count = alias
+    return replace(scalar, _grouping_key=tuple(key), _grouping_event_count=count), errors
+
+
+def _runtime_pattern_row(
+    scalar: MaterializedPatternScalarRow,
+    feature_values: Sequence[float],
+    grouping_values: Mapping[str, Any],
+    warning_values: Sequence[str],
+    error_values: Sequence[str],
+    noise_payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    return {
+        "pattern_id": scalar.pattern_id,
+        "unit_id": scalar.unit_id,
+        "condition_id": scalar.condition_id,
+        "cross_validation_label": scalar.cross_validation_label,
+        "subject_id": scalar.subject_id,
+        "session_id": scalar.session_id,
+        "task_id": scalar.task_id,
+        "run_id": scalar.run_id,
+        "pattern_source_name": scalar.pattern_source_name,
+        "roi_source_name": scalar.roi_source_name,
+        "roi_label": scalar.roi_label,
+        "feature_values": feature_values,
+        "feature_count": scalar.feature_count,
+        "voxel_order": scalar.voxel_order,
+        "voxel_index_hash": scalar.voxel_index_hash,
+        "feature_space_id": scalar.feature_space_id,
+        "roi_definition_id": scalar.roi_definition_id,
+        "usable": scalar.usable,
+        "status": scalar.status,
+        "mean_centering_applied": scalar.mean_centering_applied,
+        "mean_centering_scope": scalar.mean_centering_scope,
+        "event_count": scalar.event_count,
+        "qc_status": scalar.qc_status,
+        "qc_reason": scalar.qc_reason,
+        "exclusion_id": scalar.exclusion_id,
+        "exclusion_reason": scalar.exclusion_reason,
+        "roi_reference": scalar.roi_reference,
+        "generator_version": scalar.generator_version,
+        "software_version": scalar.software_version,
+        "derivation_id": scalar.derivation_id,
+        "holdout_id": scalar.holdout_id,
+        "unit_metadata": dict(scalar.unit_metadata),
+        "grouping_values": grouping_values,
+        "warnings": warning_values,
+        "errors": error_values,
+        **_unit_metadata_columns(scalar.unit_metadata),
+        **dict(scalar.extras),
+        **noise_payload,
+    }
+
+
 def _unit_metadata_columns(metadata: Mapping[str, Any]) -> dict[str, Any]:
     """Flatten safe non-reserved unit metadata for existing row consumers."""
 
@@ -1561,14 +1630,7 @@ def _loaded_noise_payload(
             if nonempty
             else ()
         )
-        return {
-            "noise_status": "unused",
-            "noise_usable": False,
-            "noise_values": (),
-            "noise_feature_count": 0,
-            "noise_voxel_order": None,
-            "noise_voxel_index_hash": None,
-        }, warnings
+        return _runtime_noise_columns(row, scalar, diagonal=False), warnings
 
     values = _numeric_json_vector(
         row.get("noise_values", ""),
@@ -1597,10 +1659,28 @@ def _loaded_noise_payload(
         errors.append(f"Materialized table data row {scalar.data_row} noise values must be declared as variances.")
     if not row.get("noise_estimation_scope", "").strip() or not row.get("noise_source", "").strip():
         errors.append(f"Materialized table data row {scalar.data_row} noise estimation scope and source are required.")
+    return _runtime_noise_columns(
+        row, scalar, diagonal=True, values=values or (), count=count
+    ), ()
+
+
+def _runtime_noise_columns(
+    row: Mapping[str, str], scalar: MaterializedPatternScalarRow, *,
+    diagonal: bool, values: Sequence[float] = (), count: int | None = None,
+) -> dict[str, Any]:
+    if not diagonal:
+        return {
+            "noise_status": "unused",
+            "noise_usable": False,
+            "noise_values": (),
+            "noise_feature_count": 0,
+            "noise_voxel_order": None,
+            "noise_voxel_index_hash": None,
+        }
     return {
         "noise_status": scalar.noise_status,
         "noise_usable": scalar.noise_usable,
-        "noise_values": values or (),
+        "noise_values": values,
         "noise_feature_count": count,
         "noise_voxel_order": row.get("noise_voxel_order"),
         "noise_voxel_index_hash": row.get("noise_voxel_index_hash"),
@@ -1609,7 +1689,7 @@ def _loaded_noise_payload(
         "noise_value_kind": row.get("noise_value_kind"),
         "noise_estimation_scope": row.get("noise_estimation_scope"),
         "noise_source": row.get("noise_source"),
-    }, ()
+    }
 
 
 def _loaded_group_consistency_errors(
@@ -1708,6 +1788,15 @@ def _numeric_json_vector(
     return tuple(values)
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON object key.")
+        result[key] = value
+    return result
+
+
 def _json_scalar_mapping(
     value: str,
     *,
@@ -1718,9 +1807,9 @@ def _json_scalar_mapping(
     if not value.strip():
         return {}
     try:
-        decoded = json.loads(value)
+        decoded = json.loads(value, object_pairs_hook=_unique_json_object)
     except ValueError:
-        errors.append(f"Materialized table data row {data_row} {label} must be a JSON object.")
+        errors.append(f"Materialized table data row {data_row} {label} must be a JSON object with unique keys.")
         return {}
     if not isinstance(decoded, dict) or any(isinstance(item, (dict, list)) for item in decoded.values()):
         errors.append(f"Materialized table data row {data_row} {label} must contain only scalar values.")

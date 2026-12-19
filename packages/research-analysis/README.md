@@ -604,11 +604,17 @@ or deliberate pooling. Reuse an independently approved declaration only after
 fully revalidating the current inputs and study design upstream. Strict mode
 checks that an explicit declaration is supplied. Scientific intent still
 requires the researcher's judgment or that independent approval and revalidation.
-Prior approval or saved results alone do not establish current intent. In managed
-configuration, specify nonempty grouping columns validated by the MVPA
-plan. An empty internal plan grouping list represents omission. Resolve
-the intended grouping before calling the Python API, where using that
-empty list as `group_by` would declare deliberate pooling.
+Prior approval or saved results alone do not establish current intent. In the
+[managed configuration](../../docs/mvpa-crossnobis.md#new-project-lifecycle),
+declare ordered nonempty grouping columns or `distance.cross_validation.pool_rows: true`.
+New scaffolds carry `distance.cross_validation.require_explicit_grouping: true`.
+Use `--require-explicit-grouping` on each unattended managed doctor, plan and
+run command. The managed plan distinguishes omission from deliberate pooling
+with `grouping_intent`, even when its serialized grouping column list is empty.
+Managed YAML rejects empty lists and null grouping declarations. Never pass a
+raw empty serialized list into Python row preparation. Execution records the declared intent and the actual effective columns. The
+standalone Python API retains the distinction between `None` for inference
+and an empty sequence for deliberate pooling.
 
 The same boolean forms for row flags work for
 `mean_centering_applied`. Supply ordered finite real features

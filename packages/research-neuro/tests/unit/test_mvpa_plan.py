@@ -89,6 +89,74 @@ class MvpaPlanTests(unittest.TestCase):
         self.assertTrue(any("grouping_columns" in error for error in plan.errors))
         self.assertEqual(plan.distances, ())
 
+    def test_strict_grouping_is_schema_valid_but_discovery_requires_a_decision(self) -> None:
+        document = _valid_config()
+        cv = document["mvpa_set"]["distance"]["cross_validation"]
+        cv.pop("grouping_columns")
+        for configured, requested in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(configured=configured, requested=requested):
+                cv["require_explicit_grouping"] = configured
+                plan = plan_mvpa_discovery(document, require_explicit_grouping=requested)
+                self.assertTrue(plan.schema_valid)
+                self.assertEqual(plan.valid, not (configured or requested))
+                self.assertEqual(plan.grouping_intent, "omitted")
+                self.assertEqual(plan.require_explicit_grouping, configured or requested)
+                if configured or requested:
+                    self.assertIn("Explicit grouping is required", " ".join(plan.errors))
+                    self.assertFalse(plan.backend_summary["integration_attempted"])
+                    self.assertEqual(plan.analysis_units, ())
+
+    def test_managed_pool_is_positive_and_exclusive_of_all_column_aliases(self) -> None:
+        for spelling in ("cross_validation", "cv"):
+            for value in (True, False, "true", 1, None):
+                with self.subTest(spelling=spelling, value=value):
+                    document = _valid_config()
+                    distance = document["mvpa_set"]["distance"]
+                    distance.pop("cross_validation")
+                    distance[spelling] = {"unit": "run", "pool_rows": value}
+                    plan = plan_mvpa_discovery(document, require_explicit_grouping=True)
+                    self.assertEqual(plan.valid, value is True)
+                    if value is True:
+                        self.assertEqual(plan.grouping_intent, "pool")
+                        self.assertEqual(plan.to_dict()["grouping_columns"], [])
+                        for columns in (["subject_id"], [], None):
+                            document["mvpa_set"]["group_by"] = columns
+                            self.assertFalse(plan_mvpa_discovery(document).schema_valid)
+
+    def test_misplaced_controls_and_conflicting_policy_are_rejected(self) -> None:
+        for location, key, value in (
+            ((), "grouping_columns", ["subject_id"]),
+            (("mvpa_set",), "pool_rows", True),
+            (("mvpa_set", "distance"), "require_explicit_grouping", True),
+            (("mvpa_set", "distance"), "grouping_colums", ["subject_id"]),
+            (("mvpa_set", "distance", "cross_validation"), "require_explicit_grouping", "true"),
+        ):
+            with self.subTest(location=location, key=key):
+                document = _valid_config()
+                current = document
+                for part in location:
+                    current = current[part]
+                current[key] = value
+                self.assertFalse(plan_mvpa_discovery(document).schema_valid)
+        document = _valid_config()
+        document["distance"] = {"cross_validation": {"grouping_columns": ["subject_id"]}}
+        self.assertFalse(plan_mvpa_discovery(document).schema_valid)
+
+        document = _valid_config()
+        document["mvpa_set"]["unit_selection"] = {"group_by": ["subject_id"]}
+        self.assertFalse(plan_mvpa_discovery(document).schema_valid)
+
+        document = _valid_config()
+        document["mvpa_set"]["distance"]["grouping_columns_note"] = "Study notes"
+        self.assertTrue(plan_mvpa_discovery(document).valid)
+
+        document = _valid_config()
+        distance = document["mvpa_set"]["distance"]
+        distance["cross_validation"]["require_explicit_grouping"] = True
+        distance["cv"] = {"require_explicit_grouping": False}
+        self.assertFalse(plan_mvpa_discovery(document).schema_valid)
+        self.assertFalse(plan_mvpa_discovery(_valid_config(), require_explicit_grouping=1).valid)
+
     def test_equivalent_declarations_resolve_to_one_plan(self) -> None:
         document = _valid_config()
         payload = document["mvpa_set"]

@@ -345,7 +345,7 @@ def _materialized_runtime_document(
             "distance": {
                 "metrics": [metric],
                 "engine": "native_reference",
-                "cross_validation": {"unit": "run"},
+                "cross_validation": {"unit": "run", "require_explicit_grouping": True},
                 "noise_normalization": {
                     "method": "identity",
                     "nonpositive_policy": "strict",
@@ -426,7 +426,7 @@ def _fsl_feat_runtime_document(
             "distance": {
                 "metrics": [metric],
                 "engine": "native_reference",
-                "cross_validation": {"unit": "run"},
+                "cross_validation": {"unit": "run", "require_explicit_grouping": True},
                 "noise_normalization": {"method": "identity"},
             },
             "outputs": {
@@ -528,7 +528,7 @@ def _runtime_document(
             "distance": {
                 "metrics": [metric],
                 "engine": "manual_diagonal_crossnobis_v1" if metric == "crossnobis" else "native_reference",
-                "cross_validation": {"unit": "run"},
+                "cross_validation": {"unit": "run", "require_explicit_grouping": True},
                 "noise_normalization": {"method": "diagonal" if metric == "crossnobis" else "identity"},
             },
             "outputs": {
