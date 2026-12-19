@@ -58,24 +58,36 @@ collisions are resolved deterministically with source-position suffixes.
 Pandas-index-based joins are not supported.
 
 The merge command infers delimited column types by default. Numeric inference
-can match both `01` and `1` to either spelling. For literal identifiers, add
+can match both `01` and `1` to either spelling. Ordinary joins use the
+backend's type and equality rules. Pandas can match null keys to each other.
+When joining integers to floats, rounding above `2**53` can match different
+integer identities. For literal identifiers, add
 `--literal-keys` to a merge with `--on` or both `--left-on` and `--right-on`.
-Naming both sides’ keys in `--string-columns` also protects them, including a shared key named once. An unprotected
-delimited join prints an inference warning.
+Naming both sides’ keys in `--string-columns` also protects them, including
+a shared key named once. On this route a blank key is an error. Each input
+must contain every additional requested string column. With side-specific
+keys, the opposite side's key is optional and is read as text if present.
+An unprotected delimited join prints an inference warning.
 
 In Python, pass `identifier_columns` to `read_tabular` or `read_tabulars` to
 read exact identifiers, then pass it to `merge_tabular` or `merge_tabulars`
 to check the keys. For a composite such as `left_on=["station", "visit"]`
 and `right_on=["code", "occasion"]`, use `identifier_columns=["station"]`
 to protect the spelling of station and code while retaining numeric visits.
-Corresponding key types must match. Every component of a protected join key
-must be present. Literal identifiers must contain nonblank text. Padding and
+Supplying `identifier_columns` or `validate` requires matching key types.
+Every component on both sides must be a supported scalar and present, even
+in unmatched rows. Checks refuse null, NaN, NaT, empty and whitespace-only
+text. Declared identifiers must already be text. Padding and
 the text `NA` are significant. Missing outcomes retain their ordinary
 backend representation.
 
 Checked reads snapshot each file in memory, including with `lazy=True`, so
 the header and fields come from the same bytes. Subsequent Polars operations
-can remain lazy. Pretyped lazy-frame join checks run on materialization.
+can remain lazy. Memory scales with the full input and decoded fields.
+For a synthetic 200,000-row input with 1,000 bytes per row and one match,
+peak process memory was about 1.2 GiB with literal keys and 490 MiB with
+inference (Darwin arm64, Polars 1.37.1, two threads). Actual peaks depend on
+the input and environment. Pretyped lazy-frame join checks run on materialization.
 Checked CSV, TSV and text inputs require UTF-8, unique nonblank headers and
 consistent field counts. The supported options are extra `string_columns`
 and a comma, tab, semicolon or pipe separator (tab for TSV). Parquet and
@@ -87,7 +99,10 @@ For example, `"m:1"` permits repeated readings and requires a unique
 calibration key. Check unmatched readings separately. The default retains
 every matching pair, so duplicate keys can multiply rows and change summary
 denominators. In protected N-way full joins, shared keys from either side
-remain available to subsequent tables.
+remain available to subsequent tables. Unprotected full joins use the
+backend's ordinary key handling. With Polars 1.37.1, full joins of three
+tables with shared key `id` containing `[1]`, `[2]` and `[2]` raise
+`DuplicateError` because the second join would create another `id_right`.
 
 ## Source-checkout use
 

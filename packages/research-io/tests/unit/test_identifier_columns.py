@@ -81,16 +81,146 @@ def test_checked_read_refuses_unverified_parser_controls(tmp_path, options):
 @pytest.mark.parametrize("backend", ["polars", "pandas"])
 def test_typed_key_mismatches_refused_before_any_join(backend):
     api = pytest.importorskip(backend)
-    integer = api.DataFrame({"id": [1]})
-    floating = api.DataFrame({"id": [1.0]})
+    integer = api.DataFrame({"id": [2**53 + 1], "site": ["A"]})
+    floating = api.DataFrame({"id": [float(2**53)], "site": ["A"]})
     with pytest.raises(ValueError, match="matching types"):
-        merge_tabular(integer, floating, on="id", backend=backend)
-    with pytest.raises(ValueError):
-        merge_tabulars([integer, integer, floating], on="id", backend=backend)
+        merge_tabular(integer, floating, on="id", validate="m:m", backend=backend)
+    with pytest.raises(ValueError, match="matching types"):
+        merge_tabulars([integer, integer, floating], on=["site", "id"],
+                      identifier_columns="site", backend=backend)
     with pytest.raises(ValueError):
         merge_tabular(integer, integer, on="id", identifier_columns="id", backend=backend)
     with pytest.raises(ValueError, match="exactly two"):
         merge_tabulars([integer] * 3, on="id", validate="1:1", backend=backend)
+
+
+@pytest.mark.parametrize("backend", ["polars", "pandas"])
+def test_unprotected_joins_accept_native_integer_widths(backend):
+    api = pytest.importorskip(backend)
+    if backend == "polars":
+        narrow = api.Series([1], dtype=api.Int32)
+        wide = api.Series([1], dtype=api.Int64)
+    else:
+        narrow = api.Series([1], dtype="int32")
+        wide = api.Series([1], dtype="int64")
+    tables = [api.DataFrame({"id": key, label: [label]})
+              for key, label in zip([narrow, wide, narrow], "abc")]
+    assert list(merge_tabular(*tables[:2], on="id", backend=backend)["b"]) == ["b"]
+    assert list(merge_tabulars(tables, on="id", backend=backend)["c"]) == ["c"]
+
+
+@pytest.mark.parametrize("strict", ["--literal-keys", "--string-columns"])
+def test_pandas_cli_inferred_and_protected_blank_key(tmp_path, monkeypatch, capsys, strict):
+    pytest.importorskip("pandas")
+    left, right, output = [tmp_path / name for name in ("a.csv", "b.csv", "merged.csv")]
+    left.write_text("id,x\n1,a\n2,b\n")
+    right.write_text("id,y\n1,c\n,d\n")
+    args = ["research-io", "merge", str(left), str(right), "--on", "id",
+            "--backend", "pandas", "--output", str(output)]
+    monkeypatch.setattr(sys, "argv", args)
+    assert main() == 0
+    with output.open() as file:
+        assert list(csv.DictReader(file)) == [{"id": "1", "x": "a", "y": "c"}]
+    assert "inferred delimited" in capsys.readouterr().err
+    args.append(strict)
+    if strict == "--string-columns":
+        args.append("id")
+    assert main() == 1
+    assert "nonblank" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("backend,lazy", [("pandas", False), ("polars", False), ("polars", True)])
+@pytest.mark.parametrize("case", ["missing-left", "missing-right", "mismatch", "partial-strings"])
+def test_cli_join_errors_hide_input_details_and_preserve_output(tmp_path, monkeypatch, capsys, backend, lazy, case):
+    pytest.importorskip(backend)
+    left, right, output = [tmp_path / name for name in ("private-file.csv", "other.csv", "out.csv")]
+    key = "private-key"
+    left_key = "other" if case == "missing-left" else key
+    right_key = "other" if case == "missing-right" else key
+    left_value = "private-value" if case == "mismatch" else "1"
+    left.write_text(f"{left_key},x\n{left_value},a\n")
+    right.write_text(f"{right_key},y\n1,b\n")
+    options = ["--on", key]
+    if case == "partial-strings":
+        right.write_text("code,y\n1,b\n")
+        options = ["--left-on", key, "--right-on", "code", "--string-columns", key]
+    if lazy:
+        options.append("--lazy")
+    if case == "mismatch":
+        output.write_text("previous result")
+    monkeypatch.setattr(sys, "argv", ["research-io", "merge", str(left), str(right),
+                                      "--backend", backend, *options, "--output", str(output)])
+    assert main() == 1
+    streams = capsys.readouterr()
+    assert "Check column names" in streams.err
+    assert streams.err.count("inferred delimited") == 1
+    for hidden in (str(tmp_path), left.name, key, "private-value"):
+        assert hidden not in streams.out + streams.err
+    if case == "mismatch":
+        assert output.read_text() == "previous result"
+    else:
+        assert not output.exists()
+
+
+def test_lazy_cli_merge_materialization_error_preserves_output(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("polars")
+    left, right, output = [tmp_path / name for name in ("private-file.csv", "other.csv", "out.csv")]
+    left.write_text("id,private-column\n" + "1,2\n" * 1000 + "1,private-value\n")
+    right.write_text("id,gain\n1,2\n")
+    output.write_text("previous result")
+    monkeypatch.setattr(sys, "argv", ["research-io", "merge", str(left), str(right),
+                                      "--on", "id", "--lazy", "--output", str(output)])
+    assert main() == 1
+    streams = capsys.readouterr()
+    assert "Check column names" in streams.err
+    for hidden in (str(tmp_path), left.name, "private-column", "private-value"):
+        assert hidden not in streams.out + streams.err
+    assert output.read_text() == "previous result"
+
+
+@pytest.mark.parametrize("backend,lazy", [("polars", False), ("polars", True), ("pandas", False)])
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("invalid", [None, float("nan"), " \t"])
+def test_validated_join_checks_unmatched_composite_components(backend, lazy, side, invalid):
+    api = pytest.importorskip(backend)
+    good = 1.0 if isinstance(invalid, float) else "valid"
+
+    def table(which):
+        frame = api.DataFrame({"site": ["A", which],
+                               "batch": [good, invalid if which == side else good],
+                               which: [1, 2]})
+        return frame.lazy() if lazy else frame
+
+    with pytest.raises(ValueError, match="present values|nonblank"):
+        result = merge_tabular(table("left"), table("right"), on=["site", "batch"],
+                               backend=backend, validate="m:m")
+        if lazy:
+            result.select("left").head(1).collect()
+
+
+@pytest.mark.parametrize("backend", ["polars", "pandas"])
+def test_numeric_calibration_preserves_large_integer_membership(backend):
+    api = pytest.importorskip(backend)
+    first = 2**53
+    left = api.DataFrame({"id": [first + 1, first, first + 1]})
+    right = api.DataFrame({"id": [first, first + 1], "gain": [2, 3]})
+    merged = merge_tabular(left, right, on="id", validate="m:1", backend=backend)
+    assert sorted(zip(merged["id"], merged["gain"])) == [(first, 2), (first + 1, 3), (first + 1, 3)]
+
+
+@pytest.mark.parametrize("backend", ["polars", "pandas"])
+def test_validated_join_refuses_nested_components_and_categorical_blanks(backend):
+    api = pytest.importorskip(backend)
+    if backend == "polars":
+        keys = [[[1], [None]], [{"v": 1}, {"v": None}], api.Series(["a", " "], dtype=api.Categorical)]
+    else:
+        zero = api.Series([1, 0], dtype="Float64")
+        keys = [[(1,), (None,)], api.Categorical(["a", " "]),
+                api.to_datetime(["2020-01-02", None], utc=True), zero / zero]
+    for values in keys:
+        frame = api.DataFrame({"id": values})
+        with pytest.raises(ValueError, match="Protected keys"):
+            merge_tabular(frame, frame, on="id", validate="m:1", backend=backend)
 
 
 def test_lazy_snapshot_and_actual_input_validation(tmp_path):

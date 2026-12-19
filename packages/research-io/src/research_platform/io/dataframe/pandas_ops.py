@@ -146,30 +146,42 @@ class PandasBackend(BackendProtocol):
         return (pd.read_parquet if format_name == "parquet" else pd.read_feather)(BytesIO(data))
 
     def key_types(self, frame, names):
+        api = _load_pandas_api_types()
         types = []
         for name in names:
             values = frame[name]
             dtype = values.dtype
-            if dtype == object:
-                # Object columns can contain unrelated scalar types that
-                # pandas compares as equal (for example True and 1).
+            scalar_dtype = dtype
+            if isinstance(dtype, _load_pandas().CategoricalDtype):
+                values = values.cat.categories
+                scalar_dtype = values.dtype
+            if scalar_dtype == object:
+                # Object equality can collapse unrelated types, such as True and 1.
                 kinds = {type(value) for value in values.dropna()}
-                if len(kinds) > 1:
-                    raise ValueError("An object join key has mixed scalar types.")
-                types.append((dtype, kinds))
+                if len(kinds) > 1 or not kinds.issubset({str, int, float, bool, bytes}):
+                    raise ValueError("Unsupported object join key.")
+                types.append((dtype, scalar_dtype, kinds))
+            elif (api.is_numeric_dtype(scalar_dtype) or api.is_string_dtype(scalar_dtype)
+                  or api.is_datetime64_any_dtype(scalar_dtype) or api.is_timedelta64_dtype(scalar_dtype)):
+                types.append((dtype, scalar_dtype))
             else:
-                types.append(dtype)
+                raise ValueError("Unsupported join key type.")
         return tuple(types)
 
     def check_identifiers(self, frame, names, join_keys=()):
-        if any(frame[key].isna().any() for key in join_keys):
-            raise ValueError("Protected join keys must have present values.")
-        for name in names:
+        api = _load_pandas_api_types()
+        for name in join_keys or names:
             values = frame[name]
-            if not _load_pandas_api_types().is_string_dtype(values.dtype) or any(
-                not isinstance(value, str) or not value.strip() for value in values
-            ):
-                raise ValueError("Declared identifiers require nonblank stored text.")
+            # A nullable float can carry an IEEE NaN outside its missing-value mask.
+            if values.isna().any() or (api.is_float_dtype(values.dtype) and values.ne(values).any()):
+                raise ValueError("Protected join keys must have present values.")
+            if name in names:
+                if not api.is_string_dtype(values.dtype) or any(
+                    not isinstance(value, str) or not value.strip() for value in values
+                ):
+                    raise ValueError("Declared identifiers require nonblank stored text.")
+            elif any(isinstance(value, str) and not value.strip() for value in values):
+                raise ValueError("Protected join keys require nonblank text.")
         return frame
 
     def collect(self, table: FrameLike) -> FrameLike:

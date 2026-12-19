@@ -151,24 +151,23 @@ def concat_tabular(
 def _checked_join_inputs(backend_api, tables, key_groups, identifier_columns):
     left_keys = key_groups[0]
     declared = () if identifier_columns is None else column_names(identifier_columns)
-    if any(len(keys) != len(left_keys) for keys in key_groups) or not set(declared).issubset(left_keys):
+    if not set(declared).issubset(left_keys):
         raise ValueError("Declared columns must identify corresponding join keys.")
     positions = tuple(left_keys.index(name) for name in declared)
     try:
         types = [backend_api.key_types(table, keys) for table, keys in zip(tables, key_groups, strict=True)]
         if any(other != types[0] for other in types[1:]):
             raise ValueError("Incompatible key types.")
-        if positions:
-            return [
-                backend_api.check_identifiers(table, tuple(keys[i] for i in positions), keys)
-                for table, keys in zip(tables, key_groups, strict=True)
-            ]
-        return tables
+        return [
+            backend_api.check_identifiers(table, tuple(keys[i] for i in positions), keys)
+            for table, keys in zip(tables, key_groups, strict=True)
+        ]
     except MemoryError:
         raise
     except Exception:
         raise ValueError("Join keys must exist and have matching types. Protected keys require "
-                         "present values and declared identifiers require nonblank text.") from None
+                         "present values of supported scalar types. Text keys must be nonblank "
+                         "and declared identifiers must contain text.") from None
 
 
 def merge_tabular(
@@ -202,7 +201,12 @@ def merge_tabular(
     else:
         left_keys = column_names(on if on is not None else left_on)
         right_keys = column_names(on if on is not None else right_on)
-        left, right = _checked_join_inputs(backend_api, (left, right), (left_keys, right_keys), identifier_columns)
+        if len(left_keys) != len(right_keys):
+            raise ValueError("Left and right inputs require the same number of key columns.")
+        if identifier_columns is not None or validate is not None:
+            left, right = _checked_join_inputs(
+                backend_api, (left, right), (left_keys, right_keys), identifier_columns
+            )
         if on is not None:
             on = list(left_keys)
         else:
@@ -257,7 +261,8 @@ def merge_tabulars(
         raise ValueError("Join cardinality validation requires exactly two tables.")
     keys = column_names(on)
     backend_api = resolve_backend(backend)
-    tables = _checked_join_inputs(backend_api, tables, [keys] * len(tables), identifier_columns)
+    if identifier_columns is not None:
+        tables = _checked_join_inputs(backend_api, tables, [keys] * len(tables), identifier_columns)
     coalesce = True if identifier_columns is not None and how in {"outer", "full"} else None
     merged = tables[0]
     used_columns = set(_table_columns(merged))

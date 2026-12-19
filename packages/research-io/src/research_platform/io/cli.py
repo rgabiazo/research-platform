@@ -23,6 +23,7 @@ from research_platform.io.dataframe.ops import (
     preview_tabular,
     replace_invalid_values,
 )
+from research_platform.io.dataframe.polars_ops import _merge_data_errors
 from research_platform.io.readers.tabular import _read_checked_table, _read_inferred, read_tabular, read_tabulars
 from research_platform.io.writers import write_tabular
 
@@ -244,6 +245,7 @@ def _run_concat(args: argparse.Namespace) -> int:
 
 
 def _run_merge(args: argparse.Namespace) -> int:
+    merge_error = "Cannot merge the inputs. Check column names, key types and input formats."
     try:
         how = args.how
         on = args.on
@@ -279,6 +281,7 @@ def _run_merge(args: argparse.Namespace) -> int:
         literal = args.literal_keys or all(key in string_columns for key in keys)
         formats = [args.left_format or args.format, args.right_format or args.format] if binary else [args.format] * len(keys)
         inferred_delimited = False
+        polars_errors = _merge_data_errors() if args.backend == "polars" else ()
         tables = []
         for path, key, format_name in zip(args.paths, keys, formats, strict=True):
             if literal:
@@ -290,20 +293,35 @@ def _run_merge(args: argparse.Namespace) -> int:
                     {"string_columns": strings} if strings else None, key, optional_strings=optional,
                 )
             else:
-                table, resolved = _read_inferred(path, format_name, args.backend, args.lazy, _read_kwargs_from_args(args))
+                try:
+                    table, resolved = _read_inferred(path, format_name, args.backend, args.lazy,
+                                                     _read_kwargs_from_args(args))
+                except polars_errors:
+                    raise ValueError(merge_error) from None
                 inferred_delimited |= resolved in DELIMITED
             tables.append(table)
 
         if how != "cross" and inferred_delimited:
             print("warning: join keys use inferred delimited types. Use named keys with "
                   "--literal-keys to preserve identifier spellings.", file=sys.stderr)
-        if binary and how != "cross" and on is None and left_on is None:
-            on = _inferred_merge_key(*tables)
+        infer_key = binary and how != "cross" and on is None and left_on is None
+        if infer_key:
+            try:
+                on = _inferred_merge_key(*tables)
+            except polars_errors:
+                raise ValueError(merge_error) from None
+        join_errors = (KeyError, ValueError) if args.backend == "pandas" else polars_errors
+        try:
+            merged = merge_tabulars(
+                tables, on=on, left_on=left_on, right_on=right_on, how=how, backend=args.backend,
+                identifier_columns=(on or left_on) if literal else None,
+            )
+            if args.lazy:
+                merged = collect_tabular(merged, backend=args.backend)
+        except join_errors:
+            raise ValueError(merge_error) from None
+        if infer_key:
             print(f"note: inferred merge key from first column: {on!r}")
-        merged = merge_tabulars(
-            tables, on=on, left_on=left_on, right_on=right_on, how=how, backend=args.backend,
-            identifier_columns=(on or left_on) if literal else None,
-        )
 
         return _write_or_print_output(merged, args, args.backend, f"merge ({args.backend})")
     except (UnsupportedBackendError, LazyBackendUnsupportedError, ValueError, FileNotFoundError) as exc:

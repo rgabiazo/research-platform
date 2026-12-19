@@ -37,6 +37,11 @@ def _load_polars() -> Any:
     return pl
 
 
+def _merge_data_errors() -> tuple[type[Exception], ...]:
+    errors = _load_polars().exceptions
+    return (errors.ColumnNotFoundError, errors.SchemaError, errors.ComputeError, errors.DuplicateError)
+
+
 @contextmanager
 def _configured_polars_display(max_rows: int | None, max_cols: int | None, width: int | None) -> Iterator[None]:
     try:
@@ -193,18 +198,25 @@ class PolarsBackend(BackendProtocol):
 
     def check_identifiers(self, frame, names, join_keys=()):
         pl = _load_polars()
-        if any(dtype != pl.String for dtype in self.key_types(frame, names)):
+        schema = frame.collect_schema()
+        if any(schema[name] != pl.String for name in names):
             raise ValueError("Declared identifiers require stored text.")
+        keys = join_keys or names
+        for key in keys:
+            dtype = schema[key]
+            if not (dtype.is_numeric() or dtype.is_temporal()
+                    or dtype.base_type() in (pl.String, pl.Categorical, pl.Enum, pl.Boolean, pl.Binary)):
+                raise ValueError("Protected join keys require a supported scalar type.")
 
         def check_batch(batch):
-            for key in join_keys:
+            for key in keys:
                 values = batch[key]
                 if values.null_count() or (values.dtype.is_float() and values.is_nan().any()):
                     raise ValueError("Protected join keys must have present values.")
-            for name in names:
-                values = batch[name]
-                if values.dtype != pl.String or values.null_count() or (values.str.strip_chars() == "").any():
-                    raise ValueError("Declared identifiers must be nonblank text.")
+                if values.dtype.base_type() in (pl.Categorical, pl.Enum):
+                    values = values.cast(pl.String)
+                if values.dtype == pl.String and (values.str.strip_chars() == "").any():
+                    raise ValueError("Protected join keys require nonblank text.")
             return batch
 
         if self.is_lazy(frame):
