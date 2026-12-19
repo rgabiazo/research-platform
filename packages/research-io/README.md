@@ -64,9 +64,14 @@ When joining integers to floats, rounding above `2**53` can match different
 integer identities. For literal identifiers, add
 `--literal-keys` to a merge with `--on` or both `--left-on` and `--right-on`.
 Naming both sides’ keys in `--string-columns` also protects them, including
-a shared key named once. On this route a blank key is an error. Each input
-must contain every additional requested string column. With side-specific
-keys, the opposite side's key is optional and is read as text if present.
+a shared key named once. On this route a blank key is an error.
+`--literal-keys` alone protects each delimited input's own join key.
+Every `--string-columns` name beyond the declared join keys must be present
+in each checked delimited input. With side-specific keys, the opposite
+side's key is optional and is read as text if present and named in
+`--string-columns`.
+For Parquet and Feather, column types remain as stored. Additional string
+column names beyond the declared join keys are rejected.
 An unprotected delimited join prints an inference warning.
 
 In Python, pass `identifier_columns` to `read_tabular` or `read_tabulars` to
@@ -96,13 +101,20 @@ can permanently erase original spellings.
 
 Binary merges accept `validate="1:1"`, `"1:m"`, `"m:1"` or `"m:m"`.
 For example, `"m:1"` permits repeated readings and requires a unique
-calibration key. Check unmatched readings separately. The default retains
-every matching pair, so duplicate keys can multiply rows and change summary
-denominators. In protected N-way full joins, shared keys from either side
-remain available to subsequent tables. Unprotected full joins use the
-backend's ordinary key handling. With Polars 1.37.1, full joins of three
-tables with shared key `id` containing `[1]`, `[2]` and `[2]` raise
-`DuplicateError` because the second join would create another `id_right`.
+calibration key. To enable key checks for an existing two-table Python merge
+while allowing repeated keys on both sides, pass `validate="m:m"`. Check
+unmatched readings separately. Omitting both `validate` and
+`identifier_columns` retains ordinary backend matching rules, including
+pandas null-key matching. The default inner join retains every matching
+pair, so repeated keys can multiply rows and change summary denominators.
+
+With Polars 1.37.1, a binary full join on `id` with keys `[1]` and `[2]`
+places the right-only value `2` in `id_right`. For literal text identifiers,
+use a protected N-way full join to keep shared keys from either side
+available to subsequent tables. In Polars Python, an unprotected full join
+of three tables with shared key `id` containing `[1]`, `[2]` and `[2]`
+raises `DuplicateError` because the second join would create another
+`id_right`. The CLI reports a sanitized merge failure.
 
 ## Source-checkout use
 

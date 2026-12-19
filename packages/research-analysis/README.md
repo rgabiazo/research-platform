@@ -606,8 +606,9 @@ checks that an explicit declaration is supplied. Scientific intent still
 requires the researcher's judgment or that independent approval and revalidation.
 Prior approval or saved results alone do not establish current intent. In managed
 configuration, specify nonempty grouping columns validated by the MVPA
-plan. An empty plan grouping list represents omission and supplies no
-authority for pooling.
+plan. An empty internal plan grouping list represents omission. Resolve
+the intended grouping before calling the Python API, where using that
+empty list as `group_by` would declare deliberate pooling.
 
 The same boolean forms for row flags work for
 `mean_centering_applied`. Supply ordered finite real features
