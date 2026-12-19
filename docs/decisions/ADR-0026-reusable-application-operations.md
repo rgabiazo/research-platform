@@ -13,8 +13,12 @@ calculations also need to remain independently callable.
 
 ## Decision
 
-Place new reusable workflow decisions in their owning modules outside CLI
-handlers unless a specific reason for an exception is documented. Core owns
+Place reusable workflow decisions in their owning modules outside CLI handlers
+unless a specific reason for an exception is documented. Apply this convention
+to new behaviour and when changing an existing consequential decision, such as
+selection, scientific admissibility, execution authorization, or publication.
+Extract the affected decisions along their ownership boundaries as needed,
+keeping unrelated code outside the change. Core owns
 cross-package composition, while scientific semantics and remote mechanics stay
 in their respective packages. Prefer plain functions and small records with
 fields that callers need. Keep existing serialized contracts where required.
@@ -58,5 +62,6 @@ This convention allows future clients to reuse workflow decisions directly.
 Preserve existing command effects, scientific behaviour and reviewed-plan
 compatibility when extracting operations. Test parity and effect boundaries for
 each changed route. The convention is independent of any shared result schema or
-application framework. Current support remains governed by the
-[capability matrix](../capabilities.md).
+application framework. The [architecture overview](../../ARCHITECTURE.md#where-to-find-workflow-decisions)
+indexes existing decision locations for incremental work. Current support
+remains governed by the [capability matrix](../capabilities.md).

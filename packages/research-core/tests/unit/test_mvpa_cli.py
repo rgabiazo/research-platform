@@ -24,7 +24,8 @@ sys.path.insert(0, str(HPC_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(NEURO_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(ANALYSIS_PACKAGE_ROOT / "src"))
 
-from research_platform.core.cli import _build_parser, _load_analysis_mvpa_document_with_digest, main
+from research_platform.core.cli import _build_parser, main
+from research_platform.core.mvpa_run import _load_analysis_mvpa_document_with_digest
 from research_platform.core.config import load_yaml, write_yaml
 
 
@@ -969,7 +970,7 @@ class MvpaCliTests(unittest.TestCase):
                     )
 
                 with mock.patch(
-                    "research_platform.core.cli._mvpa_lifecycle_functions",
+                    "research_platform.core.mvpa_run._mvpa_lifecycle_functions",
                     return_value=(lambda _document: [], plan),
                 ):
                     code, output = self._run_cli(
@@ -1014,7 +1015,7 @@ class MvpaCliTests(unittest.TestCase):
                 )
 
             with mock.patch(
-                "research_platform.core.cli._mvpa_lifecycle_functions",
+                "research_platform.core.mvpa_run._mvpa_lifecycle_functions",
                 return_value=(lambda _document: [], plan),
             ):
                 validate_code, validate_output = self._run_cli(
@@ -1082,7 +1083,7 @@ class MvpaCliTests(unittest.TestCase):
                 return _FakeMvpaPlan(payload)
 
             with mock.patch(
-                "research_platform.core.cli._mvpa_lifecycle_functions",
+                "research_platform.core.mvpa_run._mvpa_lifecycle_functions",
                 return_value=(lambda _document: [], plan),
             ):
                 code, output = self._run_cli(
@@ -1123,7 +1124,7 @@ class MvpaCliTests(unittest.TestCase):
                 )
 
             with mock.patch(
-                "research_platform.core.cli._mvpa_lifecycle_functions",
+                "research_platform.core.mvpa_run._mvpa_lifecycle_functions",
                 return_value=(lambda _document: [], plan),
             ):
                 code, output = self._run_cli(
@@ -1933,16 +1934,16 @@ class MvpaCliTests(unittest.TestCase):
                 calls["distance_noise_nonpositive_policy"] = kwargs.get("noise_nonpositive_policy")
                 return self._fake_distance_result()
 
-            with mock.patch("research_platform.core.cli._mvpa_lifecycle_functions", return_value=(validate, plan)):
+            with mock.patch("research_platform.core.mvpa_run._mvpa_lifecycle_functions", return_value=(validate, plan)):
                 with mock.patch(
-                    "research_platform.core.cli._mvpa_pattern_extraction_runtime_functions",
+                    "research_platform.core.mvpa_run._mvpa_pattern_extraction_runtime_functions",
                     return_value=(
                         extract,
                         mock.Mock(side_effect=AssertionError("prepared vectors must not use the image writer")),
                     ),
                 ):
                     with mock.patch(
-                        "research_platform.core.cli._mvpa_analysis_runtime_functions",
+                        "research_platform.core.mvpa_run._mvpa_analysis_runtime_functions",
                         return_value=(
                             prepare,
                             compute,
@@ -2079,7 +2080,7 @@ class MvpaCliTests(unittest.TestCase):
             self._write_mvpa_configs(project_root, derivatives_root, invalid=True)
 
             with mock.patch(
-                "research_platform.core.cli._mvpa_pattern_extraction_runtime_functions",
+                "research_platform.core.mvpa_run._mvpa_pattern_extraction_runtime_functions",
                 side_effect=AssertionError("invalid configs must not import runtime extraction"),
             ):
                 invalid_code, invalid_output = self._run_cli(
@@ -2111,9 +2112,9 @@ class MvpaCliTests(unittest.TestCase):
             ) -> _FakeMvpaPlan:
                 return _FakeMvpaPlan(self._plan_payload(status="error"))
 
-            with mock.patch("research_platform.core.cli._mvpa_lifecycle_functions", return_value=(lambda _document: [], plan)):
+            with mock.patch("research_platform.core.mvpa_run._mvpa_lifecycle_functions", return_value=(lambda _document: [], plan)):
                 with mock.patch(
-                    "research_platform.core.cli._mvpa_pattern_extraction_runtime_functions",
+                    "research_platform.core.mvpa_run._mvpa_pattern_extraction_runtime_functions",
                     side_effect=AssertionError("error discovery must not import runtime extraction"),
                 ):
                     discovery_error_code, discovery_error_output = self._run_cli(
@@ -2151,9 +2152,9 @@ class MvpaCliTests(unittest.TestCase):
             ) -> _FakeMvpaPlan:
                 return _FakeMvpaPlan(self._plan_payload())
 
-            with mock.patch("research_platform.core.cli._mvpa_lifecycle_functions", return_value=(lambda _document: [], plan)):
+            with mock.patch("research_platform.core.mvpa_run._mvpa_lifecycle_functions", return_value=(lambda _document: [], plan)):
                 with mock.patch(
-                    "research_platform.core.cli._mvpa_pattern_extraction_runtime_functions",
+                    "research_platform.core.mvpa_run._mvpa_pattern_extraction_runtime_functions",
                     return_value=(lambda _plan, *, load_noise=False: self._fake_extraction_result(), write_mvpa_pattern_extraction_outputs),
                 ):
                     code, output = self._run_cli(
@@ -2201,13 +2202,13 @@ class MvpaCliTests(unittest.TestCase):
             ) -> _FakeMvpaPlan:
                 return _FakeMvpaPlan(self._plan_payload())
 
-            with mock.patch("research_platform.core.cli._mvpa_lifecycle_functions", return_value=(lambda _document: [], plan)):
+            with mock.patch("research_platform.core.mvpa_run._mvpa_lifecycle_functions", return_value=(lambda _document: [], plan)):
                 with mock.patch(
-                    "research_platform.core.cli._mvpa_pattern_extraction_runtime_functions",
+                    "research_platform.core.mvpa_run._mvpa_pattern_extraction_runtime_functions",
                     return_value=(lambda _plan, *, load_noise=False: self._fake_extraction_result(), write_mvpa_pattern_extraction_outputs),
                 ):
                     with mock.patch(
-                        "research_platform.core.cli._mvpa_analysis_runtime_functions",
+                        "research_platform.core.mvpa_run._mvpa_analysis_runtime_functions",
                         return_value=(
                             lambda _rows, **_kwargs: self._fake_prepared_result(),
                             lambda _groups, **_kwargs: self._fake_distance_result(),
@@ -2262,13 +2263,13 @@ class MvpaCliTests(unittest.TestCase):
             def write_analysis(_result: object, **kwargs: object) -> dict[str, object]:
                 return {"artifact_kind": "analysis", "artifacts": [], "overwrite": kwargs.get("overwrite")}
 
-            with mock.patch("research_platform.core.cli._mvpa_lifecycle_functions", return_value=(lambda _document: [], plan)):
-                with mock.patch("research_platform.core.cli._mvpa_pattern_extraction_runtime_functions", return_value=(extract, write)):
+            with mock.patch("research_platform.core.mvpa_run._mvpa_lifecycle_functions", return_value=(lambda _document: [], plan)):
+                with mock.patch("research_platform.core.mvpa_run._mvpa_pattern_extraction_runtime_functions", return_value=(extract, write)):
                     with mock.patch(
-                        "research_platform.core.cli._mvpa_pattern_materialization_writer",
+                        "research_platform.core.mvpa_run._mvpa_pattern_materialization_writer",
                         return_value=write,
                     ), mock.patch(
-                        "research_platform.core.cli._mvpa_analysis_runtime_functions",
+                        "research_platform.core.mvpa_run._mvpa_analysis_runtime_functions",
                         return_value=(
                             lambda _rows, **_kwargs: self._fake_prepared_result(),
                             lambda _groups, **_kwargs: self._fake_distance_result(),
@@ -2278,7 +2279,7 @@ class MvpaCliTests(unittest.TestCase):
                             write_analysis,
                         ),
                     ), mock.patch(
-                        "research_platform.core.cli._mvpa_runtime_transaction_functions",
+                        "research_platform.core.mvpa_run._mvpa_runtime_transaction_functions",
                         return_value=self._fake_runtime_transaction_functions(calls),
                     ):
                         code, output = self._run_cli(
@@ -2294,7 +2295,7 @@ class MvpaCliTests(unittest.TestCase):
         self.assertTrue(calls["transaction_invoked"])
 
     def test_mvpa_runtime_refinement_helpers_are_config_driven(self) -> None:
-        from research_platform.core import cli
+        from research_platform.core import mvpa_run
 
         plan_payload = {
             "grouping_columns": ["participant_id", "task_id"],
@@ -2310,16 +2311,16 @@ class MvpaCliTests(unittest.TestCase):
             ],
         }
         self.assertEqual(
-            cli._analysis_mvpa_condition_pairs(plan_payload),
+            mvpa_run._analysis_mvpa_condition_pairs(plan_payload),
             ({"id": "pair-alpha", "left": "condition-a", "right": "condition-b"},),
         )
         self.assertEqual(
-            cli._analysis_mvpa_threshold_sweeps(plan_payload),
+            mvpa_run._analysis_mvpa_threshold_sweeps(plan_payload),
             ({"id": "threshold-alpha", "min_events": 2, "min_observations": 3},),
         )
         plan_payload["grouping_columns"] = ["stale_column"]
         self.assertEqual(
-            cli._analysis_mvpa_summary_group_by(("participant_id", "task_id"), plan_payload=plan_payload),
+            mvpa_run._analysis_mvpa_summary_group_by(("participant_id", "task_id"), plan_payload=plan_payload),
             (
                 "group_id",
                 "participant_id",
@@ -2335,7 +2336,7 @@ class MvpaCliTests(unittest.TestCase):
 
     def test_mvpa_runtime_resolves_grouping_from_validated_discovery_plans(self) -> None:
         from research_platform.analysis.mvpa import prepare_mvpa_pattern_row_groups
-        from research_platform.core import cli
+        from research_platform.core import mvpa_run
         from research_platform.neuro.mvpa import plan_mvpa_discovery
 
         rows = [
@@ -2356,7 +2357,7 @@ class MvpaCliTests(unittest.TestCase):
                 self.assertTrue(plan.valid, plan.errors)
                 plan_payload = plan.to_dict()
                 self.assertEqual(plan_payload["grouping_columns"], list(expected or ()))
-                resolved = cli._analysis_mvpa_distance_group_by(document, plan_payload=plan_payload)
+                resolved = mvpa_run._analysis_mvpa_distance_group_by(document, plan_payload=plan_payload)
                 self.assertEqual(resolved, expected)
                 if expected is None:
                     with self.assertWarnsRegex(UserWarning, "Inferred MVPA grouping"):
@@ -2408,9 +2409,9 @@ class MvpaCliTests(unittest.TestCase):
             ) -> _FakeMvpaPlan:
                 return _FakeMvpaPlan(self._plan_payload())
 
-            with mock.patch("research_platform.core.cli._mvpa_lifecycle_functions", return_value=(lambda _document: [], plan)):
+            with mock.patch("research_platform.core.mvpa_run._mvpa_lifecycle_functions", return_value=(lambda _document: [], plan)):
                 with mock.patch(
-                    "research_platform.core.cli._mvpa_pattern_extraction_runtime_functions",
+                    "research_platform.core.mvpa_run._mvpa_pattern_extraction_runtime_functions",
                     return_value=(lambda _plan, *, load_noise=False: self._fake_extraction_result(usable=False), mock.Mock()),
                 ):
                     code, output = self._run_cli(
@@ -2452,16 +2453,16 @@ class MvpaCliTests(unittest.TestCase):
                 ) -> _FakeMvpaPlan:
                     return _FakeMvpaPlan(self._plan_payload())
 
-                with mock.patch("research_platform.core.cli._mvpa_lifecycle_functions", return_value=(lambda _document: [], plan)):
+                with mock.patch("research_platform.core.mvpa_run._mvpa_lifecycle_functions", return_value=(lambda _document: [], plan)):
                     with mock.patch(
-                        "research_platform.core.cli._mvpa_pattern_extraction_runtime_functions",
+                        "research_platform.core.mvpa_run._mvpa_pattern_extraction_runtime_functions",
                         return_value=(lambda _plan, *, load_noise=False: self._fake_extraction_result(), write_source),
                     ):
                         with mock.patch(
-                            "research_platform.core.cli._mvpa_pattern_materialization_writer",
+                            "research_platform.core.mvpa_run._mvpa_pattern_materialization_writer",
                             return_value=write_source,
                         ), mock.patch(
-                            "research_platform.core.cli._mvpa_analysis_runtime_functions",
+                            "research_platform.core.mvpa_run._mvpa_analysis_runtime_functions",
                             return_value=(prepare, compute, summarize, write_patterns, write_distances, write_summaries),
                         ):
                             code, output = self._run_cli(
@@ -2820,7 +2821,7 @@ class MvpaCliTests(unittest.TestCase):
                 sys.path.insert(0, {str(CORE_PACKAGE_ROOT / "src")!r})
                 sys.path.insert(0, {str(HPC_PACKAGE_ROOT / "src")!r})
                 sys.path.insert(0, {str(NEURO_PACKAGE_ROOT / "src")!r})
-                from research_platform.core import cli
+                from research_platform.core import cli, mvpa_run
 
                 class Plan:
                     def to_dict(self):
@@ -3009,7 +3010,7 @@ class MvpaCliTests(unittest.TestCase):
                     calls.append(["write_analysis", kwargs["overwrite"]])
                     return {{"artifact_kind": "analysis", "artifacts": [], "overwrite": kwargs["overwrite"]}}
 
-                real_plan_transaction, _, runtime_specs = cli._mvpa_runtime_transaction_functions()
+                real_plan_transaction, _, runtime_specs = mvpa_run._mvpa_runtime_transaction_functions()
 
                 class TransactionResult:
                     warnings = ()
@@ -3023,11 +3024,11 @@ class MvpaCliTests(unittest.TestCase):
                     calls.append(["transaction", manifest_payload["mvpa_set"]])
                     return TransactionResult()
 
-                cli._mvpa_lifecycle_functions = lambda: (validate, plan)
-                cli._mvpa_pattern_extraction_runtime_functions = lambda: (extract, write)
-                cli._mvpa_pattern_materialization_writer = lambda: write
-                cli._mvpa_analysis_runtime_functions = lambda: (prepare, compute, summarize, write_analysis, write_analysis, write_analysis)
-                cli._mvpa_runtime_transaction_functions = lambda: (real_plan_transaction, execute_transaction, runtime_specs)
+                mvpa_run._mvpa_lifecycle_functions = lambda: (validate, plan)
+                mvpa_run._mvpa_pattern_extraction_runtime_functions = lambda: (extract, write)
+                mvpa_run._mvpa_pattern_materialization_writer = lambda: write
+                mvpa_run._mvpa_analysis_runtime_functions = lambda: (prepare, compute, summarize, write_analysis, write_analysis, write_analysis)
+                mvpa_run._mvpa_runtime_transaction_functions = lambda: (real_plan_transaction, execute_transaction, runtime_specs)
                 os.environ["RESEARCH_PLATFORM_ROOT"] = {str(workspace_root)!r}
                 stdout = io.StringIO()
                 with contextlib.redirect_stdout(stdout):
@@ -3068,6 +3069,33 @@ class MvpaCliTests(unittest.TestCase):
             [call[0] for call in payload["calls"]],
             ["prepare", "compute", "summarize", "write_analysis", "write_analysis", "write_analysis", "transaction"],
         )
+
+    def test_importing_mvpa_run_does_not_import_the_cli_or_optional_science_packages(self) -> None:
+        script = textwrap.dedent(
+            f"""
+            import json
+            import sys
+            sys.path.insert(0, {str(CORE_PACKAGE_ROOT / "src")!r})
+            sys.path.insert(0, {str(HPC_PACKAGE_ROOT / "src")!r})
+            from research_platform.core.mvpa_run import run_mvpa
+            forbidden = (
+                "research_platform.core.cli",
+                "research_platform.neuro",
+                "research_platform.analysis",
+                "research_platform.io",
+                "numpy", "nibabel", "nilearn", "rsatoolbox",
+                "pandas", "polars", "scipy", "sklearn",
+            )
+            print(json.dumps(sorted(
+                name for name in sys.modules
+                if any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden)
+            )))
+            """
+        )
+
+        result = subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
+        self.assertEqual(json.loads(result.stdout), [])
+
 
     def test_importing_core_cli_does_not_import_mvpa_or_heavy_scientific_modules(self) -> None:
         script = textwrap.dedent(

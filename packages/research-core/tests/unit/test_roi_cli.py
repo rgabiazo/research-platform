@@ -27,7 +27,8 @@ sys.path.insert(0, str(BIDS_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(HPC_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(NEURO_PACKAGE_ROOT / "src"))
 
-from research_platform.core.cli import _build_parser, _load_analysis_roi_document, _looks_like_absolute_path_literal, main
+from research_platform.core.cli import _build_parser, _looks_like_absolute_path_literal, main
+from research_platform.core._analysis_inputs import _load_analysis_roi_document
 from research_platform.core.config import load_yaml, parse_yaml, write_yaml
 
 
@@ -56,7 +57,7 @@ class RoiCliTests(unittest.TestCase):
                     self.assertNotIn("PRIVATE", message)
                     self.assertEqual(self._workspace_tree_snapshot(root), before)
 
-            with mock.patch("research_platform.core.cli.load_yaml", side_effect=PermissionError("PRIVATE")):
+            with mock.patch("research_platform.core._analysis_inputs.load_yaml", side_effect=PermissionError("PRIVATE")):
                 with self.assertRaisesRegex(ValueError, "permissions") as caught:
                     _load_analysis_roi_document(path, config_label="ROI set")
                 self.assertNotIn("PRIVATE", str(caught.exception))
