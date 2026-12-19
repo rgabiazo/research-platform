@@ -17,6 +17,7 @@ from typing import Any
 
 from research_platform.utils.text import optional_text as _optional_text
 
+from .._family_membership import planned_group_keys
 from .._numeric import INFERENCE_INPUT_POLICY, benjamini_hochberg, inference_ratio, integer_weights, ratio_text
 from .._signflip import sign_flip
 from ._export_files import ExportError, publish_outputs
@@ -47,6 +48,7 @@ from ._participants import (
     count,
     filter_rows,
     finite_number as _float,
+    participant_id,
     participant_values,
     read_table,
     validate_declarations,
@@ -305,6 +307,59 @@ MANUSCRIPT_ROI_STATS_COLUMNS = (
 )
 
 
+_ROI_GROUP = ("analysis_variant", "family_id", "phase_id", "roi_label", "contrast_id")
+_POOLED_GROUP = ("analysis_variant", "family_id", "phase_id", "contrast_id", "roi_set_id", "roi_family")
+_GROUP_COLUMNS = {"roi_group_inference": _ROI_GROUP, "phase_pooled_group_inference": _POOLED_GROUP}
+
+
+def _roster_label(value: Any) -> str | None:
+    if not isinstance(value, str) or not value or value.strip() != value or any(c in value for c in "\t\r\n\0"):
+        return None
+    return value
+
+
+def _table_rosters(
+    config: Mapping[str, Any], columns: Sequence[str],
+) -> tuple[set[tuple[str, ...]] | None, set[str] | None]:
+    groups = None
+    if "planned_groups" in config:
+        groups = planned_group_keys(
+            _sequence(config["planned_groups"]), columns, lambda _, value: _roster_label(value),
+        )
+    participants = None
+    if "expected_participants" in config:
+        labels = _sequence(config["expected_participants"])
+        participants = {participant_id(label) for label in labels if _roster_label(label)}
+        if not participants or "" in participants or len(participants) != len(labels):
+            raise ValueError("expected_participants requires a nonempty list of distinct participant identifiers.")
+    return groups, participants
+
+
+def _reject_roster_controls(config: Any, errors: list[str], *, inference_table: bool = False) -> None:
+    unsupported = {"expected_subjects", "missing_unit_policy"}
+    if not inference_table:
+        unsupported.update(("expected_participants", "planned_groups"))
+    for key in sorted(unsupported.intersection(_mapping(config))):
+        errors.append(f"Unsupported {key}. Set planned_groups or expected_participants on an enabled inference table.")
+
+
+def _check_table_rosters(
+    config: Mapping[str, Any], columns: Sequence[str],
+    groups: Mapping[tuple[str, ...], Sequence[Mapping[str, Any]]], errors: list[str],
+) -> dict[str, Any]:
+    planned, participants = _table_rosters(config, columns)
+    evidence = {}
+    if planned is not None:
+        if planned != groups.keys():
+            errors.append("Selected inference groups differ from planned_groups. Check filters and group identities.")
+        evidence["planned_group_count"] = len(planned)
+    if participants is not None:
+        if any(participants != {row["participant_id"] for row in rows} for rows in groups.values()):
+            errors.append("Selected participant identities differ from expected_participants in an inference group.")
+        evidence.update(missing_unit_policy="strict", expected_participant_count=len(participants))
+    return evidence
+
+
 def _validate_statistics(payload: Mapping[str, Any], errors: list[str]) -> None:
     stats = payload.get("statistics", {})
     if not isinstance(stats, Mapping):
@@ -342,6 +397,7 @@ def _validate_fdr(config: Mapping[str, Any], table: str, errors: list[str]) -> N
 
 
 def _validate_plot_settings(figure: Mapping[str, Any], errors: list[str]) -> None:
+    _reject_roster_controls(figure, errors)
     reject_inference_settings(figure, "publication figure", errors)
     for key in ("output_basename", "output_desc"):
         if key in figure and not safe_stem(figure[key]):
@@ -366,6 +422,11 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
         return ["MVPA publication export config must contain a mapping."]
     payload = _payload(document)
     errors: list[str] = []
+    _reject_roster_controls(payload, errors)
+    if payload is not document:
+        _reject_roster_controls(document, errors)
+    for section in ("inputs", "outputs", "tables", "figures", "entities", "statistics"):
+        _reject_roster_controls(payload.get(section), errors)
     validate_selection(payload, "mvpa_publication_export", errors, filters_allowed=False, entities_allowed=True)
     if payload.get("enabled") is False:
         errors.append("This export is disabled. Skip this command or enable the export.")
@@ -385,6 +446,7 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
         validate_declarations(inputs, "inputs", errors)
         for key in ("subject_level_table", "audit_table"):
             item = _mapping(inputs.get(key))
+            _reject_roster_controls(item, errors)
             validate_declarations(item, f"inputs.{key}", errors)
             validate_path_settings(item, f"inputs.{key}", errors, required=True)
             root_ref = _optional_text(item.get("root_ref"))
@@ -411,16 +473,26 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
             errors.append(f"Remove {section}.enabled. Enable individual table families or figures instead.")
 
     tables = _mapping(payload.get("tables"))
+    for table, config in tables.items():
+        if table not in (*_GROUP_COLUMNS, "rdm_group_summary"):
+            _reject_roster_controls(config, errors)
     reject_inference_settings(tables, "tables", errors)
     for table in ("roi_group_inference", "phase_pooled_group_inference", "rdm_group_summary"):
         config = tables.get(table, {})
         if not isinstance(config, Mapping):
             errors.append(f"{table} must be a mapping.")
             continue
+        _reject_roster_controls(config, errors, inference_table=table in _GROUP_COLUMNS and config.get("enabled", True))
+        for section in ("statistics", "compact_table", "filters"):
+            _reject_roster_controls(config.get(section), errors)
         phase_fields = ("within_participant_aggregation",) if table == "phase_pooled_group_inference" else ()
         validate_selection(config, table, errors, filters_allowed=table != "rdm_group_summary",
                            aggregation_fields=phase_fields)
         if table != "rdm_group_summary":
+            try:
+                _table_rosters(config, _GROUP_COLUMNS[table])
+            except ValueError as exc:
+                errors.append(f"{table}. {exc}")
             if "statistics" in config:
                 errors.append(f"Set statistics at publication level, outside {table}.")
             validate_interval(config, table, errors, fixed=True)
@@ -430,12 +502,14 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
             reject_inference_settings(config, table, errors)
         for group in _sequence(config.get("groups")):
             if isinstance(group, Mapping):
+                _reject_roster_controls(group, errors)
                 if "enabled" in group:
                     errors.append(f"Remove {table}.groups[].enabled. List only intended groups and review FDR families.")
                 validate_selection(group, f"{table}.groups", errors, filters_allowed=False, aggregation_fields=phase_fields)
                 reject_inference_settings(group, f"{table}.groups", errors)
         for source in _sequence(config.get("sources")):
             if isinstance(source, Mapping):
+                _reject_roster_controls(source, errors)
                 if "enabled" in source:
                     errors.append(f"Remove {table}.sources[].enabled. List only the intended sources.")
                 fields = ("within_participant_aggregation", "aggregation_across") if table == "rdm_group_summary" else ()
@@ -462,6 +536,7 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
         _validate_manuscript_orders(manuscript, errors)
         plots = _mapping(manuscript.get("figures"))
         settings = [manuscript, _mapping(manuscript.get("figure_defaults")), *map(_mapping, plots.values())]
+        _reject_roster_controls(plots, errors)
         for item in (plots, *settings[1:]):
             validate_declarations(item, f"{key} figures", errors)
         if "display_labels" in plots or any("display_labels" in item for item in settings):
@@ -669,7 +744,10 @@ def _roi_group_inference(
     if not filtered:
         result["errors"].append("ROI inference selected no rows. Check filters.")
     check_entities(filtered, entities, "ROI inference", result["errors"])
-    groups = _group_rows(filtered, ("analysis_variant", "family_id", "phase_id", "roi_label", "contrast_id"))
+    groups = _group_rows(filtered, _ROI_GROUP)
+    roster_evidence = _check_table_rosters(config, _ROI_GROUP, groups, result["errors"])
+    if roster_evidence and result["errors"]:
+        return result
     stats_rows: list[dict[str, Any]] = []
     subject_values: list[dict[str, Any]] = []
     for key, group_rows in sorted(groups.items()):
@@ -724,7 +802,7 @@ def _roi_group_inference(
         source_table_relpath=source_table_relpath,
         note="One row per ROI/contrast. The independent unit is participant.",
         rows=result["stats_rows"],
-        extra={"signflip_input_policy": INFERENCE_INPUT_POLICY},
+        extra={"signflip_input_policy": INFERENCE_INPUT_POLICY, **roster_evidence},
     )
     return result
 
@@ -820,7 +898,11 @@ def _phase_pooled_group_inference(
     if errors:
         return result
     stats_rows: list[dict[str, Any]] = []
-    for key, group_rows in sorted(_group_rows(subject_values, ("analysis_variant", "family_id", "phase_id", "contrast_id", "roi_set_id", "roi_family")).items()):
+    pooled = _group_rows(subject_values, _POOLED_GROUP)
+    roster_evidence = _check_table_rosters(config, _POOLED_GROUP, pooled, errors)
+    if errors:
+        return result
+    for key, group_rows in sorted(pooled.items()):
         analysis_variant, family_id, phase_id, contrast_id, roi_set_id, roi_family = key
         try:
             stat = _group_stats([row["crossnobis"] for row in group_rows], stats_config)
@@ -868,6 +950,7 @@ def _phase_pooled_group_inference(
             "within_participant_aggregation": "mean_across_rois",
             "independent_unit": "participant",
             "signflip_input_policy": INFERENCE_INPUT_POLICY,
+            **roster_evidence,
             "native_replacement_for": "EnhancedPhasePooledStatsWithCI-style reporting output",
         },
     )

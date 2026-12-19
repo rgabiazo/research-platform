@@ -739,8 +739,11 @@ text preserves leading zeros, so `002` and `2` are distinct. Convert mixed
 types consistently before analysis, checking aliases against the original
 identifiers. Apply the same conversion to the optional `expected_subjects`
 roster, which must contain unique identifiers. Check `missingness_rows` for missing
-and unexpected participants. The roster describes coverage and does not
-filter observations. Duplicate participants fail a group by default.
+and unexpected participants. The default `missing_unit_policy="report"`
+describes coverage. To require exactly the same participants in every observed
+group, set `missing_unit_policy="strict"` and pass a nonempty roster after
+prespecified exclusions. A mismatch withholds the group's raw test and
+leave-one-out results. Duplicate participants fail a group by default.
 Choose `duplicate_subject_policy="mean"` only for comparable repeats with
 appropriate coverage. It averages all supplied repeats within participant,
 reports repeat counts in QC and gives each participant equal weight.
@@ -817,8 +820,18 @@ text without tabs or line breaks for keys and sources. Keys must be unique
 and cannot replace settings. When migrating older records, assign each a
 key and move extra fields such as `reference` into a mapping under `value`.
 
-Prespecify all hypotheses and supply the complete set. Entirely absent
-groups cannot be detected. Omit `fdr_family_columns` for raw results or
+Prespecify all hypotheses. To detect entirely absent groups, supply one
+`planned_groups` mapping per hypothesis, with exactly the `group_columns`
+as keys. For example, `group_columns=["condition"]`,
+`planned_groups=[{"condition": "A"}, {"condition": "B"}]` and
+`fdr_family_columns=()` declare two tests in one family. With a plan,
+family columns must come from the group columns. Missing and extra tests
+withhold adjustment for the affected families. Extra groups also lose raw
+and leave-one-out results. Without a plan, correction covers observed
+groups only. Reserve `missing_unit_policy`, `planned_group_count`,
+`planned_groups` and `expected_subjects` when supplying provenance.
+
+Omit `fdr_family_columns` for raw results or
 pass `()` for one Benjamini–Hochberg family. Otherwise specify grouping
 fields, constant metadata or `group_label`, `effect_label`, `measure`.
 If one of these label names also names a grouping or metadata column,
@@ -853,6 +866,18 @@ split the inputs by that dimension, remove it from
 `distance.cross_validation.grouping_columns` or Python `group_by` and
 regenerate the distances for distinct analysis variants. Inference uses one
 finite value per participant in each cell, with at least two participants.
+Each enabled `roi_group_inference` or `phase_pooled_group_inference`
+table can require the same `expected_participants` in every selected cell.
+Supply distinct text identifiers, for example `["001", "002"]`.
+To require specific hypotheses, set the table's `planned_groups` to a list
+of exact group mappings. Include `analysis_variant`, `family_id`,
+`phase_id` and `contrast_id` in each mapping. Include `roi_label` for
+ROI inference, or both `roi_set_id` and `roi_family` for pooled inference.
+Publication checks the selected cells after filtering and pooled cells
+after within-participant averaging. A mismatch prevents the entire export.
+Keep approved rosters and exclusions with the study design. The manifest
+records counts for the supplied declarations.
+
 Pooled inference retains exact averages of the binary64 input values.
 Use `pooled_mean_ratio` to check a participant mean. Regenerate older
 pooled estimates from original observations before comparing results.

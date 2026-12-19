@@ -2185,3 +2185,95 @@ def test_source_tsv_decimal_values_survive_participant_pooling(tmp_path: Path) -
     assert sorted(Fraction(row["pooled_mean_ratio"]) for row in values) == sorted(means)
     assert int(stats["signflip_exceedances"]) == hits
     assert float(stats["p_signflip"]) == hits / 512
+
+
+def _declared_table(pooled):
+    config = _config_without_figures()["mvpa_publication_export"]
+    tables = config["tables"]
+    table = "phase_pooled_group_inference" if pooled else "roi_group_inference"
+    other = "roi_group_inference" if pooled else "phase_pooled_group_inference"
+    tables[other] = {"enabled": False}
+    tables["rdm_group_summary"] = {"enabled": False}
+    base = dict(analysis_variant="main", family_id="primary_main", phase_id="encoding", contrast_id="pair_minus_item")
+    selected = tables[table]
+    selected["filters"] = {"analysis_variant": "main", "phase_id": "encoding"}
+    if pooled:
+        selected["groups"] = selected["groups"][:1]
+        selected["planned_groups"] = [{**base, "roi_set_id": "encoding_rois", "roi_family": "primary"}]
+    else:
+        selected["planned_groups"] = [{**base, "roi_label": roi} for roi in ("RoiA", "RoiB")]
+    selected["expected_participants"] = ["001", "sub-002", "003"]
+    return config, selected
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("problem", ["participant", "hypothesis", "filtered"])
+def test_declared_table_refuses_changed_membership_before_statistics(tmp_path, monkeypatch, pooled, problem):
+    config, settings = _declared_table(pooled)
+    _write_sources(tmp_path)
+    if problem == "filtered":
+        settings["filters"]["participant_id"] = ["001", "002"]
+    else:
+        for name in ("subject_level_table", "audit_table"):
+            path = tmp_path / config["inputs"][name]["path"]
+            rows = _read_tsv(path)
+            for row in rows:
+                if row["phase_id"] == "encoding" and row["analysis_variant"] == "main":
+                    if problem == "participant" and row["participant_id"] == "sub-003":
+                        row["participant_id"] = "sub-004"
+                        if "subject_id" in row:
+                            row["subject_id"] = "sub-004"
+                    if problem == "hypothesis":
+                        row["contrast_id"] = "another_contrast"
+            _write_tsv(path, rows)
+
+    def unexpected_computation(*args):
+        pytest.fail("Computed a statistic before checking selected group and participant membership.")
+
+    monkeypatch.setattr("research_platform.analysis.mvpa.publication_export._group_stats", unexpected_computation)
+    message = "planned_groups" if problem == "hypothesis" else "expected_participants"
+    _assert_rejected_before_output(tmp_path, config, message)
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_publication_keeps_declared_signflip_family_when_wilcoxon_unavailable(tmp_path, monkeypatch, pooled):
+    from scipy import stats
+
+    config, settings = _declared_table(pooled)
+    _write_sources(tmp_path)
+    monkeypatch.setattr(stats, "wilcoxon", MagicMock(side_effect=ValueError("unavailable")))
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"] and result["executed"], result["errors"]
+    family = "SubjectLevelPhasePooledGroupInference" if pooled else "SubjectLevelROIGroupInference"
+    outputs = result["table_families"][family]["outputs"]
+    manifest = json.loads(Path(outputs["manifest_json"]["path"]).read_text())
+    assert manifest["planned_group_count"] == len(settings["planned_groups"])
+    assert manifest["missing_unit_policy"] == "strict" and manifest["expected_participant_count"] == 3
+    assert all(label not in str(manifest) for label in settings["expected_participants"])
+    rows = _read_tsv(Path(outputs["stats_tsv"]["path"]))
+    assert len(rows) == len(settings["planned_groups"])
+    assert all(r["wilcoxon_method"] == "not_available" and r["p_wilcoxon"] == "" for r in rows)
+    assert all(float(r["q_FDR"]) == .25 and int(r["fdr_family_size"]) == len(rows) for r in rows)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("planned_groups", []), ("planned_groups", [{}]), ("planned_groups", {"phase_id": "encoding"}),
+    ("expected_participants", ["001", "sub-001"]), ("expected_participants", [True]),
+    ("expected_participants", ["sub-sub-001"]), ("expected_participants", None),
+    ("missing_unit_policy", "report"), ("expected_subjects", ["001"]),
+])
+def test_malformed_publication_rosters_fail_validation(field, value):
+    config, settings = _declared_table(False)
+    settings[field] = value
+    assert field in str(validate_mvpa_publication_export_document(config))
+
+
+def test_rosters_on_unsupported_publication_sections_fail_validation():
+    config, selected = _declared_table(True)
+    for misplaced in (config, config["inputs"], config["tables"], config["tables"]["roi_group_inference"],
+                      config["figures"], selected["groups"][0], config["tables"]["rdm_group_summary"]):
+        misplaced["expected_participants"] = ["001"]
+        assert "expected_participants" in str(validate_mvpa_publication_export_document(config))
+        del misplaced["expected_participants"]

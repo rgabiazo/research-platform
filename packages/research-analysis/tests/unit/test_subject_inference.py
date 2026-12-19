@@ -1020,3 +1020,82 @@ def test_student_interval_with_large_sample_and_nondefault_confidence():
     # SciPy 1.18.1 t.isf(0.05, 1999).
     assert row.ci_high / row.se == pytest.approx(1.6456162481872627, rel=1e-10)
     assert row.ci_low == -row.ci_high and row.df == 1999
+
+
+def test_declared_signflip_family_and_equal_subject_weight():
+    subjects = [f"participant-{i}" for i in range(9)]
+    groups = [{"condition": name} for name in ("A", "B", "C")]
+    rows = []
+    tails = []
+    for index, group in enumerate(groups):
+        values = [-1] * index + [1] * (9 - index)
+        observed = abs(sum(values))
+        tails.append(sum(
+            abs(sum(s * v for s, v in zip(signs, values))) >= observed
+            for signs in product((-1, 1), repeat=9)
+        ))
+        for subject, value in zip(subjects, values):
+            rows.append(_row(subject, value, **group))
+    assert tails == [2, 20, 92]
+    options = dict(expected_subjects=subjects, missing_unit_policy="strict", group_columns=["condition"],
+                   fdr_family_columns=[], planned_groups=groups)
+    # Two comparable readings average to the original first participant's value.
+    rows[0]["value"] = 0
+    rows.append(_row(subjects[0], 2, **groups[0]))
+    rejected = _summarize(rows, **options)
+    assert rejected.summary_rows[0].p_value is None and not rejected.multiplicity_rows
+    result = _summarize(rows, duplicate_subject_policy="mean", **options)
+    assert [row.signflip_exceedances for row in result.summary_rows] == tails
+    assert [row.q_value for row in result.summary_rows] == [3 / 256, 15 / 256, 23 / 128]
+    assert all(row.n == 9 and row.signflip_draws == 512 for row in result.summary_rows)
+    assert _provenance(result)["planned_group_count"] == 3
+    assert _provenance(result)["missing_unit_policy"] == "strict"
+
+
+def test_declared_families_distinguish_units_group_substitutions_and_absence():
+    plan = [dict(family=f, condition=c) for f, c in [("F", "a"), ("F", "b"), ("G", "a"),
+                                                       ("H", "a"), ("I", "a")]]
+    rows = [_row(person, i + 1, family=f, condition=c)
+            for f, c, people in [("F", "a", "xy"), ("F", "c", "xy"), ("G", "a", "xy"), ("I", "a", "xz")]
+            for i, person in enumerate(people)]
+    options = dict(group_columns=["family", "condition"], fdr_family_columns=["family"],
+                   expected_subjects=["x", "y"], missing_unit_policy="strict", planned_groups=plan)
+    result = _summarize(rows, **options)
+    keyed = {(r.group_label, r.effect_label): (r.p_value, r.q_value) for r in result.summary_rows}
+    assert keyed == {("F", "a"): (.5, None), ("F", "c"): (None, None), ("G", "a"): (.5, .5),
+                     ("I", "a"): (None, None)}
+    assert {(r.group_label, r.effect_label) for r in result.loso_rows} == {("F", "a"), ("G", "a")}
+    assert {r.group_key["family"] for r in result.qc_rows if r.code == "missing_planned_group"} == {"F", "H"}
+    assert "participant_roster_mismatch" in _failed_codes(result)
+    ambiguous = _summarize([*rows, _row("x", 1)], **options)
+    assert "unassigned_family" in _failed_codes(ambiguous) and not ambiguous.multiplicity_rows
+    empty = _summarize([], **options)
+    assert len([r for r in empty.qc_rows if r.code == "missing_planned_group"]) == len(plan)
+    assert "empty_input" in _failed_codes(empty)
+
+
+@pytest.mark.parametrize("settings", [
+    {"missing_unit_policy": []}, {"missing_unit_policy": "omit"},
+    *({"missing_unit_policy": "strict", "expected_subjects": roster}
+      for roster in (None, [], {"x": 1}, bytearray(b"ab"), ["x", " x "], [True])),
+    {"planned_groups": [{"condition": "A"}], "fdr_family_columns": None},
+    {"planned_groups": [{}], "fdr_family_columns": ["measure"]},
+    *({"planned_groups": plan} for plan in ([], {}, "A", 1, [1], [{"extra": 1}], [{"condition": False}],
+                                            [{"condition": 1}, {"condition": 1.0}],
+                                            [{"condition": 1}, {"condition": "1"}])),
+    {"provenance_rows": [{"key": "missing_unit_policy", "value": "strict"}]},
+])
+def test_invalid_roster_declarations(settings):
+    options = {"group_columns": ["condition"], "fdr_family_columns": [], **settings}
+    with pytest.raises(ValueError):
+        _summarize([], **options)
+
+
+def test_subject_roster_policy_and_plan_are_independent():
+    rows = [_row("x", 1), _row("z", 2)]
+    legacy = _summarize(rows, expected_subjects=["x", "y"])
+    assert legacy.summary_rows[0].p_value == .5 and "missing_unit_policy" not in _provenance(legacy)
+    strict = _summarize(rows, expected_subjects=["x", "y"], missing_unit_policy="strict")
+    assert strict.summary_rows[0].mean is None and not strict.loso_rows
+    planned = _summarize(rows, expected_subjects=["x", "y"], planned_groups=[{}], fdr_family_columns=[])
+    assert planned.summary_rows[0].q_value == .5 and _provenance(planned)["missing_unit_policy"] == "report"
