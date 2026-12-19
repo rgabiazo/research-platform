@@ -1396,3 +1396,56 @@ def test_planning_and_loading_do_not_write_or_invoke_subprocesses(
     after = (table.read_bytes(), table.stat().st_mtime_ns, set(tmp_path.rglob("*")))
     assert loaded.valid
     assert after == before
+
+
+@pytest.mark.parametrize(
+    ("column", "nested", "valid"),
+    [
+        ("subject_id", "{}", True),
+        ("unit_id", "{}", True),
+        ("cross_validation_label", "{}", True),
+        ("fold_id", "{}", True),
+        ("specimen_id", '{"specimen_id":"specimen-a"}', True),
+        ("specimen_id", '{"specimen_id":" "}', False),
+        ("specimen_id", '{"specimen_id":1}', False),
+        ("specimen_id", "{}", False),
+        ("subject_id", '{"subject_id":"different"}', False),
+        ("specimen_id", '{"specimen_id":"first","specimen_id":"second"}', False),
+        ("feature_values", '{"feature_values":"vector"}', False),
+        ("feature_count", "{}", False),
+        ("noise_status", "{}", True),
+        ("noise_values", "{}", False),
+    ],
+)
+def test_declared_grouping_validates_runtime_scalar_projection_before_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, column: str, nested: str, valid: bool
+) -> None:
+    config = _config()
+    config.distance.grouping_columns = (column,)
+    monkeypatch.setattr(materialized, "_numeric_json_vector", lambda *a, **kw: pytest.fail("decoded a vector"))
+    plan = _plan(tmp_path, [_row("pattern-a", grouping_values=nested)], config=config)
+    assert plan.valid is valid, plan.errors
+    assert plan.ready_for_materialization is valid
+
+
+def test_unselected_rows_do_not_require_named_grouping(tmp_path: Path) -> None:
+    config = _config()
+    config.distance.grouping_columns = ("specimen_id",)
+    plan = _plan(tmp_path, [
+        _row("pattern-a", grouping_values='{"specimen_id":"specimen-a"}'),
+        _row("unselected", subject_id="sub-other", grouping_values="{}"),
+    ], config=config)
+    assert plan.valid, plan.errors
+    assert plan.unselected_row_count == 1
+
+def test_oversized_event_alias_fails_without_aborting_planning(tmp_path: Path) -> None:
+    limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if not limit:
+        pytest.skip("Interpreter does not enforce a decimal conversion limit.")
+    config = _config()
+    config.distance.grouping_columns = ("subject_id",)
+    config.distance.require_explicit_grouping = True
+    row = _row("pattern-a", event_count="", grouping_values=json.dumps({"n_events": "9" * (limit + 1)}))
+    plan = _plan(tmp_path, [row], config=config)
+    assert not plan.valid
+    assert any("invalid n_events count" in error for error in plan.errors)

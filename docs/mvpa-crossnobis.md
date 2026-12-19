@@ -59,6 +59,9 @@ rp analysis mvpa run toy-crossnobis \
   --execute
 ```
 
+For a new managed analysis, declare the grouping described below before
+requesting execution with the explicit grouping requirement.
+
 The first seven commands are non-mutating. `run --execute` alone authorizes
 the failure-safe runtime transaction beneath `ARTIFACTS_ROOT`. A second run at
 the same destination fails without modifying the first runtime tree. The
@@ -68,9 +71,10 @@ derivative export, and publication are separate advanced surfaces.
 
 ## New-project lifecycle
 
-Start a dependency-light prepared-vector configuration, review its YAML, and
-then use one named analysis bundle throughout readiness, planning, and runtime
-preview:
+Start a dependency-light prepared-vector configuration and review its YAML.
+Declare the current scientific grouping and use one named analysis bundle
+throughout readiness, planning, and runtime preview. Keep the explicit grouping
+requirement on every unattended request, including execution.
 
 ```bash
 rp analysis mvpa init <mvpa-set> \
@@ -82,19 +86,23 @@ rp analysis mvpa validate <mvpa-set> \
 
 rp analysis mvpa doctor <mvpa-set> \
   --project <project> \
-  --bundle <bundle>
+  --bundle <bundle> \
+  --require-explicit-grouping
 
 rp analysis mvpa plan <mvpa-set> \
   --project <project> \
-  --bundle <bundle>
-
-rp analysis mvpa run <mvpa-set> \
-  --project <project> \
-  --bundle <bundle>
+  --bundle <bundle> \
+  --require-explicit-grouping
 
 rp analysis mvpa run <mvpa-set> \
   --project <project> \
   --bundle <bundle> \
+  --require-explicit-grouping
+
+rp analysis mvpa run <mvpa-set> \
+  --project <project> \
+  --bundle <bundle> \
+  --require-explicit-grouping \
   --execute
 ```
 
@@ -546,8 +554,64 @@ mean_centering:
 
 Use YAML booleans for `enabled`. Set `enabled: true` with `scope: roi`
 for within-ROI centering. Prepared vectors must already match the declaration.
-Set the CV unit at `distance.cross_validation.unit` (default `run`) and
-any grouping columns at `distance.cross_validation.grouping_columns`.
+Set the CV unit at `distance.cross_validation.unit` (default `run`).
+All new runtime scaffolds set `require_explicit_grouping: true` in the same
+mapping but leave the scientific grouping for the researcher to declare.
+The scaffold is schema valid while this choice is pending. Discovery refuses
+execution readiness until the choice is supplied.
+
+For example, with two runs per specimen and aligned ROI features, set the
+following fields in the existing MVPA YAML, preserving the remaining fields.
+
+```yaml
+mvpa_set:
+  distance:
+    cross_validation:
+      unit: run
+      require_explicit_grouping: true
+      grouping_columns:
+        - specimen_id
+        - roi_label
+```
+
+To deliberately pool all usable rows, replace the grouping columns with
+`pool_rows: true`. Pooling combines observations into a single group.
+`grouping_columns` (or `group_by` in the CV mapping) accepts an ordered
+nonempty list or a single text label. Existing column aliases continue to
+work if they agree. `cv` is an alias for `cross_validation`. Both policy
+controls must be YAML booleans under one of these CV mappings. Pooling
+requires the positive declaration and cannot coexist with named columns.
+Empty lists and null declarations are invalid in managed YAML.
+
+Use `--require-explicit-grouping` on every unattended doctor, plan and run
+request. It strengthens the configured requirement. The Neuro discovery API
+accepts `require_explicit_grouping=True` for the same purpose. On older
+configurations without either requirement or a declaration, historical
+known-column inference remains available with a warning. Deploy matching
+Core, Neuro and Analysis versions to use the strict managed contract.
+
+Materialized discovery checks nonblank, unpadded text grouping labels on
+usable selected rows before decoding vectors, including custom table columns,
+exact-unit metadata and nested `grouping_values`. Conflicting values cause
+a refusal. Strict discovery also checks that the declared grouping has
+condition-pair support in at least two shared distinct CV labels, accounting
+for configured minimum-event filtering. Runtime analysis still checks feature
+alignment, eligibility, noise and pair support. Review selection and grouping
+when the cohort changes, even when the column names and row count stay the
+same. If reusing a previously approved declaration, fully revalidate the
+current inputs and study design upstream, then resubmit that decision. Saved
+previews and successful prior runs supply no current scientific approval.
+
+Plan output records `grouping_intent` (`omitted`, `named` or `pool`) with
+the ordered `grouping_columns` and effective `require_explicit_grouping`.
+An empty serialized grouping column list represents either omission or
+deliberate pooling according to the intent field, so never pass the raw
+empty list into the Python row preparation API.
+The execution result and success manifest record the same decision plus
+`effective_grouping_columns`, including historical inference. Exact-unit
+membership and source digests remain in the existing selection and source
+receipts. An explicit declaration is a prerequisite for strict execution and
+still needs the researcher's scientific judgment.
 
 For materialized inputs, distinguish the two checks below. Supply each
 minimum as a nonnegative integer or a string of decimal digits.
@@ -564,6 +628,16 @@ minimum as a nonnegative integer or a string of decimal digits.
   computing condition means. Even a zero minimum requires a known count.
 
 ## Distance conventions
+
+Grouping changes the estimand. Consider two aligned specimens in two
+independent runs, with within-run condition differences of +1 for one
+specimen and -1 for the other. Separate specimen crossnobis distances are
+both 1. Deliberate pooling with equal repeats gives 0, while changing the
+repeat counts from 3:1 to 1:3 across runs gives -1/4. If each specimen
+appears in only one run, pooling can give -1 despite insufficient independent
+runs for either separate specimen estimate. Interpret pooled results at the
+pooled level and assess whether the participating observations are
+exchangeable for the intended design.
 
 For [Python row preparation](../packages/research-analysis/README.md#preparing-mvpa-rows-in-python),
 keep pattern IDs unique within each group, including repeated observations

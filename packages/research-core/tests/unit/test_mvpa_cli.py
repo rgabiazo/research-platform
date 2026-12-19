@@ -2309,8 +2309,6 @@ class MvpaCliTests(unittest.TestCase):
                 {"id": "threshold-alpha", "min_events": 2, "min_observations": 3}
             ],
         }
-        document = {"mvpa_set": {"distance": {"cross_validation": {"unit": "run"}}}}
-
         self.assertEqual(
             cli._analysis_mvpa_condition_pairs(plan_payload),
             ({"id": "pair-alpha", "left": "condition-a", "right": "condition-b"},),
@@ -2319,8 +2317,9 @@ class MvpaCliTests(unittest.TestCase):
             cli._analysis_mvpa_threshold_sweeps(plan_payload),
             ({"id": "threshold-alpha", "min_events": 2, "min_observations": 3},),
         )
+        plan_payload["grouping_columns"] = ["stale_column"]
         self.assertEqual(
-            cli._analysis_mvpa_summary_group_by(document, plan_payload=plan_payload),
+            cli._analysis_mvpa_summary_group_by(("participant_id", "task_id"), plan_payload=plan_payload),
             (
                 "group_id",
                 "participant_id",
@@ -2372,6 +2371,24 @@ class MvpaCliTests(unittest.TestCase):
                 self.assertEqual(prepared.errors, ())
                 source = {row.key: row.value for row in prepared.provenance}
                 self.assertEqual(source["declared_group_by"], expected)
+
+    def test_managed_grouping_projection_cannot_override_private_plan(self) -> None:
+        from dataclasses import replace
+        from research_platform.neuro.mvpa import plan_mvpa_discovery
+        from research_platform.neuro.mvpa.plan import checked_managed_grouping
+
+        document = self._mvpa_document()
+        cv = document["mvpa_set"]["distance"]["cross_validation"]
+        cv["pool_rows"] = True
+        private = plan_mvpa_discovery(document, enable_backend_discovery=False)
+        projection = private.to_dict()
+        self.assertEqual(checked_managed_grouping(document, projection, plan=private), ((), False))
+        with self.assertRaisesRegex(ValueError, "private plan"):
+            checked_managed_grouping(document, projection, plan=replace(private, grouping_intent="omitted"))
+        with self.assertRaisesRegex(ValueError, "current declaration"):
+            checked_managed_grouping(document, {**projection, "grouping_intent": "omitted"}, plan=private)
+        with self.assertRaisesRegex(ValueError, "omits required grouping evidence"):
+            checked_managed_grouping(document, {"grouping_columns": []}, plan=private)
 
     def test_mvpa_run_execute_requires_usable_pattern_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

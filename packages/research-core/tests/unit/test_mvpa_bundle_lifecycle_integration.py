@@ -649,6 +649,249 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
                 self.assertTrue(valid_payload["executed"])
                 self.assertTrue((self._runtime_root(valid_root) / MANIFEST_RELATIVE_PATH).is_file())
 
+    def test_strict_requests_refuse_omission_before_runtime_and_allow_fresh_choice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            project, _ = self._write_ready_workspace(root)
+            config_path = project / "config" / "analysis" / "mvpa" / f"{MVPA_SET}.yaml"
+            before = self._tree_digest(root)
+            with mock.patch.object(
+                core_cli, "_mvpa_pattern_extraction_runtime_functions"
+            ) as materialize, mock.patch.object(
+                core_cli, "_mvpa_analysis_runtime_functions"
+            ) as analyze:
+                for command, execute in (("doctor", False), ("plan", False), ("run", False), ("run", True)):
+                    code, payload = self._run_cli(
+                        self._canonical_args(command, execute=execute) + ["--require-explicit-grouping"],
+                        workspace_root=root,
+                    )
+                    self.assertEqual(code, 1)
+                    self.assertTrue(payload["schema_valid"])
+                    self.assertFalse(payload["ready_for_materialization"])
+                    self.assertTrue(any("Explicit grouping is required" in error for error in payload["errors"]))
+                materialize.assert_not_called()
+                analyze.assert_not_called()
+            self.assertEqual(before, self._tree_digest(root))
+            document = load_yaml(config_path)
+            document["mvpa_set"]["distance"]["cross_validation"].update(
+                require_explicit_grouping=True, grouping_columns=["subject_id", "session_id"]
+            )
+            write_yaml(config_path, document)
+            code, payload = self._run_cli(
+                self._canonical_args("run", execute=True) + ["--require-explicit-grouping"],
+                workspace_root=root,
+            )
+            self.assertEqual(code, 0, payload)
+            self.assertEqual(payload["grouping"], payload["manifest"]["grouping"])
+            self.assertEqual(payload["grouping"], {
+                "grouping_intent": "named",
+                "grouping_columns": ["subject_id", "session_id"],
+                "require_explicit_grouping": True,
+                "effective_grouping_columns": ["subject_id", "session_id"],
+            })
+
+    def test_pooling_and_renamed_nested_axis_preserve_selected_membership(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            parent = Path(tmp_dir)
+            for intent in ("named", "pool"):
+                root = parent / intent
+                project, table = self._write_ready_workspace(root)
+                config_path = project / "config" / "analysis" / "mvpa" / f"{MVPA_SET}.yaml"
+                document = load_yaml(config_path)
+                cv = document["mvpa_set"]["distance"]["cross_validation"]
+                cv["require_explicit_grouping"] = True
+                if intent == "named":
+                    cv["group_by"] = ["specimen_id"]
+                else:
+                    cv["pool_rows"] = True
+                write_yaml(config_path, document)
+                with table.open(newline="", encoding="utf-8") as handle:
+                    reader = csv.DictReader(handle, delimiter="\t")
+                    columns = reader.fieldnames
+                    rows = list(reader)
+                for row in rows:
+                    row["grouping_values"] = json.dumps({"specimen_id": row["subject_id"]})
+                with table.open("w", newline="", encoding="utf-8") as handle:
+                    writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t")
+                    writer.writeheader()
+                    writer.writerows(rows)
+                code, payload = self._run_cli(
+                    self._canonical_args("run", execute=True), workspace_root=root
+                )
+                self.assertEqual(code, 0, payload)
+                grouping = payload["manifest"]["grouping"]
+                self.assertEqual(grouping["grouping_intent"], intent)
+                self.assertEqual(grouping["effective_grouping_columns"], ["specimen_id"] if intent == "named" else [])
+                runtime = self._runtime_root(root)
+                with (runtime / "analysis/prepared-patterns/rows.tsv").open(newline="", encoding="utf-8") as handle:
+                    prepared = list(csv.DictReader(handle, delimiter="\t"))
+                self.assertEqual(
+                    {row["pattern_id"] for row in prepared},
+                    {row["pattern_id"] for row in rows if row["subject_id"] != "sub-gamma"},
+                )
+                with (runtime / "analysis/prepared-distances/distances.tsv").open(newline="", encoding="utf-8") as handle:
+                    distances = [float(row["distance"]) for row in csv.DictReader(handle, delimiter="\t")]
+                if intent == "named":
+                    self.assertEqual(sorted(distances), [10.0, 12.0])
+                else:
+                    self.assertEqual(len(distances), 1)
+                    self.assertAlmostEqual(distances[0], 37 / 3)
+
+    def test_invalid_selected_grouping_stops_before_decoding_or_analysis(self) -> None:
+        import research_platform.neuro.mvpa.materialized_pattern_table as materialized
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            project, table = self._write_ready_workspace(root)
+            config_path = project / "config" / "analysis" / "mvpa" / f"{MVPA_SET}.yaml"
+            document = load_yaml(config_path)
+            cv = document["mvpa_set"]["distance"]["cross_validation"]
+            cv["require_explicit_grouping"] = True
+            cv["grouping_columns"] = ["specimen_id"]
+            write_yaml(config_path, document)
+            with table.open(newline="", encoding="utf-8") as handle:
+                reader = csv.DictReader(handle, delimiter="\t")
+                columns = reader.fieldnames
+                rows = list(reader)
+            for row in rows:
+                row["grouping_values"] = json.dumps({"specimen_id": row["subject_id"]})
+            with mock.patch.object(materialized, "_numeric_json_vector") as decode, mock.patch.object(
+                core_cli, "_mvpa_analysis_runtime_functions"
+            ) as analyze:
+                for invalid in ("{}", '{"specimen_id":" "}', '{"specimen_id":"a","specimen_id":"b"}'):
+                    rows[0]["grouping_values"] = invalid
+                    with table.open("w", newline="", encoding="utf-8") as handle:
+                        writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t")
+                        writer.writeheader()
+                        writer.writerows(rows)
+                    code, payload = self._run_cli(self._canonical_args("run", execute=True), workspace_root=root)
+                    self.assertEqual(code, 1)
+                    self.assertFalse(payload["ready_for_materialization"])
+                decode.assert_not_called()
+                analyze.assert_not_called()
+            self.assertFalse(self._runtime_root(root).exists())
+
+    def test_strict_grouping_rejects_impossible_shared_cv_support(self) -> None:
+        import research_platform.neuro.mvpa.materialized_pattern_table as materialized
+        from research_platform.neuro.mvpa.runtime_execution import (
+            MvpaRuntimeRepresentationError,
+            materialize_mvpa_patterns_from_plan,
+        )
+
+        validate, actual_plan = core_cli._mvpa_lifecycle_functions()
+        plans = []
+
+        def capture_plan(*args, **kwargs):
+            plan = actual_plan(*args, **kwargs)
+            plans.append(plan)
+            return plan
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            project, _ = self._write_ready_workspace(root)
+            config_path = project / "config" / "analysis" / "mvpa" / f"{MVPA_SET}.yaml"
+            document = load_yaml(config_path)
+            cv = document["mvpa_set"]["distance"]["cross_validation"]
+            cv["require_explicit_grouping"] = True
+            with (
+                mock.patch.object(core_cli, "_mvpa_lifecycle_functions", return_value=(validate, capture_plan)),
+                mock.patch.object(core_cli, "_mvpa_pattern_extraction_runtime_functions") as materialize,
+                mock.patch.object(materialized, "_numeric_json_vector") as decode,
+            ):
+                for column in ("run_id", "cross_validation_label", "condition_id", "pattern_id"):
+                    cv["grouping_columns"] = [column]
+                    write_yaml(config_path, document)
+                    code, payload = self._run_cli(self._canonical_args("run", execute=True), workspace_root=root)
+                    self.assertEqual(code, 1)
+                    self.assertFalse(payload["ready_for_materialization"])
+                    self.assertTrue(any("shared distinct CV labels" in error for error in payload["errors"]))
+                    with self.assertRaises(MvpaRuntimeRepresentationError):
+                        materialize_mvpa_patterns_from_plan(plans[-1])
+                materialize.assert_not_called()
+                decode.assert_not_called()
+
+    def test_invalid_second_source_cannot_materialize_first_source_alone(self) -> None:
+        import research_platform.neuro.mvpa.materialized_pattern_table as materialized
+        from research_platform.neuro.mvpa.runtime_execution import (
+            MvpaRuntimeRepresentationError,
+            materialize_mvpa_patterns_from_plan,
+        )
+
+        validate, actual_plan = core_cli._mvpa_lifecycle_functions()
+        plans = []
+
+        def capture_plan(*args, **kwargs):
+            plan = actual_plan(*args, **kwargs)
+            plans.append(plan)
+            return plan
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            project, table = self._write_ready_workspace(root)
+            config_path = project / "config" / "analysis" / "mvpa" / f"{MVPA_SET}.yaml"
+            document = load_yaml(config_path)
+            payload = document["mvpa_set"]
+            payload["distance"]["cross_validation"].update(
+                require_explicit_grouping=True, grouping_columns=["specimen_id"]
+            )
+            payload["pattern_sources"].append({
+                **payload["pattern_sources"][0], "name": "second-source", "path": "second.tsv"
+            })
+            write_yaml(config_path, document)
+            with table.open(newline="", encoding="utf-8") as handle:
+                reader = csv.DictReader(handle, delimiter="\t")
+                columns = reader.fieldnames
+                rows = list(reader)
+            with table.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t")
+                writer.writeheader()
+                for row in rows:
+                    writer.writerow({**row, "grouping_values": json.dumps({"specimen_id": row["subject_id"]})})
+            with table.with_name("second.tsv").open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=columns, delimiter="\t")
+                writer.writeheader()
+                for row in rows:
+                    writer.writerow({
+                        **row, "pattern_id": "second-" + row["pattern_id"],
+                        "pattern_source_name": "second-source", "grouping_values": "{}",
+                    })
+            with (
+                mock.patch.object(core_cli, "_mvpa_lifecycle_functions", return_value=(validate, capture_plan)),
+                mock.patch.object(materialized, "_numeric_json_vector") as decode,
+            ):
+                code, result = self._run_cli(self._canonical_args("plan"), workspace_root=root)
+                self.assertEqual(code, 1)
+                self.assertTrue(any("grouping column" in error for error in result["errors"]))
+                self.assertTrue(plans[-1].pattern_rows)
+                self.assertFalse(plans[-1].ready_for_materialization)
+                with self.assertRaises(MvpaRuntimeRepresentationError):
+                    materialize_mvpa_patterns_from_plan(plans[-1])
+                decode.assert_not_called()
+
+    def test_current_grouping_disagrees_with_stale_plan_before_materialization(self) -> None:
+        from research_platform.neuro.mvpa import plan_mvpa_discovery, validate_mvpa_set_document
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            project, _ = self._write_ready_workspace(root)
+            config_path = project / "config" / "analysis" / "mvpa" / f"{MVPA_SET}.yaml"
+            document = load_yaml(config_path)
+            document["mvpa_set"]["distance"]["cross_validation"]["grouping_columns"] = ["subject_id"]
+            write_yaml(config_path, document)
+            def stale_plan(document, **kwargs):
+                old = load_yaml(config_path)
+                old["mvpa_set"]["distance"]["cross_validation"]["grouping_columns"] = ["session_id"]
+                return plan_mvpa_discovery(old, **kwargs)
+            with mock.patch.object(core_cli, "_mvpa_lifecycle_functions", return_value=(validate_mvpa_set_document, stale_plan)), mock.patch.object(
+                core_cli, "_mvpa_pattern_extraction_runtime_functions"
+            ) as materialize:
+                code, payload = self._run_cli(self._canonical_args("run", execute=True), workspace_root=root)
+                materialize.assert_not_called()
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["failure_stage"], "readiness")
+            self.assertTrue(any("grouping differs" in error for error in payload["errors"]))
+            self.assertFalse(self._runtime_root(root).exists())
+
     def test_real_execute_is_atomic_deterministic_and_refuses_same_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             parent = Path(tmp_dir)

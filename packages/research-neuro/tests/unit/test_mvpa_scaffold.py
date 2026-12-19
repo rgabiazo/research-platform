@@ -4,6 +4,7 @@ import csv
 from io import StringIO
 
 from research_platform.neuro.mvpa.config import validate_mvpa_set_document
+from research_platform.neuro.mvpa.plan import plan_mvpa_discovery
 from research_platform.neuro.mvpa.scaffold import (
     COMPARISONS_COLUMNS,
     CONDITIONS_COLUMNS,
@@ -161,6 +162,12 @@ def test_all_templates_are_discoverable_and_structurally_valid() -> None:
         runtime = next(record for record in plan["files"] if record["component"] == "runtime")
         assert plan["valid"] is True
         assert validate_mvpa_set_document(runtime["document"]) == []
+        cv = runtime["document"]["mvpa_set"]["distance"]["cross_validation"]
+        assert cv["require_explicit_grouping"] is True
+        assert "grouping_columns" not in cv and "pool_rows" not in cv
+        discovery = plan_mvpa_discovery(runtime["document"], enable_backend_discovery=False)
+        assert discovery.schema_valid and not discovery.valid
+        assert any("Explicit grouping is required" in error for error in discovery.errors)
 
 
 def test_materialized_template_advanced_condition_options_remain_compatible() -> None:

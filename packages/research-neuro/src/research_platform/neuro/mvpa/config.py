@@ -307,6 +307,15 @@ class DistanceConfig:
     noise_normalization: NoiseNormalizationConfig = field(default_factory=NoiseNormalizationConfig)
     fields: Mapping[str, Any] = field(default_factory=dict)
 
+    require_explicit_grouping: bool = False
+    pool_rows: bool = False
+
+    @property
+    def grouping_intent(self) -> str:
+        if self.pool_rows:
+            return "pool"
+        return "named" if self.grouping_columns else "omitted"
+
     @property
     def engine(self) -> str:
         """Return the preferred engine for callers that expect one value."""
@@ -446,6 +455,9 @@ def _resolve_mvpa_set_document(
         if not errors:
             errors.append("mvpa_set must contain a nonempty mapping.")
         return None
+
+    if mvpa_set is not document:
+        _reject_wrapper_grouping(document, errors)
 
     name = _optional_text(mvpa_set.get("name"))
     if name is None:
@@ -1444,7 +1456,7 @@ def _resolve_distance(mvpa_set: Mapping[str, Any], errors: list[str]) -> Distanc
     )
     if not set(engines).issubset(ALLOWED_ENGINES):
         errors.append(f"mvpa_set.distance.engine must be one of: {', '.join(sorted(ALLOWED_ENGINES))}.")
-    cv_unit, grouping = _resolve_cross_validation(mvpa_set, distance, errors)
+    cv_unit, grouping, required, pool = _resolve_cross_validation(mvpa_set, distance, errors)
     for key, values in (("metrics", metrics), ("engines", engines), ("grouping_columns", grouping)):
         if len(set(values)) != len(values):
             errors.append(f"mvpa_set.distance.{key} must not contain duplicates.")
@@ -1458,6 +1470,8 @@ def _resolve_distance(mvpa_set: Mapping[str, Any], errors: list[str]) -> Distanc
         grouping_columns=grouping,
         noise_normalization=noise,
         fields=dict(distance),
+        require_explicit_grouping=required,
+        pool_rows=pool,
     )
 
 
@@ -1469,8 +1483,13 @@ def _engine_sequence(raw: Any, label: str, errors: list[str]) -> tuple[str, ...]
 
 def _resolve_cross_validation(
     mvpa_set: Mapping[str, Any], distance: Mapping[str, Any], errors: list[str]
-) -> tuple[str, tuple[str, ...]]:
+) -> tuple[str, tuple[str, ...], bool, bool]:
     label = "mvpa_set.distance"
+    _reject_misplaced_grouping(mvpa_set, "mvpa_set", errors, allow_columns=True)
+    _reject_misplaced_grouping(distance, label, errors, allow_columns=True)
+    selection = mvpa_set.get("unit_selection")
+    if isinstance(selection, Mapping):
+        _reject_misplaced_grouping(selection, "mvpa_set.unit_selection", errors, allow_columns=False)
     for key in ("cv_unit", "cross_validation", "cv"):
         if key in mvpa_set:
             errors.append(f"mvpa_set.{key} must be configured under {label}.")
@@ -1487,9 +1506,24 @@ def _resolve_cross_validation(
         if not isinstance(cv, Mapping):
             errors.append(f"{label}.{key} must contain a mapping.")
             continue
-        if set(cv).difference({"unit", "grouping_columns", "group_by"}, python_only):
-            errors.append(f"{label}.{key} accepts only unit, grouping_columns and group_by.")
+        if set(cv).difference({"unit", "grouping_columns", "group_by", "require_explicit_grouping", "pool_rows"}, python_only):
+            errors.append(f"{label}.{key} accepts only unit, grouping_columns, group_by, require_explicit_grouping and pool_rows.")
         sources.append((f"{label}.{key}", cv))
+
+    requirements: list[bool] = []
+    pools: list[bool] = []
+    for path, source in sources[1:]:
+        if "require_explicit_grouping" in source:
+            requirement = source["require_explicit_grouping"]
+            if not isinstance(requirement, bool):
+                errors.append(f"{path}.require_explicit_grouping must be a boolean.")
+            else:
+                requirements.append(requirement)
+        if "pool_rows" in source:
+            if source["pool_rows"] is not True:
+                errors.append(f"{path}.pool_rows must be true when declared.")
+            else:
+                pools.append(True)
 
     units = []
     groups = []
@@ -1509,7 +1543,51 @@ def _resolve_cross_validation(
     grouping = _agreed(groups, f"{label}.grouping_columns", errors, ())
     for index, column in enumerate(grouping):
         _validate_safe_identifier(column, f"{label}.grouping_columns[{index}]", errors)
-    return cv_unit, grouping
+    if pools and groups:
+        errors.append(f"{label} cannot declare both pool_rows and grouping columns.")
+    required = _agreed(requirements, f"{label}.require_explicit_grouping", errors, False)
+    return cv_unit, grouping, required, bool(pools)
+
+
+def _reject_wrapper_grouping(document: Mapping[str, Any], errors: list[str]) -> None:
+    _reject_misplaced_grouping(document, "document", errors, allow_columns=False)
+    distance = document.get("distance")
+    if isinstance(distance, Mapping):
+        _reject_misplaced_grouping(distance, "document.distance", errors, allow_columns=False)
+
+
+def _reject_misplaced_grouping(
+    source: Mapping[str, Any], path: str, errors: list[str], *, allow_columns: bool
+) -> None:
+    keys = {"require_explicit_grouping", "pool_rows", "grouping_colums", "grouping_column"}
+    if not allow_columns:
+        keys.update({"grouping_columns", "group_by", "cross_validation", "cv"})
+    for key in sorted(keys.intersection(source)):
+        errors.append(f"{path}.{key} is an invalid grouping control at this location.")
+
+
+def resolve_managed_grouping(
+    document: Mapping[str, Any], *, require_explicit_grouping: bool = False
+) -> tuple[tuple[str, ...] | None, bool]:
+    """Resolve the current managed grouping decision and effective requirement."""
+    if not isinstance(require_explicit_grouping, bool):
+        raise ValueError("require_explicit_grouping must be a boolean.")
+    errors: list[str] = []
+    payload = _payload_mapping(document, errors=errors)
+    if payload is not document:
+        _reject_wrapper_grouping(document, errors)
+    distance = payload.get("distance")
+    _, columns, configured, pool = _resolve_cross_validation(
+        payload, distance if isinstance(distance, Mapping) else {}, errors
+    )
+    if len(set(columns)) != len(columns):
+        errors.append("mvpa_set.distance.grouping_columns must not contain duplicates.")
+    required = configured or require_explicit_grouping
+    if required and not columns and not pool:
+        errors.append("Explicit grouping is required. Declare grouping columns or distance.cross_validation.pool_rows: true.")
+    if errors:
+        raise ValueError("; ".join(errors))
+    return (columns if columns or pool else None), required
 
 
 def _resolve_noise_normalization(
