@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -30,7 +31,7 @@ from ._run_planning import (
     _tabular_transaction_plan,
     _timestamp,
 )
-from .config import _ENV_PATTERN, load_yaml
+from .config import ConfigurationParseError, _ENV_PATTERN, _project_binding, load_yaml
 from .local_status import file_revision, stable_regular_file_bytes
 from .paths import ScaffoldNameError, to_workspace_relative, validate_scaffold_name
 from .publish_back import resolve_publish_back_policy
@@ -77,6 +78,14 @@ def _manifest_snapshot(manifest: dict[str, Any]) -> str:
     return snapshot
 
 
+def _planning_environment(context: dict) -> Mapping[str, str] | None:
+    try:
+        binding = _project_binding(context)
+    except ConfigurationParseError as exc:
+        raise RunLifecycleError(str(exc)) from exc
+    return None if binding is None else binding.environment()
+
+
 def plan_configured_statistics(request: StatisticsRequest, *, context: dict) -> StatisticsPlan:
     """Render a plan from the supplied resolved context, without persisting or executing it.
 
@@ -86,8 +95,9 @@ def plan_configured_statistics(request: StatisticsRequest, *, context: dict) -> 
     """
     name = _validate_request(request)
     _validate_context(context, mode=request.mode)
-    spec = _load_tabular_analysis_spec(context=context, analysis_name=name)
-    return _render_tabular_analysis(request, context=context, analysis_name=name, analysis_spec=spec)
+    environment = _planning_environment(context)
+    spec = _load_tabular_analysis_spec(context=context, environment=environment, analysis_name=name)
+    return _render_tabular_analysis(request, context=context, analysis_name=name, analysis_spec=spec, environment=environment)
 
 
 def _contains_control(text: str) -> bool:
@@ -222,12 +232,13 @@ def _plan_submission_statistics(
     if reviewed is not None and not isinstance(reviewed, remote_run.ReviewedTable):
         raise RunLifecycleError("Statistics submission requires a ReviewedTable or None.")
     _validate_context(context, mode=request.mode)
-    spec = _load_tabular_analysis_spec(context=context, analysis_name=name, reviewed=reviewed)
+    environment = _planning_environment(context)
+    spec = _load_tabular_analysis_spec(context=context, environment=environment, analysis_name=name, reviewed=reviewed)
     if reviewed is None:
         reviewed = remote_run.ReviewedTable.read(spec["input_table_path"])
         if reviewed.digest != spec["digest"] or reviewed.revision != spec["revision"]:
             raise RunLifecycleError("The input table changed during submission review.")
-    plan = _render_tabular_analysis(request, context=context, analysis_name=name, analysis_spec=spec)
+    plan = _render_tabular_analysis(request, context=context, analysis_name=name, analysis_spec=spec, environment=environment)
     return plan, reviewed
 
 
@@ -240,6 +251,7 @@ def _resolve_statistics_resources(context: dict, mode: str) -> dict[str, Any]:
 
 def _render_tabular_analysis(
     request: StatisticsRequest, *, context: dict, analysis_name: str, analysis_spec: dict,
+    environment: Mapping[str, str] | None = None,
 ) -> StatisticsPlan:
     mode = request.mode
     context = dict(context, slice="tabular", feature_table_path=analysis_spec["input_table_path"])
@@ -315,8 +327,9 @@ def _render_tabular_analysis(
         command=command,
         mode=mode,
         job_name=f"analysis-tabular-{run_id}",
+        environment=environment,
         hpc_connection=_resolve_manifest_hpc_connection_hint(
-            profile=request.profile, role=request.role, config=request.config,
+            profile=request.profile, role=request.role, config=request.config, environment=environment,
         ),
     )
     return StatisticsPlan(
@@ -333,6 +346,7 @@ def _check_tabular_analysis_name(name: str) -> None:
 
 def _load_tabular_analysis_spec(
     *, context: dict[str, Any], analysis_name: str, reviewed: remote_run.ReviewedTable | None = None,
+    environment: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     spec_path = context["project_root"] / "config" / "analysis" / f"{analysis_name}.yaml"
     if not spec_path.exists():
@@ -345,19 +359,21 @@ def _load_tabular_analysis_spec(
         raise RunLifecycleError(f"Analysis spec must define an analysis mapping: {spec_path}")
     if set(document) != {"analysis"}:
         raise RunLifecycleError("Place all tabular analysis settings inside the analysis mapping.")
-    return {"path": spec_path, **_prepare_tabular_statistics(context["workspace_root"], document["analysis"], reviewed)}
+    prepared = _prepare_tabular_statistics(context["workspace_root"], document["analysis"], reviewed, environment=environment)
+    return {"path": spec_path, **prepared}
 
 
-def _statistics_path_value(match: re.Match[str]) -> str:
+def _statistics_path_value(match: re.Match[str], values: Mapping[str, str]) -> str:
     name, _, fallback = match.groups()
-    value = os.environ.get(name, fallback)
+    value = values.get(name, fallback)
     if not value or value.strip() != value:
         raise RunLifecycleError(f"Set {name} to a nonempty, unpadded path for analysis.input_table.")
     return value
 
 
 def _prepare_tabular_statistics(
-    root: Path, analysis: dict[str, Any], reviewed: remote_run.ReviewedTable | None = None,
+    root: Path, analysis: dict[str, Any], reviewed: remote_run.ReviewedTable | None = None, *,
+    environment: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     try:
         from research_platform.analysis.statistics import plan_statistics
@@ -365,7 +381,8 @@ def _prepare_tabular_statistics(
         raise RunLifecycleError("Install research-analysis to plan tabular statistics.") from exc
     table = analysis.get("input_table")
     if isinstance(table, str):
-        table = _ENV_PATTERN.sub(_statistics_path_value, table)
+        values = os.environ if environment is None else environment
+        table = _ENV_PATTERN.sub(lambda match: _statistics_path_value(match, values), table)
     if not isinstance(table, str) or not table or table.strip() != table or "\0" in table or "${" in table:
         raise RunLifecycleError("Supply analysis.input_table as a text path without leading or trailing spaces.")
     try:

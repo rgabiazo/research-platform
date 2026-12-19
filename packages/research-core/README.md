@@ -53,9 +53,29 @@ example requires `research-analysis`, a project with
 from research_platform.core.hpc_projects import build_project_hpc_context
 from research_platform.core.statistics_planning import StatisticsRequest, plan_configured_statistics
 
-context = build_project_hpc_context("my-study")
+context = build_project_hpc_context("my-study", root=".", environment={"TABLE_PATH": "data/summary.tsv"})
 plan = plan_configured_statistics(StatisticsRequest("summary", "plan", "review"), context=context)
 ```
+
+The project record and bundle loaders and the project and workspace HPC
+context builders accept `root` and a keyword `environment`. The root takes
+precedence over `RESEARCH_PLATFORM_ROOT`. A supplied mapping replaces process
+settings, including when empty. Its values take precedence over project and
+target defaults. Pass only the variables needed by the request. Without a
+mapping, the loaders use process settings and deliberately initialized local
+defaults from the selected workspace. Workspace selection happens before
+target defaults are applied. The loaders leave the process environment
+unchanged and return an empty `hpc_target.skipped_env` mapping when a target
+is selected. The deliberate process initializer `apply_hpc_target_defaults`
+reports the values it skipped.
+
+A loaded bundle retains its workspace root and settings for validation,
+summaries and BIDS path resolution. A held project context retains effective
+target settings for later table and SSH profile expansion. With an implicit
+environment, other variables can still come from the process at planning time. Use explicit mappings when
+requests need different values. Keep the context in memory and treat it as
+sensitive. Ordinary dictionary copies retain its settings. Profile lookup
+uses the selected workspace for its default configuration file.
 
 The operation supports `plan`, `local` and `slurm` rendering. Supply the
 resolved context with absolute `Path` values for `workspace_root`,

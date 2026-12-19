@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import pickle
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -510,3 +511,58 @@ def test_statistics_submission_cli_keeps_reviewed_identity(configured_workspace,
     assert actual["plan_identity"] == identity
     assert actual["analysis"] == expected.manifest["analysis"]
     assert actual["execution"]["command"] == expected.command
+
+
+@pytest.mark.parametrize("submission", [False, True])
+def test_statistics_request_owns_table_and_profile_settings(configured_workspace, submission):
+    _, _, runs, table, spec = configured_workspace
+    workspace = runs.parents[1]
+    analysis = load_yaml(spec)["analysis"]
+    write_yaml(spec, {"analysis": {**analysis, "input_table": "${TABLE_PATH}"}})
+    write_yaml(workspace / "site.yaml", {"profiles": {"example": {"host": "${SITE_HOST}"}}})
+    settings = {
+        **cli_fixtures.SLURM_ROOTS, "TABLE_PATH": str(table), "SITE_HOST": "a.example",
+        "RP_HPC_PROFILE": "example", "RP_SSH_CONFIG": "site.yaml", "UNUSED": "request-only-marker",
+    }
+    context = build_project_hpc_context("test-tabular", root=workspace, environment=settings)
+    with pytest.raises(TypeError, match="cannot be serialized"):
+        pickle.dumps(context)
+    with pytest.raises(RunLifecycleError, match="Invalid project environment"):
+        plan_configured_statistics(StatisticsRequest("summary", "plan"), context={**context, "_project_environment": None})
+    request = StatisticsRequest("summary", "slurm", "review")
+    expected = _render_request(request, context, submission=submission)
+    settings["SITE_HOST"] = "b.example"
+    second = build_project_hpc_context("test-tabular", root=workspace, environment=settings)
+    changed = _render_request(request, second, submission=submission)
+    assert expected.manifest["hpc"]["commands_sha256"] != changed.manifest["hpc"]["commands_sha256"]
+    with mock.patch.dict(os.environ, {"TABLE_PATH": "missing", "RP_SSH_CONFIG": "missing", "SITE_HOST": "b.example"}):
+        for copied in (dict(context), {**context}, deepcopy(context)):
+            repeated = _render_request(request, copied, submission=submission)
+            assert repeated.input_table_path == table
+            assert repeated.manifest["hpc"] == expected.manifest["hpc"]
+            assert "request-only-marker" not in repr(copied) + repr(repeated.manifest)
+        empty = build_project_hpc_context("test-tabular", root=workspace, environment={})
+        with pytest.raises(RunLifecycleError, match="Set TABLE_PATH"):
+            plan_configured_statistics(StatisticsRequest("summary", "plan"), context=deepcopy(empty))
+
+
+def test_held_context_excludes_later_target_settings(configured_workspace, monkeypatch):
+    from research_platform.core import config
+
+    _, context, runs, table, spec = configured_workspace
+    workspace = runs.parents[1]
+    monkeypatch.setattr(config, "_HPC_TARGET_ENV_DEFAULT_VALUES", {})
+    analysis = load_yaml(spec)["analysis"]
+    write_yaml(spec, {"analysis": {**analysis, "input_table": "${TABLE_PATH:-" + str(table) + "}"}})
+    request = StatisticsRequest("summary", "slurm", "review")
+    before = plan_configured_statistics(request, context=context)
+    write_yaml(workspace / "targets.yaml", {"default": "other", "targets": {"other": {"env": {
+        "TABLE_PATH": "other.tsv", "RP_HPC_PROFILE": "other",
+    }}}})
+    config.apply_hpc_target_defaults(root=workspace, config_path="targets.yaml")
+    after = plan_configured_statistics(request, context=dict(context))
+    assert after.input_table_digest == before.input_table_digest
+    assert after.manifest["hpc"] == before.manifest["hpc"]
+    os.environ["TABLE_PATH"] = ""
+    with pytest.raises(RunLifecycleError, match="Set TABLE_PATH"):
+        plan_configured_statistics(request, context=context)

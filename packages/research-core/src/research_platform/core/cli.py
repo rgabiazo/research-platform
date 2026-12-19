@@ -111,8 +111,8 @@ from .config import (
     default_project_name,
     load_local_hpc_env_defaults,
     load_yaml,
-    load_project_bundle,
-    load_project_record,
+    _load_project_bundle,
+    _load_project_record,
     load_hpc_targets_config,
     load_workspace_config,
     parse_yaml,
@@ -143,8 +143,8 @@ from .config import (
 from .hpc_projects import (
     adapter_data_root_declarations,
     adapter_input_paths,
-    build_project_hpc_context,
-    build_workspace_hpc_context,
+    _build_project_hpc_context,
+    _build_workspace_hpc_context,
     default_notebook_launch_path,
     notebook_launch_target,
     selected_source_identity,
@@ -244,6 +244,12 @@ class _WorkspaceGitSafetyExcludes:
         if self.temporary_root is not None:
             shutil.rmtree(self.temporary_root, ignore_errors=True)
 
+
+# Command processes apply selected project defaults for their child processes.
+load_project_bundle = partial(_load_project_bundle, request=None)
+load_project_record = partial(_load_project_record, request=None)
+build_project_hpc_context = partial(_build_project_hpc_context, request=None)
+build_workspace_hpc_context = partial(_build_workspace_hpc_context, request=None)
 
 _SALLOC_GRANTED_JOB_ALLOCATION_PATTERN = re.compile(r"Granted job allocation (\d+)")
 _HPC_TUNNEL_MODES = ("direct", "login-forward")

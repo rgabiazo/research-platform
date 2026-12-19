@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import errno
 import hashlib
 import json
@@ -121,6 +122,7 @@ def render_stage_commands(
     profile_name: str | None = None,
     role: str | None = None,
     config_path: str | Path | None = None,
+    environment: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Render transfer and submission commands together without writing a stage."""
     workspace_root_path = Path(workspace_root).resolve()
@@ -134,6 +136,7 @@ def render_stage_commands(
         profile_name=profile_name,
         role=role,
         config_path=config_path,
+        environment=environment,
         workspace_root=workspace_root_path,
     )
     remote_run_root = _require_remote_run_root(manifest)

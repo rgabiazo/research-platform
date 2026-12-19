@@ -25,6 +25,32 @@ from research_platform.hpc.ssh_profiles import (
 
 
 class SshProfileTests(unittest.TestCase):
+    def test_requested_environment_selects_and_expands_profile(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "site.yaml"
+        path.write_text('profiles:\n  sample:\n    host: "${SITE_HOST:-${FALLBACK:-local.example}}"\n')
+        environment = {"RP_SSH_CONFIG": "site.yaml", "RESEARCH_PLATFORM_ROOT": str(root), "FALLBACK": "request.example"}
+        with patch.dict(os.environ, {"RP_SSH_CONFIG": "wrong.yaml", "SITE_HOST": "ambient.example"}, clear=True):
+            selected = resolve_ssh_profile_config_path(None, environment=environment)
+            self.assertEqual(selected, path.resolve())
+            self.assertEqual(load_ssh_profile(selected, "sample", environment=environment).host, "request.example")
+            self.assertEqual(load_ssh_profile(selected, "sample", environment={}).host, "local.example")
+
+    def test_environment_aware_lookup_stays_in_selected_workspace(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        first = root / "first"
+        second = root / "second"
+        profile = first / "secrets/hpc/ssh-profiles.yaml"
+        profile.parent.mkdir(parents=True)
+        profile.touch()
+        second.mkdir()
+        with patch.object(Path, "cwd", return_value=first), patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "Provide --config"):
+                resolve_ssh_profile_config_path(None, workspace_root=second, environment={})
+            self.assertEqual(resolve_ssh_profile_config_path(None, workspace_root=second), profile.resolve())
+            selected = resolve_ssh_profile_config_path(profile, workspace_root=second, environment={})
+            self.assertEqual(selected, profile.resolve())
+
     def test_load_profile_preserves_endpoint_types_after_role_overrides(self):
         config = Path(self.enterContext(tempfile.TemporaryDirectory())) / "profiles.yaml"
         base = "defaults:\n  host: site\n  port: 2222\nprofiles:\n  lab:\n    roles:\n      login:\n"
