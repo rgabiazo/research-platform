@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 import importlib
 import json
 import math
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -314,6 +317,41 @@ def test_unsupported_sources_and_positional_rows_report_adapter_errors() -> None
     json.dumps(positional, sort_keys=True, allow_nan=False)
 
 
+def test_iterators_refuse_failed_conversions_before_returning_rows() -> None:
+    class FailedProtocol:
+        def to_records(self):
+            yield _clean_rows()[0]
+            raise RuntimeError("synthetic-error-marker")
+
+    for source in (None, [*_clean_rows(), ("invalid",)], FailedProtocol()):
+        result = coerce_tabular_association_records(source)
+        assert not result.valid and result.errors and result.records == ()
+        for iterate in (iter_tabular_association_records, TabularAssociationRecordsAdapter().iter_records):
+            with pytest.raises(ValueError, match="^Record conversion failed\\.$"):
+                iterate(source)
+    assert "synthetic-error-marker" in coerce_tabular_association_records(FailedProtocol()).errors[0]
+
+
+def test_iterators_preserve_valid_empty_and_nonempty_records() -> None:
+    for iterate in (iter_tabular_association_records, TabularAssociationRecordsAdapter().iter_records):
+        assert tuple(iterate([])) == ()
+        assert tuple(iterate(_clean_rows())) == tuple(_clean_rows())
+
+
+@pytest.mark.parametrize(("valid", "errors"), [(False, ()), (True, ("synthetic-error",)), (True, ())])
+def test_adapter_iterator_checks_validity_and_errors_independently(valid, errors) -> None:
+    class ResultAdapter(TabularAssociationRecordsAdapter):
+        def inspect(self, source):
+            return replace(super().inspect(source), valid=valid, errors=errors, status="warning", warnings=("warning",))
+
+    adapter = ResultAdapter()
+    if valid and not errors:
+        assert tuple(adapter.iter_records(_clean_rows())) == tuple(_clean_rows())
+    else:
+        with pytest.raises(ValueError, match="^Record conversion failed\\.$"):
+            adapter.iter_records(_clean_rows())
+
+
 @pytest.mark.parametrize("factory", [list, FakeToDicts, FakeIterRowsNamed])
 @pytest.mark.parametrize(
     "bad_rows",
@@ -487,3 +525,170 @@ def test_records_adapter_object_exposes_plan_coerce_and_iter_helpers() -> None:
     assert adapter.plan().runtime_backend == "records"
     assert adapter.coerce(_clean_rows()).records == tuple(_clean_rows())
     assert tuple(adapter.iter_records(_clean_rows())) == tuple(_clean_rows())
+
+
+@pytest.mark.parametrize("dtype", [
+    "Time", "Datetime(time_unit='ns', time_zone='UTC')", "Duration(time_unit='ns')",
+    "Struct({'clock': List(Datetime(time_unit='ns', time_zone=None))})",
+    "Array(Time, shape=(2,))",
+])
+def test_temporal_schema_refused_before_materializing_generic_rows(dtype):
+    class ClockRows:
+        schema = {"clock": dtype}
+
+        def to_dicts(self):
+            pytest.fail("Conversion would discard exact clock ticks")
+
+    source = ClockRows()
+    result = coerce_tabular_association_records(source)
+    assert not result.valid and not result.records and result.qc_rows[0]["errors"]
+    assert "nanosecond" in result.errors[0]
+    for iterate in (iter_tabular_association_records, TabularAssociationRecordsAdapter().iter_records):
+        with pytest.raises(ValueError, match="nanosecond") as error:
+            tuple(iterate(source))
+        assert str(error.value) == result.errors[0]
+    ticks = coerce_tabular_association_records([{"ticks": 1001}, {"ticks": 1002}])
+    assert ticks.valid and [row["ticks"] for row in ticks.records] == [1001, 1002]
+
+
+class _ClockSequence(Sequence):
+    def __init__(self, ticks, dtype="Datetime('ns')"):
+        self.ticks = ticks
+        self.dtype = dtype
+        self.accesses = []
+        self.schema_reads = 0
+
+    @property
+    def schema(self):
+        self.schema_reads += 1
+        if self.dtype is None:
+            raise AttributeError("synthetic-schema-error-marker")
+        return {"clock": self.dtype}
+
+    @property
+    def columns(self):
+        self.accesses.append("columns")
+        return (*_clean_rows()[0], "clock")
+
+    def __len__(self):
+        self.accesses.append("length")
+        return len(self.ticks)
+
+    def __getitem__(self, index):
+        self.accesses.append(index)
+        tick = self.ticks[index]
+        clock = tick if self.dtype == "Int64" else datetime(1970, 1, 1) + timedelta(microseconds=tick // 1000)
+        return {**_clean_rows()[index], "clock": clock}
+
+
+@pytest.mark.parametrize("returned", [False, True])
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_temporal_sequence_refused_before_columns_and_rows(returned, unreadable):
+    sequence = _ClockSequence((), None) if unreadable else _ClockSequence((1001, 1002))
+
+    class RowProvider:
+        def rows(self):
+            return sequence
+
+    source = RowProvider() if returned else sequence
+    result = coerce_tabular_association_records(source)
+    assert not result.valid and not result.records and not result.observed_columns
+    assert result.qc_rows[0]["status"] == "error" and "nanosecond" in result.errors[0]
+    assert "synthetic-schema-error-marker" not in str(result.to_dict())
+    assert sequence.accesses == []
+    assert sequence.schema_reads == 1
+    with pytest.raises(ValueError, match="nanosecond") as error:
+        tuple(iter_tabular_association_records(source))
+    assert str(error.value) == result.errors[0]
+    assert sequence.accesses == []
+    assert sequence.schema_reads == 2
+
+
+def test_exact_integer_and_empty_sequences_remain_supported():
+    ticks = _ClockSequence((1001, 1002), "Int64")
+    result = coerce_tabular_association_records(ticks)
+    assert result.valid and [row["clock"] for row in result.records] == [1001, 1002]
+    for empty in ([], _ClockSequence((), "Int64")):
+        result = coerce_tabular_association_records(empty)
+        assert result.valid and not result.records
+
+
+@pytest.mark.parametrize("dtype,ticks,valid", [
+    (SimpleNamespace(time_unit="ns"), (1001, 1002), False),
+    (None, (), False),
+    ("Int64", (1001, 1002), True),
+    ("Int64", (), True),
+])
+def test_returned_clock_iterator_checked_before_iteration(dtype, ticks, valid):
+    sequence = _ClockSequence(ticks, dtype)
+
+    class ClockIterator:
+        index = 0
+
+        @property
+        def schema(self):
+            return sequence.schema
+
+        def __iter__(self):
+            sequence.accesses.append("iter")
+            return self
+
+        def __next__(self):
+            sequence.accesses.append("next")
+            try:
+                row = sequence[self.index]
+            except IndexError:
+                raise StopIteration from None
+            self.index += 1
+            return row
+
+    class RowProvider:
+        def iter_rows(self, named=False):
+            assert named
+            return ClockIterator()
+
+    source = RowProvider()
+    result = coerce_tabular_association_records(source)
+    assert result.valid == valid and sequence.schema_reads == 1
+    if valid:
+        assert tuple(row["clock"] for row in result.records) == ticks
+        assert tuple(row["clock"] for row in iter_tabular_association_records(source)) == ticks
+        assert [index for index in sequence.accesses if isinstance(index, int)] == list(range(len(ticks) + 1)) * 2
+    else:
+        assert not result.records and result.qc_rows[0]["status"] == "error"
+        assert "nanosecond" in result.errors[0]
+        assert "synthetic-schema-error-marker" not in str(result.to_dict())
+        assert sequence.accesses == []
+        with pytest.raises(ValueError, match="nanosecond") as error:
+            tuple(iter_tabular_association_records(source))
+        assert str(error.value) == result.errors[0] and sequence.accesses == []
+    assert sequence.schema_reads == 2
+
+
+def test_temporal_sequence_refusal_reaches_in_memory_associations():
+    safe = _ClockSequence((1001, 1002, 1003), "Int64")
+    unsafe = _ClockSequence((1001, 1002, 1003))
+    accepted = run_tabular_association_correlations(_workflow_doc(), source_rows_by_id={"source-alpha": safe}).to_dict()
+    assert accepted["source_load_rows"][0]["load_status"] == "loaded"
+    assert accepted["result_rows"][0]["statistic_value"] == pytest.approx(1.0)
+    rejected = run_tabular_association_correlations(_workflow_doc(), source_rows_by_id={"source-alpha": unsafe}).to_dict()
+    assert rejected["source_load_rows"][0]["load_status"] == "error"
+    assert "nanosecond" in str(rejected["source_load_rows"][0])
+    assert rejected["result_rows"][0]["statistic_value"] is None
+    assert unsafe.accesses == []
+
+
+def test_temporal_field_names_in_ordinary_struct_are_preserved():
+    fields = {"Timepoint": 1, "ns": 2, "Time": 3}
+    source = FakeToDicts([{"sample": fields}])
+    source.columns = ("sample",)
+    source.schema = {"sample": "Struct({'Timepoint': Int64, 'ns': Int64, 'Time': Int64})"}
+    result = coerce_tabular_association_records(source)
+    assert result.valid and result.records == ({"sample": fields},)
+
+
+def test_real_struct_of_integers_with_temporal_field_names():
+    pl = pytest.importorskip("polars")
+    frame = pl.DataFrame({"Timepoint": [1], "ns": [2], "Time": [3]}).select(pl.struct(pl.all()).alias("sample"))
+    result = coerce_tabular_association_records(frame)
+    assert result.valid and result.records == ({"sample": {"Timepoint": 1, "ns": 2, "Time": 3}},)

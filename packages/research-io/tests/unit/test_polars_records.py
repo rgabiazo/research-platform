@@ -19,6 +19,7 @@ from research_platform.io.dataframe.polars_ops import (
     plan_polars_records_adapter,
     polars_dataframe_to_records,
 )
+from research_platform.io.dataframe.records import DataframeRecordsSourceError
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = PACKAGE_ROOT.parents[1]
@@ -252,6 +253,23 @@ def test_unsupported_polars_source_is_rejected_safely() -> None:
     assert result.records == ()
     assert result.row_source_kind == "unsupported"
     assert result.qc_rows[0].code == "unsupported_polars_source"
+
+
+def test_iterators_refuse_invalid_sources_and_preserve_valid_empty_frames() -> None:
+    pl = _polars()
+    adapter = PolarsRecordsAdapter()
+    source = pl.DataFrame({"column-alpha": [1, 2]})
+    for invalid in (None, pl.Series([1]), source.lazy()):
+        result = polars_dataframe_to_records(invalid)
+        assert not result.valid and result.errors and result.records == ()
+        for iterate in (iter_polars_dataframe_records, adapter.iter_records):
+            with pytest.raises(DataframeRecordsSourceError) as error:
+                iterate(invalid)
+            assert error.value.code == "conversion_failed"
+            assert str(error.value) == "Record conversion failed."
+    for iterate in (iter_polars_dataframe_records, adapter.iter_records):
+        assert tuple(iterate(source.head(0))) == ()
+        assert tuple(iterate(source)) == ({"column-alpha": 1}, {"column-alpha": 2})
 
 
 def test_qc_and_provenance_rows_are_tsv_safe_and_no_write() -> None:

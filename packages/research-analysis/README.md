@@ -606,8 +606,9 @@ checks that an explicit declaration is supplied. Scientific intent still
 requires the researcher's judgment or that independent approval and revalidation.
 Prior approval or saved results alone do not establish current intent. In managed
 configuration, specify nonempty grouping columns validated by the MVPA
-plan. An empty plan grouping list represents omission and supplies no
-authority for pooling.
+plan. An empty internal plan grouping list represents omission. Resolve
+the intended grouping before calling the Python API, where using that
+empty list as `group_by` would declare deliberate pooling.
 
 The same boolean forms for row flags work for
 `mean_centering_applied`. Supply ordered finite real features
@@ -1105,6 +1106,20 @@ including the intercept. A zero value carries a warning that residual
 variance cannot be estimated. Consumers of result and QC rows should now
 allow null (empty in TSV) when the coefficient is withheld. The nominal
 `model_parameter_count` remains available.
+
+For tabular associations with high-resolution clock data, supply checked
+records or exact integer ticks and retain their units, timezone and clock
+reference. The generic association reader checks source schemas before reading
+columns or rows and checks schemas on row-provider results, including sequences
+and iterators, before iterating them. Nanosecond temporal schemas and unreadable
+schemas are refused even for empty sources. A precision refusal produces
+invalid QC and zero records for that source, and its record iterator raises.
+`iter_tabular_association_records` and the adapter's `iter_records` method
+raise `ValueError` when conversion returns an invalid result or errors. Use
+`coerce_tabular_association_records` or the adapter's `coerce` method to
+inspect QC and handle conversion failures explicitly. A valid empty source
+still yields an empty iterator.
+See the [IO record conversion guidance](../research-io/README.md#inputs-and-outputs).
 
 Partial correlation fits the outcome and predictor against the same
 intercept and covariates. Pearson measures correlation between the

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -13,6 +14,7 @@ from .records import (
     DataframeRecordsResult,
     _add_input_row_index,
     _error_result,
+    _iter_checked_records,
     _json_safe_key,
     _json_safe_value,
     _merge_column_names,
@@ -131,6 +133,58 @@ class PandasBackend(BackendProtocol):
 
         raise ValueError(f"Unsupported format '{format}'.")
 
+    def read_literal_csv(self, data, separator, strings, identifiers):
+        # C-engine converters receive the raw field, including literal NA.
+        # Other columns retain the caller's ordinary missing-value semantics.
+        return _load_pandas().read_csv(
+            BytesIO(data), sep=separator,
+            converters={name: str for name in identifiers},
+            dtype={name: str for name in strings if name not in identifiers},
+        )
+
+    def read_literal_binary(self, data, format_name):
+        pd = _load_pandas()
+        return (pd.read_parquet if format_name == "parquet" else pd.read_feather)(BytesIO(data))
+
+    def key_types(self, frame, names):
+        api = _load_pandas_api_types()
+        types = []
+        for name in names:
+            values = frame[name]
+            dtype = values.dtype
+            scalar_dtype = dtype
+            if isinstance(dtype, _load_pandas().CategoricalDtype):
+                values = values.cat.categories
+                scalar_dtype = values.dtype
+            if scalar_dtype == object:
+                # Object equality can collapse unrelated types, such as True and 1.
+                kinds = {type(value) for value in values.dropna()}
+                if len(kinds) > 1 or not kinds.issubset({str, int, float, bool, bytes}):
+                    raise ValueError("Unsupported object join key.")
+                types.append((dtype, scalar_dtype, kinds))
+            elif (api.is_numeric_dtype(scalar_dtype) or api.is_string_dtype(scalar_dtype)
+                  or api.is_datetime64_any_dtype(scalar_dtype) or api.is_timedelta64_dtype(scalar_dtype)):
+                types.append((dtype, scalar_dtype))
+            else:
+                raise ValueError("Unsupported join key type.")
+        return tuple(types)
+
+    def check_identifiers(self, frame, names, join_keys=()):
+        api = _load_pandas_api_types()
+        for name in join_keys or names:
+            values = frame[name]
+            # A nullable float can carry an IEEE NaN outside its missing-value mask.
+            if values.isna().any() or (api.is_float_dtype(values.dtype) and values.ne(values).any()):
+                raise ValueError("Protected join keys must have present values.")
+            if name in names:
+                if not api.is_string_dtype(values.dtype) or any(
+                    not isinstance(value, str) or not value.strip() for value in values
+                ):
+                    raise ValueError("Declared identifiers require nonblank stored text.")
+            elif any(isinstance(value, str) and not value.strip() for value in values):
+                raise ValueError("Protected join keys require nonblank text.")
+        return frame
+
     def collect(self, table: FrameLike) -> FrameLike:
         return table
 
@@ -157,10 +211,12 @@ class PandasBackend(BackendProtocol):
         left: FrameLike,
         right: FrameLike,
         *,
-        on: str | None,
-        left_on: str | None,
-        right_on: str | None,
+        on: str | Sequence[str] | None,
+        left_on: str | Sequence[str] | None,
+        right_on: str | Sequence[str] | None,
         how: MergeHow,
+        validate: str | None = None,
+        coalesce_keys: bool | None = None,
     ) -> FrameLike:
         if how not in {"inner", "left", "right", "outer", "full", "cross"}:
             raise ValueError(f"Unsupported how '{how}' for pandas backend.")
@@ -169,6 +225,7 @@ class PandasBackend(BackendProtocol):
         return left.merge(
             right,
             how=pandas_how,
+            validate=validate,
             on=on,
             left_on=left_on,
             right_on=right_on,
@@ -324,7 +381,7 @@ class PandasRecordsAdapter:
         )
 
     def iter_records(self, source: Any) -> Iterator[dict[str, Any]]:
-        return iter(self.to_records(source).records)
+        return _iter_checked_records(self.to_records(source))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -525,7 +582,7 @@ def iter_pandas_dataframe_records(
         metadata=metadata,
         adapter_id=adapter_id,
     )
-    return iter(result.records)
+    return _iter_checked_records(result)
 
 
 def _normalize_pandas_index_field(index_field: str | None) -> str:

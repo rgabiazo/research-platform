@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ast
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+import inspect
 import json
 import math
 from typing import Any, Iterator
@@ -18,6 +20,62 @@ class DataframeRecordsSourceError(ValueError):
     def __init__(self, message: str, *, code: str = "unsupported_row_source") -> None:
         super().__init__(message)
         self.code = code
+
+
+_TEMPORAL_PRECISION_ERROR = (
+    "Record conversion can lose nanosecond precision. Supply exact integer ticks "
+    "with their units, timezone and clock reference."
+)
+
+
+def _check_temporal_precision(source: Any, *, row_result: bool = False) -> None:
+    try:
+        try:
+            schema = source.schema
+        except AttributeError:
+            # A failing declared property is not an absent schema.
+            if inspect.getattr_static(source, "schema", _MISSING) is not _MISSING:
+                raise
+            return
+        if not isinstance(schema, Mapping):
+            return
+        for name, dtype in schema.items():
+            if not _has_nanosecond_time(dtype):
+                continue
+            if (row_result or isinstance(source, Sequence) or isinstance(dtype, str)
+                    or getattr(dtype, "inner", None) is not None or getattr(dtype, "fields", None) is not None):
+                raise ValueError
+            ticks = source[name].to_physical()
+            if ((ticks % 1000) != 0).any():
+                raise ValueError
+    except MemoryError:
+        raise
+    except Exception:
+        raise DataframeRecordsSourceError(
+            _TEMPORAL_PRECISION_ERROR, code="temporal_precision_loss",
+        ) from None
+
+
+def _has_nanosecond_time(dtype: Any) -> bool:
+    if str(dtype) == "Time" or getattr(dtype, "time_unit", None) == "ns":
+        return True
+    inner = getattr(dtype, "inner", None)
+    if inner is not None:
+        return _has_nanosecond_time(inner)
+    fields = getattr(dtype, "fields", None)
+    if fields is not None:
+        return any(_has_nanosecond_time(field.dtype) for field in fields)
+    if isinstance(dtype, str) and dtype.startswith(("Datetime(", "Duration(", "List(", "Array(", "Struct(")):
+        # Rendered schemas describe types but cannot certify physical ticks.
+        # Inspect type nodes without mistaking quoted field names for types.
+        for node in ast.walk(ast.parse(dtype, mode="eval")):
+            if isinstance(node, ast.Name) and node.id == "Time":
+                return True
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"Datetime", "Duration"}:
+                units = node.args[:1] + [kw.value for kw in node.keywords if kw.arg == "time_unit"]
+                if any(isinstance(unit, ast.Constant) and unit.value == "ns" for unit in units):
+                    return True
+    return False
 
 
 def _json_safe_key(key: Any) -> str:
@@ -354,7 +412,7 @@ class DataframeRecordsAdapter:
         )
 
     def iter_records(self, source: Any) -> Iterator[dict[str, Any]]:
-        return iter(self.to_records(source).records)
+        return _iter_checked_records(self.to_records(source))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -395,20 +453,17 @@ def detect_dataframe_like_protocol(source: Any) -> str:
         return "bytes"
     if isinstance(source, Mapping):
         return "single_mapping"
-    if callable(getattr(source, "to_dicts", None)):
-        return "to_dicts"
-    if callable(getattr(source, "to_records", None)):
-        return "to_records"
-    if callable(getattr(source, "iter_rows", None)):
-        return "iter_rows"
+    # Planning must not evaluate properties that can project row values.
+    for name in ("to_dicts", "to_records", "iter_rows"):
+        value = inspect.getattr_static(source, name, _MISSING)
+        if callable(value) or isinstance(value, (classmethod, staticmethod)):
+            return name
 
-    rows = getattr(source, "rows", _MISSING)
-    if rows is not _MISSING:
-        return "rows_method" if callable(rows) else "rows_attribute"
-
-    records = getattr(source, "records", _MISSING)
-    if records is not _MISSING:
-        return "records_method" if callable(records) else "records_attribute"
+    for name in ("rows", "records"):
+        value = inspect.getattr_static(source, name, _MISSING)
+        if value is not _MISSING:
+            is_method = callable(value) or isinstance(value, (classmethod, staticmethod))
+            return f"{name}_method" if is_method else f"{name}_attribute"
 
     if isinstance(source, Sequence) and not isinstance(source, str | bytes | bytearray):
         return "mapping_sequence"
@@ -463,7 +518,11 @@ def dataframe_to_records(
         )
 
     try:
+        _check_temporal_precision(source)
         raw_rows, row_source_kind = _extract_row_source(source)
+        if (raw_rows is not source and raw_rows is not None
+                and not isinstance(raw_rows, (str, bytes, bytearray, Mapping))):
+            _check_temporal_precision(raw_rows, row_result=True)
         records = _coerce_mapping_rows(raw_rows)
         observed_columns = _observed_columns(source, records)
         if include_input_row_index:
@@ -505,6 +564,14 @@ def iter_dataframe_records(
         metadata=metadata,
         adapter_id=adapter_id,
     )
+    return _iter_checked_records(result)
+
+
+def _iter_checked_records(result: DataframeRecordsResult) -> Iterator[dict[str, Any]]:
+    if _TEMPORAL_PRECISION_ERROR in result.errors:
+        raise DataframeRecordsSourceError(_TEMPORAL_PRECISION_ERROR, code="temporal_precision_loss")
+    if not result.valid or result.errors:
+        raise DataframeRecordsSourceError("Record conversion failed.", code="conversion_failed")
     return iter(result.records)
 
 

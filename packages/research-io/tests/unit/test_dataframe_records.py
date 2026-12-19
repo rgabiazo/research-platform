@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import math
 import os
@@ -8,11 +9,14 @@ import re
 import subprocess
 import sys
 
+import pytest
+
 from research_platform.io import dataframe_to_records as exported_dataframe_to_records
 from research_platform.io.dataframe import dataframe_to_records as dataframe_package_to_records
 from research_platform.io.dataframe.records import (
     DATAFRAME_RECORDS_ADAPTER_VERSION,
     DataframeRecordsAdapter,
+    DataframeRecordsSourceError,
     dataframe_to_records,
     detect_dataframe_like_protocol,
     inspect_dataframe_like_source,
@@ -325,6 +329,82 @@ def test_row_producing_methods_returning_non_mapping_rows_are_rejected() -> None
     assert result.valid is False
     assert result.qc_rows[0].code == "non_mapping_row"
     assert result.records == ()
+
+
+def test_iterators_refuse_failed_conversions_before_returning_rows() -> None:
+    class FailedProtocol:
+        def to_records(self):
+            return None
+
+    for source in (None, [*_rows(), ("invalid",)], FailedProtocol()):
+        result = dataframe_to_records(source)
+        assert not result.valid and result.errors and result.records == ()
+        for iterate in (iter_dataframe_records, DataframeRecordsAdapter().iter_records):
+            with pytest.raises(DataframeRecordsSourceError) as error:
+                iterate(source)
+            assert error.value.code == "conversion_failed"
+            assert str(error.value) == "Record conversion failed."
+
+
+def test_iterators_sanitize_conversion_error_details() -> None:
+    marker = "synthetic-field-marker"
+    source = [{marker: 1}]
+    adapter = DataframeRecordsAdapter(plan_dataframe_records_adapter(
+        include_input_row_index=True, input_row_index_field=marker,
+    ))
+    assert marker in adapter.to_records(source).errors[0]
+    for iterate in (
+        lambda rows: iter_dataframe_records(rows, include_input_row_index=True, input_row_index_field=marker),
+        adapter.iter_records,
+    ):
+        with pytest.raises(DataframeRecordsSourceError) as error:
+            iterate(source)
+        assert error.value.code == "conversion_failed"
+        assert str(error.value) == "Record conversion failed."
+
+
+def test_iterators_preserve_success_and_callback_exception_behavior() -> None:
+    class InterruptedRows:
+        def to_records(self):
+            yield _rows()[0]
+            raise RuntimeError("interrupted")
+
+    for iterate in (iter_dataframe_records, DataframeRecordsAdapter().iter_records):
+        assert tuple(iterate([])) == ()
+        assert tuple(iterate(_rows())) == tuple(_rows())
+        with pytest.raises(RuntimeError, match="^interrupted$"):
+            iterate(InterruptedRows())
+
+
+def test_iterators_preserve_temporal_precision_error() -> None:
+    class ClockRows:
+        schema = {"clock": "Time"}
+
+        def to_records(self):
+            pytest.fail("Conversion would discard exact clock ticks")
+
+    source = ClockRows()
+    result = dataframe_to_records(source)
+    for iterate in (iter_dataframe_records, DataframeRecordsAdapter().iter_records):
+        with pytest.raises(DataframeRecordsSourceError) as error:
+            iterate(source)
+        assert error.value.code == "temporal_precision_loss"
+        assert str(error.value) == result.errors[0]
+
+
+@pytest.mark.parametrize(("valid", "errors"), [(False, ()), (True, ("synthetic-error",)), (True, ())])
+def test_adapter_iterator_checks_validity_and_errors_independently(valid, errors) -> None:
+    class ResultAdapter(DataframeRecordsAdapter):
+        def to_records(self, source):
+            return replace(super().to_records(source), valid=valid, errors=errors, status="warning", warnings=("warning",))
+
+    adapter = ResultAdapter()
+    if valid and not errors:
+        assert tuple(adapter.iter_records(_rows())) == tuple(_rows())
+    else:
+        with pytest.raises(DataframeRecordsSourceError) as error:
+            adapter.iter_records(_rows())
+        assert error.value.code == "conversion_failed"
 
 
 def test_json_dumps_allow_nan_false_succeeds_on_result_payloads() -> None:

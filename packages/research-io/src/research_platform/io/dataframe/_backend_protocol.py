@@ -38,6 +38,22 @@ class BackendProtocol(ABC):
         """Read one or more paths."""
 
     @abstractmethod
+    def read_literal_csv(self, data: bytes, separator: str, strings: Sequence[str], identifiers: Sequence[str]) -> FrameLike:
+        """Parse a checked delimited snapshot with declared text columns."""
+
+    @abstractmethod
+    def read_literal_binary(self, data: bytes, format_name: str) -> FrameLike:
+        """Read the stored types from a binary snapshot."""
+
+    @abstractmethod
+    def key_types(self, frame: FrameLike, names: Sequence[str]) -> tuple:
+        """Return comparable types for the named join keys."""
+
+    @abstractmethod
+    def check_identifiers(self, frame: FrameLike, names: Sequence[str], join_keys: Sequence[str] = ()) -> FrameLike:
+        """Require nonblank text on all input rows, including lazy inputs."""
+
+    @abstractmethod
     def collect(self, table: FrameLike) -> FrameLike:
         """Materialize lazy tables when supported."""
 
@@ -63,10 +79,12 @@ class BackendProtocol(ABC):
         left: FrameLike,
         right: FrameLike,
         *,
-        on: str | None,
-        left_on: str | None,
-        right_on: str | None,
+        on: str | Sequence[str] | None,
+        left_on: str | Sequence[str] | None,
+        right_on: str | Sequence[str] | None,
         how: MergeHow,
+        validate: str | None = None,
+        coalesce_keys: bool | None = None,
     ) -> FrameLike:
         """Merge two tables."""
 
