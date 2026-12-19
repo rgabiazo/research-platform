@@ -1985,3 +1985,52 @@ def test_forbidden_import_guard_for_prepared_distances_module_and_tests() -> Non
             imported_module == forbidden or imported_module.startswith(f"{forbidden}.")
             for forbidden in forbidden_modules
         )
+
+
+@pytest.mark.parametrize("column", ["subject_id", "participant_id", "specimen_id"])
+@pytest.mark.parametrize(
+    "repeat, pooled",
+    [
+        (((1, 1), (1, 1)), 0.0),
+        (((3, 1), (1, 3)), -0.25),
+        (((1, 0), (0, 1)), -1.0),
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_explicit_grouping_and_pooling_change_membership_and_repeat_weights(
+    column, repeat, pooled, reverse
+) -> None:
+    rows = [
+        {
+            column: sensor,
+            "pattern_id": f"{sensor}-{batch}-{index}-{condition}",
+            "run_id": f"batch-{batch}",
+            "condition_id": condition,
+            "feature_values": [value if condition == "a" else 0.0],
+        }
+        for batch, counts in enumerate(repeat)
+        for sensor, value, count in (("X", 1.0, counts[0]), ("Y", -1.0, counts[1]))
+        for index in range(count)
+        for condition in ("a", "b")
+    ]
+    if reverse:
+        rows.reverse()
+    for fields in ((column,), ()):
+        prepared = prepare_mvpa_pattern_row_groups(rows, group_by=fields, require_explicit_grouping=True)
+        assert not prepared.errors and not prepared.warnings
+        for group in prepared.groups:
+            assert {row.pattern_id for row in group.rows} == {
+                row["pattern_id"] for row in rows
+                if all(row[key] == group.group_key[key] for key in fields)
+            }
+        distances = compute_mvpa_distances_from_prepared_groups(prepared.groups)
+        observed = [row.distance for row in distances.distances]
+        if not fields:
+            assert observed == [pooled]
+        elif pooled == -1:
+            assert distances.errors and not observed
+        else:
+            assert observed == [1.0, 1.0]
+    with pytest.warns(UserWarning, match="Inferred MVPA grouping"):
+        historical = prepare_mvpa_pattern_row_groups(rows)
+    assert len(historical.groups) == (2 if column == "subject_id" else 1)
