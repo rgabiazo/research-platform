@@ -5135,6 +5135,8 @@ def iter_tabular_association_records(
 def _iter_checked_association_records(result):
     if _TEMPORAL_PRECISION_ERROR in result.errors:
         raise ValueError(_TEMPORAL_PRECISION_ERROR)
+    if not result.valid or result.errors:
+        raise ValueError("Record conversion failed.")
     return iter(result.records)
 
 

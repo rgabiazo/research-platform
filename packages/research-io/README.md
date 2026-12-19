@@ -166,6 +166,13 @@ refuses unrepresentable nanoseconds or nested high-resolution temporal
 columns. The affected source has invalid QC and zero records. Its record
 iterator raises an error.
 
+The generic, pandas and Polars record iterators, including adapter methods,
+raise `DataframeRecordsSourceError` when conversion returns an invalid result
+or errors. Temporal precision errors retain their specific code. Other
+conversion failures use `conversion_failed`. Use the corresponding
+`*_to_records` result API to inspect QC and handle conversion failures
+explicitly. A valid empty source still yields an empty iterator.
+
 ## Evidence
 
 The bounded public examples and backend rules are exercised by:

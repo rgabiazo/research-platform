@@ -14,6 +14,7 @@ from .records import (
     DataframeRecordsResult,
     _add_input_row_index,
     _error_result,
+    _iter_checked_records,
     _json_safe_key,
     _json_safe_value,
     _merge_column_names,
@@ -380,7 +381,7 @@ class PandasRecordsAdapter:
         )
 
     def iter_records(self, source: Any) -> Iterator[dict[str, Any]]:
-        return iter(self.to_records(source).records)
+        return _iter_checked_records(self.to_records(source))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -581,7 +582,7 @@ def iter_pandas_dataframe_records(
         metadata=metadata,
         adapter_id=adapter_id,
     )
-    return iter(result.records)
+    return _iter_checked_records(result)
 
 
 def _normalize_pandas_index_field(index_field: str | None) -> str:

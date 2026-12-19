@@ -562,6 +562,8 @@ def iter_dataframe_records(
 def _iter_checked_records(result: DataframeRecordsResult) -> Iterator[dict[str, Any]]:
     if _TEMPORAL_PRECISION_ERROR in result.errors:
         raise DataframeRecordsSourceError(_TEMPORAL_PRECISION_ERROR, code="temporal_precision_loss")
+    if not result.valid or result.errors:
+        raise DataframeRecordsSourceError("Record conversion failed.", code="conversion_failed")
     return iter(result.records)
 
 

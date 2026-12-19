@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import importlib
 import json
 import math
@@ -314,6 +314,41 @@ def test_unsupported_sources_and_positional_rows_report_adapter_errors() -> None
     json.dumps(positional, sort_keys=True, allow_nan=False)
 
 
+def test_iterators_refuse_failed_conversions_before_returning_rows() -> None:
+    class FailedProtocol:
+        def to_records(self):
+            yield _clean_rows()[0]
+            raise RuntimeError("synthetic-error-marker")
+
+    for source in (None, [*_clean_rows(), ("invalid",)], FailedProtocol()):
+        result = coerce_tabular_association_records(source)
+        assert not result.valid and result.errors and result.records == ()
+        for iterate in (iter_tabular_association_records, TabularAssociationRecordsAdapter().iter_records):
+            with pytest.raises(ValueError, match="^Record conversion failed\\.$"):
+                iterate(source)
+    assert "synthetic-error-marker" in coerce_tabular_association_records(FailedProtocol()).errors[0]
+
+
+def test_iterators_preserve_valid_empty_and_nonempty_records() -> None:
+    for iterate in (iter_tabular_association_records, TabularAssociationRecordsAdapter().iter_records):
+        assert tuple(iterate([])) == ()
+        assert tuple(iterate(_clean_rows())) == tuple(_clean_rows())
+
+
+@pytest.mark.parametrize(("valid", "errors"), [(False, ()), (True, ("synthetic-error",)), (True, ())])
+def test_adapter_iterator_checks_validity_and_errors_independently(valid, errors) -> None:
+    class ResultAdapter(TabularAssociationRecordsAdapter):
+        def inspect(self, source):
+            return replace(super().inspect(source), valid=valid, errors=errors, status="warning", warnings=("warning",))
+
+    adapter = ResultAdapter()
+    if valid and not errors:
+        assert tuple(adapter.iter_records(_clean_rows())) == tuple(_clean_rows())
+    else:
+        with pytest.raises(ValueError, match="^Record conversion failed\\.$"):
+            adapter.iter_records(_clean_rows())
+
+
 @pytest.mark.parametrize("factory", [list, FakeToDicts, FakeIterRowsNamed])
 @pytest.mark.parametrize(
     "bad_rows",
@@ -506,8 +541,9 @@ def test_temporal_schema_refused_before_materializing_generic_rows(dtype):
     assert not result.valid and not result.records and result.qc_rows[0]["errors"]
     assert "nanosecond" in result.errors[0]
     for iterate in (iter_tabular_association_records, TabularAssociationRecordsAdapter().iter_records):
-        with pytest.raises(ValueError, match="nanosecond"):
+        with pytest.raises(ValueError, match="nanosecond") as error:
             tuple(iterate(source))
+        assert str(error.value) == result.errors[0]
     ticks = coerce_tabular_association_records([{"ticks": 1001}, {"ticks": 1002}])
     assert ticks.valid and [row["ticks"] for row in ticks.records] == [1001, 1002]
 
