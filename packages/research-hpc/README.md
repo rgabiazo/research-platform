@@ -231,9 +231,9 @@ The profile defaults to the target, the role defaults to `login`, and the
 remote artifacts root defaults below the supplied remote workspace root.
 Noninteractive generic setup requires the target, host, user, and absolute
 remote workspace root before writing.
-The setup aliases `--cluster` and `--alliance-user` remain available. If both
-`--target` and `--cluster` or both `--user` and `--alliance-user` are supplied,
-their nonblank values must agree even with `--force`.
+Use `--target` and `--user` in new scripts. If a script supplies a nonblank
+value for an option and its legacy alias, the values must agree even with
+`--force`.
 
 Next, run the distinct offline check:
 
