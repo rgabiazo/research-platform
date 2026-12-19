@@ -2185,3 +2185,236 @@ def test_source_tsv_decimal_values_survive_participant_pooling(tmp_path: Path) -
     assert sorted(Fraction(row["pooled_mean_ratio"]) for row in values) == sorted(means)
     assert int(stats["signflip_exceedances"]) == hits
     assert float(stats["p_signflip"]) == hits / 512
+
+
+def _declared_table(pooled):
+    config = _config_without_figures()["mvpa_publication_export"]
+    tables = config["tables"]
+    table = "phase_pooled_group_inference" if pooled else "roi_group_inference"
+    other = "roi_group_inference" if pooled else "phase_pooled_group_inference"
+    tables[other] = {"enabled": False}
+    tables["rdm_group_summary"] = {"enabled": False}
+    base = dict(analysis_variant="main", family_id="primary_main", phase_id="encoding", contrast_id="pair_minus_item")
+    selected = tables[table]
+    selected["filters"] = {"analysis_variant": "main", "phase_id": "encoding"}
+    if pooled:
+        selected["groups"] = selected["groups"][:1]
+        selected["planned_groups"] = [{**base, "roi_set_id": "encoding_rois", "roi_family": "primary"}]
+    else:
+        selected["planned_groups"] = [{**base, "roi_label": roi} for roi in ("RoiA", "RoiB")]
+    selected["expected_participants"] = ["001", "sub-002", "003"]
+    return config, selected
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("problem", ["participant", "hypothesis", "filtered"])
+def test_declared_table_refuses_changed_membership_before_statistics(tmp_path, monkeypatch, pooled, problem):
+    config, settings = _declared_table(pooled)
+    _write_sources(tmp_path)
+    if problem == "filtered":
+        settings["filters"]["participant_id"] = ["001", "002"]
+    else:
+        for name in ("subject_level_table", "audit_table"):
+            path = tmp_path / config["inputs"][name]["path"]
+            rows = _read_tsv(path)
+            for row in rows:
+                if row["phase_id"] == "encoding" and row["analysis_variant"] == "main":
+                    if problem == "participant" and row["participant_id"] == "sub-003":
+                        row["participant_id"] = "sub-004"
+                        if "subject_id" in row:
+                            row["subject_id"] = "sub-004"
+                    if problem == "hypothesis":
+                        row["contrast_id"] = "another_contrast"
+            _write_tsv(path, rows)
+
+    def unexpected_computation(*args):
+        pytest.fail("Computed a statistic before checking selected group and participant membership.")
+
+    monkeypatch.setattr("research_platform.analysis.mvpa.publication_export._group_stats", unexpected_computation)
+    message = "planned_groups" if problem == "hypothesis" else "expected_participants"
+    _assert_rejected_before_output(tmp_path, config, message)
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_publication_keeps_declared_signflip_family_when_wilcoxon_unavailable(tmp_path, monkeypatch, pooled):
+    from scipy import stats
+
+    config, settings = _declared_table(pooled)
+    _write_sources(tmp_path)
+    monkeypatch.setattr(stats, "wilcoxon", MagicMock(side_effect=ValueError("unavailable")))
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"] and result["executed"], result["errors"]
+    family = "SubjectLevelPhasePooledGroupInference" if pooled else "SubjectLevelROIGroupInference"
+    outputs = result["table_families"][family]["outputs"]
+    manifest = json.loads(Path(outputs["manifest_json"]["path"]).read_text())
+    assert manifest["planned_group_count"] == len(settings["planned_groups"])
+    assert manifest["missing_unit_policy"] == "strict" and manifest["expected_participant_count"] == 3
+    assert all(label not in str(manifest) for label in settings["expected_participants"])
+    rows = _read_tsv(Path(outputs["stats_tsv"]["path"]))
+    assert len(rows) == len(settings["planned_groups"])
+    assert all(r["wilcoxon_method"] == "not_available" and r["p_wilcoxon"] == "" for r in rows)
+    assert all(float(r["q_FDR"]) == .25 and int(r["fdr_family_size"]) == len(rows) for r in rows)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("planned_groups", []), ("planned_groups", [{}]), ("planned_groups", {"phase_id": "encoding"}),
+    ("expected_participants", ["001", "sub-001"]), ("expected_participants", [True]),
+    ("expected_participants", ["sub-sub-001"]), ("expected_participants", None),
+    ("missing_unit_policy", "report"), ("expected_subjects", ["001"]),
+])
+def test_malformed_publication_rosters_fail_validation(field, value):
+    config, settings = _declared_table(False)
+    settings[field] = value
+    assert field in str(validate_mvpa_publication_export_document(config))
+
+
+def test_rosters_on_unsupported_publication_sections_fail_validation():
+    config, selected = _declared_table(True)
+    for misplaced in (config, config["inputs"], config["tables"], config["tables"]["roi_group_inference"],
+                      config["figures"], selected["groups"][0], config["tables"]["rdm_group_summary"]):
+        misplaced["expected_participants"] = ["001"]
+        assert "Unsupported expected_participants." in str(validate_mvpa_publication_export_document(config))
+        del misplaced["expected_participants"]
+
+
+def _write_roster_sources(tmp_path, config, *, mixed=False, substitute=False):
+    _write_sources(tmp_path)
+    for name in ("subject_level_table", "audit_table"):
+        path = tmp_path / config["inputs"][name]["path"]
+        rows = _read_tsv(path)
+        for row in rows:
+            label = row["participant_id"].removeprefix("sub-")
+            if substitute and label == "003":
+                label = "004"
+            row["participant_id"] = label
+            if name == "audit_table":
+                row["subject_id"] = label
+                if mixed:
+                    row["participant_id"] = f"sub-{label}"
+            else:
+                row["expected_condition"] = "selected"
+        _write_tsv(path, rows)
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("field", ["expected_participants", "planned_groups"])
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_publication_refuses_rosters_inside_table_entities(tmp_path, monkeypatch, pooled, field, mismatch):
+    config, table = _declared_table(pooled)
+    declaration = table.pop(field)
+    if mismatch and field == "planned_groups":
+        declaration[0]["contrast_id"] = "another_contrast"
+    table["entities"] = {field: declaration}
+    _write_roster_sources(tmp_path, config, substitute=mismatch and field == "expected_participants")
+    stats = MagicMock(side_effect=AssertionError("Unexpected inference"))
+    monkeypatch.setattr("research_platform.analysis.mvpa.publication_export._group_stats", stats)
+    message = f"Unsupported {field}."
+    _assert_rejected_before_output(tmp_path, config, message)
+    stats.assert_not_called()
+    assert message in str(validate_mvpa_publication_export_document(config))
+
+
+@pytest.mark.parametrize("path,key", [
+    (("tables", "roi_group_inference", "input"), "expected_participants"),
+    (("tables", "roi_group_inference", "input", "entities"), "Planned_Group"),
+    (("tables", "roi_group_inference", "input_table"), "missing_unit_policy"),
+    (("tables", "roi_group_inference", "input_table", "entities"), "Expected_Participants"),
+    (("tables", "roi_group_inference", "outputs"), "planned_groups"),
+    (("tables", "roi_group_inference", "outputs", "entities"), "expected_participants"),
+    (("inputs", "subject_level_table", "entities"), "expected_subjects"),
+    (("inputs", "entities"), "expected_participants"),
+    (("outputs", "entities"), "planned_groups"),
+    (("tables", "entities"), "planned_groups"),
+    (("figures", "entities"), "expected_participants"),
+])
+def test_publication_rejects_nested_roster_controls_in_validation(path, key):
+    config, table = _declared_table(False)
+    target = config
+    for section in path:
+        target = target.setdefault(section, {})
+    target[key] = table["expected_participants"]
+    errors = validate_mvpa_publication_export_document(config)
+    assert sum(error.startswith(f"Unsupported {key}.") for error in errors) == 1
+
+
+@pytest.mark.parametrize("scope,section", [("group", "input"), ("source", "outputs"), ("figure", "input_table")])
+def test_publication_rejects_nested_rosters_in_selected_groups_and_figures(scope, section):
+    config = _config()["mvpa_publication_export"]
+    target = {
+        "group": config["tables"]["phase_pooled_group_inference"]["groups"][0],
+        "source": config["tables"]["rdm_group_summary"]["sources"][0],
+        "figure": config["figures"]["items"][0],
+    }[scope]
+    target[section] = {"entities": {"expected_participants": ["001"]}}
+    assert "Unsupported expected_participants." in str(validate_mvpa_publication_export_document(config))
+
+
+@pytest.mark.parametrize("scope,key", [
+    ("counts", "expected_participants"),
+    ("regular_size", "PlAnNeD_groups"),
+    ("defaults_size", "PlAnNeD_groups"),
+    ("plot_size", "expected_participants"),
+])
+def test_publication_rejects_nested_rosters_in_figure_settings(scope, key):
+    config = _toy_publication_style_config()["mvpa_publication_export"]
+    regular = _config()["mvpa_publication_export"]["figures"]["items"][0]
+    config["figures"]["items"] = [regular]
+    manuscript = config["figures"]["manuscript_primary_main"]
+    target = {
+        "counts": manuscript["expected_counts"],
+        "regular_size": regular["figure_size"],
+        "defaults_size": manuscript["figure_defaults"].setdefault("figure_size", {}),
+        "plot_size": manuscript["figures"]["roi_forest"]["figure_size"],
+    }[scope]
+    target[key] = ["001"]
+    errors = validate_mvpa_publication_export_document(config)
+    assert sum(error.startswith(f"Unsupported {key}.") for error in errors) == 1
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("section", [None, "statistics", "compact_table"])
+@pytest.mark.parametrize("key", ["expected_participant", "planned_group", "Planned_Groups"])
+def test_misspelled_rosters_refused_before_statistics(tmp_path, monkeypatch, pooled, section, key):
+    config, table = _declared_table(pooled)
+    participants = table.pop("expected_participants")
+    groups = table.pop("planned_groups")
+    target = table if section is None else table.setdefault(section, {})
+    target[key] = participants if key == "expected_participant" else groups
+    _write_roster_sources(tmp_path, config, substitute=True)
+    monkeypatch.setattr("research_platform.analysis.mvpa.publication_export._group_stats",
+                        MagicMock(side_effect=AssertionError("Unexpected inference")))
+    _assert_rejected_before_output(tmp_path, config, f"Unsupported {key}.")
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("substitute", [False, True])
+def test_publication_checks_zero_padded_roster(tmp_path, monkeypatch, pooled, mixed, substitute):
+    config, table = _declared_table(pooled)
+    table["expected_participants"] = ["001", "002", "003"]
+    table["filters"]["expected_condition"] = "selected"
+    _write_roster_sources(tmp_path, config, mixed=mixed, substitute=substitute)
+    if substitute:
+        monkeypatch.setattr("research_platform.analysis.mvpa.publication_export._group_stats",
+                            MagicMock(side_effect=AssertionError("Unexpected inference")))
+        _assert_rejected_before_output(tmp_path, config, "differ from expected_participants")
+        return
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"] and result["executed"], result["errors"]
+    family = "SubjectLevelPhasePooledGroupInference" if pooled else "SubjectLevelROIGroupInference"
+    manifest = result["table_families"][family]["outputs"]["manifest_json"]
+    assert json.loads(Path(manifest["path"]).read_text())["expected_participant_count"] == 3
+
+
+@pytest.mark.parametrize("key", ["manuscript_primary_main", "manuscript_primary_figures"])
+def test_expected_counts_is_supported_on_manuscript_settings(key):
+    config = _toy_publication_style_config()["mvpa_publication_export"]
+    figures = config["figures"]
+    figures[key] = figures.pop("manuscript_primary_main")
+    assert not validate_mvpa_publication_export_document(config)
+    figures[key]["figure_defaults"] = {"expected_counts": {}}
+    assert "Unsupported expected_counts." in str(validate_mvpa_publication_export_document(config))

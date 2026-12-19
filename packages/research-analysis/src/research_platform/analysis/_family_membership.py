@@ -1,12 +1,38 @@
-"""Compare supplied associations to declared method-by-variable families."""
+"""Compare supplied hypotheses with their declared identities."""
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .tabular_associations import TabularAssociationWorkflowSpec
+
+
+def planned_group_keys(
+    records: Iterable[Mapping[str, Any]], columns: Sequence[str],
+    identifier: Callable[[str, Any], str | None],
+) -> set[tuple[str, ...]]:
+    """Read exact group declarations using the consuming table's identity rules."""
+    if isinstance(records, (str, bytes, Mapping)) or not isinstance(records, Iterable):
+        raise ValueError("planned_groups requires a nonempty collection of group mappings.")
+    keys = set()
+    for record in records:
+        if not isinstance(record, Mapping) or record.keys() != set(columns):
+            raise ValueError("Each planned_groups entry must specify exactly the grouping columns.")
+        parts = []
+        for column in columns:
+            value = identifier(column, record[column])
+            if value is None:
+                raise ValueError("planned_groups contains an invalid group identifier.")
+            parts.append(value)
+        key = tuple(parts)
+        if key in keys:
+            raise ValueError("planned_groups contains duplicate group identities.")
+        keys.add(key)
+    if not keys:
+        raise ValueError("planned_groups must contain at least one group.")
+    return keys
 
 
 @dataclass(frozen=True)

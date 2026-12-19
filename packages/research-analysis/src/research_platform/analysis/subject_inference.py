@@ -15,6 +15,7 @@ import random
 from statistics import NormalDist
 from typing import Any
 
+from ._family_membership import planned_group_keys
 from ._numeric import INFERENCE_INPUT_POLICY, benjamini_hochberg, inference_ratio, integer_weights, ratio_text
 from ._signflip import sign_flip_weights
 from ._student import student_critical
@@ -310,6 +311,8 @@ def summarize_subject_level_inference(
     null_value: float | Decimal | Fraction | str = 0.0,
     null_value_column: str | None = None,
     expected_subjects: Iterable[Any] | None = None,
+    missing_unit_policy: str = "report",
+    planned_groups: Iterable[Mapping[str, Any]] | None = None,
     duplicate_subject_policy: str = "fail",
     min_n: int = 2,
     confidence_level: float = DEFAULT_CONFIDENCE_LEVEL,
@@ -367,7 +370,29 @@ def summarize_subject_level_inference(
     if resolved_null_value_column is not None:
         required_fields.add(resolved_null_value_column)
     identity_kinds: dict[str, str] = {}
-    resolved_expected_subjects = _expected_subject_labels(expected_subjects, resolved_subject_column, identity_kinds)
+    if type(missing_unit_policy) is not str or missing_unit_policy not in ("report", "strict"):
+        raise ValueError("missing_unit_policy must be 'report' or 'strict'.")
+    strict = missing_unit_policy == "strict"
+    if strict and (
+        not isinstance(expected_subjects, Iterable) or isinstance(expected_subjects, (Mapping, bytes, bytearray, str))
+    ):
+        raise ValueError("Strict missing_unit_policy requires a nonempty expected_subjects roster.")
+    resolved_expected_subjects = _expected_subject_labels(
+        expected_subjects, resolved_subject_column, identity_kinds, strict=strict,
+    )
+    if strict and not resolved_expected_subjects:
+        raise ValueError("Strict missing_unit_policy requires a nonempty expected_subjects roster.")
+
+    plan = None
+    if planned_groups is not None:
+        if resolved_fdr_family_columns is None or not set(resolved_fdr_family_columns) <= set(resolved_group_columns):
+            raise ValueError("planned_groups requires fdr_family_columns drawn from group_columns.")
+
+        def token(column: str, value: Any) -> str | None:
+            label = _identifier(value, column, identity_kinds)
+            return None if label is None else _stable_token(label)
+
+        plan = planned_group_keys(planned_groups, resolved_group_columns, token)
 
     if not isinstance(duplicate_subject_policy, str) or duplicate_subject_policy not in _DUPLICATE_SUBJECT_POLICIES:
         raise ValueError("duplicate_subject_policy must be 'fail' or 'mean'.")
@@ -433,7 +458,7 @@ def summarize_subject_level_inference(
     loso_rows: list[SubjectInferenceLosoRow] = []
     missingness_rows: list[SubjectInferenceMissingnessRow] = []
 
-    for _, bucket in sorted(buckets.items(), key=lambda item: item[0]):
+    for key, bucket in sorted(buckets.items()):
         group_qc_rows, group_summary_rows, group_loso_rows, group_missingness_rows = _summarize_group(
             bucket,
             subject_column=resolved_subject_column,
@@ -443,6 +468,7 @@ def summarize_subject_level_inference(
             measure_column=resolved_measure_column,
             default_measure=resolved_measure,
             expected_subjects=resolved_expected_subjects,
+            strict=strict, unplanned=plan is not None and key not in plan,
             duplicate_subject_policy=duplicate_subject_policy,
             min_n=min_n,
             confidence_level=confidence_level,
@@ -462,14 +488,19 @@ def summarize_subject_level_inference(
         qc_rows.append(
             _qc_row(
                 level="input",
-                status="warning",
+                status="failed" if strict else "warning",
                 code="empty_input",
                 message="Subject-level inference input contains no rows.",
             )
         )
 
+    missing_groups = [] if plan is None else [
+        dict(zip(resolved_group_columns, map(json.loads, key), strict=True))
+        for key in sorted(plan - buckets.keys())
+    ]
     summary_rows, multiplicity_rows = _apply_bh_fdr(
         summary_rows, family_columns=resolved_fdr_family_columns, unassigned=unassigned, qc_rows=qc_rows,
+        missing_groups=missing_groups,
     )
     warnings, errors = _messages_from_qc(qc_rows)
     result_provenance_rows = _provenance_rows(
@@ -505,7 +536,13 @@ def summarize_subject_level_inference(
         SubjectInferenceProvenanceRow("measure_column", resolved_measure_column),
         SubjectInferenceProvenanceRow("measure", resolved_measure if resolved_measure_column is None else None),
     ])
-    keys = {row.key for row in result_provenance_rows}
+    if strict or plan is not None:
+        result_provenance_rows.append(SubjectInferenceProvenanceRow("missing_unit_policy", missing_unit_policy))
+    if plan is not None:
+        result_provenance_rows.append(SubjectInferenceProvenanceRow("planned_group_count", len(plan)))
+    keys = {row.key for row in result_provenance_rows} | {
+        "missing_unit_policy", "planned_group_count", "planned_groups", "expected_subjects",
+    }
     for extra in _coerced_provenance_rows(provenance_rows):
         if extra.key in keys:
             raise ValueError(f"Duplicate provenance key {extra.key!r}.")
@@ -684,6 +721,8 @@ def _summarize_group(
     measure_column: str | None,
     default_measure: str | None,
     expected_subjects: tuple[str, ...] | None,
+    strict: bool,
+    unplanned: bool,
     duplicate_subject_policy: str,
     min_n: int,
     confidence_level: float,
@@ -736,6 +775,16 @@ def _summarize_group(
     rows_by_subject: dict[str, list[Fraction]] = defaultdict(list)
     for row in bucket.rows:
         rows_by_subject[row.subject_id].append(row.value)
+    if unplanned:
+        qc_rows.append(_qc_row(
+            level="group", status="failed", code="unplanned_group", **identity,
+            message="The observed group is outside planned_groups.",
+        ))
+    if strict and rows_by_subject.keys() != set(expected_subjects or ()):
+        qc_rows.append(_qc_row(
+            level="group", status="failed", code="participant_roster_mismatch", **identity,
+            message="The group's usable participants differ from expected_subjects.",
+        ))
     n = len(rows_by_subject)
     if n < min_n:
         qc_rows.append(_qc_row(
@@ -1092,6 +1141,7 @@ def _apply_bh_fdr(
     *,
     family_columns: Sequence[str] | None,
     unassigned: bool,
+    missing_groups: Sequence[Mapping[str, Any]],
     qc_rows: list[SubjectInferenceQcRow],
 ) -> tuple[list[SubjectInferenceResultRow], list[SubjectInferenceMultiplicityRow]]:
     if family_columns is None:
@@ -1112,6 +1162,16 @@ def _apply_bh_fdr(
         families.setdefault(family_token, []).append((index, row))
         family_keys[family_token] = family_key
 
+    incomplete = set()
+    for group in missing_groups:
+        family_key = {column: group[column] for column in family_columns}
+        incomplete.add(_group_token(family_key, family_columns))
+        qc_rows.append(_qc_row(
+            level="family", status="failed", code="missing_planned_group", group_key=group,
+            message="A planned group is absent. Adjustments withheld for its family.",
+            context={"family_key": family_key},
+        ))
+
     if unassigned:
         qc_rows.append(_qc_row(
             level="family", status="failed", code="unassigned_family",
@@ -1122,6 +1182,8 @@ def _apply_bh_fdr(
     adjusted_rows = list(summary_rows)
     multiplicity_rows: list[SubjectInferenceMultiplicityRow] = []
     for family_token, entries in families.items():
+        if family_token in incomplete:
+            continue
         if any(row.p_value is None or row.status == "failed" for _, row in entries):
             qc_rows.append(_qc_row(
                 level="family", status="failed", code="incomplete_family",
@@ -1342,7 +1404,7 @@ def _resolved_columns(columns: Sequence[str], *, field_name: str) -> tuple[str, 
 
 
 def _expected_subject_labels(
-    expected_subjects: Iterable[Any] | None, column: str, identity_kinds: dict[str, str],
+    expected_subjects: Iterable[Any] | None, column: str, identity_kinds: dict[str, str], *, strict: bool,
 ) -> tuple[str, ...] | None:
     if expected_subjects is None:
         return None
@@ -1354,6 +1416,8 @@ def _expected_subject_labels(
         if label is None:
             raise ValueError("expected_subjects requires nonempty text or finite numeric labels.")
         if label in labels:
+            if strict:
+                raise ValueError("expected_subjects contains duplicate labels.")
             raise ValueError(f"expected_subjects contains duplicate label {label!r}.")
         labels[label] = None
     return tuple(labels)
