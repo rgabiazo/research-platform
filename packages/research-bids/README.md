@@ -112,10 +112,17 @@ needs a reviewed semantic extension, not only a new configuration file.
 `research-bids` declares no dependency on another Research Platform package
 and does not import `research-neuro`. `research-neuro` depends on BIDS-owned
 entities, portable paths, and naming contracts, not the other way round.
-The default `polars` event backend is part of the minimal environment and does
-not require the pandas extra. The optional `pandas` extra exists only for
-the pandas event writer and its established encoding/recognition output.
-The writer preserves the decimal precision supplied in `duration` and
+Event writer selection accepts exactly `polars` (the default) or `pandas`.
+The build manifest records this selection in `options.backend`. The
+`polars` selection uses Python's standard-library CSV writer. The
+`pandas` selection uses the optional pandas dependency for its established
+encoding/recognition output. Both names are accepted during planning without
+importing pandas. Builds using `pandas` require a working pandas installation
+before staging any files.
+The default TSV writer completes formatting and UTF-8 encoding before creating
+output directories or overwriting the destination. This protects that TSV from
+formatting errors. Filesystem write failures can still leave partial output.
+The pandas writer preserves the decimal precision supplied in `duration` and
 `response_time`, using `n/a` for missing or invalid values. High-precision input
 may produce different TSV bytes from the legacy pandas numeric conversion,
 which could round those values.

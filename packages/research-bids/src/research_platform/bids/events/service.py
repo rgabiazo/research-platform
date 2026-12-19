@@ -10,7 +10,7 @@ from .manifest import write_build_manifest
 from .paths import build_staged_output_path
 from .semantics import EventsSemanticResult, events_semantic_api
 from .stimuli import stage_stimuli
-from .writers import write_events_tsv, write_sidecar_json
+from .writers import validate_events_backend, write_events_tsv, write_sidecar_json
 
 
 def _file_sha256(path: str | Path) -> str:
@@ -114,7 +114,7 @@ def plan_events(
     dataset_root: str | Path | None = None,
     session: str | None = None,
 ) -> dict[str, Any]:
-    del backend
+    validate_events_backend(backend)
     semantic_result = events_semantic_api.plan(
         spec_path=spec_path,
         source_path=source_path,
@@ -146,6 +146,7 @@ def build_events(
     write_sidecars: bool = False,
     copy_stimuli: bool = False,
 ) -> Path:
+    validate_events_backend(backend, require_available=True)
     semantic_result = events_semantic_api.build(
         spec_path=spec_path,
         source_path=source_path,
