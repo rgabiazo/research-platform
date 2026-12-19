@@ -26,6 +26,7 @@ from ._inference import (
     check_reported_student,
     error_lengths,
     format_mean_interval,
+    provider_real,
     reject_inference_settings,
     student_summary,
     summary_float,
@@ -669,7 +670,7 @@ def plan_or_execute_mvpa_publication_export(
             output_relroot=output_relroot,
             prefix=prefix,
         )
-        warnings.extend(rdm_result["warnings"])
+        warnings.extend([*roi_result["warnings"], *phase_result["warnings"], *rdm_result["warnings"]])
         errors.extend([*roi_result["errors"], *phase_result["errors"], *rdm_result["errors"]])
 
     if not errors:
@@ -797,7 +798,7 @@ def _roi_group_inference(
             for row in participants
         )
         try:
-            stat = _group_stats([row["crossnobis"] for row in participants], stats_config)
+            stat = _group_stats([row["crossnobis"] for row in participants], stats_config, warnings=result["warnings"])
         except (ValueError, ArithmeticError, RuntimeError) as exc:
             result["errors"].append(f"Cannot compute participant statistics for {key}. {exc}")
             return result
@@ -942,7 +943,7 @@ def _phase_pooled_group_inference(
     for key, group_rows in sorted(pooled.items()):
         analysis_variant, family_id, phase_id, contrast_id, roi_set_id, roi_family = key
         try:
-            stat = _group_stats([row["crossnobis"] for row in group_rows], stats_config)
+            stat = _group_stats([row["crossnobis"] for row in group_rows], stats_config, warnings=result["warnings"])
         except (ValueError, ArithmeticError, RuntimeError) as exc:
             result["errors"].append(f"Cannot compute participant statistics for {key}. {exc}")
             return result
@@ -1142,26 +1143,54 @@ def _rdm_group_summary(
     return result
 
 
-def _wilcoxon(values: Sequence[Fraction]) -> tuple[float | str, str]:
-    if any(values):
-        try:
-            from scipy import stats
+def _wilcoxon(values: Sequence[Fraction]) -> tuple[float | str, str, str | None]:
+    if not any(values):
+        return "", "not_available", None
+    dependency_error = "Wilcoxon signed-rank test requires a loadable SciPy and its dependencies. Check the analysis environment."
+    unsupported_error = "Wilcoxon signed-rank test is unsupported by the installed SciPy. Check the SciPy version."
+    calculation_error = "Wilcoxon signed-rank calculation failed or returned an invalid result. Check the analysis environment and inputs."
+    try:
+        from scipy import stats
+    except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError):
+        return "", "dependency_unavailable", dependency_error
 
-            # Preserve exact order, ties and zeros before SciPy computes signed ranks.
-            magnitudes = sorted({abs(x) for x in values if x})
-            codes = {value: rank for rank, value in enumerate(magnitudes, 1)}
-            codes[Fraction(0)] = 0
-            signed = [codes[x] if x >= 0 else -codes[-x] for x in values]
-            result = stats.wilcoxon(signed, alternative="two-sided", zero_method="wilcox", method="auto")
-            p = float(result.pvalue)
-            if 0 < p <= 1:
-                return p, "scipy_auto_wilcox_two_sided"
-        except (ImportError, ValueError, ArithmeticError, RuntimeError, TypeError):
-            pass
-    return "", "not_available"
+    # Preserve exact order, ties and zeros before SciPy computes signed ranks.
+    magnitudes = sorted({abs(x) for x in values if x})
+    codes = {value: rank for rank, value in enumerate(magnitudes, 1)}
+    codes[Fraction(0)] = 0
+    signed = [codes[x] if x >= 0 else -codes[-x] for x in values]
+    try:
+        calculate = getattr(stats, "wilcoxon", None)
+    except NotImplementedError:
+        return "", "unsupported_capability", unsupported_error
+    except (ImportError, OSError):
+        return "", "dependency_unavailable", dependency_error
+    except (ValueError, ArithmeticError, RuntimeError, TypeError, AttributeError):
+        return "", "not_available", calculation_error
+    if not callable(calculate):
+        return "", "unsupported_capability", unsupported_error
+    try:
+        result = calculate(signed, alternative="two-sided", zero_method="wilcox", method="auto")
+    except NotImplementedError:
+        return "", "unsupported_capability", unsupported_error
+    except ImportError:
+        return "", "dependency_unavailable", dependency_error
+    except (ValueError, ArithmeticError, RuntimeError, TypeError, AttributeError, OSError):
+        return "", "not_available", calculation_error
+    try:
+        p = provider_real(result.pvalue)
+        if 0 < p <= 1:
+            return p, "scipy_auto_wilcox_two_sided", None
+    except ImportError:
+        return "", "dependency_unavailable", dependency_error
+    except (ValueError, ArithmeticError, RuntimeError, TypeError, AttributeError, OSError):
+        pass
+    return "", "not_available", calculation_error
 
 
-def _group_stats(values: Sequence[float | Fraction], stats_config: Mapping[str, Any]) -> dict[str, Any]:
+def _group_stats(
+    values: Sequence[float | Fraction], stats_config: Mapping[str, Any], *, warnings: list[str] | None = None,
+) -> dict[str, Any]:
     ordered = sorted(map(inference_ratio, values))
     n = len(ordered)
     summary = student_summary(ordered, 0.95, test_zero=True)
@@ -1171,7 +1200,9 @@ def _group_stats(values: Sequence[float | Fraction], stats_config: Mapping[str, 
     except OverflowError:
         variance = None
     in_range = variance is not None and (sd == 0 or variance > 0)
-    p_wilcoxon, wilcoxon_method = _wilcoxon(ordered)
+    p_wilcoxon, wilcoxon_method, warning = _wilcoxon(ordered)
+    if warning is not None and warnings is not None:
+        warnings.append(warning)
     q1, median, q3 = (_percentile(ordered, Fraction(i, 4)) for i in (1, 2, 3))
     seed = stats_config.get("signflip_seed", 12345)
     test = sign_flip(ordered, seed=seed)
