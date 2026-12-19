@@ -743,7 +743,15 @@ and unexpected participants. The default `missing_unit_policy="report"`
 describes coverage. To require exactly the same participants in every observed
 group, set `missing_unit_policy="strict"` and pass a nonempty roster after
 prespecified exclusions. A mismatch withholds the group's raw test and
-leave-one-out results. Duplicate participants fail a group by default.
+leave-one-out results. For new studies that require both the intended
+participants and hypotheses, use `missing_unit_policy="strict"` with
+`expected_subjects` and `planned_groups`. In report mode, losing a
+participant with a contrary result can make the evidence look stronger.
+Substituting another participant with the same value can leave the count
+and estimate unchanged. Without a hypothesis plan, losing an entire
+group can reduce the number of tests included in the adjustment.
+
+Duplicate participants fail a group by default.
 Choose `duplicate_subject_policy="mean"` only for comparable repeats with
 appropriate coverage. It averages all supplied repeats within participant,
 reports repeat counts in QC and gives each participant equal weight.
@@ -875,6 +883,13 @@ of exact group mappings. Include `analysis_variant`, `family_id`,
 ROI inference, or both `roi_set_id` and `roi_family` for pooled inference.
 Publication checks the selected cells after filtering and pooled cells
 after within-participant averaging. A mismatch prevents the entire export.
+For new studies, declare both the participant roster and the planned hypotheses.
+Publication settings reserve the `expected_` and `planned_` prefixes regardless
+of case. Use the exact setting names above on enabled inference tables.
+Manuscript figure settings also support `expected_counts`. Custom filter
+column names may use either prefix. The exact names `expected_subjects`,
+`expected_participants`, `planned_groups` and `missing_unit_policy`
+are reserved in table filters.
 Keep approved rosters and exclusions with the study design. The manifest
 records counts for the supplied declarations.
 

@@ -2275,5 +2275,71 @@ def test_rosters_on_unsupported_publication_sections_fail_validation():
     for misplaced in (config, config["inputs"], config["tables"], config["tables"]["roi_group_inference"],
                       config["figures"], selected["groups"][0], config["tables"]["rdm_group_summary"]):
         misplaced["expected_participants"] = ["001"]
-        assert "expected_participants" in str(validate_mvpa_publication_export_document(config))
+        assert "Unsupported expected_participants." in str(validate_mvpa_publication_export_document(config))
         del misplaced["expected_participants"]
+
+
+def _write_roster_sources(tmp_path, config, *, mixed=False, substitute=False):
+    _write_sources(tmp_path)
+    for name in ("subject_level_table", "audit_table"):
+        path = tmp_path / config["inputs"][name]["path"]
+        rows = _read_tsv(path)
+        for row in rows:
+            label = row["participant_id"].removeprefix("sub-")
+            if substitute and label == "003":
+                label = "004"
+            row["participant_id"] = label
+            if name == "audit_table":
+                row["subject_id"] = label
+                if mixed:
+                    row["participant_id"] = f"sub-{label}"
+            else:
+                row["expected_condition"] = "selected"
+        _write_tsv(path, rows)
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("section", [None, "statistics", "compact_table"])
+@pytest.mark.parametrize("key", ["expected_participant", "planned_group", "Planned_Groups"])
+def test_misspelled_rosters_refused_before_statistics(tmp_path, monkeypatch, pooled, section, key):
+    config, table = _declared_table(pooled)
+    participants = table.pop("expected_participants")
+    groups = table.pop("planned_groups")
+    target = table if section is None else table.setdefault(section, {})
+    target[key] = participants if key == "expected_participant" else groups
+    _write_roster_sources(tmp_path, config, substitute=True)
+    monkeypatch.setattr("research_platform.analysis.mvpa.publication_export._group_stats",
+                        MagicMock(side_effect=AssertionError("Unexpected inference")))
+    _assert_rejected_before_output(tmp_path, config, f"Unsupported {key}.")
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("substitute", [False, True])
+def test_publication_checks_zero_padded_roster(tmp_path, monkeypatch, pooled, mixed, substitute):
+    config, table = _declared_table(pooled)
+    table["expected_participants"] = ["001", "002", "003"]
+    table["filters"]["expected_condition"] = "selected"
+    _write_roster_sources(tmp_path, config, mixed=mixed, substitute=substitute)
+    if substitute:
+        monkeypatch.setattr("research_platform.analysis.mvpa.publication_export._group_stats",
+                            MagicMock(side_effect=AssertionError("Unexpected inference")))
+        _assert_rejected_before_output(tmp_path, config, "differ from expected_participants")
+        return
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"] and result["executed"], result["errors"]
+    family = "SubjectLevelPhasePooledGroupInference" if pooled else "SubjectLevelROIGroupInference"
+    manifest = result["table_families"][family]["outputs"]["manifest_json"]
+    assert json.loads(Path(manifest["path"]).read_text())["expected_participant_count"] == 3
+
+
+@pytest.mark.parametrize("key", ["manuscript_primary_main", "manuscript_primary_figures"])
+def test_expected_counts_is_supported_on_manuscript_settings(key):
+    config = _toy_publication_style_config()["mvpa_publication_export"]
+    figures = config["figures"]
+    figures[key] = figures.pop("manuscript_primary_main")
+    assert not validate_mvpa_publication_export_document(config)
+    figures[key]["figure_defaults"] = {"expected_counts": {}}
+    assert "Unsupported expected_counts." in str(validate_mvpa_publication_export_document(config))

@@ -335,12 +335,22 @@ def _table_rosters(
     return groups, participants
 
 
-def _reject_roster_controls(config: Any, errors: list[str], *, inference_table: bool = False) -> None:
-    unsupported = {"expected_subjects", "missing_unit_policy"}
-    if not inference_table:
-        unsupported.update(("expected_participants", "planned_groups"))
-    for key in sorted(unsupported.intersection(_mapping(config))):
-        errors.append(f"Unsupported {key}. Set planned_groups or expected_participants on an enabled inference table.")
+def _reject_roster_controls(
+    config: Any, errors: list[str], *, inference_table: bool = False,
+    filter_columns: bool = False, manuscript: bool = False,
+) -> None:
+    for key in _mapping(config):
+        if not isinstance(key, str):
+            continue
+        if inference_table and key in ("planned_groups", "expected_participants"):
+            continue
+        if manuscript and key == "expected_counts":
+            continue
+        if key in ("expected_subjects", "expected_participants", "planned_groups", "missing_unit_policy") or (
+            not filter_columns and key.casefold().startswith(("expected_", "planned_"))
+        ):
+            name = key if key.isascii() and key.isidentifier() else ascii(key)
+            errors.append(f"Unsupported {name}. Set planned_groups or expected_participants on an enabled inference table.")
 
 
 def _check_table_rosters(
@@ -396,8 +406,8 @@ def _validate_fdr(config: Mapping[str, Any], table: str, errors: list[str]) -> N
         errors.append(f"{table}.fdr_by requires a nonempty list of distinct identifiers from {', '.join(allowed)}.")
 
 
-def _validate_plot_settings(figure: Mapping[str, Any], errors: list[str]) -> None:
-    _reject_roster_controls(figure, errors)
+def _validate_plot_settings(figure: Mapping[str, Any], errors: list[str], *, manuscript: bool = False) -> None:
+    _reject_roster_controls(figure, errors, manuscript=manuscript)
     reject_inference_settings(figure, "publication figure", errors)
     for key in ("output_basename", "output_desc"):
         if key in figure and not safe_stem(figure[key]):
@@ -483,7 +493,8 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
             errors.append(f"{table} must be a mapping.")
             continue
         _reject_roster_controls(config, errors, inference_table=table in _GROUP_COLUMNS and config.get("enabled", True))
-        for section in ("statistics", "compact_table", "filters"):
+        _reject_roster_controls(config.get("filters"), errors, filter_columns=True)
+        for section in ("statistics", "compact_table"):
             _reject_roster_controls(config.get(section), errors)
         phase_fields = ("within_participant_aggregation",) if table == "phase_pooled_group_inference" else ()
         validate_selection(config, table, errors, filters_allowed=table != "rdm_group_summary",
@@ -535,12 +546,13 @@ def validate_mvpa_publication_export_document(document: Mapping[str, Any] | Any)
         validate_selection(manuscript, key, errors)
         _validate_manuscript_orders(manuscript, errors)
         plots = _mapping(manuscript.get("figures"))
-        settings = [manuscript, _mapping(manuscript.get("figure_defaults")), *map(_mapping, plots.values())]
+        settings = [_mapping(manuscript.get("figure_defaults")), *map(_mapping, plots.values())]
         _reject_roster_controls(plots, errors)
-        for item in (plots, *settings[1:]):
+        for item in (plots, *settings):
             validate_declarations(item, f"{key} figures", errors)
-        if "display_labels" in plots or any("display_labels" in item for item in settings):
+        if any("display_labels" in item for item in (manuscript, plots, *settings)):
             errors.append(f"Remove display_labels from {key}. Set labels.roi_display_labels or labels.phase_display_labels at publication level.")
+        _validate_plot_settings(manuscript, errors, manuscript=True)
         for item in settings:
             _validate_plot_settings(item, errors)
         formats = _text_sequence(manuscript.get("output_formats")) or OUTPUT_FORMATS
