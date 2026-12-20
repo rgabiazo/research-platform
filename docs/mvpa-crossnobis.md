@@ -1216,7 +1216,9 @@ of the participant count and `n - 1` degrees of freedom. This is exact for
 independent, identically distributed normal observations. Check the
 distribution, especially with small groups. A nonconstant sample requires
 SciPy even for planning. If the interval cannot be computed, inspect the
-environment, level and scale before retrying. Constant samples have no
+environment, level and scale before retrying. Errors distinguish failed
+SciPy or required imports, unavailable Student t functions and failed calculations or
+invalid numerical results. Constant samples have no
 estimated interval, t test or standardized effect. Their means appear
 without error bars. Check `ci_method` for `student_t_two_sided` or
 `not_available`. A blank variance
@@ -1276,6 +1278,18 @@ statistics:
   SciPy chooses the calculation with `method="auto"` and drops zeros
   with `zero_method="wilcox"`. Ties, zeros and SciPy version can affect
   the calculation. An unavailable test leaves `p_wilcoxon` blank.
+  In `wilcoxon_method`, `scipy_auto_wilcox_two_sided` records a
+  successful test, `dependency_unavailable` means SciPy or a required
+  import could not load,
+  and `unsupported_capability` means the installed SciPy lacks the
+  required function or cannot implement the requested test. The existing
+  `not_available` label covers all-zero samples and failed calculations.
+  Planning and execution report a warning for each distinct failure.
+  All-zero samples require no Wilcoxon calculation and produce no warning.
+  Readers that accept a fixed set of method labels should recognize
+  `dependency_unavailable` and `unsupported_capability`.
+  Supplementary test failures leave the sign-flip
+  probabilities and their correction family intact.
 - `p_signflip` tests a zero center assuming the joint null distribution
   is invariant under independent sign reversals. It compares absolute sums
   including ties using the exact participant means. Through 28 participants

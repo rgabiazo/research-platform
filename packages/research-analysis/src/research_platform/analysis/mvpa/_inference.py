@@ -4,12 +4,14 @@ from collections.abc import Mapping, Sequence
 from decimal import Context, Decimal, localcontext
 from fractions import Fraction
 import math
+from numbers import Real
 import statistics
 import sys
 from typing import Any
 
 
 STUDENT_METHOD = "student_t_two_sided"
+_STUDENT_DEPENDENCY_ERROR = "Student t inference requires SciPy. Check that SciPy and its dependencies load in the analysis environment."
 
 
 def reject_inference_settings(config: Mapping[str, Any], label: str, errors: list[str]) -> None:
@@ -53,9 +55,57 @@ def checked_mean(values: Sequence[float | Fraction]) -> Fraction:
 def _student_t() -> Any:
     try:
         from scipy import stats
-    except ImportError as exc:
-        raise ValueError("Student t inference requires SciPy. Check the analysis environment.") from exc
-    return stats.t
+    except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError):
+        raise ValueError(_STUDENT_DEPENDENCY_ERROR) from None
+    try:
+        return getattr(stats, "t", None)
+    except (ImportError, OSError):
+        raise ValueError(_STUDENT_DEPENDENCY_ERROR) from None
+    except NotImplementedError:
+        raise ValueError("Student t inference requires SciPy t support. Check the SciPy version.") from None
+    except (ValueError, ArithmeticError, RuntimeError, TypeError):
+        raise ValueError("Student t could not load the required function. Check the analysis environment.") from None
+
+
+def provider_real(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError("Expected a real numerical scalar.")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Expected a finite numerical scalar.")
+    return number
+
+
+def _student_value(distribution: Any, method: str, *args: Any) -> float:
+    unsupported_error = f"Student t inference requires SciPy t.{method} support. Check the SciPy version."
+    calculation_error = f"Student t {method} calculation failed. Check the analysis environment and inputs."
+    try:
+        calculate = getattr(distribution, method, None)
+    except NotImplementedError:
+        raise ValueError(unsupported_error) from None
+    except (ImportError, OSError):
+        raise ValueError(_STUDENT_DEPENDENCY_ERROR) from None
+    except (ValueError, ArithmeticError, RuntimeError, TypeError, AttributeError):
+        raise ValueError(calculation_error) from None
+    if not callable(calculate):
+        raise ValueError(unsupported_error)
+    try:
+        result = calculate(*args)
+    except NotImplementedError:
+        raise ValueError(unsupported_error) from None
+    except ImportError:
+        raise ValueError(_STUDENT_DEPENDENCY_ERROR) from None
+    except (ValueError, ArithmeticError, RuntimeError, TypeError, AttributeError, OSError):
+        raise ValueError(calculation_error) from None
+    try:
+        value = provider_real(result)
+    except ImportError:
+        raise ValueError(_STUDENT_DEPENDENCY_ERROR) from None
+    except (ValueError, ArithmeticError, RuntimeError, TypeError, AttributeError, OSError):
+        raise ValueError(f"Student t {method} returned an invalid numerical result.") from None
+    if not 0 < value <= (1 if method == "sf" else math.inf):
+        raise ValueError(f"Student t {method} returned an out-of-range numerical result.")
+    return value
 
 
 def _printed_range(text: str) -> tuple[Decimal, Decimal]:
@@ -95,9 +145,7 @@ def _check_rounded_bounds(row: Mapping[str, str], n: int, level: float | None) -
     if lower > upper:
         raise ValueError("Student t interval requires sem compatible with sd and n.")
     if level is not None:
-        critical = float(_student_t().isf((1 - level) / 2, n - 1))
-        if not 0 < critical < math.inf:
-            raise ValueError("Check the reported Student t ci_level.")
+        critical = _student_value(_student_t(), "isf", (1 - level) / 2, n - 1)
         if lower * Decimal(critical) > maximum or upper * Decimal(critical) < minimum:
             raise ValueError("Student t bounds disagree with ci_level, dispersion and n.")
 
@@ -120,7 +168,7 @@ def student_summary(values: Sequence[float | Fraction], level: float, *, test_ze
         raise ValueError("Participant standard error is out of range. Rescale the distances.")
     distribution = _student_t()
     df = n - 1
-    margin = float(distribution.isf((1 - level) / 2, df)) * sem
+    margin = _student_value(distribution, "isf", (1 - level) / 2, df) * sem
     low, high = mean - margin, mean + margin
     if not -math.inf < low < mean < high < math.inf:
         raise ValueError("Student t bounds are out of range. Check ci_level and the scale of the distances.")
@@ -129,8 +177,8 @@ def student_summary(values: Sequence[float | Fraction], level: float, *, test_ze
         t, dz = mean / sem, mean / sd
         if mean and (t == 0 or dz == 0):
             raise ValueError("Student t statistic or effect size rounded to zero. Check participant values.")
-        two = 2 * float(distribution.sf(abs(t), df))
-        greater = float(distribution.sf(t, df))
+        two = 2 * _student_value(distribution, "sf", abs(t), df)
+        greater = _student_value(distribution, "sf", t, df)
         if not math.isfinite(t) or not 0 < two <= 1 or not 0 < greater <= 1:
             raise ValueError("Student t statistic or tail probability is out of range. Check participant values.")
         row.update(t=t, p_two=two, p_one_greater=greater, dz=dz)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 import csv
 from decimal import FloatOperation, ROUND_DOWN, localcontext
 from fractions import Fraction
@@ -9,7 +10,7 @@ import math
 from pathlib import Path
 import random
 import re
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -2204,6 +2205,314 @@ def _declared_table(pooled):
         selected["planned_groups"] = [{**base, "roi_label": roi} for roi in ("RoiA", "RoiB")]
     selected["expected_participants"] = ["001", "sub-002", "003"]
     return config, selected
+
+
+def _deny_scipy_stats(monkeypatch, error=ImportError):
+    original_import = builtins.__import__
+    attempted = []
+
+    def import_module(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "scipy" and "stats" in (fromlist or ()):
+            attempted.append(name)
+            raise error("Synthetic unavailable SciPy")
+        return original_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", import_module)
+    return attempted
+
+
+def _write_declared_roi_values(tmp_path, config, values_by_roi):
+    _write_sources(tmp_path)
+    path = tmp_path / config["inputs"]["subject_level_table"]["path"]
+    rows = _read_tsv(path)
+    for row in rows:
+        if row["analysis_variant"] == "main" and row["phase_id"] == "encoding":
+            index = int(row["participant_id"].removeprefix("sub-")) - 1
+            row["crossnobis"] = str(values_by_roi[row["roi_label"]][index])
+    _write_tsv(path, rows)
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_publication_requires_student_inference_for_varying_values(tmp_path, monkeypatch, pooled):
+    config, _ = _declared_table(pooled)
+    _write_sources(tmp_path)
+    attempted = _deny_scipy_stats(monkeypatch)
+    _assert_rejected_before_output(tmp_path, config, "Student t")
+    assert attempted
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("constant, probability", [(1, .25), (0, 1)])
+def test_constant_publication_keeps_signflip_without_scipy(tmp_path, monkeypatch, pooled, constant, probability):
+    config, settings = _declared_table(pooled)
+    _write_declared_roi_values(tmp_path, config, {"RoiA": [constant] * 3, "RoiB": [constant] * 3})
+    attempted = _deny_scipy_stats(monkeypatch)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"] and result["executed"], result["errors"]
+    assert bool(attempted) == bool(constant)
+    if constant == 0:
+        assert not result["warnings"]
+    family = "SubjectLevelPhasePooledGroupInference" if pooled else "SubjectLevelROIGroupInference"
+    rows = _read_tsv(Path(result["table_families"][family]["outputs"]["stats_tsv"]["path"]))
+    assert len(rows) == len(settings["planned_groups"])
+    for row in rows:
+        assert float(row["p_signflip"]) == float(row["q_FDR"]) == probability
+        assert int(row["fdr_family_size"]) == len(rows)
+        assert row["p_wilcoxon"] == ""
+        if constant == 0:
+            assert row["wilcoxon_method"] == "not_available"
+
+
+def test_publication_keeps_unequal_signflip_probabilities_after_supplementary_failure(tmp_path, monkeypatch):
+    stats = pytest.importorskip("scipy.stats")
+    config, _ = _declared_table(False)
+    _write_declared_roi_values(tmp_path, config, {"RoiA": [1, 1, 1], "RoiB": [1, 1, -1]})
+    original_wilcoxon = stats.wilcoxon
+
+    def fail_positive_cell(values, **kwargs):
+        if all(value > 0 for value in values):
+            raise ValueError("Synthetic calculation failure")
+        return original_wilcoxon(values, **kwargs)
+
+    wilcoxon = MagicMock(side_effect=fail_positive_cell)
+    monkeypatch.setattr(stats, "wilcoxon", wilcoxon)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"] and result["executed"], result["errors"]
+    assert wilcoxon.call_count == 2
+    outputs = result["table_families"]["SubjectLevelROIGroupInference"]["outputs"]
+    rows = {row["roi_label"]: row for row in _read_tsv(Path(outputs["stats_tsv"]["path"]))}
+    assert set(rows) == {"RoiA", "RoiB"}
+    assert all(int(row["fdr_family_size"]) == 2 for row in rows.values())
+    assert float(rows["RoiA"]["p_signflip"]) == .25
+    assert float(rows["RoiA"]["q_FDR"]) == .5
+    assert rows["RoiA"]["p_wilcoxon"] == ""
+    assert float(rows["RoiB"]["p_signflip"]) == float(rows["RoiB"]["q_FDR"]) == 1
+    assert 0 < float(rows["RoiB"]["p_wilcoxon"]) <= 1
+
+
+@pytest.mark.parametrize("error", [ImportError, OSError])
+def test_publication_reports_wilcoxon_dependency_failure_once(tmp_path, monkeypatch, error):
+    config, _ = _declared_table(False)
+    _, pooled = _declared_table(True)
+    config["tables"]["phase_pooled_group_inference"] = pooled
+    _write_declared_roi_values(tmp_path, config, {"RoiA": [1] * 3, "RoiB": [1] * 3})
+    attempted = _deny_scipy_stats(monkeypatch, error)
+    for execute in (False, True):
+        result = plan_or_execute_mvpa_publication_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+        )
+        assert result["valid"] and result["executed"] == execute, result["errors"]
+        assert len(result["warnings"]) == 1 and "loadable SciPy" in result["warnings"][0]
+        assert "Synthetic" not in str(result["warnings"])
+        assert (tmp_path / config["outputs"]["path"]).exists() == execute
+    assert attempted
+    for family in ("SubjectLevelROIGroupInference", "SubjectLevelPhasePooledGroupInference"):
+        outputs = result["table_families"][family]["outputs"]
+        rows = _read_tsv(Path(outputs["stats_tsv"]["path"]))
+        assert all(row["wilcoxon_method"] == "dependency_unavailable" and row["p_wilcoxon"] == "" for row in rows)
+        assert all(float(row["p_signflip"]) == float(row["q_FDR"]) == .25 for row in rows)
+
+
+class _FloatConversionError(float):
+    def __float__(self):
+        raise OSError("Synthetic conversion failure")
+
+
+@pytest.mark.parametrize("failure, status, warning", [
+    ("missing", "unsupported_capability", "unsupported"),
+    ("noncallable", "unsupported_capability", "unsupported"),
+    (NotImplementedError("Synthetic"), "unsupported_capability", "unsupported"),
+    (ImportError("Synthetic"), "dependency_unavailable", "loadable SciPy"),
+    (OSError("Synthetic"), "not_available", "calculation failed"),
+    (RuntimeError("Synthetic"), "not_available", "calculation failed"),
+    (True, "not_available", "invalid result"),
+    ("0.25", "not_available", "invalid result"),
+    ([.25], "not_available", "invalid result"),
+    (_FloatConversionError(.25), "not_available", "invalid result"),
+    (complex(.25), "not_available", "invalid result"),
+    (math.nan, "not_available", "invalid result"),
+    (math.inf, "not_available", "invalid result"),
+    (0, "not_available", "invalid result"),
+    (1.01, "not_available", "invalid result"),
+])
+def test_publication_reports_failed_wilcoxon_attempt(tmp_path, monkeypatch, failure, status, warning):
+    scipy_stats = pytest.importorskip("scipy.stats")
+    config, _ = _declared_table(True)
+    _write_declared_roi_values(tmp_path, config, {"RoiA": [1] * 3, "RoiB": [1] * 3})
+    if failure == "missing":
+        monkeypatch.delattr(scipy_stats, "wilcoxon")
+    elif failure == "noncallable":
+        monkeypatch.setattr(scipy_stats, "wilcoxon", None)
+    else:
+        calculation = (MagicMock(side_effect=failure) if isinstance(failure, Exception)
+                       else MagicMock(return_value=SimpleNamespace(pvalue=failure)))
+        monkeypatch.setattr(scipy_stats, "wilcoxon", calculation)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"] and result["executed"], result["errors"]
+    assert len(result["warnings"]) == 1 and warning in result["warnings"][0]
+    assert "Synthetic" not in str(result["warnings"])
+    outputs = result["table_families"]["SubjectLevelPhasePooledGroupInference"]["outputs"]
+    row, = _read_tsv(Path(outputs["stats_tsv"]["path"]))
+    assert row["wilcoxon_method"] == status and row["p_wilcoxon"] == ""
+    assert float(row["p_signflip"]) == float(row["q_FDR"]) == .25
+
+
+def test_wilcoxon_accepts_numpy_real_scalar(monkeypatch):
+    scipy_stats = pytest.importorskip("scipy.stats")
+    numpy = pytest.importorskip("numpy")
+    monkeypatch.setattr(scipy_stats, "wilcoxon", MagicMock(return_value=SimpleNamespace(pvalue=numpy.float32(.25))))
+    warnings = []
+    row = _group_stats([1, 1, 1], {}, warnings=warnings)
+    assert row["p_wilcoxon"] == .25 and row["wilcoxon_method"] == "scipy_auto_wilcox_two_sided"
+    assert not warnings
+
+
+@pytest.mark.parametrize("method, failure, diagnostic", [
+    ("isf", None, "support"),
+    ("isf", NotImplementedError("Synthetic"), "support"),
+    ("isf", ImportError("Synthetic"), "requires SciPy"),
+    ("isf", OSError("Synthetic"), "calculation failed"),
+    ("isf", RuntimeError("Synthetic"), "calculation failed"),
+    ("isf", True, "invalid numerical result"),
+    ("isf", "4.3", "invalid numerical result"),
+    ("isf", [4.3], "invalid numerical result"),
+    ("isf", _FloatConversionError(4.3), "invalid numerical result"),
+    ("isf", 0, "out-of-range numerical result"),
+    ("sf", None, "support"),
+    ("sf", TypeError("Synthetic"), "calculation failed"),
+    ("sf", ImportError("Synthetic"), "requires SciPy"),
+    ("sf", OSError("Synthetic"), "calculation failed"),
+    ("sf", True, "invalid numerical result"),
+    ("sf", "0.1", "invalid numerical result"),
+    ("sf", _FloatConversionError(.1), "invalid numerical result"),
+    ("sf", 1.1, "out-of-range numerical result"),
+])
+def test_publication_rejects_invalid_required_student_capability(tmp_path, monkeypatch, method, failure, diagnostic):
+    scipy_stats = pytest.importorskip("scipy.stats")
+    config, _ = _declared_table(False)
+    # The first cell is valid without Student inference; the later cell requires it.
+    _write_declared_roi_values(tmp_path, config, {"RoiA": [1] * 3, "RoiB": [1, 2, 3]})
+    calculation = None if failure is None else (
+        MagicMock(side_effect=failure) if isinstance(failure, Exception) else MagicMock(return_value=failure)
+    )
+    monkeypatch.setattr(scipy_stats.t, method, calculation)
+    for execute in (False, True):
+        result = plan_or_execute_mvpa_publication_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=execute,
+        )
+        assert not result["valid"] and not result["executed"]
+        assert "Student t" in str(result["errors"]) and diagnostic in str(result["errors"])
+        assert "Synthetic" not in str(result["errors"])
+        assert not (tmp_path / config["outputs"]["path"]).exists()
+
+
+@pytest.mark.parametrize("failure", [None, "4.3", NotImplementedError("Synthetic")])
+def test_reported_student_interval_rejects_missing_or_malformed_isf(tmp_path, monkeypatch, failure):
+    scipy_stats = pytest.importorskip("scipy.stats")
+    config, _ = _declared_table(False)
+    config["tables"]["roi_group_inference"] = {"enabled": False}
+    source = _config_without_figures()["mvpa_publication_export"]["tables"]["rdm_group_summary"]
+    config["tables"]["rdm_group_summary"] = source
+    _write_sources(tmp_path)
+    path = tmp_path / source["sources"][0]["path"]
+    row = {**_read_tsv(path)[0], "ci_level": "0.90", "ci_method": "student_t_two_sided",
+           "ci_low": "0.08", "ci_high": "0.42"}
+    _write_tsv(path, [row])
+    calculation = None if failure is None else (
+        MagicMock(side_effect=failure) if isinstance(failure, Exception) else MagicMock(return_value=failure)
+    )
+    monkeypatch.setattr(scipy_stats.t, "isf", calculation)
+    _assert_rejected_before_output(tmp_path, config, "Student t")
+
+
+def test_reported_student_interval_needs_only_isf(tmp_path, monkeypatch):
+    scipy_stats = pytest.importorskip("scipy.stats")
+    config = _config_without_figures()["mvpa_publication_export"]
+    config["tables"]["roi_group_inference"] = {"enabled": False}
+    config["tables"]["phase_pooled_group_inference"] = {"enabled": False}
+    _write_sources(tmp_path)
+    path = tmp_path / config["tables"]["rdm_group_summary"]["sources"][0]["path"]
+    row = {**_read_tsv(path)[0], "ci_level": "0.90", "ci_method": "student_t_two_sided",
+           "ci_low": "0.08", "ci_high": "0.42"}
+    _write_tsv(path, [row])
+    monkeypatch.setattr(scipy_stats.t, "sf", None)
+    result = plan_or_execute_mvpa_publication_export(
+        config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+    )
+    assert result["valid"] and result["executed"], result["errors"]
+
+
+@pytest.mark.parametrize("error", [ImportError, OSError])
+def test_student_distribution_lookup_can_fail_lazily(tmp_path, monkeypatch, error):
+    config, _ = _declared_table(False)
+    _write_sources(tmp_path)
+    original_import = builtins.__import__
+
+    class LazyStats:
+        @property
+        def t(self):
+            raise error("Synthetic lazy load")
+
+    def import_module(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "scipy" and "stats" in (fromlist or ()):
+            return SimpleNamespace(stats=LazyStats())
+        return original_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", import_module)
+    _assert_rejected_before_output(tmp_path, config, "Student t inference requires SciPy")
+
+
+@pytest.mark.parametrize("operation", ["isf", "wilcoxon"])
+def test_numerical_function_lookup_can_fail_lazily(tmp_path, monkeypatch, operation):
+    config, _ = _declared_table(False)
+    _write_sources(tmp_path)
+    original_import = builtins.__import__
+
+    class LazyLookup:
+        def __getattr__(self, name):
+            assert name == operation
+            raise OSError("Synthetic lazy load")
+
+    stats = SimpleNamespace(t=LazyLookup()) if operation == "isf" else LazyLookup()
+
+    def import_module(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "scipy" and "stats" in (fromlist or ()):
+            return SimpleNamespace(stats=stats)
+        return original_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", import_module)
+    if operation == "isf":
+        _assert_rejected_before_output(tmp_path, config, "Student t inference requires SciPy")
+    else:
+        _write_declared_roi_values(tmp_path, config, {"RoiA": [1] * 3, "RoiB": [1] * 3})
+        result = plan_or_execute_mvpa_publication_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+        )
+        assert result["valid"] and result["executed"], result["errors"]
+        assert len(result["warnings"]) == 1 and "loadable SciPy" in result["warnings"][0]
+        outputs = result["table_families"]["SubjectLevelROIGroupInference"]["outputs"]
+        rows = _read_tsv(Path(outputs["stats_tsv"]["path"]))
+        assert all(row["wilcoxon_method"] == "dependency_unavailable" for row in rows)
+
+
+@pytest.mark.parametrize("function", ["wilcoxon", "isf"])
+def test_publication_propagates_numerical_interruption(tmp_path, monkeypatch, function):
+    scipy_stats = pytest.importorskip("scipy.stats")
+    config, _ = _declared_table(False)
+    _write_sources(tmp_path)
+    target = scipy_stats if function == "wilcoxon" else scipy_stats.t
+    monkeypatch.setattr(target, function, MagicMock(side_effect=KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        plan_or_execute_mvpa_publication_export(
+            config, workspace_root=tmp_path, root_refs={"artifact_root": tmp_path}, execute=True,
+        )
+    assert not (tmp_path / config["outputs"]["path"]).exists()
 
 
 @pytest.mark.parametrize("pooled", [False, True])
