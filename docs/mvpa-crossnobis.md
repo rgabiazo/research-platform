@@ -69,6 +69,74 @@ resulting `analysis/prepared-distances/distances.tsv` is an RDM-ready
 pairwise-distance table, not an exported RDM. RDM table/figure export,
 derivative export, and publication are separate advanced surfaces.
 
+### Running from Python
+
+From the workspace root, in the installed local environment, the same managed
+workflow can be called directly using `run_mvpa`. The example already declares
+five grouping dimensions in `distance.grouping_columns`. This Python example
+uses a disposable runtime directory and releases it on exit.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from research_platform.core.mvpa_run import run_mvpa
+
+with TemporaryDirectory(prefix="rp-toy-mvpa-") as runtime_dir:
+    request = {
+        "workspace_root": Path.cwd(),
+        "project": "project-example",
+        "name": "toy-crossnobis",
+        "bundle": "toy-crossnobis",
+        "environment": {"ARTIFACTS_ROOT": runtime_dir},
+    }
+    preview = run_mvpa(**request)
+    print(preview["grouping"], preview["counts"])
+    if not preview["ready_for_execution"]:
+        raise RuntimeError("Review MVPA readiness diagnostics before execution.")
+
+    # Explicitly authorize a new execution after reviewing readiness.
+    result = run_mvpa(**request, execute=True)
+    if not (result["valid"] and result["executed"]):
+        raise RuntimeError("Review the MVPA execution diagnostics.")
+    print(result["row_counts"])
+```
+
+The function performs local planning or execution without invoking a CLI or
+contacting a remote host. Supply the workspace directory containing
+`WORKSPACE.yaml`. Each call resolves current configuration and inputs.
+Execution with `execute=True` authorizes a fresh request. A previous preview
+carries no execution authorization or frozen-plan identity.
+
+Python defaults to `require_explicit_grouping=True`. The CLI retains historical
+grouping inference for legacy configurations, with the strict option available
+as `--require-explicit-grouping`. An explicit requirement in the configuration
+always applies, even when the Python argument is `False`. Declare pooling
+intentionally using `pool_rows: true` as described below.
+
+`environment=None` starts from the process environment, with workspace-aware
+handling of managed defaults. An explicit mapping, including `{}`, supplies
+request-local environment values independently of the process environment.
+In this case, local workspace, project, target configuration and analysis
+root paths starting with `~` are refused. MVPA resolves every entry under
+`paths` in `WORKSPACE.yaml`, including roots the selected analysis does not
+use. Supply absolute paths for these home-relative settings. Configured target defaults
+can still fill missing values. CLI startup loads local HPC environment
+defaults into the process. Python callers supply any needed local settings
+themselves. Always direct a test execution to a fresh disposable
+`ARTIFACTS_ROOT`.
+
+Selection failures and missing package dependencies, including those detected
+during execution, can raise `AnalysisInputError` from the `mvpa_run` module,
+with structured diagnostics in `payload`. Invalid workspace, project,
+arguments or unreadable configuration can also raise exceptions. Readiness and
+managed execution failures can return `valid=False`. Inspect `errors`,
+`executed` and, for failed execution, `failure_stage`. Preserve any reported
+`recovery_path` for investigation before retrying. Use a persistent private
+directory when retaining recovery evidence. Results and errors can contain
+resolved machine-local paths. Keep these diagnostics private and share only
+reviewed portable evidence.
+
 ## New-project lifecycle
 
 Start a dependency-light prepared-vector configuration and review its YAML.
@@ -1386,8 +1454,9 @@ and gives positive sampled p-values. Recompute adjusted values with them.
 - `packages/research-neuro` owns pattern-source adapters, representation
   materialization, image extraction, and the local runtime transaction.
 - `packages/research-bids` owns BIDS naming and derivative-path helpers.
-- `packages/research-core` owns thin CLI orchestration, configuration loading,
-  exact bundle resolution, readiness, and plan presentation.
+- `packages/research-core` owns managed runtime orchestration, configuration
+  loading, exact bundle resolution and readiness. Its CLI handles command
+  arguments and presents the resulting plans and outcomes.
 - `project/` overlays stay thin and contain reviewed configuration and exact
   unit manifests only.
 

@@ -10,7 +10,7 @@ from unittest.mock import patch
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PACKAGE_ROOT / "src"))
 
-from research_platform.hpc._yaml import expand_env_placeholders, parse_yaml
+from research_platform.hpc._yaml import expand_env_placeholders, parse_yaml, write_yaml
 from research_platform.hpc.ssh import build_ssh_command, render_ssh_shell
 from research_platform.hpc.ssh_profiles import (
     build_ssh_config_template,
@@ -35,6 +35,33 @@ class SshProfileTests(unittest.TestCase):
             self.assertEqual(selected, path.resolve())
             self.assertEqual(load_ssh_profile(selected, "sample", environment=environment).host, "request.example")
             self.assertEqual(load_ssh_profile(selected, "sample", environment={}).host, "local.example")
+
+    def test_selected_file_references_use_only_original_template_names(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = root / "site.yaml"
+        values = {"SITE": str(root), "NAME": "key", "NESTED": "${NAME}"}
+        with patch.dict(os.environ, {"SITE": "/other", "NAME": "other", "UNSET": "ambient", "HOME": str(root)}, clear=True):
+            for field in ("identity_file", "known_hosts_file"):
+                for template in ("$SITE/${NESTED}", "${A:-${B:-$SITE/$NAME}}"):
+                    with self.subTest(field=field, template=template):
+                        config.write_text(f"profiles:\n  site:\n    host: site\n    {field}: '{template}'\n")
+                        profile = load_ssh_profile(config, "site", environment=values)
+                        self.assertEqual(getattr(profile, field), str(root / "key"))
+                config.write_text(f"profiles:\n  site:\n    host: site\n    {field}: '${{FILE:-~/key}}'\n")
+                for environment in ({}, {"FILE": "~/key", "HOME": "/other"}):
+                    profile = load_ssh_profile(config, "site", environment=environment)
+                    self.assertEqual(getattr(profile, field), str(root / "key"))
+                for template, extra in (
+                    ("$UNSET/key", {}), ("${UNSET}/key", {}), ("$FILE", {"FILE": " "}),
+                    ("$FILE", {"FILE": "$NAME"}), ("$FILE", {"FILE": "${NAME}"}), ("${FILE}", {"FILE": "$NAME"}),
+                    ("${FILE}", {"FILE": "${FILE}"}), ("${MALFORMED", {}),
+                    ("$FILE", {"FILE": "redaction-marker\n"}), ("$FILE", {"FILE": "-redaction-marker"}),
+                ):
+                    with self.subTest(field=field, template=template):
+                        config.write_text(f"profiles:\n  site:\n    host: site\n    {field}: '{template}'\n")
+                        with self.assertRaisesRegex(ValueError, field) as error:
+                            load_ssh_profile(config, "site", environment={**values, **extra})
+                        self.assertNotIn("redaction-marker", str(error.exception))
 
     def test_environment_aware_lookup_stays_in_selected_workspace(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -161,6 +188,23 @@ class SshProfileTests(unittest.TestCase):
         rendered = repr(template).lower()
         for forbidden in ("alliance", "nibi", "mfa", "robot", "scratch", "module", "apptainer", "container"):
             self.assertNotIn(forbidden, rendered)
+
+    def test_ssh_file_paths_preserve_literal_punctuation(self) -> None:
+        config = Path(self.enterContext(tempfile.TemporaryDirectory())) / "profiles.yaml"
+        for path in ("/synthetic/team`archive/key", "/synthetic/team$(2019)/key"):
+            for template in ("generic", "alliance"):
+                with self.subTest(path=path, template=template):
+                    document = build_ssh_config_template(
+                        template, profile_name="site", host="site.invalid", user="analyst",
+                        identity_file=path, known_hosts_file=path,
+                    )
+                    fields = document["profiles"]["site"] if template == "generic" else document["defaults"]
+                    self.assertEqual(fields["identity_file"], path)
+                    self.assertEqual(fields["known_hosts_file"], path)
+                    write_yaml(config, document)
+                    profile = load_ssh_profile(config, "site", environment={})
+                    self.assertEqual(profile.identity_file, path)
+                    self.assertEqual(profile.known_hosts_file, path)
 
     def test_generic_profile_builder_rejects_invalid_port_and_controls(self) -> None:
         with self.assertRaisesRegex(ValueError, "1 through 65535"):

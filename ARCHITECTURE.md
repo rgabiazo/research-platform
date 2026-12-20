@@ -53,10 +53,12 @@ configuration validation, planning, and the bounded workflows listed in the
 capability matrix. Package-specific commands remain available for advanced or
 specialized work.
 
-New reusable workflow decisions belong in their owning modules, outside CLI
-handlers unless a specific reason is documented. Use explicit requests and
-results, with distinct inspection, persistence, remote contact, execution, and
-recovery responsibilities as described in
+Reusable workflow decisions belong in their owning modules, outside CLI
+handlers unless a specific reason is documented. Apply this convention to
+new behaviour and when changing existing consequential decisions. Keep each
+change scoped to the behaviour under review. Use explicit requests and results,
+with distinct inspection, persistence, remote contact, execution, and recovery
+responsibilities as described in
 [ADR-0026](docs/decisions/ADR-0026-reusable-application-operations.md).
 
 The underlying packages contain importable modules and package-level interfaces.
@@ -66,6 +68,20 @@ SDK is currently claimed.
 
 No HTTP API currently exists. The repository does not provide a supported
 dashboard, Streamlit application, desktop client, or other graphical product.
+
+### Where to find workflow decisions
+
+Use these source locations when tracing or changing the corresponding behaviour.
+Underscore-prefixed names identify private implementation details for developers.
+
+| Task | Source locations |
+| --- | --- |
+| Managed MVPA readiness, planning and execution | [Core CLI](packages/research-core/src/research_platform/core/cli.py) `_handle_analysis_mvpa_doctor`, `_handle_analysis_mvpa_plan` and `_handle_analysis_mvpa_run` share `_admit_mvpa` in [mvpa_run.py](packages/research-core/src/research_platform/core/mvpa_run.py). The run handler and Python `run_mvpa` share `_run_mvpa_for_project`. |
+| Exact analysis bundle and named input selection | Core CLI `_handle_analysis_bundle_doctor` and `_handle_analysis_bundle_plan` use `_resolve_analysis_bundle` in [_analysis_inputs.py](packages/research-core/src/research_platform/core/_analysis_inputs.py), shared with managed MVPA. |
+| Tabular run planning and execution | Core CLI `_handle_run_plan`, `_handle_run_local` and `_handle_run_slurm` dispatch through `_plan_run`. `_plan_tabular_run`, `_render_tabular_plan`, `_load_tabular_input_run`, `_inspect_tabular_reviewed_plan` and `_finalize_tabular_run` still contain planning, evaluation-input, run admission and transaction decisions. Configured statistics planning uses `plan_configured_statistics` in [statistics_planning.py](packages/research-core/src/research_platform/core/statistics_planning.py) and shares Core's CLI finalization. |
+| Association source and QC | [Analysis tabular_associations.py](packages/research-analysis/src/research_platform/analysis/tabular_associations.py) owns `inspect_tabular_association_row_source` and `run_tabular_association_qc`. |
+| Association modelling and design | The same Analysis module owns `run_tabular_association_correlations`, `run_tabular_association_adjusted`, `run_tabular_association_repeated_measures_design_qc` and `validate_tabular_association_model_result_rows`. The latter two cover design QC and supplied results respectively. |
+| Association multiplicity and publication | The same Analysis module owns `run_tabular_association_multiplicity` and `build_tabular_association_publication_tables` for in-memory correction and publication-table handoff. |
 
 ## Component ownership
 

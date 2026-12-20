@@ -231,6 +231,9 @@ The profile defaults to the target, the role defaults to `login`, and the
 remote artifacts root defaults below the supplied remote workspace root.
 Noninteractive generic setup requires the target, host, user, and absolute
 remote workspace root before writing.
+Use `--target` and `--user` in new scripts. If a script supplies a nonblank
+value for an option and its legacy alias, the values must agree even with
+`--force`.
 
 Next, run the distinct offline check:
 
@@ -307,6 +310,18 @@ private-key and known-hosts paths, never key contents. Offline validation never
 reads identity-file or known-hosts-file contents and does not establish path
 existence or regular-file type. Perform those checks privately before an
 SSH-active operation.
+
+In an existing SSH profile, use an absolute path or `${NAME}` for portable
+`identity_file` and `known_hosts_file` references. With an explicit environment
+mapping, these two fields also accept `$NAME` in the selected field template
+and its chosen fallbacks, using values from the supplied mapping. A missing
+variable needs a fallback such as `${KEY:-/site/key}`. A bare variable in a
+supplied replacement value is rejected. Leading `~` continues to use the
+process home. Offline validation (`rp hpc validate` or
+`validate_hpc_configuration`) requires selected SSH file references to resolve
+with or without an environment mapping, while `load_ssh_profile` without a
+mapping can omit an unset braced reference or retain an unresolved bare
+variable. Supply concrete file paths to `rp hpc setup`.
 
 ## Lower-level package interface
 

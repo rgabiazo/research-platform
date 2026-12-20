@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .config_values import _local_config_path
 from .run_lifecycle import resolved_run_path
 
 
@@ -54,7 +55,8 @@ def pipeline_path(workspace_root: str | Path, workspace_config: dict, pipeline_n
 
 
 def project_path(workspace_root: str | Path, workspace_config: dict, project_name: str) -> Path:
-    projects_root = resolve_path(workspace_root, workspace_config.get("repos", {}).get("project_root", "./project"))
+    configured = workspace_config.get("repos", {}).get("project_root", "./project")
+    projects_root = resolve_path(workspace_root, _local_config_path(configured, "repos.project_root"))
     return projects_root / project_name
 
 

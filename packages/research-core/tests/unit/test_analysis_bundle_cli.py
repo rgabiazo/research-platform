@@ -672,7 +672,7 @@ class AnalysisBundleCliTests(unittest.TestCase):
                 "research_platform.core.cli._roi_schema",
                 side_effect=AssertionError("bundle doctor must not load ROI validators"),
             ), mock.patch(
-                "research_platform.core.cli._mvpa_lifecycle_functions",
+                "research_platform.core.mvpa_run._mvpa_lifecycle_functions",
                 side_effect=AssertionError("bundle doctor must not load MVPA validators"),
             ):
                 doctor_exit, doctor = self._run_cli(

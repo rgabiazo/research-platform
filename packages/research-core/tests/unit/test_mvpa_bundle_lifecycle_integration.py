@@ -23,9 +23,9 @@ sys.path.insert(0, str(HPC_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(NEURO_PACKAGE_ROOT / "src"))
 sys.path.insert(0, str(ANALYSIS_PACKAGE_ROOT / "src"))
 
-import research_platform.core.cli as core_cli
+import research_platform.core.mvpa_run as mvpa_run
 from research_platform.core.cli import _build_parser, main
-from research_platform.core.config import load_yaml, write_yaml
+from research_platform.core.config import WorkspaceRootNotFoundError, load_yaml, write_yaml
 from research_platform.neuro._roi_path_safety import published_text_contains_local_path_reference
 from research_platform.neuro.mvpa.materialized_pattern_table import (
     OPTIONAL_COLUMNS,
@@ -614,9 +614,9 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
 
             before = self._tree_digest(invalid_root)
             with mock.patch.object(
-                core_cli,
+                mvpa_run,
                 "_mvpa_pattern_extraction_runtime_functions",
-                wraps=core_cli._mvpa_pattern_extraction_runtime_functions,
+                wraps=mvpa_run._mvpa_pattern_extraction_runtime_functions,
             ) as runtime_functions:
                 invalid_code, invalid_payload = self._run_cli(
                     self._canonical_args("run", execute=True),
@@ -656,9 +656,9 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
             config_path = project / "config" / "analysis" / "mvpa" / f"{MVPA_SET}.yaml"
             before = self._tree_digest(root)
             with mock.patch.object(
-                core_cli, "_mvpa_pattern_extraction_runtime_functions"
+                mvpa_run, "_mvpa_pattern_extraction_runtime_functions"
             ) as materialize, mock.patch.object(
-                core_cli, "_mvpa_analysis_runtime_functions"
+                mvpa_run, "_mvpa_analysis_runtime_functions"
             ) as analyze:
                 for command, execute in (("doctor", False), ("plan", False), ("run", False), ("run", True)):
                     code, payload = self._run_cli(
@@ -756,7 +756,7 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
             for row in rows:
                 row["grouping_values"] = json.dumps({"specimen_id": row["subject_id"]})
             with mock.patch.object(materialized, "_numeric_json_vector") as decode, mock.patch.object(
-                core_cli, "_mvpa_analysis_runtime_functions"
+                mvpa_run, "_mvpa_analysis_runtime_functions"
             ) as analyze:
                 for invalid in ("{}", '{"specimen_id":" "}', '{"specimen_id":"a","specimen_id":"b"}'):
                     rows[0]["grouping_values"] = invalid
@@ -778,7 +778,7 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
             materialize_mvpa_patterns_from_plan,
         )
 
-        validate, actual_plan = core_cli._mvpa_lifecycle_functions()
+        validate, actual_plan = mvpa_run._mvpa_lifecycle_functions()
         plans = []
 
         def capture_plan(*args, **kwargs):
@@ -794,8 +794,8 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
             cv = document["mvpa_set"]["distance"]["cross_validation"]
             cv["require_explicit_grouping"] = True
             with (
-                mock.patch.object(core_cli, "_mvpa_lifecycle_functions", return_value=(validate, capture_plan)),
-                mock.patch.object(core_cli, "_mvpa_pattern_extraction_runtime_functions") as materialize,
+                mock.patch.object(mvpa_run, "_mvpa_lifecycle_functions", return_value=(validate, capture_plan)),
+                mock.patch.object(mvpa_run, "_mvpa_pattern_extraction_runtime_functions") as materialize,
                 mock.patch.object(materialized, "_numeric_json_vector") as decode,
             ):
                 for column in ("run_id", "cross_validation_label", "condition_id", "pattern_id"):
@@ -817,7 +817,7 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
             materialize_mvpa_patterns_from_plan,
         )
 
-        validate, actual_plan = core_cli._mvpa_lifecycle_functions()
+        validate, actual_plan = mvpa_run._mvpa_lifecycle_functions()
         plans = []
 
         def capture_plan(*args, **kwargs):
@@ -856,7 +856,7 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
                         "pattern_source_name": "second-source", "grouping_values": "{}",
                     })
             with (
-                mock.patch.object(core_cli, "_mvpa_lifecycle_functions", return_value=(validate, capture_plan)),
+                mock.patch.object(mvpa_run, "_mvpa_lifecycle_functions", return_value=(validate, capture_plan)),
                 mock.patch.object(materialized, "_numeric_json_vector") as decode,
             ):
                 code, result = self._run_cli(self._canonical_args("plan"), workspace_root=root)
@@ -882,8 +882,8 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
                 old = load_yaml(config_path)
                 old["mvpa_set"]["distance"]["cross_validation"]["grouping_columns"] = ["session_id"]
                 return plan_mvpa_discovery(old, **kwargs)
-            with mock.patch.object(core_cli, "_mvpa_lifecycle_functions", return_value=(validate_mvpa_set_document, stale_plan)), mock.patch.object(
-                core_cli, "_mvpa_pattern_extraction_runtime_functions"
+            with mock.patch.object(mvpa_run, "_mvpa_lifecycle_functions", return_value=(validate_mvpa_set_document, stale_plan)), mock.patch.object(
+                mvpa_run, "_mvpa_pattern_extraction_runtime_functions"
             ) as materialize:
                 code, payload = self._run_cli(self._canonical_args("run", execute=True), workspace_root=root)
                 materialize.assert_not_called()
@@ -982,7 +982,7 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
             workspace_root = Path(tmp_dir)
             _project_root, table = self._write_ready_workspace(workspace_root)
             original_materialize, original_image_writer = (
-                core_cli._mvpa_pattern_extraction_runtime_functions()
+                mvpa_run._mvpa_pattern_extraction_runtime_functions()
             )
 
             def mutate_then_materialize(plan: object, *, load_noise: bool = False) -> object:
@@ -990,7 +990,7 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
                 return original_materialize(plan, load_noise=load_noise)
 
             with mock.patch.object(
-                core_cli,
+                mvpa_run,
                 "_mvpa_pattern_extraction_runtime_functions",
                 return_value=(mutate_then_materialize, original_image_writer),
             ):
@@ -1030,7 +1030,7 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
                 / f"{MVPA_SET}.yaml"
             )
             planned_digest = hashlib.sha256(config_path.read_bytes()).hexdigest()
-            runtime_functions = core_cli._mvpa_analysis_runtime_functions()
+            runtime_functions = mvpa_run._mvpa_analysis_runtime_functions()
             summarize = runtime_functions[2]
 
             def mutate_config_after_computation(*args: object, **kwargs: object) -> object:
@@ -1039,7 +1039,7 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
                 return result
 
             with mock.patch.object(
-                core_cli,
+                mvpa_run,
                 "_mvpa_analysis_runtime_functions",
                 return_value=(
                     runtime_functions[0],
@@ -1072,7 +1072,7 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
             )
             resolved_bytes = bundle_path.read_bytes()
             resolved_digest = hashlib.sha256(resolved_bytes).hexdigest()
-            resolve_bundle = core_cli._resolve_analysis_bundle_for_cli
+            resolve_bundle = mvpa_run._resolve_analysis_bundle
 
             def resolve_then_mutate(*args: object, **kwargs: object) -> object:
                 resolution = resolve_bundle(*args, **kwargs)
@@ -1080,8 +1080,8 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
                 return resolution
 
             with mock.patch.object(
-                core_cli,
-                "_resolve_analysis_bundle_for_cli",
+                mvpa_run,
+                "_resolve_analysis_bundle",
                 side_effect=resolve_then_mutate,
             ):
                 plan_code, plan_payload = self._run_cli(
@@ -1097,6 +1097,217 @@ class MvpaBundleLifecycleIntegrationTests(unittest.TestCase):
             plan_payload["bundle"]["digests"]["bundle_config_sha256"],
             resolved_digest,
         )
+
+    def test_run_api_requires_fresh_explicit_execution_and_preserves_grouping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            project, _ = self._write_ready_workspace(root)
+            config_path = project / "config" / "analysis" / "mvpa" / f"{MVPA_SET}.yaml"
+            arguments = {
+                "workspace_root": root,
+                "project": PROJECT_NAME,
+                "name": MVPA_SET,
+                "bundle": BUNDLE_NAME,
+                "environment": {},
+            }
+            before = self._tree_digest(root)
+            strict = mvpa_run.run_mvpa(**arguments)
+            compatibility = mvpa_run.run_mvpa(**arguments, require_explicit_grouping=False)
+            self.assertFalse(strict["valid"])
+            self.assertTrue(compatibility["valid"], compatibility)
+            self.assertFalse(compatibility["executed"])
+            self.assertEqual(compatibility["grouping"]["grouping_intent"], "omitted")
+            refused = mvpa_run.run_mvpa(**arguments, execute=True)
+            self.assertEqual(refused["failure_stage"], "readiness")
+            self.assertEqual(before, self._tree_digest(root))
+
+            # An earlier preview cannot supply authorization or a stale plan.
+            document = load_yaml(config_path)
+            document["mvpa_set"]["distance"]["cross_validation"]["pool_rows"] = True
+            write_yaml(config_path, document)
+            result = mvpa_run.run_mvpa(**arguments, execute=True)
+            self.assertTrue(result["valid"], result)
+            self.assertTrue(result["executed"])
+            self.assertEqual(result["grouping"]["grouping_intent"], "pool")
+            self.assertEqual(result["manifest"]["grouping"]["effective_grouping_columns"], [])
+            self.assertEqual(
+                result["manifest"]["mvpa_config_sha256"],
+                hashlib.sha256(config_path.read_bytes()).hexdigest(),
+            )
+            self.assertNotEqual(
+                compatibility["mvpa_config_sha256"], result["manifest"]["mvpa_config_sha256"],
+            )
+            before = self._tree_digest(root)
+            collision = mvpa_run.run_mvpa(**arguments, execute=True)
+            self.assertFalse(collision["executed"])
+            self.assertEqual(collision["failure_stage"], "readiness")
+            self.assertEqual(before, self._tree_digest(root))
+
+    def test_run_api_selection_errors_and_invalid_requests_are_nonmutating(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            project, _ = self._write_ready_workspace(root)
+            arguments = {
+                "workspace_root": root,
+                "project": PROJECT_NAME,
+                "name": MVPA_SET,
+                "bundle": BUNDLE_NAME,
+                "environment": {},
+                "execute": True,
+            }
+            before = self._tree_digest(root)
+            for override in (
+                {"name": "missing"},
+                {"bundle": "missing"},
+            ):
+                with self.subTest(override=override):
+                    with self.assertRaises(mvpa_run.AnalysisInputError) as error:
+                        mvpa_run.run_mvpa(**{**arguments, **override})
+                    self.assertEqual(error.exception.payload["name"], "missing")
+                    self.assertIn("expected_path", error.exception.payload)
+                    self.assertIn("next_step", error.exception.payload)
+            for path in (root / "project", root / "missing", root / "WORKSPACE.yaml"):
+                with self.subTest(path=path), self.assertRaises(WorkspaceRootNotFoundError):
+                    mvpa_run.run_mvpa(**{**arguments, "workspace_root": path})
+            for override in (
+                {"workspace_root": ""},
+                {"workspace_root": None},
+                {"project": "../project"},
+                {"project": "C:project"},
+                {"name": 1},
+                {"bundle": []},
+                {"environment": []},
+                {"environment": {"VALUE": 1}},
+                {"execute": 1},
+                {"require_explicit_grouping": "false"},
+            ):
+                with self.subTest(override=override), self.assertRaises(ValueError):
+                    mvpa_run.run_mvpa(**{**arguments, **override})
+            self.assertEqual(before, self._tree_digest(root))
+            self._write_bundle(project, mvpa_set="different-mvpa")
+            before = self._tree_digest(root)
+            with self.assertRaises(mvpa_run.AnalysisInputError) as error:
+                mvpa_run.run_mvpa(**arguments)
+            self.assertEqual(error.exception.payload["expected_mvpa_set"], MVPA_SET)
+            self.assertEqual(error.exception.payload["observed_mvpa_set"], "different-mvpa")
+            self.assertEqual(before, self._tree_digest(root))
+
+    def test_explicit_run_refuses_home_relative_local_roots_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir).resolve()
+            project, _ = self._write_ready_workspace(root)
+            arguments = {
+                "workspace_root": root, "project": PROJECT_NAME, "name": MVPA_SET,
+                "bundle": BUNDLE_NAME, "environment": {}, "execute": True, "require_explicit_grouping": False,
+            }
+            with mock.patch.dict(os.environ, {"HOME": str(root)}, clear=True):
+                for workspace in ("~", "~redaction-marker/workspace"):
+                    with self.subTest(workspace=workspace), self.assertRaisesRegex(ValueError, "absolute path for workspace_root") as error:
+                        mvpa_run.run_mvpa(**{**arguments, "workspace_root": workspace})
+                    self.assertNotIn("redaction-marker", str(error.exception))
+
+                workspace_config = load_yaml(root / "WORKSPACE.yaml")
+                for section, key in (("repos", "project_root"), ("paths", "artifacts_root")):
+                    original = workspace_config[section][key]
+                    workspace_config[section][key] = "${TEST_ROOT}"
+                    write_yaml(root / "WORKSPACE.yaml", workspace_config)
+                    before = self._tree_digest(root)
+                    with self.subTest(key=key), self.assertRaisesRegex(ValueError, "absolute path") as error:
+                        mvpa_run.run_mvpa(**{**arguments, "environment": {"TEST_ROOT": "~/redaction-marker"}})
+                    self.assertIn(key, str(error.exception))
+                    self.assertNotIn("redaction-marker", str(error.exception))
+                    self.assertEqual(before, self._tree_digest(root))
+                    workspace_config[section][key] = original
+                write_yaml(root / "WORKSPACE.yaml", workspace_config)
+
+                for targets in ("~redaction-marker/config", "~/config"):
+                    with self.subTest(targets=targets), self.assertRaisesRegex(ValueError, "absolute path for HPC targets config"):
+                        mvpa_run.run_mvpa(**{**arguments, "environment": {"RP_HPC_TARGETS_CONFIG": targets}})
+                write_yaml(root / "targets.yaml", {
+                    "default": "site", "targets": {"site": {"ssh_profile": "site", "ssh_config": "~/profiles.yaml"}},
+                })
+                with self.assertRaisesRegex(ValueError, "absolute path for target ssh_config"):
+                    mvpa_run.run_mvpa(**{**arguments, "environment": {"RP_HPC_TARGETS_CONFIG": "targets.yaml"}})
+                write_yaml(project / "config" / "analysis.yaml", {
+                    "analysis": {"external_input_roots": {"mvpa_inputs": {"local_root": "~/inputs/mvpa"}}},
+                })
+                before = self._tree_digest(root)
+                with self.assertRaisesRegex(ValueError, "absolute path for external_input_roots"):
+                    mvpa_run.run_mvpa(**arguments)
+                preview = mvpa_run.run_mvpa(**{**arguments, "workspace_root": "~", "environment": None, "execute": False})
+                self.assertTrue(preview["valid"], preview)
+                self.assertEqual(before, self._tree_digest(root))
+
+    def test_run_api_environment_is_request_local_through_late_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            project, _ = self._write_ready_workspace(root)
+            write_yaml(
+                project / "config" / "analysis.yaml",
+                {
+                    "analysis": {
+                        "external_input_roots": {
+                            "mvpa_inputs": {"local_root": "${RP_MVPA_TEST_INPUT_ROOT:-./inputs/mvpa}"},
+                        },
+                    },
+                },
+            )
+            arguments = {
+                "workspace_root": root,
+                "project": PROJECT_NAME,
+                "name": MVPA_SET,
+                "bundle": BUNDLE_NAME,
+                "require_explicit_grouping": False,
+            }
+            before = self._tree_digest(root)
+            values = {"RP_MVPA_TEST_INPUT_ROOT": "./inputs/mvpa"}
+            missing = str(root.resolve() / "missing")
+            with mock.patch.dict(os.environ, {"RP_MVPA_TEST_INPUT_ROOT": missing}):
+                ambient = mvpa_run.run_mvpa(**arguments)
+                self.assertFalse(ambient["valid"])
+                self.assertEqual(ambient["root_refs"]["mvpa_inputs"], missing)
+                for environment in (values, {}, values):
+                    explicit = mvpa_run.run_mvpa(**arguments, environment=environment)
+                    self.assertTrue(explicit["valid"], explicit)
+                    self.assertEqual(explicit["root_refs"]["mvpa_inputs"], str(root.resolve() / "inputs" / "mvpa"))
+                self.assertFalse(mvpa_run.run_mvpa(**arguments)["valid"])
+                self.assertEqual(os.environ["RP_MVPA_TEST_INPUT_ROOT"], missing)
+            self.assertEqual(values, {"RP_MVPA_TEST_INPUT_ROOT": "./inputs/mvpa"})
+            self.assertEqual(before, self._tree_digest(root))
+
+    def test_run_api_rejects_source_substitution_during_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            _, table = self._write_ready_workspace(root)
+            arguments = {
+                "workspace_root": root,
+                "project": PROJECT_NAME,
+                "name": MVPA_SET,
+                "bundle": BUNDLE_NAME,
+                "require_explicit_grouping": False,
+                "environment": {},
+            }
+            original_materialize, original_writer = mvpa_run._mvpa_pattern_extraction_runtime_functions()
+
+            def mutate_then_materialize(plan: object, *, load_noise: bool = False) -> object:
+                table.write_bytes(table.read_bytes() + b"\n")
+                return original_materialize(plan, load_noise=load_noise)
+
+            before = self._tree_digest(root / "artifacts")
+            with mock.patch.object(
+                mvpa_run, "_mvpa_pattern_extraction_runtime_functions",
+                return_value=(mutate_then_materialize, original_writer),
+            ):
+                result = mvpa_run.run_mvpa(**arguments, execute=True)
+            self.assertFalse(result["executed"])
+            self.assertEqual(result["failure_stage"], "pattern_materialization")
+            self.assertTrue(
+                any(
+                    "digest mismatch" in error.casefold() or "sha-256 mismatch" in error.casefold()
+                    for error in result["errors"]
+                ),
+            )
+            self.assertEqual(before, self._tree_digest(root / "artifacts"))
 
     def test_missing_and_mismatched_configuration_errors_are_concise(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

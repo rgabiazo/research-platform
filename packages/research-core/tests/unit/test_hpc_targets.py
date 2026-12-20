@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
@@ -31,6 +31,129 @@ from research_platform.hpc.ssh_profiles import load_ssh_profile
 
 
 class HpcTargetTests(unittest.TestCase):
+    def test_setup_rejects_conflicting_aliases_before_prompting_or_writing(self) -> None:
+        common = [
+            "hpc", "setup", "--host", "login.synthetic.invalid",
+            "--remote-workspace-root", "/remote/synthetic/workspace",
+        ]
+        pairs = (
+            ("--target", "--cluster", ["--user", "synthetic-user"]),
+            ("--user", "--alliance-user", ["--target", "synthetic-target"]),
+        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            workspace_root = Path(tmp_dir) / "workspace"
+            write_yaml(
+                workspace_root / "WORKSPACE.yaml",
+                {
+                    "paths": {"artifacts_root": "./artifacts", "datasets_root": "./datasets", "ops_root": "./ops"},
+                    "repos": {"project_root": "./project", "pipelines_root": "./pipelines"},
+                    "projects": {"default": "project-demo"},
+                },
+            )
+            with mock.patch.dict(os.environ, {"RESEARCH_PLATFORM_ROOT": str(workspace_root)}, clear=True), mock.patch(
+                "research_platform.core.cli._prompt_hpc_setup_required", side_effect=AssertionError("unexpected prompt")
+            ):
+                for existing in (False, True):
+                    if existing:
+                        with redirect_stdout(io.StringIO()):
+                            self.assertEqual(main([*common, "--target", "synthetic-target", "--user", "synthetic-user"]), 0)
+                    original = {
+                        path: (path.read_bytes(), path.stat().st_mode, path.stat().st_mtime_ns)
+                        for path in workspace_root.rglob("*") if path.is_file()
+                    }
+                    for first, second, required in pairs:
+                        for left, right in ((first, second), (second, first)):
+                            cases = (
+                                [left, "synthetic-alpha", right, "synthetic-beta"],
+                                [f"{left}=synthetic-alpha", f"{right}=synthetic-beta"],
+                                [left, "synthetic-alpha", left, " ", right, "synthetic-beta"],
+                                [left, "synthetic-alpha", right, "synthetic-beta", right, ""],
+                                [left, "synthetic-alpha", left, "synthetic-beta", right, "synthetic-beta"],
+                            )
+                            for args in cases:
+                                for force in ([], ["--force"]):
+                                    with self.subTest(existing=existing, args=args, force=force):
+                                        errors = io.StringIO()
+                                        with redirect_stderr(errors), self.assertRaises(SystemExit) as exc_info:
+                                            main([*common, *required, *args, *force])
+                                        self.assertEqual(exc_info.exception.code, 2)
+                                        self.assertIn(first, errors.getvalue())
+                                        self.assertIn(second, errors.getvalue())
+                                        self.assertNotIn("synthetic-alpha", errors.getvalue())
+                                        self.assertNotIn("synthetic-beta", errors.getvalue())
+                                        self.assertEqual(
+                                            {
+                                                path: (path.read_bytes(), path.stat().st_mode, path.stat().st_mtime_ns)
+                                                for path in workspace_root.rglob("*") if path.is_file()
+                                            }, original,
+                                        )
+                                        if not existing:
+                                            self.assertFalse((workspace_root / "secrets").exists())
+
+    def test_setup_preserves_compatible_alias_and_repeat_behavior(self) -> None:
+        common = [
+            "hpc", "setup", "--host", "login.synthetic.invalid",
+            "--remote-workspace-root", "/remote/synthetic/workspace",
+        ]
+        target = "synthetic-target"
+        user = "synthetic-user"
+        target_cases = (
+            ["--target", target],
+            ["--cluster", target],
+            ["--target", "other", "--target", target],
+            ["--cluster", "other", "--cluster", target],
+            ["--target", f" {target} ", "--cluster", target, "--target", target],
+            ["--cluster", f" {target} ", "--target", target],
+            ["--target", " ", "--cluster", target],
+            ["--cluster", "", "--target", target],
+        )
+        user_cases = (
+            ["--user", user],
+            ["--alliance-user", user],
+            ["--user", "other", "--user", user],
+            ["--alliance-user", "other", "--alliance-user", user],
+            ["--user", f" {user} ", "--alliance-user", user],
+            ["--alliance-user", f" {user} ", "--user", user, "--alliance-user", user],
+            ["--alliance-user", user, "--user", " "],
+            ["--user", user, "--alliance-user", ""],
+        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            workspace_root = Path(tmp_dir) / "workspace"
+            write_yaml(
+                workspace_root / "WORKSPACE.yaml",
+                {
+                    "paths": {"artifacts_root": "./artifacts", "datasets_root": "./datasets", "ops_root": "./ops"},
+                    "repos": {"project_root": "./project", "pipelines_root": "./pipelines"},
+                    "projects": {"default": "project-demo"},
+                },
+            )
+            with mock.patch.dict(os.environ, {"RESEARCH_PLATFORM_ROOT": str(workspace_root)}, clear=True), redirect_stdout(
+                io.StringIO()
+            ):
+                for template in ("generic", "alliance"):
+                    args = [*common, "--template", template]
+                    for index, (target_args, user_args) in enumerate(zip(target_cases, user_cases)):
+                        with self.subTest(template=template, target_args=target_args, user_args=user_args):
+                            force = ["--force"] if template == "alliance" and index == 0 else []
+                            self.assertEqual(main([*args, *target_args, *user_args, *force]), 0)
+                            targets = load_yaml(workspace_root / "secrets" / "hpc" / "targets.yaml", resolve_env=False)
+                            profile = load_ssh_profile(workspace_root / "secrets" / "hpc" / "ssh-profiles.yaml", target)
+                            self.assertEqual(targets["targets"][target]["ssh_profile"], target)
+                            self.assertEqual(profile.target(), f"{user}@login.synthetic.invalid")
+                            contents = {
+                                path: path.read_bytes() for path in (workspace_root / "secrets").rglob("*") if path.is_file()
+                            }
+                            if index == 0:
+                                original = contents
+                            else:
+                                self.assertEqual(contents, original)
+
+                with mock.patch("sys.stdin.isatty", return_value=False):
+                    for flag in ("--target", "--cluster"):
+                        with self.subTest(blank_flag=flag), self.assertRaises(SystemExit) as exc_info:
+                            main([*common, "--target", target, "--user", user, flag, " "])
+                        self.assertIn("provide --target", str(exc_info.exception))
+
     def test_generic_setup_rejects_missing_noninteractive_target_before_writing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             workspace_root = Path(tmp_dir) / "workspace"

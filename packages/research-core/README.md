@@ -87,12 +87,18 @@ Their scalar expansion uses the active scalar scope, then the current
 process environment when that scope expires. Process conventions such as
 the current working directory and home-directory expansion still apply.
 
-The operation supports `plan`, `local` and `slurm` rendering. Supply the
-resolved context with absolute `Path` values for `workspace_root`,
-`project_root` and `paths.artifacts_root`, a `project` mapping with a nonblank
-`name`, and a `compute` mapping. SLURM rendering also requires
-`paths.ops_root` as an absolute `Path` and a remote workspace or artifacts
-root in `compute.slurm`.
+For portable site configuration, use absolute local paths, including values
+supplied through `${NAME}`. The Python `run_mvpa` operation with an explicit
+`environment` refuses leading `~` in its local workspace, project, target
+configuration and analysis roots. Workspace-relative paths keep their usual
+anchors. With an omitted environment, home-relative paths use the process home.
+
+The configured statistics planner supports `plan`, `local` and `slurm`
+rendering. Supply the resolved context with absolute `Path` values for
+`workspace_root`, `project_root` and `paths.artifacts_root`, a `project`
+mapping with a nonblank `name`, and a `compute` mapping. SLURM rendering also
+requires `paths.ops_root` as an absolute `Path` and a remote workspace or
+artifacts root in `compute.slurm`.
 Present compute sections and optional settings used by the planner must have
 the expected mappings and values.
 

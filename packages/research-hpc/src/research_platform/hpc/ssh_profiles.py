@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from ._yaml import expand_env_placeholders, load_yaml
+from ._yaml import _FILE_REFERENCE, _expand_file_reference, expand_env_placeholders, load_yaml
 
 _PROFILE_FIELDS = (
     "host",
@@ -21,6 +21,7 @@ _PROFILE_FIELDS = (
     "known_hosts_file",
     "options",
 )
+_SSH_FILE_FIELDS = ("identity_file", "known_hosts_file")
 _DEFAULT_SSH_CONFIG_PATH = Path("secrets") / "hpc" / "ssh-profiles.yaml"
 _PROFILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _SSH_ENDPOINT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:\[\]-]*$")
@@ -94,6 +95,12 @@ def load_ssh_profile(
         raise ValueError(f"SSH profile {profile_name!r} was not found.")
     defaults = _require_mapping(config.get("defaults", {}), message="SSH profile defaults must be a mapping.")
     resolved = _resolve_profile_payload(profile_name, entry=entry, role=role, defaults=defaults)
+    if environment is None:
+        for field in _SSH_FILE_FIELDS:
+            text = _optional_string(resolved.get(field))
+            resolved[field] = str(Path(os.path.expandvars(text)).expanduser()) if text else None
+    else:
+        resolved = _expand_profile_payload(resolved, environment)
     return _parse_profile(profile_name, resolved, role=role)
 
 
@@ -417,12 +424,12 @@ def validate_ssh_port(value: object) -> int:
 def validate_ssh_path_reference(value: object, *, label: str) -> str:
     """Validate path syntax only; this function never opens the referenced file."""
 
+    if isinstance(value, str) and any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError(f"{label} must not contain control characters.")
     normalized = _require_nonblank_template_value(value, label=label)
     _reject_starter_placeholder(normalized, label=label)
     if normalized.startswith("-"):
         raise ValueError(f"{label} must not look like a command-line option.")
-    if "\x00" in normalized:
-        raise ValueError(f"{label} must not contain NUL.")
     return normalized
 
 
@@ -517,8 +524,9 @@ def _load_ssh_profile_config(config_path: str | Path, *, environment: Mapping[st
         raw = load_yaml(resolved_config_path)
     except FileNotFoundError as exc:
         raise ValueError(f"SSH profile config was not found: {resolved_config_path}") from exc
-    expanded = expand_env_placeholders(raw, env=environment)
-    return _require_mapping(expanded, message="SSH profile config must contain a top-level mapping.")
+    if environment is None:
+        raw = expand_env_placeholders(raw)
+    return _require_mapping(raw, message="SSH profile config must contain a top-level mapping.")
 
 
 def _resolve_config_candidate(
@@ -628,8 +636,8 @@ def _parse_profile(name: str, payload: dict[str, Any], *, role: str) -> SshProfi
         user=_optional_string(payload.get("user")),
         port=port,
         ssh_config_host=ssh_config_host,
-        identity_file=_expand_optional_path(payload.get("identity_file")),
-        known_hosts_file=_expand_optional_path(payload.get("known_hosts_file")),
+        identity_file=payload.get("identity_file"),
+        known_hosts_file=payload.get("known_hosts_file"),
         options={str(key): str(value) for key, value in options_raw.items()},
     )
 
@@ -641,11 +649,26 @@ def _optional_string(value: object) -> str | None:
     return text or None
 
 
-def _expand_optional_path(value: object) -> str | None:
-    text = _optional_string(value)
-    if text is None:
-        return None
-    return str(Path(os.path.expandvars(text)).expanduser())
+def _expand_profile_payload(payload: dict[str, Any], environment: Mapping[str, str]) -> dict[str, Any]:
+    expanded = expand_env_placeholders(
+        {key: value for key, value in payload.items() if key not in _SSH_FILE_FIELDS}, env=environment,
+    )
+    for field in _SSH_FILE_FIELDS:
+        template = payload.get(field)
+        if template is None or template == "":
+            continue
+        if not isinstance(template, str):
+            raise ValueError(f"SSH {field} must be a text path.")
+        try:
+            rendered = _expand_file_reference(template, environment)
+            reference = validate_ssh_path_reference(rendered, label=f"SSH {field}")
+            path = Path(reference).expanduser()
+            if _FILE_REFERENCE.search(str(path)):
+                raise ValueError("Unresolved SSH file reference.")
+            expanded[field] = validate_ssh_path_reference(str(path), label=f"SSH {field}")
+        except (ValueError, RuntimeError):
+            raise ValueError(f"SSH {field} must resolve to a concrete, safe local path.") from None
+    return expanded
 
 
 def _extract_profile_fields(payload: dict[str, Any]) -> dict[str, Any]:

@@ -19,7 +19,7 @@ from research_platform.utils.yaml_writer import dump_yaml, write_yaml
 from . import bids_batches
 from .config_values import (
     ConfigurationParseError, _ENV_PATTERN, _configuration_float, _resolve_env,
-    _unique_json_mapping, resolve_env_value, scalar_environment,
+    _local_config_path, _reject_home_paths, _unique_json_mapping, resolve_env_value, scalar_environment,
 )
 from .paths import dataset_path, pipeline_path, project_path, resolve_path, workspace_paths
 from .tool_adapters import (
@@ -261,7 +261,7 @@ def resolve_hpc_targets_config_path(
 ) -> Path:
     resolved_root = _resolve_local_hpc_root(root, environment)
     raw_path = _optional_text(config_path) or _first_env_value(_HPC_TARGET_CONFIG_ENV_KEYS, environment)
-    candidate = Path(raw_path).expanduser() if raw_path else _HPC_TARGET_DEFAULT_CONFIG
+    candidate = _local_config_path(raw_path, "HPC targets config") if raw_path else _HPC_TARGET_DEFAULT_CONFIG
     if not candidate.is_absolute():
         candidate = resolved_root / candidate
     return candidate.resolve() if candidate.exists() else candidate
@@ -376,7 +376,9 @@ def resolve_hpc_target(
         "projects": sorted(str(name) for name in projects.keys()),
         "slurm": slurm,
     }
-    with scalar_environment(os.environ if environment is None else environment):
+    with scalar_environment(
+        os.environ if environment is None else environment, reject_home_paths=_reject_home_paths(),
+    ):
         target["warnings"] = _hpc_target_warnings(target, workspace_root=resolved_root)
     return target
 
@@ -2097,7 +2099,7 @@ def _hpc_target_warnings(target: dict[str, Any], *, workspace_root: Path) -> lis
         if ssh_config is None:
             warnings.append(f"Target {target['name']} declares ssh_profile but no ssh_config.")
         else:
-            ssh_config_path = Path(ssh_config).expanduser()
+            ssh_config_path = _local_config_path(ssh_config, "target ssh_config")
             if not ssh_config_path.is_absolute():
                 ssh_config_path = workspace_root / ssh_config_path
             if not ssh_config_path.exists():

@@ -199,6 +199,50 @@ def _expand_env_text(value: str, env: Mapping[str, str], *, resolving: tuple[str
     return "".join(rendered)
 
 
+_FILE_REFERENCE = re.compile(r"\$(?:\{|([A-Za-z_][A-Za-z0-9_]*))")
+
+
+def _expand_file_reference(
+    template: str, env: Mapping[str, str], *, resolving: tuple[str, ...] = (), allow_bare: bool = True,
+) -> str:
+    """Expand only references in selected template text and braced references in replacements."""
+    parts = []
+    cursor = 0
+    while match := _FILE_REFERENCE.search(template, cursor):
+        parts.append(template[cursor:match.start()])
+        name = match.group(1)
+        bare = name is not None
+        if not bare:
+            expression = _parse_env_expression(template, match.start())
+            if expression is None:
+                raise ValueError("Malformed SSH file reference.")
+            cursor, name, default = expression
+        else:
+            if not allow_bare:
+                raise ValueError("A replacement contains an unresolved SSH file reference.")
+            cursor = match.end()
+            default = None
+
+        if name in resolving:
+            raise ValueError("Cyclic SSH file reference.")
+        replacement = env.get(name)
+        use_default = replacement is None or replacement == ""
+        if use_default:
+            replacement = default
+        if not isinstance(replacement, str) or not replacement.strip():
+            raise ValueError("An SSH file reference has no value.")
+        if bare:
+            if _FILE_REFERENCE.search(replacement):
+                raise ValueError("A replacement contains an unresolved SSH file reference.")
+            parts.append(replacement)
+        else:
+            parts.append(_expand_file_reference(
+                replacement, env, resolving=(*resolving, name), allow_bare=allow_bare and use_default,
+            ))
+    parts.append(template[cursor:])
+    return "".join(parts)
+
+
 def _parse_env_expression(value: str, start: int) -> tuple[int, str, str | None] | None:
     """Return the end offset, name, and optional default for one expression."""
 
