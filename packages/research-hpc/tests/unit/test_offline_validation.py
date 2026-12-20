@@ -6,16 +6,19 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PACKAGE_ROOT / "src"))
 
+from research_platform.hpc._yaml import write_yaml
 from research_platform.hpc.offline_validation import (
     _resolve_target_environment_like_production,
     render_hpc_validation_report,
     resolve_local_hpc_environment_defaults,
     validate_hpc_configuration,
 )
+from research_platform.hpc.ssh_profiles import load_ssh_profile
 
 
 class OfflineHpcValidationTests(unittest.TestCase):
@@ -444,6 +447,39 @@ class OfflineHpcValidationTests(unittest.TestCase):
                     self.assertEqual(report["configuration_valid"], valid, report["errors"])
                     self.assertNotIn("redaction-marker", str(report))
             del ssh["profiles"]["synthetic"][field]
+
+    def test_default_validation_rejects_unresolved_ssh_file_references(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir, patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp_dir)
+            targets_path = root / "secrets/hpc/targets.yaml"
+            ssh_path = root / "secrets/hpc/ssh-profiles.yaml"
+            targets, _ = self._documents()
+            write_yaml(targets_path, targets)
+
+            for field in ("identity_file", "known_hosts_file"):
+                for reference, expected in (
+                    ("${RP_SSH_KEY}", None),
+                    ("/keys/$archive/id", "/keys/$archive/id"),
+                ):
+                    with self.subTest(field=field, reference=reference):
+                        _, ssh = self._documents()
+                        ssh["profiles"]["synthetic"][field] = reference
+                        write_yaml(ssh_path, ssh)
+
+                        report = validate_hpc_configuration(
+                            workspace_root=root,
+                            targets_config_path=targets_path,
+                        )
+                        profile = load_ssh_profile(ssh_path, "synthetic")
+
+                        self.assertFalse(report["configuration_valid"])
+                        self.assertTrue(
+                            any(f"SSH {field} must resolve" in error for error in report["errors"]),
+                            report["errors"],
+                        )
+                        self.assertNotIn(reference, str(report))
+                        self.assertNotIn(reference, render_hpc_validation_report(report))
+                        self.assertEqual(getattr(profile, field), expected)
 
     def test_identity_path_is_validated_as_a_reference_without_reading_contents(self) -> None:
         targets, ssh = self._documents()

@@ -317,7 +317,11 @@ mapping, these two fields also accept `$NAME` in the selected field template
 and its chosen fallbacks, using values from the supplied mapping. A missing
 variable needs a fallback such as `${KEY:-/site/key}`. A bare variable in a
 supplied replacement value is rejected. Leading `~` continues to use the
-process home. Supply concrete file paths to `rp hpc setup`.
+process home. Offline validation (`rp hpc validate` or
+`validate_hpc_configuration`) requires selected SSH file references to resolve
+with or without an environment mapping, while `load_ssh_profile` without a
+mapping can omit an unset braced reference or retain an unresolved bare
+variable. Supply concrete file paths to `rp hpc setup`.
 
 ## Lower-level package interface
 
